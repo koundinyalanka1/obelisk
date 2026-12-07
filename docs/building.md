@@ -22,10 +22,42 @@ scripts/clean.sh --dry-run          # list what would be removed
 | `vulkan` | `check_vulkan.py --require-local` and `compile_shaders.py --check` | **Linux only**: [`.tools/vk-sdk`](#vulkan-sdk), Mesa llvmpipe ICD |
 | `bench` | Serial release microbenchmarks (`--ignored --test-threads=1`) | `cargo` |
 | `all` | `check msrv bench vulkan` | All of the above; on macOS it stops at `vulkan` after the other three stages |
+| `package` | `scripts/package.sh` for this host → `target/dist/` (see [platform packages](#platform-packages)) | `cargo`, host linker |
+| `cross` | `cargo check --all-targets --all-features` for all 16 release triples | Each target's Rust standard library (`rustup target add`) |
+| `ios-simulator` | `check_device.py ios-simulator`: workspace tests and both C release probes inside an iOS Simulator | macOS, Xcode, `python3` |
+| `android` | `check_device.py android`: workspace tests and both C release probes on a device or emulator | Android NDK, `adb`, `python3`; pick a device with `ANDROID_SERIAL` |
 
 A stage stops with a pointer to this page if a prerequisite is missing. It never falls back to another toolchain or driver. All Cargo calls use `--locked --offline`. `OBELISK_TOOLS` relocates `.tools/`, `CARGO_TARGET_DIR` relocates Cargo output, and `VK_DRIVER_FILES` selects a different ICD.
 
 These are host checks. They do not satisfy the 0D physical-device gate, and host microbenchmarks are not game or mobile speed (see [AGENTS.md](../AGENTS.md)).
+
+## Platform packages
+
+Libretro frontends load the core as a shared library with a platform-specific file name. `scripts/package.sh PLATFORM...` builds those files into `target/dist/<platform>/`, writes `target/dist/SHA256SUMS`, and rejects any artifact that does not:
+
+- export exactly the 25 standard `retro_*` functions and nothing else;
+- omit build-host paths (`--remap-path-prefix` rewrites panic locations to `obelisk/…`);
+- carry a relocatable identity: install name `@rpath/<file>` on Apple, `SONAME` = file name on ELF;
+- align every Android `LOAD` segment to 16 KiB, which Android 15+ devices with 16 KiB pages require.
+
+| Platform | Rust target(s) | Output | Builds on |
+|---|---|---|---|
+| `macos` | `aarch64-apple-darwin` + `x86_64-apple-darwin` (universal) | `macos/obelisk_psx_libretro.dylib` | macOS + Xcode |
+| `ios` | `aarch64-apple-ios` | `ios/obelisk_psx_libretro_ios.dylib` | macOS + Xcode |
+| `ios-simulator` | `aarch64-apple-ios-sim` | `ios-simulator/obelisk_psx_libretro_ios.dylib` | macOS + Xcode |
+| `tvos` | `aarch64-apple-tvos` | `tvos/obelisk_psx_libretro_tvos.dylib` | macOS + Xcode |
+| `android` | `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`, `i686-linux-android` | `android/{arm64-v8a,armeabi-v7a,x86_64,x86}/obelisk_psx_libretro_android.so` | Any host with the Android NDK |
+| `linux-x86_64`, `linux-aarch64`, `linux-armv7` | `*-unknown-linux-gnu` (`armv7-…-gnueabihf`) | `linux-<arch>/obelisk_psx_libretro.so` | Linux, or a cross linker (below) |
+| `windows-x86_64`, `windows-i686` | `*-pc-windows-gnu` | `windows-<arch>/obelisk_psx_libretro.dll` | MSYS2/MinGW, or a cross linker (below) |
+
+Groups: `apple`, `linux`, `windows`. Without arguments the script packages this host's platform. Install the Rust standard library for each target first, for example `rustup target add aarch64-apple-ios aarch64-linux-android`.
+
+- **Apple:** the binaries are linker-signed ad hoc at most. App Store and device installs need the frontend to bundle the core and sign it with its own identity; iOS and tvOS only load code signed into the app. Minimum OS versions follow `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET` and `TVOS_DEPLOYMENT_TARGET` (Rust defaults: macOS 10.12 x86_64 / 11.0 arm64, iOS and tvOS 10.0).
+- **Android:** the NDK is found through `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT`, or the newest `ANDROID_HOME/ndk/<version>`. `OBELISK_ANDROID_API` sets the minimum API level (default 21). The libraries depend only on `libc.so` and `libdl.so`.
+- **Linux and Windows from another host:** the script uses a configured `CARGO_TARGET_<TRIPLE>_LINKER`, a matching native toolchain, `x86_64-w64-mingw32-gcc`/`i686-w64-mingw32-gcc`, or [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) with `zig` (Linux builds then target glibc 2.17). Without one it stops and names the variable to set. On Windows itself, `cargo build --release -p obelisk-core-psx` with the default MSVC toolchain also produces `obelisk_psx_libretro.dll`.
+- **Not packaged:** statically linked frontends (Emscripten/web, and homebrew console ports) need a `staticlib` build and their own toolchains; they are not supported yet.
+
+Packaging is not qualification. `scripts/build.sh ios-simulator` and `scripts/build.sh android` run the full Rust workspace tests and both C release probes against libraries built for the device, inside the iOS Simulator or over `adb`. They exercise the device's OS loader, libc and ABI, not performance, presentation, memory or an independently maintained frontend, and they do not pass the 0D physical-device gate.
 
 ## Cleaning
 

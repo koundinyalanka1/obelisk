@@ -45,9 +45,13 @@ These are bounded lifecycle/coverage repairs. No GPU opcode, guest device, BIOS,
 | Rust 1.88 ARM64 | All-feature `aarch64-linux-android` and `aarch64-apple-ios` checks passed; compile checks only |
 | Ordinary release artifact | `target/release/libobelisk_psx_libretro.dylib` built |
 | Serial release microbenchmarks | All six passed in one serial invocation; host timings only, e.g. 33.30 ns/RTPT, 4.19 ns/OTC entry, 2.08 µs/warm 32×32 textured quad |
+| Platform packages | `scripts/package.sh apple android`: universal macOS, iOS, iOS Simulator, tvOS and Android arm64-v8a/armeabi-v7a/x86_64/x86 artifacts each export exactly the 25 `retro_*` functions, embed no host paths, use `@rpath`/`SONAME` identities, and (Android) align segments to 16 KiB with only `libc.so`/`libdl.so` dependencies |
+| Cross type-check | `scripts/build.sh cross`: workspace and tests type-check for all 16 release triples, including 32-bit Android, Linux and Windows |
+| iOS Simulator | iPhone 18 Pro, iOS 27.2: **267 default / 276 all-feature tests passed**; ten C/Rust layouts matched on the simulator; both release libraries passed the C probe with the same guest signatures, media sectors and sparse 4 GiB VFS reads |
+| Android emulator | Android 16 (API 36) `sdk_gphone16k_arm64`, arm64-v8a, 16 KiB pages, NDK r30 building for API 21: **267 / 276 tests passed**; layouts matched; both release libraries passed the C probe, with the 4 GiB sparse fixture recreated on the device |
 | Strict headless Vulkan, shader bytes | **Not run on this host.** The stage needs a Linux ICD; MoltenVK requires portability enumeration that the test frontend does not request (see [building](building.md#vulkan-sdk)) |
 
-An Apple Silicon desktop is ARM64 but is not a mobile device: these runs are not 0D evidence and say nothing about mobile pacing, RSS or thermals.
+An Apple Silicon desktop is ARM64 but is not a mobile device, and simulators and emulators are not physical devices: these runs are not 0D evidence and say nothing about mobile pacing, RSS, thermals or GPU behavior. **Not run here:** Linux and Windows linking (no cross linker installed; type-check only), 32-bit execution (the emulator image is 64-bit only), tvOS execution (no tvOS Simulator runtime), x86_64 macOS execution (no Rosetta), physical phones, and any frontend session.
 
 ### x86_64 Linux · 7 December 2026 (earlier host)
 

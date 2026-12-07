@@ -30,7 +30,17 @@ Stages (default: release):
   bench       Serial release microbenchmarks (host time only)
   all         check msrv bench vulkan (vulkan last: it needs Linux)
 
-Environment: OBELISK_TOOLS (default .tools), CARGO_TARGET_DIR, VK_DRIVER_FILES.
+Platform stages (see docs/building.md#platform-packages):
+  package     Libretro-named host core in target/dist/ (scripts/package.sh;
+              run that script directly for other platforms)
+  cross       Type-check the workspace and its tests for every supported
+              target triple, including 32-bit Android, Linux and Windows
+  ios-simulator  Rust tests and C release probes inside an iOS Simulator
+  android     Rust tests and C release probes on an Android device or
+              emulator over adb (choose one with ANDROID_SERIAL)
+
+Environment: OBELISK_TOOLS (default .tools), CARGO_TARGET_DIR, VK_DRIVER_FILES,
+ANDROID_SERIAL, ANDROID_NDK_HOME, OBELISK_ANDROID_API.
 EOF
 }
 
@@ -133,6 +143,46 @@ stage_vulkan() {
     )
 }
 
+# Every triple a release is packaged for. Type-checking needs only each
+# target's Rust standard library, not its linker or SDK.
+CROSS_TARGETS='aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+aarch64-apple-tvos aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+i686-linux-android x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+armv7-unknown-linux-gnueabihf x86_64-pc-windows-gnu i686-pc-windows-gnu
+x86_64-pc-windows-msvc aarch64-pc-windows-msvc'
+
+stage_package() {
+    say "Libretro-named host package"
+    scripts/package.sh
+}
+
+stage_cross() {
+    need rustup
+    installed=$(rustup target list --installed)
+    missing=
+    for triple in $CROSS_TARGETS; do
+        printf '%s\n' "$installed" | grep -qx "$triple" || missing="$missing $triple"
+    done
+    [ -z "$missing" ] || die "missing Rust targets; run: rustup target add$missing"
+    for triple in $CROSS_TARGETS; do
+        say "Type-check workspace and tests for $triple"
+        cargo check --workspace --all-targets --all-features --locked --offline --target "$triple" \
+            --target-dir "${CARGO_TARGET_DIR:-$ROOT/target}/cross"
+    done
+}
+
+stage_ios_simulator() {
+    need python3 xcrun
+    say "Rust tests and C release probes in an iOS Simulator"
+    python3 tests/bench-suite/check_device.py ios-simulator
+}
+
+stage_android() {
+    need python3
+    say "Rust tests and C release probes on an Android device or emulator"
+    python3 tests/bench-suite/check_device.py android
+}
+
 stage_bench() {
     say "Serial release microbenchmarks (host time only; not game or mobile speed)"
     cargo test --release --locked --offline -p ps1-core --lib -- --ignored --nocapture --test-threads=1
@@ -141,7 +191,7 @@ stage_bench() {
 [ $# -gt 0 ] || set -- release
 for stage in "$@"; do
     case $stage in
-        release | diagnostic | check | msrv | vulkan | bench) ;;
+        release | diagnostic | check | msrv | vulkan | bench | package | cross | ios-simulator | android) ;;
         all) ;;
         -h | --help | help) usage; exit 0 ;;
         *) usage >&2; die "unknown stage '$stage'" ;;
@@ -152,6 +202,7 @@ need cargo
 for stage in "$@"; do
     case $stage in
         all) stage_check; stage_msrv; stage_bench; stage_vulkan ;;
+        ios-simulator) stage_ios_simulator ;;
         *) "stage_$stage" ;;
     esac
 done
