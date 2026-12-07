@@ -1,0 +1,24 @@
+[package]
+name = "obelisk-core-psx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "obelisk_psx_libretro"
+crate-type = ["cdylib"]
+
+[features]
+diagnostic = ["dep:gpu-hal", "obelisk-abi/vulkan"]
+
+[dependencies]
+gpu-hal = { workspace = true, optional = true }
+obelisk-abi.workspace = true
+obelisk-media.workspace = true
+ps1-core.workspace = true
+
+[lints]
+workspace = true
