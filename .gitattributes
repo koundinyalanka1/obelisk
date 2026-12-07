@@ -1,0 +1,4 @@
+vendor/** -text
+tests/bench-suite/fixtures/*.chd binary
+crates/gpu-hal/shaders/*.spv binary
+*.sh text eol=lf

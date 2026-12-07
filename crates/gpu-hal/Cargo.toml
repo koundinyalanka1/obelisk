@@ -1,0 +1,18 @@
+[package]
+name = "gpu-hal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ash.workspace = true
+obelisk-abi = { workspace = true, features = ["vulkan"] }
+
+[lints]
+workspace = true

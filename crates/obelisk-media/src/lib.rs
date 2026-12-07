@@ -1,0 +1,141 @@
+use std::ffi::CStr;
+
+mod chd_image;
+mod iso;
+mod tracks;
+
+pub use iso::identify;
+
+pub const SECTOR_SIZE: usize = 2048;
+pub type Sector = [u8; SECTOR_SIZE];
+pub type MediaResult<T> = Result<T, MediaError>;
+
+const RAW_SIZE: usize = 2352;
+const RAW_HEADER: usize = 24;
+const SYNC: [u8; 12] = [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0];
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Cooked,
+    Mode1,
+    XaForm1,
+}
+
+impl Mode {
+    fn stride(self) -> u64 {
+        match self {
+            Self::Cooked => SECTOR_SIZE as u64,
+            _ => RAW_SIZE as u64,
+        }
+    }
+
+    fn from_raw(frame: &[u8]) -> MediaResult<Self> {
+        let header = frame.get(..RAW_HEADER).ok_or(MediaError::Truncated)?;
+        if !header.starts_with(&SYNC) {
+            return Err(MediaError::Invalid);
+        }
+        match header[15] {
+            1 => Ok(Self::Mode1),
+            2 if header[16..20] != header[20..24] => Err(MediaError::Invalid),
+            2 if header[18] & 0x20 != 0 => Err(MediaError::Unsupported),
+            2 => Ok(Self::XaForm1),
+            _ => Err(MediaError::Invalid),
+        }
+    }
+
+    fn copy_payload(self, frame: &[u8], dst: &mut Sector) -> MediaResult<()> {
+        if self != Self::Cooked && Self::from_raw(frame)? != self {
+            return Err(MediaError::Invalid);
+        }
+        let start = match self {
+            Self::Cooked => 0,
+            Self::Mode1 => 16,
+            Self::XaForm1 => 24,
+        };
+        dst.copy_from_slice(
+            frame
+                .get(start..start + SECTOR_SIZE)
+                .ok_or(MediaError::Truncated)?,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaError {
+    Io,
+    Truncated,
+    Invalid,
+    Unsupported,
+    Limit,
+    Ambiguous,
+    Unrecognized,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Console {
+    Ps1,
+    Ps2,
+}
+
+pub trait ReadAt {
+    fn byte_len(&self) -> u64;
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> MediaResult<()>;
+}
+
+pub trait Source {
+    type File: ReadAt;
+    fn open(&self, path: &CStr) -> MediaResult<Self::File>;
+}
+
+pub trait SectorReader {
+    fn sector_count(&self) -> u32;
+    fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()>;
+}
+
+pub struct Disc<F: ReadAt>(Format<F>);
+
+enum Format<F: ReadAt> {
+    Track(tracks::Track<F>),
+    Chd(Box<chd_image::ChdDisc<F>>),
+}
+
+impl<F: ReadAt> SectorReader for Disc<F> {
+    fn sector_count(&self) -> u32 {
+        match &self.0 {
+            Format::Track(track) => track.sector_count(),
+            Format::Chd(chd) => chd.sector_count(),
+        }
+    }
+
+    fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
+        match &mut self.0 {
+            Format::Track(track) => track.read_user_sector(lba, dst),
+            Format::Chd(chd) => chd.read_user_sector(lba, dst),
+        }
+    }
+}
+
+pub enum Content<F: ReadAt> {
+    PsxExe(F),
+    Disc(Disc<F>),
+}
+
+pub fn open_content<S: Source>(source: &S, path: &CStr) -> MediaResult<Content<S::File>> {
+    let mut file = source.open(path)?;
+    let mut magic = [0; 8];
+    file.read_exact_at(0, &mut magic)?;
+    let format = match &magic {
+        b"PS-X EXE" => return Ok(Content::PsxExe(file)),
+        b"MComprHD" => Format::Chd(Box::new(chd_image::ChdDisc::open(file)?)),
+        _ => Format::Track(tracks::open(source, path, file)?),
+    };
+    Ok(Content::Disc(Disc(format)))
+}
+
+pub fn open_disc<S: Source>(source: &S, path: &CStr) -> MediaResult<Disc<S::File>> {
+    match open_content(source, path)? {
+        Content::Disc(disc) => Ok(disc),
+        Content::PsxExe(_) => Err(MediaError::Unsupported),
+    }
+}

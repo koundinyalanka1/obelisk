@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cpu-r3000a", "crates/emu-common", "crates/gpu-hal", "crates/obelisk-abi",
+    "crates/obelisk-core-psx", "crates/obelisk-media", "crates/ps1-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/koundinyalanka1/obelisk"
+
+[workspace.dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["std"] }
+cpu-r3000a = { path = "crates/cpu-r3000a" }
+emu-common = { path = "crates/emu-common" }
+gpu-hal = { path = "crates/gpu-hal" }
+obelisk-abi = { path = "crates/obelisk-abi" }
+obelisk-media = { path = "crates/obelisk-media" }
+ps1-core = { path = "crates/ps1-core" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

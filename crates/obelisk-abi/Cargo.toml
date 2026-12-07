@@ -1,0 +1,27 @@
+[package]
+name = "obelisk-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[package.metadata.libretro]
+repository = "https://github.com/libretro/RetroArch"
+revision = "baee906ef35b99283f9a1a060a2ce5ac86159b63"
+headers = "libretro-common/include"
+
+[features]
+vulkan = ["dep:ash"]
+
+[dependencies]
+ash = { workspace = true, optional = true }
+
+[[example]]
+name = "vulkan_layout"
+path = "examples/vulkan_layout.rs"
+required-features = ["vulkan"]
+
+[lints]
+workspace = true
