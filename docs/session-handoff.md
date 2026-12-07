@@ -2,9 +2,9 @@
 
 ## Resume here
 
-**Functional frontier: Phase 1H. Next emulation slice: 1I rectangle/sprite packets.** One JIT-less Libretro library executes BIOS-independent PS1 homebrew with guest GTE projection/lighting and software textured polygons. It identifies PS1/PS2 discs but refuses to boot them. PS2 execution, BIOS boot, controller/card protocols, real sound, save states and commercial-game qualification remain future work. Physical-device gate 0D remains deferred, not passed.
+**Functional frontier: Phase 1H. Next work: mixed-mode media fixtures for the C probe, then the 1I-a rectangle/sprite slice.** One JIT-less Libretro library executes BIOS-independent PS1 homebrew with guest GTE projection/lighting and software textured polygons. It identifies PS1/PS2 discs, now including mixed-mode retail PS1 dumps, but refuses to boot them. PS2 execution, BIOS boot, controller/card protocols, real sound, save states and commercial-game qualification remain future work. Physical-device gate 0D remains deferred, not passed.
 
-Read the [engineering contract](../AGENTS.md), [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Agree on the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. This audit did not authorize a new phase or redefine a gate.
+Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Agree on the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session authorized a new phase or redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order.
 
 ## What was inspected and completed
 
@@ -19,7 +19,7 @@ The first-party audit covered all seven workspace crates, root configuration, ro
 | 1D–1G | Flat/Gouraud polygons, direct/indexed textures, CLUT/cache behavior, modulation/dither/blending | Independent raw VRAM oracles and published console captures; incomplete GPU command/display set |
 | 1H | COP2 integration, all documented GTE commands, bounded timing/transfer port | 1,150 register vectors, divider/hazard captures and projected/lit release guest; not exhaustive hardware timing |
 
-### Maintenance completed in this session
+### Maintenance completed in the first session
 
 - [Diagnostic execution](../crates/obelisk-core-psx/src/diagnostic.rs) now checks its load epoch across frontend callback boundaries. Unload, deinit or environment replacement during poll/input/video/audio cancels the remaining frame, including the single-sample audio loop. No frontend callback is made while holding the runtime lock.
 - A static atomic running guard rejects recursive diagnostic frames and survives reentrant deinit/reload. It adds no frame allocation and does not change the public ABI.
@@ -30,9 +30,46 @@ The first-party audit covered all seven workspace crates, root configuration, ro
 
 These are bounded lifecycle/coverage repairs. No GPU opcode, guest device, BIOS, frontend, JIT, achievement client or PS2 executor was added.
 
+## Second session · real media, RetroPal and firmware
+
+The owner supplied two retail PS1 dumps, kept outside the repository, and chose RetroPal as the integration frontend. Neither dump identified at first. Both are mixed-mode discs: the ISO 9660 volume size covers the CD-DA tracks after the data track, and the reader compared it with the data track alone, returning `Truncated`.
+
+- **Fix.** [`SectorReader::disc_span`](../crates/obelisk-media/src/lib.rs) reports frames from data LBA 0 to the end of the last track; it defaults to `sector_count`. For CUE sheets it includes later files (with their stored `INDEX 00` gaps), later tracks in a single-file BIN, and later tracks' `PREGAP` commands; a data-only sheet keeps the span equal to the data track. For CHDs it adds the data track's postgap and each later track's frames, unstored pregap and postgap; DVD CHDs span their units. [ISO identification](../crates/obelisk-media/src/iso.rs) accepts a volume up to that span, while every read stays inside the data track.
+- **Tests.** Three new Rust tests, plus span assertions in existing track and CHD tests. They cover Redump-style multi-file, single-file and data-only layouts; CHD stored and unstored pregaps, postgaps, a leading audio track and DVD media; and ISO volumes that fit the span but put reads outside the data track, or exceed the span.
+- **Not yet in the C probe.** The release-library media fixtures contain no mixed-mode disc ([debt item 7](#open-qualification-and-infrastructure-debt)).
+
+| Dump | Container | SHA-1 | Identification (scratch native-file harness) |
+|---|---|---|---|
+| Tekken 3 (USA) | 3-track BIN/CUE | Track 1 `68f32a8657376cb4d4504c160fd5e8ae4a4f18d6`; cue `69d1f34ff24096b9fb95b45232ba684872cd8de2` | PS1. 268,934 data sectors: 135,072 Form 1, 133,862 Form 2 |
+| Grand Theft Auto (USA) | 11-track BIN/CUE | Track 01 `e0b52f6b8db0b0200c8acab5f02ea1bc963d4d72`; cue `c757c7e8e1fcdf8edcbdb5ff84aeeb073f2f0601` | PS1. 26,404 data sectors: 23,516 Form 1, 2,888 Form 2 |
+| Grand Theft Auto (USA) | CHD made locally from the BIN/CUE with chdman 0.289 | Local artifact | PS1, same sector counts, through the bounded hunk cache |
+| Tekken 3 Track 1 alone | Single BIN | As above | Refused (`Truncated`) as designed: without its sheet the volume cannot be bounded |
+
+The harness was a scratch program linking `obelisk-media` with a native-file `Source`. It is not a frontend session or part of the repository, and it did not load the release library. The Form 2 sectors are stream data that the current reader refuses; booting these discs needs 1L-b raw/Form 2 access, then 1M-b/1N for XA audio and movies.
+
+**RetroPal.** Its C Libretro layer handles the system and save directories, `SET_VARIABLES` (which this core uses for options), memory maps and an rcheevos client. It explicitly returns false for `GET_VFS_INTERFACE`, so this core can load nothing in RetroPal today. RetroPal currently ships other PS1 and PS2 cores; replacing them is the goal of the [integration plan](#retropal-integration), not a claim of this session.
+
+**Running PS1 without a retail BIOS.** The owner asked whether this is possible. For PS1 it is: OpenBIOS from the PCSX-Redux project is a from-scratch BIOS replacement whose source repository is MIT-licensed, with `third_party` code under its own licenses. A complete BIOS image loads through the same 1J firmware path as a retail BIOS, so the core needs no high-level BIOS emulation. RetroPal already bundles an OpenBIOS image in its system files for its current PS1 core, so this core would only accept it from the frontend's system directory, identified by hash; the core itself still ships no firmware. Accepting it needs the owner's decision and compatibility measured against a retail BIOS. RetroPal labels that image GPL-2.0 in its catalog while its own notices file carries the MIT text; that inconsistency is RetroPal's to resolve. A retail BIOS stays the development and qualification reference. PS2 has no comparable replacement and needs a user-supplied BIOS.
+
+This session added no emulation slice, BIOS, frontend code or RetroPal change.
+
 ## Verification receipt
 
-### macOS arm64 · 7 December 2026 (current host)
+### macOS arm64 · 7 December 2026 (mixed-mode media fix)
+
+After the media change, `scripts/build.sh check msrv` passed on the same host: macOS 27.2.1, Apple M4 Pro, stable Rust/Cargo 1.100.1 and staged 1.88.0.
+
+| Check | Result |
+|---|---|
+| Formatting and Clippy | Passed: warning-denied workspace/all-targets/all-features and release-profile PS1 checks |
+| Stable workspace tests | **270 default / 279 all-feature passed**, three more than the run below; four debug-visible benchmark tests ignored in each run |
+| Rust 1.88 | **279 all-feature tests passed**; ARM64 Android and iOS checks passed (compile only) |
+| C release probes | Default and diagnostic libraries passed on stable and 1.88 with the existing fixtures, which contain no mixed-mode disc |
+| Ordinary release artifact | Built |
+
+Not rerun for this change: `bench`, `package`, `cross`, iOS Simulator, Android emulator and the Linux-only Vulkan stage.
+
+### macOS arm64 · 7 December 2026 (first run on this host)
 
 `scripts/build.sh all` ran from a clean tree (no `target/`) on macOS 27.2.1, Apple M4 Pro (arm64), with stable Rust/Cargo 1.100.1, Rust/Cargo 1.88.0 staged in `.tools/rustup-msrv`, Apple clang 21.0.0 and Python 3.14.6. `check`, `msrv` and `bench` passed; the script then stopped at `vulkan`, which is Linux-only, with exit status 2. The libraries are `.dylib` Mach-O arm64. No Rust source, test expectation or fixture changed to port the harness; only host detection, library naming and the `dlopen` link flag did.
 
@@ -86,23 +123,39 @@ The session transcripts were temporary build output and were deleted with `targe
 4. **Fixture integrity:** the GTE corpus has documented hashes and a conversion tool, but routine verification does not enforce its digest. Add offline corpus integrity checking and immutable upstream source provenance without making production builds depend on Python or the network.
 5. **Allocation scope:** existing counters measure calling-thread Rust allocations for warmed test workloads, not C-loaded library/driver/frontend allocations or total process RSS. Future streaming must include CHD hunk misses, not just resident homebrew.
 6. **GPU/timing limits:** E1 draw-to-display behavior is retained/reported but not enforced; scanout is fixed RGB555-to-XRGB8888. FIFO pipeline, overlapping self-texturing, cached/uncached CPU timing, peripheral/bus latency, and unmeasured GTE operand/output collisions remain unqualified. Assign them to the designs below rather than silently treating successful homebrew as full hardware behavior.
+7. **Mixed-mode media fixtures:** the disc-span fix is covered by Rust unit tests and the local retail-dump run above, not by the release-library probe. Extend `media_fixtures.py`, `verify_media` and the C probe with synthetic Redump-style discs: multi-file and single-file CUEs with CD-DA tracks, a CHD with stored and unstored pregaps, and an orphaned audio-only sheet that must be refused.
+8. **RetroPal content access:** the core loads nothing in RetroPal until [R0](#retropal-integration) is resolved.
 
 ## Remaining PS1 delivery contracts
 
-The [1I–1P engineering table](../AGENTS.md#remaining-ps1-work-in-proposed-delivery-order) remains the ordered implementation roadmap. Close these decisions before each slice:
+The [engineering table](../AGENTS.md#remaining-ps1-work-in-proposed-delivery-order) is the delivery order the owner approved on 7 December 2026: 1I → 1J → 1M-a → 1L-a → 1K → 1L-b → 1M-b → 1N → 1O, then the 1P exit, with the conditional 1Q before it. The BIOS programs the SPU and checks the drive before its shell reads the controller, so register-level sound and an empty-tray drive come before input. Close these decisions before each slice:
 
 | Slice | Bounded work and interface decisions | Required acceptance / stop condition |
 |---|---|---|
-| **1I-a: rectangles/sprites** | GP0 `60h..7Fh`; fixed packet state for opcode/color, XY, optional UV/CLUT and optional size; reuse established sampler/composition only where rectangle semantics agree | Variable/1×1/8×8/16×16 raw GPUREAD oracles, clipping/offset/UV wrap, odd sizes, flips, transparent/STP/mask cases, parser reset at every prefix and packets split across DMA nodes; agree capture provenance and submission-only benchmark before coding |
-| **1I-b: other GPU commands** | Lines/polylines and terminators; overlap-aware VRAM copy; GPUREAD info; GPU IRQ1 | Raw capture comparisons, malformed/incomplete packet behavior, command reset, DMA readiness and IRQ acknowledgement; qualify FIFO/self-texturing separately |
+| **1I-a: rectangles/sprites** | GP0 `60h..7Fh`; fixed packet state for opcode/color, XY, optional UV/CLUT and optional size; reuse established sampler/composition only where rectangle semantics agree. Proposal: heap-free `Packet::Rectangle(RectanglePacket { op, received, color, xy, uv_clut })` in a new `gpu/rectangle.rs`; keep E1 flip bits 12–13, which are masked off today. Settle from captures before coding: whether rectangles dither, texture coordinates after left/top clipping, flips with odd widths, and coordinate wraparound | Variable/1×1/8×8/16×16 raw GPUREAD oracles, clipping/offset/UV wrap, odd sizes, flips, transparent/STP/mask cases, parser reset at every prefix and packets split across DMA nodes; agree capture provenance (published SCPH-5501 results and/or the MIT-licensed `ps1-tests` expectations) and submission-only benchmark before coding. Release probe `phase1i-sprites.exe`; `desktop_sprite_microbenchmark` times 16×16 palette and 64×64 direct-color sprites, warm and after cache clear |
+| **1I-b: other GPU commands** | Lines/polylines and terminators; overlap-aware VRAM copy; GPUREAD info; GPU IRQ1. Drawing runs alongside the CPU and stalls it only on a full command FIFO, replacing today's per-pixel CPU charge | Raw capture comparisons, malformed/incomplete packet behavior, command reset, DMA readiness and IRQ acknowledgement; CPU/DMA stall traces with full and idle FIFOs; qualify FIFO/self-texturing separately |
 | **1I-c: display/timing** | Resolution/ranges, PAL/interlace, 24-bit scanout, draw-to-display and texture-disable semantics; bounded maximum buffers; raster/timers/audio and standard AV notifications change together | Mid-session mode switches, byte/pitch correctness, field parity, blanking/IRQ traces, audio totals and reset; explicitly defer unsupported modes rather than accepting them as implemented |
-| **1J: firmware/CPU/bus** | User BIOS through system directory/VFS, read-only 512 KiB ROM and reset vector; direct EXE stays BIOS-free. Define BIOS selection/region mismatch, firmware-only load versus diagnostic no-game, cache/memory-control behavior | Synthetic ROM reset/exception tests, missing/truncated firmware refusal, real BIOS first unsupported access. Assign cache isolation, cached/uncached instruction behavior and bus/DMA arbitration improvements to measured prerequisites before 1P; reset-vector entry alone is not disc boot |
-| **1K: input/cards** | Digital input snapshot; bounded SIO0 transfer/ACK state and IRQ7; separate persistent card storage. Decide frontend persistence ownership and unload/write-failure policy before coding | Script buttons/disconnect/re-entry, serial bytes, checksums, failed writes and unload/reload persistence; independent frontend confirmation |
-| **1L: disc boot** | Session-owned verified Disc/VFS reader; callback-thread/lock/close contract; CD FIFOs/timing/IRQ2/DMA3; actual sector/TOC data. Decide extension advertisement, eject/replace and minimum disk-control contract | Cross-sector/hunk bytes, IRQ/DMA ordering, reset retains grant, exactly-once closure; real firmware boot of redistributable disc, never EXE injection. If disk control is deferred to release, explicitly exclude multidisc qualification from 1P |
-| **1M: SPU** | 24 voices, 512 KiB RAM, ADPCM/pitch/ADSR/mixing, DMA4/IRQ9; effects/CD mixing in separate increments; define short-batch audio policy | PCM/loop/envelope and IRQ traces, rational quotas in both audio callback modes, reset replay and active multi-voice allocation tests |
+| **1J: firmware/CPU/bus** | User BIOS through system directory/VFS, read-only 512 KiB ROM and reset vector; direct EXE stays BIOS-free. Identify model/region by hash; define BIOS selection/region mismatch, firmware-only load versus diagnostic no-game, cache/memory-control behavior. Start with BEV set; implement cache isolation; give each boot mode its own exception and A0/B0/C0 policy; execute a GTE command at EPC before taking an interrupt, because the BIOS handler skips it. Accepting the OpenBIOS image RetroPal bundles waits for the owner's decision | Synthetic ROM reset/exception tests, an interrupt landing on a GTE command, missing/truncated/unknown firmware refusal, real BIOS first unsupported access. Assign cache isolation, cached/uncached instruction behavior and bus/DMA arbitration improvements to measured prerequisites before 1P; reset-vector entry alone is not disc boot |
+| **1M-a: SPU registers** | Control/status/voice registers, 512 KiB sound RAM, transfer FIFO, DMA4/IRQ9 with silent output; the BIOS programs these before its intro and shell | DMA/IRQ and sound-RAM transfer traces; real BIOS passes its SPU setup. Silence is not sound emulation |
+| **1L-a: empty-tray drive** | Indexed CD registers, command/response FIFOs, IRQ2, no-disc and lid states; no disc data yet | Command/response bytes and IRQ order per state and across reset; real BIOS passes its drive checks and reaches its shell with no disc |
+| **1K: input/cards** | Digital, then analog, input snapshot; bounded SIO0 transfer/ACK state and IRQ7; card 1 as a separate bounded 128 KiB `RETRO_MEMORY_SAVE_RAM` image persisted by the frontend (decided); the core writes no card files. Decide second-card and unload policy before coding | Script buttons/disconnect/re-entry, serial bytes, checksums, failed writes and unload/reload persistence; BIOS shell navigated by scripted input; confirmation in RetroPal once R0 is resolved |
+| **1L-b: disc boot** | Session-owned verified Disc/VFS reader; callback-thread/lock/close contract; data FIFO, seek/read timing and DMA3; Form 2, raw 2352-byte sector and TOC access (real data tracks interleave Form 2 stream sectors; the reader returns only Form 1 today). Decide extension advertisement, eject/replace and minimum disk-control contract | Cross-sector/hunk bytes, IRQ/DMA ordering, reset retains grant, exactly-once closure; real firmware boot of redistributable disc, never EXE injection; then the operator's retail dumps reach their title screens. If disk control is deferred to release, explicitly exclude multidisc qualification from 1P |
+| **1M-b: sound** | Builds on 1M-a: 24 voices, ADPCM/pitch/ADSR/mixing; effects/CD mixing in separate increments; define short-batch audio policy | PCM/loop/envelope and IRQ traces, rational quotas in both audio callback modes, reset replay and active multi-voice allocation tests |
 | **1N: MDEC/streaming** | Bounded quantization/IDCT and DMA0/1, real XA/CDDA; combined drive/SPU/MDEC/GPU/GTE workload | Synthetic macroblocks then redistributable stream, truncation/backpressure/reset; sustained CHD cache misses plus IRQ/DMA contention, starvation, AV drift, audio callback backpressure and peak memory without preloading |
 | **1O: states** | Versioned bounded format with console/media/firmware identity, pending CPU/GTE/DMA/GPU/cache/timer/audio/drive work; include SIO transactions, ACKs and card writes; define whether/how card contents rewind | Round trips during active work and stale caches; malformed/wrong-version/wrong-media rejection is transactional, preserving RAM address and persistent saves; never restore host pointers or VFS handles |
-| **1P: PS1 exit** | Legally supplied ROMs/games, correct 2 MiB map and timing in an existing achievements-capable frontend; resolve compatibility blockers from earlier slices | Exact software/content identities, scripted input and reference traces, native-cadence pacing and memory reports; achievement support stays off until qualified. No PS2 execution phase before this gate |
+| **1Q: interpreter speed (conditional)** | Runs if a full guest workload drops below about 3× real time on the desktop host (A12–A14 phones are roughly 2–3× slower per core). Faster interpreter, e.g. predecoded instructions and cheaper device-event checks, behind the reference interpreter. No JIT, executable or writable-and-executable memory, or downloaded code; guest-visible memory, maps and timing unchanged for achievements | Identical RAM, IRQ, video and audio traces against the reference over all release probes and recorded game sessions; host time per guest instruction before and after |
+| **1P: PS1 exit** | Legally supplied ROMs/games, correct 2 MiB map and timing in RetroPal's achievements client; resolve compatibility blockers from earlier slices | Exact software/content identities, scripted input and reference traces, native-cadence pacing and memory reports; achievement support stays off until qualified. No PS2 execution phase before this gate |
+
+## RetroPal integration
+
+RetroPal is the owner's chosen integration frontend. Its own repository owns every RetroPal change; this repository supplies the core, its build entry and evidence. The stages follow the pattern RetroPal already uses for another Rust core.
+
+| Stage | Work | Evidence |
+|---|---|---|
+| **R0: content access (open decision)** | RetroPal refuses `GET_VFS_INTERFACE`, and this core never opens native paths. Recommended: RetroPal adds read-only VFS v1 backed by its existing file access. The alternative is amending this contract to allow a native-path fallback when no VFS is offered | RetroPal loads the 1A–1H homebrew and the C-probe media fixtures through the core; refusal paths still close every handle |
+| **R1: artifacts** | A `Makefile.libretro` that accepts RetroPal's build variables (`CC`, `platform`, `LDFLAGS`, `SHARED`, `TARGET`, `GIT_VERSION`) and builds with Cargo: `libobelisk_psx_libretro_android.so` per Android ABI and an iOS framework | RetroPal's verifier: 16 KiB `PT_LOAD` alignment, GNU build ID, no writable-and-executable segment, only `retro_*` exports and expected NEEDED libraries on Android; arm64 Mach-O, minimum iOS 15, install name and provenance section on iOS. `scripts/package.sh` already enforces exports, alignment and install names |
+| **R2: contract** | Option keys through `SET_VARIABLES`; memory maps and `RETRO_MEMORY_SYSTEM_RAM`; card 1 as `SAVE_RAM` from 1K; achievement support stays off until qualified | RetroPal host tests against a pinned core revision; homebrew sessions on the Android emulator and iOS Simulator (not 0D evidence) |
+| **R3: PS1 replacement** | After 1P, RetroPal can switch its PS1 catalog to this core, keeping its current core as a fallback until device qualification | 0D on named physical devices: sustained full speed, audio continuity, thermals and peak RSS. PS2 replacement waits for Phases 2–5 |
 
 ## After PS1: reference PS2 before optimization
 
@@ -126,7 +179,10 @@ The following are proposed Phase 2 subdivisions, not active work. Specify interf
 
 ## Next session checklist
 
-1. Read this receipt and reproduce the relevant baseline; preserve older probes and raw-data oracles.
-2. Choose one bounded item: close a listed verification gap, or agree the 1I-a sprite design and capture oracle. Do not attempt the entire remaining emulator in one patch.
-3. For production changes, run formatting, warning-denied debug/release Clippy, both workspace test variants, 1.88 tests and C probes, ARM64 checks, strict headless Vulkan and shader byte checks as applicable. Record skipped/unavailable checks explicitly.
-4. Keep microbenchmarks, guest cycle models and physical presentation as three distinct measurements. Arrange operator-provided BIOS/media and devices only when their actual gates need them.
+1. Read this receipt and reproduce the baseline with `scripts/build.sh check msrv`; preserve older probes and raw-data oracles.
+2. Close [debt item 7](#open-qualification-and-infrastructure-debt): mixed-mode media fixtures in the C probe.
+3. Ask the owner for the two open decisions: RetroPal content access ([R0](#retropal-integration)) and whether this core should accept OpenBIOS as firmware.
+4. Agree on the 1I-a interface, capture provenance and benchmark from the table above, then implement it; continue with 1I-b and 1I-c.
+5. When 1J needs it, ask the owner for an SCPH-5501 BIOS (MD5 `490f666e1afb15b7362b406ed1cea246`), and later SCPH-5500 and SCPH-5502 for region handling. Record hashes, never files.
+6. Once games reach their title screens (1L-b), measure the full-workload desktop headroom that decides whether 1Q runs.
+7. For production changes, run formatting, warning-denied debug/release Clippy, both workspace test variants, 1.88 tests and C probes, ARM64 checks, strict headless Vulkan and shader byte checks as applicable. Record skipped/unavailable checks explicitly. Keep microbenchmarks, guest cycle models and physical presentation as three distinct measurements.
