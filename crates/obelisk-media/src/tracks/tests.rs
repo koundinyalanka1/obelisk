@@ -205,6 +205,9 @@ fn stored_pregaps_and_trailing_audio_bound_the_file_local_data_track() {
     );
     let mut track = sheet(&fs, c"vfs://library/games/disc.iso", text).unwrap();
     assert_eq!(track.sector_count(), 3);
+    // Data and track 4 to the end of mixed.bin (9 - 3), then outro.bin. The
+    // opening audio file precedes the data track and does not count.
+    assert_eq!(track.disc_span(), 7);
     sector_is(&mut track, 2, 50);
     sector_is(&mut track, 0, 30);
     assert_eq!(
@@ -225,6 +228,8 @@ fn synthetic_gaps_do_not_consume_or_subtract_file_bytes() {
     );
     let mut track = sheet(&fs, c"D:\\Games\\demo.cue", text).unwrap();
     assert_eq!(track.sector_count(), 2);
+    // The data track's own synthetic gap precedes LBA 0; track 2's follows it.
+    assert_eq!(track.disc_span(), 4 + 75);
     sector_is(&mut track, 0, 10);
     sector_is(&mut track, 1, 20);
 }
@@ -242,7 +247,58 @@ fn separate_files_have_independent_strides_and_end_positions() {
     let text = format!("{DATA}INDEX 00 00:00:00\nINDEX 01 00:00:01\n{tail}");
     let mut track = sheet(&fs, c"disc.cue", &text).unwrap();
     assert_eq!(track.sector_count(), 3);
+    assert_eq!(track.disc_span(), 3 + 1);
     sector_is(&mut track, 2, 31);
+}
+
+#[test]
+fn redump_style_audio_tracks_extend_the_span_but_not_the_readable_track() {
+    // Track 1 data in its own file; each audio file stores its two-second
+    // INDEX 00 pregap, as in Redump dumps with CD-DA music.
+    let data = |frames: u64| {
+        Image::blank(frames * RAW)
+            .at(0, raw_sector(2, 10))
+            .at(4 * RAW, raw_sector(2, 14))
+    };
+    let fs = Files::new([
+        (c"game (Track 1).bin", data(5)),
+        (c"game (Track 2).bin", Image::blank(160 * RAW)),
+        (c"game (Track 3).bin", Image::blank(151 * RAW)),
+        (c"game.bin", data(12)),
+    ]);
+    let audio = |n: u8| {
+        format!(
+            "FILE \"game (Track {n}).bin\" BINARY\n  TRACK {n:02} AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:02:00\n"
+        )
+    };
+    let text = format!(
+        "FILE \"game (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n{}{}",
+        audio(2),
+        audio(3)
+    );
+    let mut track = sheet(&fs, c"game.cue", &text).unwrap();
+    assert_eq!(track.sector_count(), 5);
+    assert_eq!(track.disc_span(), 5 + 160 + 151);
+    sector_is(&mut track, 4, 14);
+    assert_eq!(
+        track.read_user_sector(5, &mut [0; SECTOR_SIZE]),
+        Err(MediaError::Truncated)
+    );
+
+    // The same layout in one file: the span runs to the end of that file.
+    let single = concat!(
+        "FILE game.bin BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n",
+        " TRACK 02 AUDIO\n INDEX 00 00:00:05\n INDEX 01 00:00:07\n",
+    );
+    let mut track = sheet(&fs, c"game.cue", single).unwrap();
+    assert_eq!(track.sector_count(), 5);
+    assert_eq!(track.disc_span(), 12);
+    sector_is(&mut track, 0, 10);
+
+    // A data-only sheet reports exactly its track.
+    let alone = "FILE \"game (Track 1).bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n";
+    let track = sheet(&fs, c"game.cue", alone).unwrap();
+    assert_eq!((track.sector_count(), track.disc_span()), (5, 5));
 }
 
 #[test]

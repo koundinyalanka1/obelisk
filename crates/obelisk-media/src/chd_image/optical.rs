@@ -11,6 +11,8 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub(super) struct DataTrack {
     pub(super) first: u32,
     pub(super) count: u32,
+    /// Timeline frames from the data track's LBA 0 to the end of the disc.
+    pub(super) span: u32,
     pub(super) mode: Mode,
 }
 
@@ -19,6 +21,7 @@ struct Track {
     mode: Option<Mode>,
     frames: u32,
     stored_gap: u32,
+    postgap: u32,
     timeline_frames: u64,
 }
 
@@ -73,6 +76,7 @@ fn track(payload: &[u8], extended: bool) -> MediaResult<Track> {
     subcode(token(&mut tokens, "SUBTYPE:")?)?;
     let frames = number(token(&mut tokens, "FRAMES:")?)?;
     let mut stored_gap = 0;
+    let mut postgap = 0;
     let mut timeline_frames = u64::from(frames);
     if extended {
         let pregap = number(token(&mut tokens, "PREGAP:")?)?;
@@ -85,7 +89,8 @@ fn track(payload: &[u8], extended: bool) -> MediaResult<Track> {
             timeline_frames += u64::from(pregap);
         }
         subcode(token(&mut tokens, "PGSUB:")?)?;
-        timeline_frames += u64::from(number(token(&mut tokens, "POSTGAP:")?)?);
+        postgap = number(token(&mut tokens, "POSTGAP:")?)?;
+        timeline_frames += u64::from(postgap);
     }
     if frames <= stored_gap || tokens.next().is_some() {
         return Err(MediaError::Invalid);
@@ -95,6 +100,7 @@ fn track(payload: &[u8], extended: bool) -> MediaResult<Track> {
         mode: data_mode,
         frames,
         stored_gap,
+        postgap,
         timeline_frames,
     })
 }
@@ -104,6 +110,7 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
     let mut stored = 0u32;
     let mut timeline = 0u64;
     let mut data = None;
+    let mut span = 0u64;
     for (index, track) in tracks.into_iter().enumerate() {
         if track.number != index as u32 + 1 {
             return Err(MediaError::Invalid);
@@ -112,13 +119,19 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
             if data.is_some() {
                 return Err(MediaError::Ambiguous);
             }
+            let count = track.frames - track.stored_gap;
             data = Some(DataTrack {
                 first: stored
                     .checked_add(track.stored_gap)
                     .ok_or(MediaError::Limit)?,
-                count: track.frames - track.stored_gap,
+                count,
+                span: 0,
                 mode,
             });
+            // An unstored pregap precedes LBA 0; the postgap follows the data.
+            span = u64::from(count) + u64::from(track.postgap);
+        } else if data.is_some() {
+            span += track.timeline_frames;
         }
         let padded = track
             .frames
@@ -133,7 +146,9 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
     if stored != units {
         return Err(MediaError::Invalid);
     }
-    data.ok_or(MediaError::Unsupported)
+    let mut data = data.ok_or(MediaError::Unsupported)?;
+    data.span = u32::try_from(span).map_err(|_| MediaError::Limit)?;
+    Ok(data)
 }
 
 pub(super) fn read_layout(
@@ -197,6 +212,7 @@ pub(super) fn read_layout(
         Ok(DataTrack {
             first: 0,
             count: header.geometry.units,
+            span: header.geometry.units,
             mode: Mode::Cooked,
         })
     } else {

@@ -11,7 +11,8 @@ const MAX_TRACKS: usize = 99;
 
 struct CueTrack {
     mode: Option<Mode>,
-    synthetic_gap: bool,
+    /// A `PREGAP` command's frames: on the disc timeline, not in the file.
+    synthetic_gap: Option<u64>,
     index00: Option<u64>,
     index01: Option<u64>,
 }
@@ -36,11 +37,10 @@ impl CueTrack {
     }
 
     fn set_pregap(&mut self, duration: &str) -> MediaResult<()> {
-        if self.synthetic_gap || self.index00.is_some() || self.index01.is_some() {
+        if self.synthetic_gap.is_some() || self.index00.is_some() || self.index01.is_some() {
             return Err(MediaError::Invalid);
         }
-        timestamp(duration)?;
-        self.synthetic_gap = true;
+        self.synthetic_gap = Some(timestamp(duration)?);
         Ok(())
     }
 }
@@ -50,12 +50,22 @@ struct CueFile<'a> {
     tracks: Vec<CueTrack>,
 }
 
+struct FileLayout {
+    frames: u64,
+    /// The data track's mode and `[INDEX 01, end)` frames, if this file holds it.
+    data: Option<(Mode, u64, u64)>,
+    /// Synthetic gaps of the tracks after the data track, or of every track
+    /// in a file without one.
+    trailing_gaps: u64,
+}
+
 impl CueFile<'_> {
-    fn data_extent(&self, bytes: u64) -> MediaResult<Option<(Mode, u64, u64)>> {
+    fn layout(&self, bytes: u64) -> MediaResult<FileLayout> {
         let first = self.tracks.first().ok_or(MediaError::Invalid)?;
         let frames = whole_frames(bytes, first.stride())?;
         let mut end = frames;
         let mut data = None;
+        let mut trailing_gaps = 0u64;
         for track in self.tracks.iter().rev() {
             let start = track.index01.ok_or(MediaError::Invalid)?;
             if start >= frames {
@@ -66,10 +76,18 @@ impl CueFile<'_> {
             }
             if let Some(mode) = track.mode {
                 data = Some((mode, start, end));
+            } else if data.is_none() {
+                trailing_gaps = trailing_gaps
+                    .checked_add(track.synthetic_gap.unwrap_or(0))
+                    .ok_or(MediaError::Limit)?;
             }
             end = track.index00.unwrap_or(start);
         }
-        Ok(data)
+        Ok(FileLayout {
+            frames,
+            data,
+            trailing_gaps,
+        })
     }
 }
 
@@ -245,7 +263,7 @@ fn parse(text: &str) -> MediaResult<Vec<CueFile<'_>>> {
             }
             let track = CueTrack {
                 mode,
-                synthetic_gap: false,
+                synthetic_gap: None,
                 index00: None,
                 index01: None,
             };
@@ -367,16 +385,28 @@ pub(super) fn open<S: Source>(
     let sheet = parse(text)?;
     let parent = parent_prefix(path)?;
     let mut selected = None;
+    // Disc frames from the data track's LBA 0 through every later track.
+    let mut span = 0u64;
     for entry in sheet {
         let child = sibling(parent, entry.name)?;
         let file = fs.open(&child)?;
-        if let Some((mode, first, end)) = entry.data_extent(file.byte_len())? {
+        let layout = entry.layout(file.byte_len())?;
+        let after = if let Some((mode, first, end)) = layout.data {
             let mut track = Track::window(file, mode, first, end)?;
             if mode != Mode::Cooked {
                 track.read_user_sector(0, &mut [0; SECTOR_SIZE])?;
             }
             selected = Some(track);
-        }
+            layout.frames - first
+        } else if selected.is_some() {
+            layout.frames
+        } else {
+            continue;
+        };
+        span = span
+            .checked_add(after)
+            .and_then(|n| n.checked_add(layout.trailing_gaps))
+            .ok_or(MediaError::Limit)?;
     }
-    selected.ok_or(MediaError::Unsupported)
+    selected.ok_or(MediaError::Unsupported)?.spanning(span)
 }

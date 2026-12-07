@@ -21,6 +21,7 @@ pub(super) struct Track<F: ReadAt> {
     mode: Mode,
     byte_start: u64,
     count: u32,
+    span: u32,
 }
 
 impl<F: ReadAt> Track<F> {
@@ -31,18 +32,34 @@ impl<F: ReadAt> Track<F> {
         if count == 0 || byte_end > file.byte_len() {
             return Err(MediaError::Truncated);
         }
+        let count = u32::try_from(count).map_err(|_| MediaError::Limit)?;
         Ok(Self {
             file,
             mode,
             byte_start: first.checked_mul(stride).ok_or(MediaError::Limit)?,
-            count: u32::try_from(count).map_err(|_| MediaError::Limit)?,
+            count,
+            span: count,
         })
+    }
+
+    /// Extends the disc span past the data track; `frames` counts from its LBA 0.
+    fn spanning(mut self, frames: u64) -> MediaResult<Self> {
+        let span = u32::try_from(frames).map_err(|_| MediaError::Limit)?;
+        if span < self.count {
+            return Err(MediaError::Invalid);
+        }
+        self.span = span;
+        Ok(self)
     }
 }
 
 impl<F: ReadAt> SectorReader for Track<F> {
     fn sector_count(&self) -> u32 {
         self.count
+    }
+
+    fn disc_span(&self) -> u32 {
+        self.span
     }
 
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {

@@ -254,7 +254,10 @@ fn boot_record(mut text: &[u8]) -> MediaResult<(Console, &[u8])> {
 
 struct Reader<'a, R> {
     disc: &'a mut R,
+    /// Readable data-track sectors.
     blocks: u32,
+    /// Largest volume the disc can hold, counting later (e.g. CD audio) tracks.
+    span: u32,
     buf: Sector,
     cached: Option<u32>,
 }
@@ -299,7 +302,7 @@ impl<R: SectorReader> Reader<'_, R> {
                     if volume.blocks <= lba {
                         return Err(MediaError::Invalid);
                     }
-                    if volume.blocks > self.blocks {
+                    if volume.blocks > self.span {
                         return Err(MediaError::Truncated);
                     }
                     primary = Some(volume);
@@ -464,6 +467,7 @@ impl<R: SectorReader> Reader<'_, R> {
 pub fn identify(disc: &mut impl SectorReader) -> MediaResult<Console> {
     let mut reader = Reader {
         blocks: disc.sector_count(),
+        span: disc.disc_span().max(disc.sector_count()),
         disc,
         buf: [0; BLOCK],
         cached: None,

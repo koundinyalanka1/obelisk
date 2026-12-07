@@ -69,6 +69,8 @@ fn dir(lba: u32, parent: u32, entries: &[Vec<u8>]) -> Sector {
 
 struct Sparse {
     count: u32,
+    /// Later (e.g. CD audio) tracks after the data track; `None` means none.
+    span: Option<u32>,
     data: BTreeMap<u32, Sector>,
     reads: Vec<u32>,
 }
@@ -100,6 +102,7 @@ impl Sparse {
         ]);
         Self {
             count,
+            span: None,
             data,
             reads: Vec::new(),
         }
@@ -134,6 +137,10 @@ impl Sparse {
 impl SectorReader for Sparse {
     fn sector_count(&self) -> u32 {
         self.count
+    }
+
+    fn disc_span(&self) -> u32 {
+        self.span.unwrap_or(self.count)
     }
 
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
@@ -350,6 +357,34 @@ fn extent_bounds_checked_against_both_medium_and_declared_volume() {
     assert_eq!(identify(&mut disc), Err(MediaError::Invalid));
     disc.entry(ROOT, GAME)[1] = 2;
     assert_eq!(identify(&mut disc), Err(MediaError::Invalid));
+}
+
+#[test]
+fn mixed_mode_volume_may_cover_later_tracks_but_reads_stay_in_the_data_track() {
+    // PlayStation mastering sets the volume size to the whole disc, so on a
+    // disc with CD audio it exceeds the data track (e.g. 292,635 vs 268,934).
+    let mut disc = flat(Console::Ps1, BOOT);
+    let count = disc.count;
+    dual32(disc.block(16), 80, count + 300);
+    assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+    disc.span = Some(count + 299);
+    assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+    disc.span = Some(count + 300);
+    assert_eq!(identify(&mut disc), Ok(Console::Ps1));
+    assert!(disc.reads.iter().all(|&lba| lba < count));
+
+    // A boot file inside the volume but past the data track is never read.
+    dual32(disc.entry(ROOT, GAME), 2, count + 10);
+    disc.reads.clear();
+    assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+    assert!(disc.reads.iter().all(|&lba| lba < count));
+
+    // A span that cannot hold the declared volume is still a truncated disc.
+    let mut disc = flat(Console::Ps2, BOOT2);
+    let count = disc.count;
+    disc.span = Some(count + 5);
+    dual32(disc.block(16), 80, count + 6);
+    assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
 }
 
 #[test]

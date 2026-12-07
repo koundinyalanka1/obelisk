@@ -231,10 +231,43 @@ fn stored_and_synthetic_pregaps_with_audio_and_padding() {
         let (image, _) = raw(CD_UNIT, 2, 8, &[data, audio]);
         let mut disc = open(image).unwrap();
         assert_eq!(disc.sector_count(), count);
+        // The leading audio track is outside the span; the postgap is inside it.
+        assert_eq!(disc.disc_span(), count + 10);
         for i in 0..count {
             assert_eq!(read(&mut disc, i), Ok([first + i as u8 + 1; 2048]));
         }
     }
+}
+
+#[test]
+fn later_audio_tracks_extend_the_span_but_not_the_readable_track() {
+    let data: Record<'_> = (
+        b"CHT2",
+        b"TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:4 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:2\0",
+    );
+    // Track 2 stores its 2-frame pregap inside FRAMES; track 3's 5-frame pregap
+    // and 1-frame postgap are timeline-only.
+    let stored: Record<'_> = (
+        b"CHT2",
+        b"TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:6 PREGAP:2 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0\0",
+    );
+    let synthetic: Record<'_> = (
+        b"CHT2",
+        b"TRACK:3 TYPE:AUDIO SUBTYPE:NONE FRAMES:3 PREGAP:5 PGTYPE:AUDIO PGSUB:NONE POSTGAP:1\0",
+    );
+    let (image, _) = raw(CD_UNIT, 2, 16, &[data, stored, synthetic]);
+    let mut disc = open(image).unwrap();
+    assert_eq!((disc.sector_count(), disc.disc_span()), (4, 4 + 2 + 6 + 9));
+    assert_eq!(read(&mut disc, 3), Ok([4; 2048]));
+    assert_eq!(read(&mut disc, 4), Err(MediaError::Truncated));
+
+    let (image, _) = raw(CD_UNIT, 2, 4, &[data]);
+    let disc = open(image).unwrap();
+    assert_eq!((disc.sector_count(), disc.disc_span()), (4, 6));
+
+    let (image, _) = raw(DVD_UNIT, 2, 6, &[DVD]);
+    let disc = open(image).unwrap();
+    assert_eq!((disc.sector_count(), disc.disc_span()), (6, 6));
 }
 
 #[test]

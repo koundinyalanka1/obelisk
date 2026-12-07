@@ -89,7 +89,15 @@ pub trait Source {
 }
 
 pub trait SectorReader {
+    /// User sectors in the data track; `read_user_sector` accepts `0..sector_count()`.
     fn sector_count(&self) -> u32;
+    /// Sectors from the data track's LBA 0 to the end of the last track,
+    /// including later tracks and their gaps. On mixed-mode discs the ISO 9660
+    /// volume size covers the CD audio tracks too, so this bounds the declared
+    /// volume while reads stay within the data track. Never below `sector_count`.
+    fn disc_span(&self) -> u32 {
+        self.sector_count()
+    }
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()>;
 }
 
@@ -105,6 +113,13 @@ impl<F: ReadAt> SectorReader for Disc<F> {
         match &self.0 {
             Format::Track(track) => track.sector_count(),
             Format::Chd(chd) => chd.sector_count(),
+        }
+    }
+
+    fn disc_span(&self) -> u32 {
+        match &self.0 {
+            Format::Track(track) => track.disc_span(),
+            Format::Chd(chd) => chd.disc_span(),
         }
     }
 

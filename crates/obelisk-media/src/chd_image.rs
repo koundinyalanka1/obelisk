@@ -239,6 +239,10 @@ impl<F: ReadAt> SectorReader for ChdDisc<F> {
         self.layout.count
     }
 
+    fn disc_span(&self) -> u32 {
+        self.layout.span
+    }
+
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
         if lba >= self.layout.count {
             return Err(MediaError::Truncated);
