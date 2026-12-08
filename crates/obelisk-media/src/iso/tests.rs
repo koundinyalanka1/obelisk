@@ -389,6 +389,12 @@ fn mixed_mode_volume_may_cover_later_tracks_but_reads_stay_in_the_data_track() {
 
 #[test]
 fn directory_record_lengths_flags_and_sector_padding_are_checked() {
+    let mut compatible = flat(Console::Ps1, BOOT);
+    compatible.entry(ROOT, SYSTEM)[25] = 5;
+    compatible.entry(ROOT, GAME)[25] = 5;
+    assert_eq!(identify(&mut compatible), Ok(Console::Ps1));
+    append(compatible.block(ROOT), &dir_record(GAME, EXE, 4096, 0));
+    assert_eq!(identify(&mut compatible), Err(MediaError::Ambiguous));
     for (at, byte, expected) in [
         (0, 32, MediaError::Invalid),
         (0, 45, MediaError::Invalid),
@@ -397,7 +403,7 @@ fn directory_record_lengths_flags_and_sector_padding_are_checked() {
         (45, 1, MediaError::Invalid),
         (25, 0x20, MediaError::Invalid),
         (25, 0x80, MediaError::Unsupported),
-        (25, 4, MediaError::Unsupported),
+        (25, 6, MediaError::Invalid),
         (26, 1, MediaError::Unsupported),
         (27, 1, MediaError::Unsupported),
     ] {

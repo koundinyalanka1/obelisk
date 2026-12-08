@@ -87,10 +87,12 @@ fn record(data: &[u8], volume_blocks: u32) -> MediaResult<(&[u8], Entry)> {
         return Err(MediaError::Invalid);
     }
     let flags = data[25];
-    if flags & 0x60 != 0 {
+    if flags & 0x60 != 0 || flags & 6 == 6 {
         return Err(MediaError::Invalid);
     }
-    if flags & !0x03 != 0 || data[26] != 0 || data[27] != 0 || both16(data, 28)? != 1 {
+    // Hidden and associated-file attributes leave contiguous file extents intact.
+    // find() still rejects two matching entries rather than choosing an extent.
+    if flags & !0x07 != 0 || data[26] != 0 || data[27] != 0 || both16(data, 28)? != 1 {
         return Err(MediaError::Unsupported);
     }
     let directory = flags & 2 != 0;

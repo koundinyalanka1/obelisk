@@ -61,8 +61,8 @@ fn holes_and_absent_firmware_or_devices_never_fall_through_to_ram() {
         assert_eq!(bus.read(addr, Word), Err(Unsupported));
         assert_eq!(bus.write(addr, Word, u32::MAX), Err(Unsupported));
     }
-    // Expansion 2 splits a wide read into bytes; a wide write is refused.
-    assert_eq!(bus.write(0x1f80_2000, Word, u32::MAX), Err(Unsupported));
+    // An unattached expansion device discards writes of every width.
+    assert_eq!(bus.write(0x1f80_2000, Word, u32::MAX), Ok(()));
     for rom in [0x1fc0_0000, 0x9fc7_fffc, 0xbfc0_0000] {
         assert_eq!(bus.fetch32(rom), Err(Unsupported));
         assert_eq!(bus.read(rom, Word), Err(Unsupported));
@@ -713,15 +713,16 @@ fn memory_control_holds_the_bios_values_and_refuses_what_it_cannot_model() {
     assert_eq!(bus.read(0x1f80_2100, Byte), Err(Unmapped));
     assert_eq!(bus.post(), 0x0e);
     assert_eq!(bus.read(0x1f80_2041, Byte), Err(Unsupported));
-    // The 8-bit expansion 2 bus splits wide reads into byte reads of no
-    // device, but not over the POST latch or with a 16-bit bus.
+    // Reads outside the POST latch see an empty bus at both bus widths.
     assert_eq!(bus.read(0x1f80_2080, Word), Ok(u32::MAX));
     assert_eq!(bus.read(0xbf80_2082, Half), Ok(0xffff));
     assert_eq!(bus.read(0x1f80_2040, Word), Err(Unsupported));
     assert_eq!(bus.read(0x1f80_2040, Half), Err(Unsupported));
-    assert_eq!(bus.write(0x1f80_2080, Word, 0), Err(Unsupported));
+    assert_eq!(bus.write(0x1f80_2080, Word, 0), Ok(()));
     assert_eq!(bus.write(0x1f80_101c, Word, 0x0008_1777), Ok(()));
-    assert_eq!(bus.read(0x1f80_2080, Word), Err(Unsupported));
+    assert_eq!(bus.read(0x1f80_2080, Word), Ok(u32::MAX));
+    assert_eq!(bus.write(0x1f80_2084, Word, 0x1234_5678), Ok(()));
+    assert_eq!(bus.read(0x1f80_2084, Word), Ok(u32::MAX));
     assert_eq!(bus.read(0x1f80_2080, Byte), Ok(0xff));
 }
 

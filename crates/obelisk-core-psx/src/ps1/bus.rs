@@ -176,15 +176,11 @@ impl Ps1Bus {
             GP1 if len == 4 => Ok(Target::Gp1),
             p @ 0x1f80_2000..=0x1f80_3fff => {
                 let window = 1u32 << ((self.control[7] >> 16) & 31);
-                // An 8-bit wide region splits wider accesses into bytes
-                // (psx-spx memory control): a wide read is four, or two,
-                // reads of an unattached device.
-                let eight_bit = self.control[7] & (1 << 12) == 0;
                 if p - 0x1f80_2000 + len as u32 > window {
                     Err(BusFault::Unmapped)
                 } else if p == POST && len == 1 {
                     Ok(Target::Post)
-                } else if (p..p + len as u32).contains(&POST) || (len != 1 && !eight_bit) {
+                } else if (p..p + len as u32).contains(&POST) {
                     Err(BusFault::Unsupported)
                 } else {
                     Ok(Target::Dev8)
@@ -344,8 +340,7 @@ impl Ps1Bus {
             }
             // Bits 6 and 10 read zero.
             Target::CacheControl => self.cache_control = value & !0x440,
-            // No peripheral drives this bus. Wide writes are not needed yet.
-            Target::Dev8 if len != 1 => return Err(BusFault::Unsupported),
+            // An unattached expansion device does not latch any byte lane.
             Target::Dev8 => {}
             Target::Post => self.post = value as u8,
             Target::Bios(_) | Target::Dev0 => return Err(BusFault::Unsupported),
