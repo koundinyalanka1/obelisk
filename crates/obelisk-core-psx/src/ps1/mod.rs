@@ -1,0 +1,304 @@
+use cpu_r3000a::{Cpu, Step};
+use obelisk_media::ReadAt;
+
+use crate::devices::{gte, raster, timing};
+use bus::Ps1Bus;
+use exe::Executable;
+use raster::{AUDIO_FRAME, MAX_FIELD, Video};
+
+mod bus;
+mod exe;
+mod firmware;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::devices::cdrom::Tray;
+pub use crate::devices::sio::{CARD_SIZE, Controller, Rumble, STICKS_CENTERED};
+pub use bus::Access;
+pub use exe::LoadError;
+pub use firmware::{BIOS_SIZE, Firmware, FirmwareError, Kind, Known, Region, identify};
+#[cfg(test)]
+use raster::{FIELD_RATE_DEN, FIELD_RATE_NUM};
+pub use raster::{HEIGHT, MAX_HEIGHT, MAX_PIXELS, MAX_WIDTH, PIXELS, WIDTH};
+
+pub const RAM_SIZE: usize = 2 * 1024 * 1024;
+pub const AUDIO_HZ: u32 = 44_100;
+/// Audio frames of the longest field, a 314-line PAL one.
+pub const MAX_AUDIO_FRAMES: usize = MAX_FIELD.div_ceil(AUDIO_FRAME) as usize;
+
+/// The size and rate of the field `run_frame` last ran.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    /// Fields per second of its display mode. An interlaced mode averages
+    /// its short and long fields.
+    pub field_rate: f64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Halt {
+    /// A synchronous exception in a direct boot, which has no kernel to
+    /// handle it. Under firmware every exception goes to the guest.
+    Exception { pc: u32, code: u8 },
+    /// An instruction, device or access the model does not implement, with
+    /// the bus access it refused, if it was one.
+    Unsupported { pc: u32, access: Option<Access> },
+}
+
+/// How the machine starts: by copying a PS-X EXE into RAM and entering it,
+/// or at the firmware's reset vector.
+enum Boot {
+    Executable(Executable),
+    Firmware(Option<Region>),
+}
+
+pub struct Machine {
+    pub(crate) cpu: Cpu,
+    pub(crate) gte: gte::GtePort,
+    pub(crate) bus: Ps1Bus,
+    boot: Boot,
+    /// Subticks of field time not yet paid out as 44.1 kHz audio frames.
+    audio_remainder: u64,
+    audio_frames: usize,
+    /// The mode of the field last run, and the size of its picture. A field
+    /// whose display range is empty keeps the previous size and shows black.
+    field: Video,
+    size: (usize, usize),
+    blank: bool,
+    pub(crate) overrun: u64,
+    halted: Option<Halt>,
+}
+
+impl Machine {
+    pub fn load(source: &mut impl ReadAt) -> Result<Self, LoadError> {
+        let image = Executable::load(source)?;
+        let mut bus = Ps1Bus::new().ok_or(LoadError::Allocation)?;
+        let cpu = image.start(bus.ram_mut());
+        Ok(Self::with(cpu, bus, Boot::Executable(image)))
+    }
+
+    /// Starts at the reset vector of a firmware ROM, which the machine keeps
+    /// for reset. Which images a session may use is the caller's policy.
+    pub fn boot(firmware: Firmware) -> Result<Self, LoadError> {
+        let mut bus = Ps1Bus::new().ok_or(LoadError::Allocation)?;
+        let region = match firmware.known().map(|image| image.kind) {
+            Some(Kind::Sony(region)) => Some(region),
+            _ => None,
+        };
+        bus.install_bios(firmware.rom, region == Some(Region::Europe));
+        Ok(Self::with(Cpu::power_on(), bus, Boot::Firmware(region)))
+    }
+
+    fn with(cpu: Cpu, mut bus: Ps1Bus, boot: Boot) -> Self {
+        let field = bus.io.timing.field().video;
+        Self {
+            cpu,
+            gte: gte::GtePort::default(),
+            bus,
+            boot,
+            audio_remainder: 0,
+            audio_frames: 0,
+            field,
+            size: (WIDTH, HEIGHT),
+            blank: false,
+            overrun: 0,
+            halted: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.bus.reset();
+        self.gte = gte::GtePort::default();
+        self.cpu = match &self.boot {
+            Boot::Executable(image) => image.start(self.bus.ram_mut()),
+            Boot::Firmware(_) => Cpu::power_on(),
+        };
+        self.audio_remainder = 0;
+        self.audio_frames = 0;
+        self.field = self.bus.io.timing.field().video;
+        self.size = (WIDTH, HEIGHT);
+        self.blank = false;
+        self.overrun = 0;
+        self.halted = None;
+    }
+
+    pub(crate) fn advance_time(&mut self, elapsed: u32) {
+        self.gte.advance(elapsed);
+        let peripherals = self.bus.io.advance(elapsed);
+        let graphics = self.bus.advance_gpu(elapsed);
+        if peripherals.and(graphics).is_err() {
+            self.halted = Some(Halt::Unsupported {
+                pc: self.cpu.pc(),
+                access: None,
+            });
+        }
+    }
+
+    pub(crate) fn step_devices(&mut self) -> u64 {
+        let pc = self.cpu.pc();
+        // A blocked read/command has not retired or touched its destination.
+        // Resume it before arbitrating DMA or sampling a *new* IRQ boundary.
+        let step = if let Some(step) = self.gte.resume(&mut self.cpu, &mut self.bus) {
+            step
+        } else {
+            match self.bus.step_dma() {
+                Ok(Some(ticks)) => return u64::from(ticks),
+                Err(_) => {
+                    self.halted = Some(Halt::Unsupported { pc, access: None });
+                    return 1;
+                }
+                Ok(None) => {}
+            }
+            self.cpu.set_external_irq(self.bus.io.timing.irq_level());
+            self.cpu.step_with_cop2(&mut self.bus, &mut self.gte)
+        };
+        match step {
+            Step::Retired | Step::Exception(0) => {}
+            Step::Exception(_) if self.bus.has_bios() => {}
+            Step::Exception(code) => self.halted = Some(Halt::Exception { pc, code }),
+            Step::Unsupported => {
+                let wait = self.gte.requested_wait();
+                if wait != 0 {
+                    // This is only the hold. Charge the ordinary instruction
+                    // tick once, when the CPU actually performs the access.
+                    return u64::from(wait);
+                }
+                let access = self.bus.take_refused();
+                self.halted = Some(Halt::Unsupported { pc, access });
+            }
+        }
+        1
+    }
+
+    pub fn run_frame(&mut self) -> Option<Halt> {
+        // A mode change takes effect at a field start, so the field about to
+        // run fixes this frame's picture and audio.
+        let timing::Field {
+            video,
+            subticks,
+            height,
+            long,
+        } = self.bus.io.timing.field();
+        self.bus.gpu.set_field(video.double().then_some(long));
+        let total = subticks + self.audio_remainder;
+        self.audio_frames = (total / AUDIO_FRAME) as usize;
+        self.audio_remainder = total % AUDIO_FRAME;
+        let width = video.width();
+        self.field = video;
+        self.blank = width == 0 || height == 0;
+        if !self.blank {
+            self.size = (width, height);
+        }
+        if self.halted.is_some() {
+            return None;
+        }
+        let budget = u64::from(self.bus.io.timing.ticks_to_field_end());
+        let carried = self.overrun.min(budget);
+        self.overrun -= carried;
+        self.advance_time(carried as u32);
+        let mut left = budget - carried;
+        while left != 0 && self.halted.is_none() {
+            let cost = self.step_devices();
+            let elapsed = left.min(cost);
+            self.advance_time(elapsed as u32);
+            self.overrun = cost - elapsed;
+            left -= elapsed;
+        }
+        self.halted
+    }
+
+    pub fn firmware_region(&self) -> Option<Region> {
+        match self.boot {
+            Boot::Firmware(region) => region,
+            Boot::Executable(_) => None,
+        }
+    }
+
+    pub fn audio_frames(&self) -> usize {
+        self.audio_frames
+    }
+    pub fn ram(&self) -> &[u8] {
+        self.bus.ram()
+    }
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        self.bus.ram_mut()
+    }
+    pub fn ram_ptr(&mut self) -> *mut u8 {
+        self.bus.ram_ptr()
+    }
+    /// Memory card 1's [`CARD_SIZE`]-byte image, for the frontend to load
+    /// and persist between frames. Allocated once at load; it keeps its
+    /// address and contents across reset.
+    pub fn card_ptr(&mut self) -> *mut u8 {
+        self.bus.io.sio.card_ptr()
+    }
+    /// Packs the picture of the field last run into `out`, with a pitch of
+    /// its width, and returns its size and rate.
+    #[cfg(any(test, feature = "reference"))]
+    pub fn scanout(&self, out: &mut [u32; MAX_PIXELS]) -> Picture {
+        let (width, height) = self.size;
+        let pixels = &mut out[..width * height];
+        if self.blank {
+            pixels.fill(0);
+        } else {
+            self.bus.gpu.scanout(self.field, width, pixels);
+        }
+        self.picture()
+    }
+
+    pub(crate) fn set_renderer(&mut self, renderer: Box<dyn gpu_hal::raster::Rasterizer>) {
+        self.bus.gpu.set_renderer(renderer);
+    }
+
+    pub(crate) fn scanout_source(&self) -> (&[u16], [u32; 4]) {
+        self.bus.gpu.scanout_source(self.field, self.blank)
+    }
+
+    pub fn picture(&self) -> Picture {
+        Picture {
+            width: self.size.0,
+            height: self.size.1,
+            field_rate: self.field.field_rate(),
+        }
+    }
+    /// Connects a digital pad to `port` (0 or 1) with the `pressed` buttons,
+    /// or disconnects it with `None`. Buttons use the PS1 switch layout,
+    /// bit set when pressed: Select, L3, R3, Start, Up, Right, Down, Left,
+    /// L2, R2, L1, R1, Triangle, Circle, Cross, Square from bit 0.
+    pub fn set_pad(&mut self, port: usize, pressed: Option<u16>) {
+        self.bus.io.sio.set_pad(port, pressed);
+    }
+
+    /// Plugs `controller` into `port` (0 or 1) at its power-on state, or
+    /// unplugs the port with `None`. Plugging the same model in again keeps
+    /// its mode, motors and input.
+    pub fn set_controller(&mut self, port: usize, controller: Option<Controller>) {
+        self.bus.io.sio.set_controller(port, controller);
+    }
+
+    /// Sets the buttons of the controller in `port`, in the [`set_pad`]
+    /// layout, and its stick bytes: right X, right Y, left X, left Y, with
+    /// `00h` left or up, `80h` centered and `FFh` right or down. A digital
+    /// pad ignores the sticks, and in digital mode L3 and R3 too.
+    ///
+    /// [`set_pad`]: Self::set_pad
+    pub fn set_input(&mut self, port: usize, buttons: u16, sticks: [u8; 4]) {
+        self.bus.io.sio.set_input(port, buttons, sticks);
+    }
+
+    /// What the motors of the controller in `port` are doing.
+    pub fn rumble(&self, port: usize) -> Rumble {
+        self.bus.io.sio.rumble(port)
+    }
+
+    /// The guest program counter: where the next instruction is fetched.
+    pub fn pc(&self) -> u32 {
+        self.cpu.pc()
+    }
+
+    pub fn halt(&self) -> Option<Halt> {
+        self.halted
+    }
+}

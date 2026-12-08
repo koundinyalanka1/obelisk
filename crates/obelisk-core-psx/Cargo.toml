@@ -1,5 +1,6 @@
 [package]
 name = "obelisk-core-psx"
+description = "Unified Libretro core, console selection, machine wiring and shared I/O devices"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,16 +10,31 @@ repository.workspace = true
 
 [lib]
 name = "obelisk_psx_libretro"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [features]
-diagnostic = ["dep:gpu-hal", "obelisk-abi/vulkan"]
+firmware-probe = []
+reference = ["gpu-hal/reference"]
+diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
 
 [dependencies]
-gpu-hal = { workspace = true, optional = true }
+audio-spu.workspace = true
+cpu-r3000a.workspace = true
+emu-common.workspace = true
+gpu-hal.workspace = true
 obelisk-abi.workspace = true
 obelisk-media.workspace = true
-ps1-core.workspace = true
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+gpu-hal = { workspace = true, features = ["vulkan"] }
+obelisk-abi = { workspace = true, features = ["vulkan"] }
+
+[dev-dependencies]
+gpu-hal = { workspace = true, features = ["reference"] }
+
+[[example]]
+name = "firmware_bringup"
+required-features = ["reference"]
 
 [lints]
 workspace = true

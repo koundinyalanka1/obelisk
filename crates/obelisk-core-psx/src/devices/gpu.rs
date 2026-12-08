@@ -1,0 +1,900 @@
+use cpu_r3000a::BusFault;
+use gpu_hal::raster::{self, Batch, Rasterizer, Span};
+
+use crate::devices::raster::{Beam, Video};
+#[cfg(test)]
+use crate::devices::raster::{PIXELS, WIDTH};
+
+mod copy;
+mod cost;
+mod fifo;
+mod line;
+mod polygon;
+mod rectangle;
+use copy::CopyPacket;
+use fifo::{Fifo, Framer};
+use line::LinePacket;
+use polygon::{Drawing, Style, Vertex};
+use rectangle::RectanglePacket;
+
+#[cfg(test)]
+mod tests;
+
+const VRAM_WIDTH: usize = 1024;
+const VRAM_HEIGHT: usize = 512;
+const X_MASK: usize = VRAM_WIDTH - 1;
+const Y_MASK: usize = VRAM_HEIGHT - 1;
+const FILL_UNIT: usize = 16;
+const TPAGE_MASK: u32 = 0x1ff;
+
+const NONINTERLACED_FIELD: u32 = 1 << 13;
+const DISPLAY_DISABLED: u32 = 1 << 23;
+const IRQ_REQUEST: u32 = 1 << 24;
+const DMA_REQUEST: u32 = 1 << 25;
+const COMMAND_READY: u32 = 1 << 26;
+const READ_READY: u32 = 1 << 27;
+const WRITE_READY: u32 = 1 << 28;
+
+/// Upload pixels reach VRAM 16 at a time, or at the end of a row. The
+/// SCPH-5501 left a 16x1 upload's row untouched when GP1(00h) cut it after
+/// four words (07SRS). The grouping of wider rows is not captured; this
+/// model counts 16 pixels from the start of each row.
+#[derive(Clone, Copy, Default)]
+struct UploadBuffer {
+    row: usize,
+    x: usize,
+    len: usize,
+    pixels: [u16; 16],
+}
+
+#[derive(Clone, Copy)]
+struct ImageCursor {
+    origin_x: u16,
+    y: u16,
+    column: u16,
+    width: u16,
+    rows_left: u16,
+}
+
+/// Transfer and copy sizes keep only the bits below the axis length, and
+/// zero selects the whole axis: `((size - 1) & mask) + 1`.
+fn extent(value: u32, mask: usize) -> usize {
+    ((value as usize).wrapping_sub(1) & mask) + 1
+}
+
+impl ImageCursor {
+    fn new(origin: u32, size: u32) -> Self {
+        Self {
+            origin_x: origin as u16 & X_MASK as u16,
+            y: (origin >> 16) as u16 & Y_MASK as u16,
+            column: 0,
+            width: extent(size & 0xffff, X_MASK) as u16,
+            rows_left: extent(size >> 16, Y_MASK) as u16,
+        }
+    }
+
+    fn next_pixel(&mut self) -> usize {
+        let x = usize::from(self.origin_x + self.column) & X_MASK;
+        let index = usize::from(self.y) * VRAM_WIDTH + x;
+        self.column += 1;
+        if self.column == self.width {
+            self.column = 0;
+            self.y = (self.y + 1) & Y_MASK as u16;
+            self.rows_left -= 1;
+        }
+        index
+    }
+
+    fn next_pair(&mut self) -> (usize, Option<usize>) {
+        let low = self.next_pixel();
+        (low, (self.rows_left != 0).then(|| self.next_pixel()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Rectangle {
+    Fill(u16),
+    Upload,
+    Readback,
+}
+
+#[derive(Clone, Copy)]
+enum PolygonWord {
+    Color,
+    Position,
+    Uv(u32),
+}
+
+enum PolygonStep {
+    Pending,
+    Page(u32),
+    Triangle([Vertex; 3]),
+}
+
+#[derive(Clone, Copy)]
+struct PolygonOp(u8);
+
+impl PolygonOp {
+    fn gouraud(self) -> bool {
+        self.0 & 0x10 != 0
+    }
+
+    fn textured(self) -> bool {
+        self.0 & 4 != 0
+    }
+
+    fn vertex_count(self) -> u8 {
+        3 + ((self.0 >> 3) & 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PolygonPacket {
+    previous: [Vertex; 2],
+    next: PolygonWord,
+    color: u32,
+    clut: u16,
+    received: u8,
+    op: PolygonOp,
+}
+
+impl PolygonPacket {
+    fn new(command: u32) -> Self {
+        Self {
+            previous: [Vertex::default(); 2],
+            next: PolygonWord::Position,
+            color: command & 0x00ff_ffff,
+            clut: 0,
+            received: 0,
+            op: PolygonOp((command >> 24) as u8),
+        }
+    }
+
+    fn push(&mut self, word: u32) -> PolygonStep {
+        let vertex = match self.next {
+            PolygonWord::Color => {
+                self.color = word & 0x00ff_ffff;
+                self.next = PolygonWord::Position;
+                return PolygonStep::Pending;
+            }
+            PolygonWord::Position if self.op.textured() => {
+                self.next = PolygonWord::Uv(word);
+                return PolygonStep::Pending;
+            }
+            PolygonWord::Position => Vertex::new(word, self.color),
+            PolygonWord::Uv(xy) => {
+                if self.received == 0 {
+                    self.clut = (word >> 16) as u16;
+                }
+                Vertex::new(xy, self.color).with_uv(word)
+            }
+        };
+        let [a, b] = self.previous;
+        self.previous = [b, vertex];
+        self.received += 1;
+        self.next = if self.op.gouraud() {
+            PolygonWord::Color
+        } else {
+            PolygonWord::Position
+        };
+        if self.received >= 3 {
+            PolygonStep::Triangle([a, b, vertex])
+        } else if self.op.textured() && self.received == 2 {
+            PolygonStep::Page((word >> 16) & TPAGE_MASK)
+        } else {
+            PolygonStep::Pending
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Packet {
+    #[default]
+    Command,
+    Polygon(PolygonPacket),
+    Line(LinePacket),
+    Rectangle(RectanglePacket),
+    Copy(CopyPacket),
+    Origin(Rectangle),
+    Size {
+        rectangle: Rectangle,
+        origin: u32,
+    },
+    Upload(ImageCursor),
+    Readback(ImageCursor),
+}
+
+#[derive(Default)]
+struct Registers {
+    packet: Packet,
+    drawing: Drawing,
+    draw_mode: u32,
+    texture_window: u32,
+    dma_direction: u32,
+    mask_bits: u32,
+    display_enabled: bool,
+    display_x: usize,
+    display_y: usize,
+    /// GP1(06h)-(08h); the raster applies them at each field start.
+    video: Video,
+    /// GPUREAD outside a VRAM readback: the last word read back or loaded by
+    /// GP1(10h). Unknown (`None`) at power-on and after GP1(00h), when the
+    /// SCPH-5501 returned a value not yet explained.
+    read_latch: Option<u32>,
+    /// GPUSTAT bit 24, set by GP0(1Fh); `irq_edge` records each rising edge.
+    irq: bool,
+    irq_edge: bool,
+}
+
+struct Submission {
+    renderer: Option<Box<dyn Rasterizer>>,
+    batch: Box<Batch>,
+    failed: bool,
+}
+
+impl Submission {
+    fn new() -> Self {
+        #[cfg(any(test, feature = "reference"))]
+        let renderer = Some(Box::<gpu_hal::raster::Reference>::default() as Box<dyn Rasterizer>);
+        #[cfg(not(any(test, feature = "reference")))]
+        let renderer = None;
+        Self {
+            renderer,
+            batch: Batch::new(),
+            failed: false,
+        }
+    }
+    fn submit(&mut self, vram: &mut [u16]) {
+        self.failed |= !self
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.execute(vram, &mut self.batch));
+    }
+}
+
+pub(crate) struct Gpu {
+    render: Submission,
+    vram: Vec<u16>,
+    regs: Registers,
+    upload: UploadBuffer,
+    fifo: Fifo,
+    framer: Framer,
+    /// System ticks before the GPU takes another word from the FIFO.
+    busy: u32,
+    /// Drawing time of the command being decoded.
+    meter: cost::Meter,
+    /// Pixels drawn by all commands so far: the coverage tests read it.
+    #[cfg(test)]
+    drawn: u32,
+    /// Raster state, not a register: in a 480-line interlaced field, whether
+    /// it is the long field, which shows the odd rows.
+    field: Option<bool>,
+    /// GP1(09h) bit 0. It survived GP1(00h) on the SCPH-5501 (07SRS).
+    second_megabyte: bool,
+}
+
+/// Words the SCPH-5501 took from the FIFO even while it was drawing, so they
+/// never filled it (gpu-fifo, gputime 13GFF): the no-operation opcodes and
+/// the drawing area and offset. Every other word waits behind the drawing.
+fn skips_queue(word: u32) -> bool {
+    matches!(word >> 24, 0x00 | 0x04..=0x1e | 0xe0 | 0xe3..=0xe5 | 0xe7..=0xef)
+}
+
+impl Gpu {
+    pub(crate) fn new() -> Option<Self> {
+        let mut vram = Vec::new();
+        vram.try_reserve_exact(VRAM_WIDTH * VRAM_HEIGHT).ok()?;
+        vram.resize(VRAM_WIDTH * VRAM_HEIGHT, 0);
+        Some(Self {
+            render: Submission::new(),
+            vram,
+            regs: Registers::default(),
+            upload: UploadBuffer::default(),
+            fifo: Fifo::default(),
+            framer: Framer::Command,
+            busy: 0,
+            meter: cost::Meter::default(),
+            #[cfg(test)]
+            drawn: 0,
+            field: None,
+            second_megabyte: false,
+        })
+    }
+
+    pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
+        self.render.renderer = Some(renderer);
+    }
+
+    pub(crate) fn reset(&mut self, video: Video) {
+        self.render.failed = false;
+        self.render.batch.upload_all();
+        self.vram.fill(0);
+        self.field = None;
+        self.second_megabyte = false;
+        self.regs = Registers::default();
+        self.regs.video = video;
+        self.render.batch.clear_cache();
+        self.command_reset();
+    }
+
+    /// GP1(00h) and GP1(01h) discard the queued words, the drawing in
+    /// progress and any upload pixels not yet written. A VRAM readback keeps
+    /// running: GPUSTAT bit 27 stayed set and GPUREAD went on returning the
+    /// rectangle after either reset (07SRS, gputime 15GRS).
+    fn command_reset(&mut self) {
+        self.fifo.clear();
+        self.busy = 0;
+        self.upload.len = 0;
+        if self.read_ready() {
+            self.framer = Framer::Readback;
+        } else {
+            self.regs.packet = Packet::Command;
+            self.framer = Framer::Command;
+        }
+    }
+
+    fn set_draw_mode(&mut self, mode: u32) {
+        let old = self.regs.draw_mode;
+        let four_bit = |mode: u32| mode & (3 << 7) == 0;
+        if (old ^ mode) & 0x1f != 0 || four_bit(old) != four_bit(mode) {
+            self.render.batch.clear_texels();
+        }
+        self.regs.draw_mode = mode;
+    }
+
+    fn read_ready(&self) -> bool {
+        matches!(self.regs.packet, Packet::Readback(_))
+    }
+
+    /// Whether DMA2 may start a block or list node. In direction 2 it waits
+    /// for an empty FIFO: on the SCPH-5501 a list of 64x64 rectangles or
+    /// triangles finished transferring only as the GPU began the last but
+    /// one (gputime 11GDM). Direction 1 asks only for room.
+    pub(crate) fn dma_ready(&self, from_ram: bool) -> bool {
+        match (from_ram, self.regs.dma_direction) {
+            (true, 1) => !self.fifo.is_full(),
+            (true, 2) => self.fifo.is_empty(),
+            (false, 3) => self.read_ready(),
+            _ => false,
+        }
+    }
+
+    /// Whether DMA2 may move the next word of a block or node it has begun.
+    /// Direction 1 pauses on a full FIFO. Other directions move the whole
+    /// block, and a word that overflows the FIFO is refused.
+    pub(crate) fn dma_word_ready(&self, from_ram: bool) -> bool {
+        !(from_ram && self.regs.dma_direction == 1 && self.fifo.is_full())
+    }
+
+    pub(crate) fn status(&self) -> u32 {
+        let mut status = NONINTERLACED_FIELD
+            | (self.regs.draw_mode & 0x7ff)
+            | (self.regs.mask_bits << 11)
+            | (self.regs.dma_direction << 29)
+            | (u32::from(self.regs.video.mode & 0x3f) << 17)
+            | (u32::from(self.regs.video.mode >> 6) << 16);
+        let empty = self.fifo.is_empty();
+        if self.read_ready() {
+            status |= READ_READY;
+        }
+        if empty {
+            status |= WRITE_READY;
+        }
+        if empty && self.busy == 0 && matches!(self.regs.packet, Packet::Command) {
+            status |= COMMAND_READY;
+        }
+        if self.dma_ready(true) || self.dma_ready(false) {
+            status |= DMA_REQUEST;
+        }
+        if !self.regs.display_enabled {
+            status |= DISPLAY_DISABLED;
+        }
+        if self.regs.irq {
+            status |= IRQ_REQUEST;
+        }
+        status
+    }
+
+    /// Returns whether GP0(1Fh) raised IRQ1 since the last call.
+    pub(crate) fn take_irq_edge(&mut self) -> bool {
+        core::mem::take(&mut self.regs.irq_edge)
+    }
+
+    /// GPUSTAT with bits 13 and 31 taken from the beam. Bit 31 is the
+    /// parity of the VRAM row on display, zero during VBlank.
+    pub(crate) fn status_at(&self, beam: Beam) -> u32 {
+        let odd = beam
+            .row
+            .is_some_and(|row| row ^ (self.regs.display_y & 1 != 0));
+        (self.status() & !NONINTERLACED_FIELD)
+            | (u32::from(beam.field) << 13)
+            | (u32::from(odd) << 31)
+    }
+
+    pub(crate) fn video(&self) -> Video {
+        self.regs.video
+    }
+
+    /// A GPUREAD whose value is discarded: it still advances a readback, but
+    /// an unknown latch needs no value.
+    pub(crate) fn read_gp0_discarded(&mut self) -> Result<(), BusFault> {
+        if matches!(self.regs.packet, Packet::Readback(_)) {
+            self.read_gp0().map(drop)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn read_gp0(&mut self) -> Result<u32, BusFault> {
+        let Packet::Readback(cursor) = &mut self.regs.packet else {
+            return self.regs.read_latch.ok_or(BusFault::Unsupported);
+        };
+        let (low, high) = cursor.next_pair();
+        if cursor.rows_left == 0 {
+            self.regs.packet = Packet::Command;
+            self.framer = Framer::Command;
+        }
+        let high = high.unwrap_or((low & !X_MASK) | ((low + 1) & X_MASK));
+        let word = u32::from(self.vram[low]) | (u32::from(self.vram[high]) << 16);
+        self.regs.read_latch = Some(word);
+        Ok(word)
+    }
+
+    /// Writes a word to the GP0 FIFO. The GPU takes it when it is not
+    /// drawing, at once or during a later [`Gpu::advance`].
+    ///
+    /// Words wait in the FIFO only while the GPU draws: [`Gpu::run`] stops
+    /// with words queued only when it is busy. An idle GPU therefore takes
+    /// the word directly, and a word written behind others only queues.
+    pub(crate) fn write_gp0(&mut self, word: u32) -> Result<(), BusFault> {
+        if self.fifo.is_empty() {
+            if self.busy == 0 {
+                self.framer.push(word)?;
+                self.busy = self.execute(word)?;
+                return Ok(());
+            }
+            if self.framer == Framer::Command && skips_queue(word) {
+                return self.execute(word).map(drop);
+            }
+        }
+        if self.fifo.is_full() {
+            return Err(BusFault::Unsupported);
+        }
+        self.framer.push(word)?;
+        self.fifo.push(word);
+        Ok(())
+    }
+
+    /// Whether the GPU is drawing. While it is, it needs [`Gpu::advance`].
+    pub(crate) fn busy(&self) -> bool {
+        self.busy != 0
+    }
+
+    /// Lets `ticks` system clock ticks of GPU time pass.
+    pub(crate) fn advance(&mut self, mut ticks: u32) -> Result<(), BusFault> {
+        while self.busy != 0 {
+            if self.busy > ticks {
+                self.busy -= ticks;
+                return Ok(());
+            }
+            ticks -= self.busy;
+            self.busy = 0;
+            self.run()?;
+        }
+        Ok(())
+    }
+
+    /// Takes words from the FIFO until one starts drawing. While the GPU
+    /// draws it still takes queue-skipping words at a command boundary.
+    fn run(&mut self) -> Result<(), BusFault> {
+        while let Some(word) = self.fifo.front() {
+            let boundary = matches!(self.regs.packet, Packet::Command);
+            if self.busy != 0 && !(boundary && skips_queue(word)) {
+                break;
+            }
+            self.fifo.pop();
+            let work = self.execute(word)?;
+            self.busy = self.busy.saturating_add(work);
+        }
+        Ok(())
+    }
+
+    /// Finishes everything queued, as a guest does by waiting for GPUSTAT
+    /// bit 26.
+    /// Returns the ticks the GPU spent.
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self) -> u32 {
+        let mut spent = 0;
+        while self.busy != 0 {
+            spent += self.busy;
+            self.advance(self.busy).unwrap();
+        }
+        spent
+    }
+
+    /// Writes one word with the GPU idle and lets it finish what the word
+    /// starts, returning the pixels it drew: the synchronous view raster
+    /// tests use.
+    #[cfg(test)]
+    pub(crate) fn write_now(&mut self, word: u32) -> Result<u32, BusFault> {
+        self.finish();
+        let before = self.drawn;
+        self.write_gp0(word)?;
+        self.finish();
+        Ok(self.drawn.wrapping_sub(before))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_ticks(&self) -> u32 {
+        self.busy
+    }
+
+    /// Returns the pixels drawn since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_drawn(&mut self) -> u32 {
+        core::mem::take(&mut self.drawn)
+    }
+
+    /// Decodes one GP0 word, drawing any primitive it completes, and returns
+    /// its drawing time in system ticks.
+    /// Called at each field start with the 480-line field parity, if any.
+    pub(crate) fn set_field(&mut self, field: Option<bool>) {
+        self.field = field;
+    }
+
+    /// Rows of the displayed field are skipped in a 480-line interlaced
+    /// field unless E1 bit 10 allows drawing to them (psx-spx; no capture
+    /// was reachable). The parity holds for the whole field, VBlank
+    /// included.
+    fn interlace_skip(&self) -> Option<bool> {
+        if self.regs.draw_mode & (1 << 10) != 0 {
+            return None;
+        }
+        self.field.map(|long| long ^ (self.regs.display_y & 1 != 0))
+    }
+
+    fn execute(&mut self, word: u32) -> Result<u32, BusFault> {
+        let mut work = 0;
+        self.regs.drawing.skip = self.interlace_skip();
+        match self.regs.packet {
+            Packet::Command => match word >> 24 {
+                // The SCPH-5501 consumed no parameter word and changed no state
+                // for 00h, 04h, 08h, 10h, 1Eh, E0h, E7h, E8h and EFh.
+                0x00 | 0x04..=0x1e | 0xe0 | 0xe7..=0xef => {}
+                0x01 => self.render.batch.clear_cache(),
+                0x02 => self.regs.packet = Packet::Origin(Rectangle::Fill(rgb555(word))),
+                0x1f => {
+                    self.regs.irq_edge |= !self.regs.irq;
+                    self.regs.irq = true;
+                }
+                0x20..=0x3f => self.regs.packet = Packet::Polygon(PolygonPacket::new(word)),
+                0x40..=0x5f => self.regs.packet = Packet::Line(LinePacket::new(word)),
+                0x60..=0x7f => self.regs.packet = Packet::Rectangle(RectanglePacket::new(word)),
+                0x80..=0x9f => self.regs.packet = Packet::Copy(CopyPacket::default()),
+                0xa0..=0xbf => self.regs.packet = Packet::Origin(Rectangle::Upload),
+                0xc0..=0xdf => self.regs.packet = Packet::Origin(Rectangle::Readback),
+                // E1 bit 11 selects textures in a second megabyte of VRAM
+                // once GP1(09h) allows it; a retail console has none.
+                0xe1 if word & (1 << 11) != 0 && self.second_megabyte => {
+                    return Err(BusFault::Unsupported);
+                }
+                0xe1 => self.set_draw_mode(word & 0x37ff),
+                0xe2 => self.regs.texture_window = word & 0x000f_ffff,
+                0xe3 => self.regs.drawing.top_left = word & 0x000f_ffff,
+                0xe4 => self.regs.drawing.bottom_right = word & 0x000f_ffff,
+                0xe5 => self.regs.drawing.offset = word & 0x003f_ffff,
+                0xe6 => self.regs.mask_bits = word & 3,
+                _ => return Err(BusFault::Unsupported),
+            },
+            Packet::Polygon(ref mut polygon) => match polygon.push(word) {
+                PolygonStep::Pending => {}
+                PolygonStep::Page(page) => {
+                    self.set_draw_mode((self.regs.draw_mode & !TPAGE_MASK) | page);
+                }
+                PolygonStep::Triangle(vertices) => {
+                    let style = Style::new(polygon.op, self.regs.draw_mode, self.regs.mask_bits);
+                    let render = &mut self.render;
+                    render
+                        .batch
+                        .begin(raster::DRAW, self.regs.draw_mode, self.regs.mask_bits);
+                    render.batch.window = self.regs.texture_window;
+                    render.batch.clut = u32::from(polygon.clut & 0x7fff);
+                    work = self.regs.drawing.draw(
+                        render,
+                        &mut self.vram,
+                        vertices,
+                        style,
+                        &mut self.meter,
+                    );
+                    if polygon.received == polygon.op.vertex_count() {
+                        self.regs.packet = Packet::Command;
+                    }
+                }
+            },
+            Packet::Line(mut packet) => {
+                let (finished, ticks) = packet.push(word, self);
+                work = ticks;
+                self.regs.packet = if finished {
+                    Packet::Command
+                } else {
+                    Packet::Line(packet)
+                };
+            }
+            Packet::Rectangle(mut packet) => {
+                if let Some(size) = packet.push(word) {
+                    work = packet.draw(self, size);
+                    self.regs.packet = Packet::Command;
+                } else {
+                    self.regs.packet = Packet::Rectangle(packet);
+                }
+            }
+            Packet::Copy(mut packet) => {
+                if let Some(size) = packet.push(word) {
+                    work = packet.copy(self, size);
+                    self.regs.packet = Packet::Command;
+                } else {
+                    self.regs.packet = Packet::Copy(packet);
+                }
+            }
+            Packet::Origin(rectangle) => {
+                self.regs.packet = Packet::Size {
+                    rectangle,
+                    origin: word,
+                };
+            }
+            Packet::Size { rectangle, origin } => {
+                if matches!(rectangle, Rectangle::Upload | Rectangle::Readback) {
+                    self.render.batch.clear_texels();
+                }
+                self.regs.packet = match rectangle {
+                    Rectangle::Fill(color) => {
+                        work = self.fill(color, origin, word);
+                        Packet::Command
+                    }
+                    Rectangle::Upload => Packet::Upload(ImageCursor::new(origin, word)),
+                    Rectangle::Readback => Packet::Readback(ImageCursor::new(origin, word)),
+                };
+            }
+            Packet::Upload(mut cursor) => {
+                for pixel in [word as u16, (word >> 16) as u16] {
+                    let index = cursor.next_pixel();
+                    self.buffer_pixel(index, pixel);
+                    if cursor.column == 0 {
+                        // The row is complete. After the last row, the high
+                        // half of an odd final word is ignored.
+                        self.flush_upload();
+                        if cursor.rows_left == 0 {
+                            break;
+                        }
+                    }
+                }
+                self.regs.packet = if cursor.rows_left == 0 {
+                    Packet::Command
+                } else {
+                    Packet::Upload(cursor)
+                };
+            }
+            Packet::Readback(_) => return Err(BusFault::Unsupported),
+        }
+        if self.render.failed {
+            return Err(BusFault::Unsupported);
+        }
+        #[cfg(test)]
+        {
+            self.drawn = self.drawn.wrapping_add(work);
+        }
+        #[cfg(not(test))]
+        let _ = work;
+        Ok(self.meter.take_ticks())
+    }
+
+    /// Buffers one upload pixel and writes out the buffer once it holds 16.
+    /// It never holds two rows: the upload arm flushes it at each row's end.
+    fn buffer_pixel(&mut self, index: usize, pixel: u16) {
+        let buffer = &mut self.upload;
+        if buffer.len == 0 {
+            buffer.row = index & !X_MASK;
+            buffer.x = index & X_MASK;
+        }
+        buffer.pixels[buffer.len] = pixel;
+        buffer.len += 1;
+        if buffer.len == buffer.pixels.len() {
+            self.flush_upload();
+        }
+    }
+
+    fn flush_upload(&mut self) {
+        let UploadBuffer {
+            row,
+            x,
+            len,
+            pixels,
+        } = self.upload;
+        self.upload.len = 0;
+        self.render.batch.upload_row(row);
+        let pixels = &pixels[..len];
+        if self.regs.mask_bits == 0 && x + len <= VRAM_WIDTH {
+            self.vram[row + x..row + x + len].copy_from_slice(pixels);
+            return;
+        }
+        for (i, &pixel) in pixels.iter().enumerate() {
+            self.transfer_pixel(row | ((x + i) & X_MASK), pixel);
+        }
+    }
+
+    /// Uploads and copies honor both E6 mask settings; fills ignore them.
+    fn transfer_pixel(&mut self, index: usize, pixel: u16) {
+        let dst = &mut self.vram[index];
+        if self.regs.mask_bits & 2 == 0 || *dst & 0x8000 == 0 {
+            *dst = pixel | ((self.regs.mask_bits as u16 & 1) << 15);
+        }
+    }
+
+    pub(crate) fn write_gp1(&mut self, word: u32) -> Result<(), BusFault> {
+        // Command bits 6-7 are ignored: GP1(50h), GP1(90h) and GP1(D0h) read
+        // GPU info on the SCPH-5501 exactly as GP1(10h) does.
+        match (word >> 24) & 0x3f {
+            0x00 => {
+                let packet = self.regs.packet;
+                self.regs = Registers::default();
+                self.regs.packet = packet;
+                self.render.batch.clear_cache();
+                self.command_reset();
+            }
+            0x01 => self.command_reset(),
+            0x02 => self.regs.irq = false,
+            0x03 => self.regs.display_enabled = word & 1 == 0,
+            0x04 => self.regs.dma_direction = word & 3,
+            0x05 => {
+                self.regs.display_x = word as usize & X_MASK;
+                self.regs.display_y = (word >> 10) as usize & Y_MASK;
+            }
+            0x06 => self.regs.video.h_range = word & 0x00ff_ffff,
+            0x07 => self.regs.video.v_range = word & 0x000f_ffff,
+            // Bit 7 reverses the picture on v1 GPUs only.
+            0x08 if word & 0x80 == 0 => self.regs.video.mode = word as u8,
+            0x09 => self.second_megabyte = word & 1 != 0,
+            0x10..=0x1f => self.info(word)?,
+            _ => return Err(BusFault::Unsupported),
+        }
+        Ok(())
+    }
+
+    /// GP1(10h..1Fh). Only the low four bits select a value. Indices 2-5 replace
+    /// only their setting's bits of the latch, so the rest of a known latch
+    /// shows through; 7 (the GPU version) and 8 replace all of it.
+    fn info(&mut self, word: u32) -> Result<(), BusFault> {
+        let (value, bits) = match word & 0xf {
+            2 => (self.regs.texture_window, 20),
+            3 => (self.regs.drawing.top_left, 20),
+            4 => (self.regs.drawing.bottom_right, 20),
+            5 => (self.regs.drawing.offset, 22),
+            7 => (2, 32),
+            8 => (0, 32),
+            // Indices 0, 1, 6 and 9-F returned zero after a VRAM read but an
+            // earlier info value after info reads: not modeled yet.
+            _ => return Err(BusFault::Unsupported),
+        };
+        // An info read during a VRAM readback interleaves with the transfer.
+        if self.read_ready() {
+            return Err(BusFault::Unsupported);
+        }
+        let kept = match bits {
+            32 => 0,
+            _ => self.regs.read_latch.ok_or(BusFault::Unsupported)? & (u32::MAX << bits),
+        };
+        self.regs.read_latch = Some(kept | value);
+        Ok(())
+    }
+
+    fn fill(&mut self, color: u16, origin: u32, size: u32) -> u32 {
+        let x = origin as usize & X_MASK & !(FILL_UNIT - 1);
+        let y = (origin >> 16) as usize & Y_MASK;
+        let width = (size as usize & X_MASK).next_multiple_of(FILL_UNIT);
+        let height = (size >> 16) as usize & Y_MASK;
+        self.meter.add(cost::fill(width, height));
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        self.render.batch.begin(raster::FILL, 0, 0);
+        self.render.batch.color = color.into();
+        for dy in 0..height {
+            if !self.regs.drawing.skips((y + dy) as i32) {
+                let base = ((y + dy) & Y_MASK) * VRAM_WIDTH;
+                self.render.batch.push(Span::new(base + x, width));
+            }
+        }
+        self.render.submit(&mut self.vram);
+        width as u32 * self.render.batch.count
+    }
+
+    /// The picture of the reset display mode.
+    #[cfg(test)]
+    pub(crate) fn scanout_reset(&self, out: &mut [u32; PIXELS]) {
+        self.scanout(Video::RESET, WIDTH, out);
+    }
+
+    pub(crate) fn scanout_source(&self, video: Video, blank: bool) -> (&[u16], [u32; 4]) {
+        (
+            &self.vram,
+            [
+                self.regs.display_x as u32,
+                self.regs.display_y as u32,
+                u32::from(video.depth24()),
+                u32::from(self.regs.display_enabled && !blank),
+            ],
+        )
+    }
+
+    /// Packs `out.len() / width` rows of `width` pixels from the display
+    /// start. A 24-bit pixel takes three bytes, red first; the display start
+    /// X counts halfwords, so each pair of pixels takes three halfwords.
+    #[cfg(any(test, feature = "reference"))]
+    pub(crate) fn scanout(&self, video: Video, width: usize, out: &mut [u32]) {
+        if !self.regs.display_enabled {
+            out.fill(0);
+            return;
+        }
+        let x = self.regs.display_x;
+        for (dy, dst) in out.chunks_exact_mut(width).enumerate() {
+            let base = ((self.regs.display_y + dy) & Y_MASK) * VRAM_WIDTH;
+            let row = &self.vram[base..base + VRAM_WIDTH];
+            if video.depth24() {
+                let mut h = x;
+                for pair in dst.as_chunks_mut::<2>().0 {
+                    let a = u32::from(row[h & X_MASK]);
+                    let b = u32::from(row[(h + 1) & X_MASK]);
+                    let c = u32::from(row[(h + 2) & X_MASK]);
+                    pair[0] = ((a & 0xff) << 16) | (a & 0xff00) | (b & 0xff);
+                    pair[1] = ((b & 0xff00) << 8) | ((c & 0xff) << 8) | (c >> 8);
+                    h += 3;
+                }
+            } else {
+                // Up to the end of the row, then wrapped to its start.
+                let first = width.min(VRAM_WIDTH - x);
+                let (head, tail) = dst.split_at_mut(first);
+                for (output, &pixel) in head.iter_mut().zip(&row[x..x + first]) {
+                    *output = xrgb8888(pixel);
+                }
+                for (output, &pixel) in tail.iter_mut().zip(row) {
+                    *output = xrgb8888(pixel);
+                }
+            }
+        }
+    }
+}
+
+impl crate::devices::dma::GpuPort for Gpu {
+    fn dma_ready(&self, from_ram: bool) -> bool {
+        self.dma_ready(from_ram)
+    }
+    fn dma_word_ready(&self, from_ram: bool) -> bool {
+        self.dma_word_ready(from_ram)
+    }
+    fn write_gp0(&mut self, word: u32) -> Result<(), BusFault> {
+        self.write_gp0(word)
+    }
+    fn read_gp0(&mut self) -> Result<u32, BusFault> {
+        self.read_gp0()
+    }
+}
+
+fn rgb555(word: u32) -> u16 {
+    let r = (word >> 3) & 31;
+    let g = (word >> 11) & 31;
+    let b = (word >> 19) & 31;
+    (r | (g << 5) | (b << 10)) as u16
+}
+
+fn signed11(bits: u32) -> i32 {
+    ((bits & 0x7ff) as i32 ^ 0x400) - 0x400
+}
+
+#[cfg(any(test, feature = "reference"))]
+fn xrgb8888(pixel: u16) -> u32 {
+    fn expand(bits: u16) -> u32 {
+        let c = u32::from(bits & 31);
+        (c << 3) | (c >> 2)
+    }
+    (expand(pixel) << 16) | (expand(pixel >> 5) << 8) | expand(pixel >> 10)
+}

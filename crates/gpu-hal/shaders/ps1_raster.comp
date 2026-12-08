@@ -1,0 +1,114 @@
+#version 450
+// Commands observe each other's VRAM writes, including overlap within one
+// primitive. The reference compute kernel processes spans in command order.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Vram { uint words[262144]; };
+struct Span {
+    uint address, width;
+    int base[5], step[5];
+    uint transparent;
+};
+layout(std430, binding = 1) buffer Batch {
+    uint kind, mode, mask, window, clut, flags, color, count, misses, paletteEntries;
+    uint tags[256], texels[1024], palette[256], prefix, tail;
+    Span rows[1024];
+} draw;
+
+uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
+uint loadPixel(uint at) { return (words[at >> 1] >> ((at & 1u) * 16u)) & 65535u; }
+void writePixel(uint at, uint value) {
+    uint shift = (at & 1u) * 16u;
+    words[at >> 1] = (words[at >> 1] & ~(65535u << shift)) | (value << shift);
+}
+const int ditherGrid[16] = int[16](-4,0,-3,1, 2,-2,3,-1, -3,1,-4,0, 3,-1,2,-2);
+
+uint sampleTexel(uint u, uint v, uint depth) {
+    uint mx = (draw.window & 31u) << 3;
+    uint my = ((draw.window >> 5) & 31u) << 3;
+    u = ((u & ~mx) | ((draw.window >> 7) & mx)) & 255u;
+    v = ((v & ~my) | ((draw.window >> 12) & my)) & 255u;
+    uint x = (((draw.mode & 15u) << 6) + (u >> (2u - min(depth, 2u)))) & 1023u;
+    uint y = (((draw.mode & 16u) << 4) + v) & 511u;
+    bool four = depth == 0u;
+    uint line = four ? ((y & 63u) << 2) | ((x & 15u) >> 2) : ((y & 31u) << 3) | ((x & 31u) >> 2);
+    uint tag = four ? ((y >> 6) << 6) | (x >> 4) : ((y >> 5) << 5) | (x >> 5);
+    if (draw.tags[line] != tag) {
+        draw.tags[line] = tag;
+        for (uint k=0; k<4; ++k) draw.texels[line*4+k] = loadPixel(y*1024+(x & ~3u)+k);
+        ++draw.misses;
+    }
+    uint word = draw.texels[line*4 + (x & 3u)];
+    if (depth >= 2u) return word;
+    uint index = four ? ((word >> ((u & 3u)*4)) & 15u) : ((word >> ((u & 1u)*8)) & 255u);
+    return draw.palette[index];
+}
+
+void main() {
+    uint depth = (draw.mode >> 7) & 3u;
+    bool textured = (draw.flags & 1u) != 0u;
+    if (textured && depth < 2u) {
+        uint len = (depth == 1u && draw.tail != draw.clut) ? 256u : (draw.prefix != draw.clut ? 16u : 0u);
+        uint base = ((draw.clut >> 6) & 511u)*1024 + (draw.clut & 63u)*16;
+        for (uint i=0; i<len; ++i) draw.palette[i] = loadPixel(lane(base,i));
+        if (len == 256u) draw.tail = draw.clut;
+        draw.prefix = draw.clut;
+        draw.paletteEntries = len;
+    }
+    for (uint r=0; r<draw.count; ++r) {
+        uint n = draw.rows[r].width;
+        uint start = draw.rows[r].address;
+        uint transparent = 0;
+        uint chunk[128];
+        for (uint i=0; i<n; ++i) {
+            uint at = lane(start, i);
+            if (draw.kind == 0u) { writePixel(at, draw.color); continue; }
+            uint value = 0;
+            bool blend = (draw.flags & 4u) != 0u;
+            if (draw.kind == 1u) {
+                if ((i & 127u) == 0u) {
+                    for (uint j=0; j<min(128u,n-i); ++j)
+                        chunk[j] = loadPixel(lane(uint(draw.rows[r].base[0]), i+j));
+                }
+                value = chunk[i & 127u];
+            } else {
+                int attrs[5];
+                for (int k=0; k<5; ++k) attrs[k] = int(uint(draw.rows[r].base[k]) + i*uint(draw.rows[r].step[k])) >> 12;
+                uint texel = 0;
+                if (textured) {
+                    uint u = uint(attrs[3]);
+                    if ((draw.flags & 16u) != 0u && (draw.mode & 4096u) == 0u &&
+                        (((draw.flags >> 5) ^ i) & 1u) != 0u &&
+                        (u & (15u >> min(depth,2u))) == 0u) --u;
+                    texel = sampleTexel(u, uint(attrs[4]), depth);
+                    if (texel == 0u) { ++transparent; continue; }
+                    blend = blend && (texel & 32768u) != 0u;
+                }
+                value = texel & 32768u;
+                if (textured && (draw.flags & 2u) != 0u) value = texel;
+                else {
+                    int bias = (draw.flags & 8u) == 0u ? 0 : ditherGrid[((at >> 8) & 12u) | (at & 3u)];
+                    for (uint k=0; k<3; ++k) {
+                        int c = attrs[k];
+                        if (textured) c = (int((texel >> (k*5)) & 31u)*c) >> 4;
+                        value |= uint(clamp(c+bias,0,255) >> 3) << (k*5);
+                    }
+                }
+            }
+            uint dst = loadPixel(at);
+            if ((draw.mask & 2u) != 0u && (dst & 32768u) != 0u) continue;
+            if (blend) {
+                uint mixed = value & 32768u;
+                uint mode = (draw.mode >> 5) & 3u;
+                for (uint k=0; k<3; ++k) {
+                    uint b = (dst >> (5*k)) & 31u, f = (value >> (5*k)) & 31u;
+                    uint c = mode == 0u ? (b+f)/2u : mode == 1u ? min(31u,b+f) :
+                             mode == 2u ? b-min(b,f) : min(31u,b+f/4u);
+                    mixed |= c << (5*k);
+                }
+                value = mixed;
+            }
+            writePixel(at,value | ((draw.mask & 1u) << 15));
+        }
+        draw.rows[r].transparent = transparent;
+    }
+}

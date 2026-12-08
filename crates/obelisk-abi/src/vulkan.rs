@@ -9,8 +9,6 @@ pub const SET_HW_RENDER: c_uint = 14;
 pub const GET_HW_RENDER_INTERFACE: c_uint = 41 | EXPERIMENTAL;
 pub const GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT: c_uint = 73 | EXPERIMENTAL;
 pub const SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE: c_uint = 43 | EXPERIMENTAL;
-pub const SET_VARIABLES: c_uint = 16;
-pub const GET_VARIABLE: c_uint = 15;
 pub const CONTEXT_VULKAN: c_int = 6;
 pub const INTERFACE_VULKAN: c_int = 0;
 pub const VULKAN_INTERFACE_VERSION: c_uint = 5;
@@ -149,9 +147,28 @@ pub struct VulkanInterface {
     pub set_signal_semaphore: Option<unsafe extern "C" fn(*mut c_void, vk::Semaphore)>,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Variable {
-    pub key: *const c_char,
-    pub value: *const c_char,
+pub use crate::raw::{GET_VARIABLE, SET_VARIABLES, Variable};
+
+impl VulkanInterface {
+    /// Read the versioned frontend interface before accessing its callbacks.
+    ///
+    /// # Safety
+    /// A non-null aligned pointer must name a readable interface header, and a
+    /// header advertising Vulkan v5 must prefix a complete live v5 interface.
+    pub unsafe fn from_header(base: *const InterfaceHeader) -> Option<Self> {
+        if base.is_null() || !base.is_aligned() {
+            return None;
+        }
+        let header = unsafe { base.read() };
+        if header.interface_type != INTERFACE_VULKAN
+            || header.interface_version != VULKAN_INTERFACE_VERSION
+        {
+            return None;
+        }
+        let full = base.cast::<Self>();
+        if !full.is_aligned() {
+            return None;
+        }
+        Some(unsafe { full.read() })
+    }
 }

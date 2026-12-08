@@ -31,22 +31,22 @@ def run(args, *, cwd=ROOT, capture=False, timeout=None, env=None):
     ).stdout
 
 
-def check_layout(probe, target):
-    c = run([probe, "--layout"], capture=True)
+def check_layout(probe, target, env=None):
+    c = run([probe, "--layout"], capture=True, env=env)
     rust = run([
         "cargo", "run", "--locked", "--offline", "-q", "-p", "obelisk-abi",
         "--example", "abi_layout", "--target-dir", target,
     ], capture=True)
-    if len(c.splitlines()) != 10 or c != rust:
+    if len(c.splitlines()) != 18 or c != rust:
         delta = difflib.unified_diff(c.splitlines(True), rust.splitlines(True), "C", "Rust")
-        raise SystemExit("Expected ten matching ABI layouts:\n" + "".join(delta))
+        raise SystemExit("Expected fourteen matching ABI layouts and the device, environment and memory constants:\n" + "".join(delta))
     print("C and Rust layouts match:\n" + c, end="", flush=True)
 
 
 def build_core(target, mode, *, triple=None, library=None, env=None):
     """Builds the release core into `target`, optionally for another target triple."""
     library = library or LIBRARY
-    features = ["--features", "diagnostic"] if mode == "diagnostic" else []
+    features = ["--features", mode] if mode != "default" else []
     cross = ["--target", triple] if triple else []
     output = run([
         "cargo", "build", "--release", "--locked", "--offline", "-p", "obelisk-core-psx", "--lib",
@@ -64,9 +64,11 @@ def build_core(target, mode, *, triple=None, library=None, env=None):
 
 def prepare_media(work, target):
     sys.dont_write_bytecode = True
+    import firmware_fixtures
     import media_fixtures
     import ps1_fixtures
 
+    firmware_fixtures.make_firmware(work)
     media_fixtures.make_images(work)
     run([
         "cargo", "run", "--locked", "--offline", "-q", "-p", "obelisk-media",
@@ -97,20 +99,42 @@ def prepare_media(work, target):
     )
 
 
+def vulkan_probe(build):
+    flags = ["-DOBELISK_VULKAN_PROBE", "-I", SUITE / "upstream", SUITE / "ps1_vulkan_probe.c"]
+    env = {}
+    sdk = os.environ.get("VULKAN_SDK")
+    if sdk:
+        flags += ["-I", Path(sdk, "include"), "-L", Path(sdk, "lib"), f"-Wl,-rpath,{sdk}/lib"]
+    elif sys.platform == "darwin":
+        # Android Studio ships a headless host loader and SwiftShader. The NDK
+        # provides Vulkan headers; keep its other system headers after Apple's.
+        android = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+        includes = sorted(android.glob("ndk/*/toolchains/llvm/prebuilt/*/sysroot/usr/include/vulkan/vulkan.h"))
+        lib = android / "emulator/lib64/vulkan"
+        if not includes or not (lib / "libvulkan.dylib").is_file():
+            raise SystemExit("The release probe needs VULKAN_SDK or the Android Studio emulator and NDK.")
+        (build / "libvulkan.1.dylib").symlink_to(lib / "libvulkan.dylib")
+        flags += ["-idirafter", includes[-1].parents[1], "-L", lib, f"-Wl,-rpath,{build}", f"-Wl,-rpath,{lib}"]
+        env["VK_DRIVER_FILES"] = os.environ.get("VK_DRIVER_FILES", str(lib / "vk_swiftshader_icd.json"))
+    flags += ["-lvulkan"]
+    return flags, env
+
+
 def main():
     require_posix_host("check_core.py")
     run([sys.executable, SUITE / "upstream" / "refresh_libretro.py", "--check"])
     with tempfile.TemporaryDirectory(prefix="obelisk-core-check-") as temp:
         build = Path(temp).resolve()
         probe = build / "probe"
-        run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", SUITE / "probe.c", "-o", probe, *DL_LIBS])
-        check_layout(probe, build / "default")
+        flags, env = vulkan_probe(build)
+        run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", SUITE / "probe.c", "-o", probe, *flags, *DL_LIBS])
+        check_layout(probe, build / "default", env)
         work = build / "fixtures"
         work.mkdir()
         prepare_media(work, build / "default")
-        for mode in ("default", "diagnostic"):
+        for mode in ("default", "diagnostic", "firmware-probe"):
             library = build_core(build / mode, mode)
-            run([probe, mode, library, work], cwd=build, timeout=30)
+            run([probe, mode, library, work], cwd=build, timeout=120, env=env)
 
 
 if __name__ == "__main__":

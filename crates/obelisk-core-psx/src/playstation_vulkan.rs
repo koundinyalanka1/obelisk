@@ -1,0 +1,193 @@
+//! Libretro creates the context after load on some frontends, and synchronously
+//! inside SET_HW_RENDER on others. Both callbacks refer to the current session.
+use core::ptr;
+use gpu_hal::{
+    raster::{Batch, Rasterizer},
+    vulkan::Renderer,
+};
+use obelisk_abi::raw::{EnvironmentFn, VideoRefresh};
+use obelisk_abi::vulkan::{
+    CONTEXT_VULKAN, GET_HW_RENDER_INTERFACE, HW_FRAME_BUFFER_VALID, HwRenderCallback,
+    InterfaceHeader, SET_HW_RENDER, VulkanInterface, vk,
+};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+type Shared = Arc<Mutex<Context>>;
+static CURRENT: Mutex<Weak<Mutex<Context>>> = Mutex::new(Weak::new());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Active {
+    api: VulkanInterface,
+    renderer: Renderer,
+}
+// The callbacks and handles belong to a serialized Libretro context.
+unsafe impl Send for Active {}
+
+pub(super) struct Context {
+    env: EnvironmentFn,
+    generation: u64,
+    active: Option<Active>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            unsafe {
+                active.renderer.retire();
+            }
+        }
+    }
+}
+
+pub(super) fn request(env: EnvironmentFn) -> Option<Shared> {
+    let epoch = crate::runtime().epoch;
+    let session = Arc::new(Mutex::new(Context {
+        env,
+        generation: 0,
+        active: None,
+    }));
+    *lock(&CURRENT) = Arc::downgrade(&session);
+    let mut hw = HwRenderCallback {
+        context_type: CONTEXT_VULKAN,
+        context_reset: Some(reset),
+        context_destroy: Some(destroy),
+        ..Default::default()
+    };
+    if !unsafe { env(SET_HW_RENDER, (&raw mut hw).cast()) } {
+        return None;
+    }
+    if !super::playstation::probing(epoch) {
+        return None;
+    }
+    unsafe {
+        env(
+            obelisk_abi::vulkan::SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE,
+            ptr::from_ref(&super::vulkan_context::V1).cast_mut().cast(),
+        );
+    }
+    let usable = {
+        let ctx = lock(&session);
+        ctx.generation == 0 || ctx.active.is_some()
+    };
+    usable.then_some(session)
+}
+
+unsafe extern "C" fn reset() {
+    let Some(session) = lock(&CURRENT).upgrade() else {
+        return;
+    };
+    let (env, generation) = {
+        let mut ctx = lock(&session);
+        // No destroy callback means the previous device may already be gone.
+        ctx.active = None;
+        ctx.generation = ctx.generation.wrapping_add(1);
+        (ctx.env, ctx.generation)
+    };
+    let mut base: *const InterfaceHeader = ptr::null();
+    let provided = unsafe { env(GET_HW_RENDER_INTERFACE, (&raw mut base).cast()) };
+    let mut ctx = lock(&session);
+    if ctx.generation != generation {
+        return;
+    }
+    if provided
+        && let Some(api) = unsafe { VulkanInterface::from_header(base) }
+        && let Ok(renderer) = unsafe { Renderer::new(api) }
+    {
+        ctx.active = Some(Active { api, renderer });
+        return;
+    }
+    drop(ctx);
+    super::playstation::message(
+        env,
+        c"Obelisk could not initialize the PS1 Vulkan interface.",
+    );
+}
+
+unsafe extern "C" fn destroy() {
+    let Some(session) = lock(&CURRENT).upgrade() else {
+        return;
+    };
+    let active = {
+        let mut ctx = lock(&session);
+        ctx.generation = ctx.generation.wrapping_add(1);
+        ctx.active.take()
+    };
+    if let Some(active) = active {
+        unsafe {
+            active.renderer.retire();
+        }
+    }
+}
+
+impl Context {
+    pub(super) fn ready(&self) -> bool {
+        self.active.is_some()
+    }
+    pub(super) fn stage(&mut self, vram: &[u16]) -> u64 {
+        if let Some(active) = &mut self.active {
+            active.renderer.stage(vram);
+        }
+        self.generation
+    }
+}
+
+impl Rasterizer for Context {
+    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| a.renderer.execute(vram, batch))
+    }
+}
+
+pub(super) fn present(
+    session: &Shared,
+    generation: u64,
+    size: [u32; 2],
+    display: [u32; 4],
+    video: VideoRefresh,
+) {
+    let api = {
+        let ctx = lock(session);
+        if ctx.generation != generation {
+            return;
+        }
+        let Some(active) = &ctx.active else { return };
+        active.api
+    };
+    let current = || lock(session).generation == generation;
+    let mask = unsafe { api.get_sync_index_mask.unwrap()(api.handle) };
+    if !current() {
+        return;
+    }
+    let index = unsafe { api.get_sync_index.unwrap()(api.handle) };
+    if !current() {
+        return;
+    }
+    unsafe { api.wait_sync_index.unwrap()(api.handle) };
+    let image = {
+        let mut ctx = lock(session);
+        if ctx.generation != generation {
+            return;
+        }
+        let Some(active) = &mut ctx.active else {
+            return;
+        };
+        let Ok(image) = active.renderer.frame(index, mask, size, display) else {
+            return;
+        };
+        image
+    };
+    unsafe {
+        api.set_image.unwrap()(api.handle, &image, 0, ptr::null(), vk::QUEUE_FAMILY_IGNORED);
+    }
+    if current()
+        && let Some(video) = video
+    {
+        unsafe {
+            video(HW_FRAME_BUFFER_VALID, size[0], size[1], 0);
+        }
+    }
+}

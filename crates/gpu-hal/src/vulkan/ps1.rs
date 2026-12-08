@@ -1,0 +1,485 @@
+//! PS1 drawing and scanout on a frontend-owned Vulkan queue.
+use super::image::OwnedImage;
+use super::pipeline::{one_pipeline, stage, with_shader};
+use crate::raster::{Batch, Rasterizer};
+use crate::vulkan::{borrow_dispatch, slot_index};
+use ash::{Device, prelude::VkResult, vk};
+use core::ptr;
+use obelisk_abi::vulkan::{VulkanImage, VulkanInterface};
+
+const VRAM_BYTES: usize = 1024 * 512 * 2;
+
+#[derive(Default)]
+struct Buffer {
+    buffer: vk::Buffer,
+    allocation: vk::DeviceMemory,
+    mapped: *mut u8,
+}
+
+impl Buffer {
+    unsafe fn allocate(
+        &mut self,
+        device: &Device,
+        memory: &[vk::MemoryType],
+        size: usize,
+    ) -> VkResult<()> {
+        unsafe {
+            self.buffer = device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size as u64)
+                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = device.get_buffer_memory_requirements(self.buffer);
+            let flags =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let ty = memory
+                .iter()
+                .enumerate()
+                .position(|(i, ty)| {
+                    req.memory_type_bits & (1 << i) != 0
+                        && ty.property_flags.contains(flags)
+                        && !ty.property_flags.intersects(
+                            vk::MemoryPropertyFlags::PROTECTED
+                                | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD,
+                        )
+                })
+                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+            self.allocation = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ty as u32),
+                None,
+            )?;
+            device.bind_buffer_memory(self.buffer, self.allocation, 0)?;
+            self.mapped = device
+                .map_memory(self.allocation, 0, size as u64, vk::MemoryMapFlags::empty())?
+                .cast();
+        }
+        Ok(())
+    }
+    unsafe fn destroy(self, device: &Device) {
+        unsafe {
+            if !self.mapped.is_null() {
+                device.unmap_memory(self.allocation);
+            }
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.allocation, None);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Output {
+    image: OwnedImage,
+    size: [u32; 2],
+}
+
+pub struct Renderer {
+    api: VulkanInterface,
+    device: Device,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    commands: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    vram: Buffer,
+    work: Buffer,
+    descriptors: vk::DescriptorPool,
+    bindings: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+    draw: vk::Pipeline,
+    scanout: vk::Pipeline,
+    outputs: [Output; 8],
+    needs_vram: bool,
+}
+
+// The owner serializes device calls and mapped memory access. Only submission
+// touches the borrowed queue and uses the frontend's queue lock.
+unsafe impl Send for Renderer {}
+
+impl Renderer {
+    /// # Safety
+    /// Vulkan handles, dispatch and queue callbacks must describe a live frontend
+    /// context. Call retire before a normal context destroy. On an unannounced
+    /// context replacement, drop this object without calling the retired driver.
+    pub unsafe fn new(api: VulkanInterface) -> VkResult<Self> {
+        let (instance, device, _) = unsafe { borrow_dispatch(&api)? };
+        let version = unsafe { instance.get_physical_device_properties(api.gpu) }.api_version;
+        if vk::api_version_variant(version) != 0 || version < vk::API_VERSION_1_1 {
+            return Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER);
+        }
+        let queues = unsafe { instance.get_physical_device_queue_family_properties(api.gpu) };
+        if !queues.get(api.queue_index as usize).is_some_and(|q| {
+            q.queue_flags
+                .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+        }) {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        let memory = unsafe { instance.get_physical_device_memory_properties(api.gpu) };
+        let mut renderer = Self {
+            api,
+            device,
+            memory,
+            commands: Default::default(),
+            cmd: Default::default(),
+            fence: Default::default(),
+            vram: Default::default(),
+            work: Default::default(),
+            descriptors: Default::default(),
+            bindings: Default::default(),
+            layout: Default::default(),
+            set: Default::default(),
+            draw: Default::default(),
+            scanout: Default::default(),
+            outputs: Default::default(),
+            needs_vram: true,
+        };
+        if let Err(error) = unsafe { renderer.initialize() } {
+            unsafe { renderer.destroy() };
+            return Err(error);
+        }
+        Ok(renderer)
+    }
+
+    unsafe fn initialize(&mut self) -> VkResult<()> {
+        let d = &self.device;
+        let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
+        let compute = vk::ShaderStageFlags::COMPUTE;
+        unsafe {
+            self.vram.allocate(d, types, VRAM_BYTES)?;
+            self.work.allocate(d, types, size_of::<Batch>())?;
+            self.commands = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.api.queue_index)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            self.cmd = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.commands)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            self.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_IMAGE,
+                    descriptor_count: 1,
+                },
+            ];
+            self.descriptors = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&sizes),
+                None,
+            )?;
+            let bindings = [
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i as u32)
+                    .descriptor_type(ty)
+                    .descriptor_count(1)
+                    .stage_flags(compute)
+            })
+            .collect::<Vec<_>>();
+            self.bindings = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let sets = [self.bindings];
+            let constants = [vk::PushConstantRange {
+                stage_flags: compute,
+                offset: 0,
+                size: 16,
+            }];
+            self.layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&sets)
+                    .push_constant_ranges(&constants),
+                None,
+            )?;
+            self.set = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptors)
+                    .set_layouts(&sets),
+            )?[0];
+            for (index, buffer) in [self.vram.buffer, self.work.buffer].into_iter().enumerate() {
+                let info = [vk::DescriptorBufferInfo::default()
+                    .buffer(buffer)
+                    .range(vk::WHOLE_SIZE)];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(index as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&info)],
+                    &[],
+                );
+            }
+            let pipeline = |bytes| {
+                with_shader(d, bytes, |module| {
+                    let info = vk::ComputePipelineCreateInfo::default()
+                        .stage(stage(module, compute))
+                        .layout(self.layout);
+                    one_pipeline(
+                        d,
+                        d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None),
+                    )
+                })
+            };
+            self.draw = pipeline(include_bytes!("../../shaders/ps1_raster.comp.spv"))?;
+            self.scanout = pipeline(include_bytes!("../../shaders/ps1_scanout.comp.spv"))?;
+        }
+        Ok(())
+    }
+
+    fn record(&self, pipeline: vk::Pipeline) -> VkResult<()> {
+        unsafe {
+            self.device
+                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            self.device
+                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.set],
+                &[],
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> VkResult<()> {
+        unsafe {
+            let d = &self.device;
+            d.end_command_buffer(self.cmd)?;
+            d.reset_fences(&[self.fence])?;
+            let commands = [self.cmd];
+            let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
+            self.api.lock_queue.unwrap()(self.api.handle);
+            let result = d.queue_submit(self.api.queue, &submits, self.fence);
+            self.api.unlock_queue.unwrap()(self.api.handle);
+            result?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX)
+        }
+    }
+
+    pub fn stage(&mut self, vram: &[u16]) {
+        assert_eq!(size_of_val(vram), VRAM_BYTES);
+        unsafe {
+            ptr::copy_nonoverlapping(vram.as_ptr().cast(), self.vram.mapped, VRAM_BYTES);
+        }
+    }
+
+    pub fn frame(
+        &mut self,
+        index: u32,
+        mask: u32,
+        size: [u32; 2],
+        display: [u32; 4],
+    ) -> VkResult<VulkanImage> {
+        let slot = slot_index(index, mask).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        let out = &mut self.outputs[slot];
+        let [width, height] = size;
+        let d = &self.device;
+        unsafe {
+            if out.size != size {
+                let mut image = OwnedImage::default();
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .usage(
+                        vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                    );
+                let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
+                if let Err(err) = image.allocate(d, types, &info) {
+                    image.destroy(d);
+                    return Err(err);
+                }
+                core::mem::replace(&mut out.image, image).destroy(d);
+                out.size = size;
+            }
+            let view = out.image.view_info();
+            let image = VulkanImage {
+                image_view: out.image.view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                create_info: view,
+            };
+            let descriptor = [vk::DescriptorImageInfo::default()
+                .image_view(image.image_view)
+                .image_layout(vk::ImageLayout::GENERAL)];
+            d.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&descriptor)],
+                &[],
+            );
+            self.record(self.scanout)?;
+            let barrier = vk::ImageMemoryBarrier::default()
+                .image(view.image)
+                .subresource_range(view.subresource_range)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            d.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .dst_access_mask(vk::AccessFlags::SHADER_WRITE)],
+            );
+            d.cmd_push_constants(
+                self.cmd,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                core::slice::from_raw_parts(display.as_ptr().cast(), 16),
+            );
+            d.cmd_dispatch(self.cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            d.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(image.image_layout)
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ)],
+            );
+            self.finish()?;
+            Ok(image)
+        }
+    }
+
+    /// # Safety
+    /// The original context and queue callbacks must still be live.
+    pub unsafe fn retire(self) {
+        unsafe {
+            self.api.lock_queue.unwrap()(self.api.handle);
+            let idle = self.device.queue_wait_idle(self.api.queue);
+            self.api.unlock_queue.unwrap()(self.api.handle);
+            if matches!(idle, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                self.destroy();
+            }
+        }
+    }
+    unsafe fn destroy(self) {
+        let d = &self.device;
+        unsafe {
+            d.destroy_command_pool(self.commands, None);
+            d.destroy_fence(self.fence, None);
+            d.destroy_descriptor_pool(self.descriptors, None);
+            d.destroy_pipeline(self.scanout, None);
+            d.destroy_pipeline(self.draw, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.bindings, None);
+            for slot in self.outputs {
+                slot.image.destroy(d);
+            }
+            self.work.destroy(d);
+            self.vram.destroy(d);
+        }
+    }
+}
+
+impl Rasterizer for Renderer {
+    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+        let Some(written) = batch.written() else {
+            return false;
+        };
+        if size_of_val(vram) != VRAM_BYTES {
+            return false;
+        }
+        if self.needs_vram {
+            batch.upload_all();
+            self.needs_vram = false;
+        }
+        let upload = batch.take_upload();
+        let bytes_to_upload = &vram[upload.clone()];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes_to_upload.as_ptr().cast(),
+                self.vram.mapped.add(2 * upload.start),
+                size_of_val(bytes_to_upload),
+            );
+        }
+
+        let bytes = batch.byte_len();
+        let data = ptr::from_mut(batch).cast::<u8>();
+        unsafe {
+            ptr::copy_nonoverlapping(data, self.work.mapped, bytes);
+            if self.record(self.draw).is_err() {
+                return false;
+            }
+            self.device.cmd_dispatch(self.cmd, 1, 1, 1);
+            self.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::HOST_READ
+                            | vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE,
+                    )],
+                &[],
+                &[],
+            );
+            if self.finish().is_err() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(self.work.mapped, data, bytes);
+            let offset = 2 * written.start;
+            let dst = &mut vram[written];
+            ptr::copy_nonoverlapping(
+                self.vram.mapped.add(offset),
+                dst.as_mut_ptr().cast(),
+                size_of_val(dst),
+            );
+        }
+        true
+    }
+}

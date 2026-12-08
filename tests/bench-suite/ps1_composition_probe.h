@@ -134,7 +134,9 @@ static void check_ps1_composition(void)
                 uint32_t mask = GPU_DIR | GPU_DREQ | GPU_COMMAND_READY | GPU_READ_READY | GPU_WRITE_READY | GPU_DRAW_BITS;
                 uint32_t ready = GPU_COMMAND_READY | GPU_WRITE_READY | 0x715;
                 expect_dma_bits(ram, POLY_DRAW_GPU, mask, ready);
-                expect_dma_bits(ram, POLY_READ_GPU, mask, GPU_DIR | GPU_DREQ | GPU_READ_READY | 0x715);
+                /* The FIFO is empty during a readback (05SDR). */
+                expect_dma_bits(ram, POLY_READ_GPU, mask,
+                                GPU_DIR | GPU_DREQ | GPU_READ_READY | GPU_WRITE_READY | 0x715);
                 expect_dma_bits(ram, POLY_IDLE_GPU, mask, GPU_DIR | ready);
                 expect_ram(ram, POLY_READ_CHCR, 0x200);
                 expect_ram(ram, POLY_READ_MADR, COMP_READBACK + COMP_READ_BYTES);

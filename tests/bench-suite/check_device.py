@@ -113,7 +113,7 @@ class Android:
         clang = next(ndk.glob(f"toolchains/llvm/prebuilt/*/bin/{prefix}{api}-clang"), None)
         if clang is None:
             raise SystemExit(f"NDK {ndk} has no {prefix}{api}-clang")
-        self.cc = [str(clang)]
+        self.cc = [str(clang.with_name(f"{prefix}{max(24, api)}-clang"))]
         self.env = {
             f"CARGO_TARGET_{env_key(self.triple)}_LINKER": str(clang),
             f"CARGO_TARGET_{env_key(self.triple)}_RUSTFLAGS": "-C link-arg=-Wl,-z,max-page-size=16384",
@@ -190,7 +190,7 @@ def check_layout(device, probe, target):
     example = next(Path(m["executable"]) for m in map(json.loads, output.splitlines())
                    if m["reason"] == "compiler-artifact" and m.get("executable"))
     rust = device.run([device.stage(example)], capture=True)
-    if len(c.splitlines()) != 10 or c != rust:
+    if len(c.splitlines()) != 18 or c != rust:
         raise SystemExit(f"C and Rust layouts differ on device:\nC:\n{c}\nRust:\n{rust}")
     print("C and Rust layouts match on device:\n" + c, end="", flush=True)
 
@@ -214,7 +214,10 @@ def main():
             run_rust_tests(device, build / "tests", [], "default features")
             run_rust_tests(device, build / "tests", ["--all-features"], "all features")
             probe = build / "probe"
-            libs = ["-ldl"] if args.platform == "android" else []
+            libs = ["-DOBELISK_VULKAN_PROBE", "-I", SUITE / "upstream", SUITE / "ps1_vulkan_probe.c", "-lvulkan", "-ldl"]
+            if args.platform == "ios-simulator":
+                libs = ["-DOBELISK_METAL_PROBE", "-fobjc-arc", SUITE / "metal_probe.m",
+                        "-framework", "Foundation", "-framework", "Metal", "-framework", "CoreVideo"]
             run([*device.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", SUITE / "probe.c", "-o", probe, *libs])
             probe = device.stage(probe)
             check_layout(device, probe, build / "layout")

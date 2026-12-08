@@ -21,6 +21,7 @@ enum Access {
     Read(u32, Width),
     Write(u32, Width, u32),
     Masked(u32, u32, u8),
+    Discarded(u32, Width),
 }
 
 struct Probe<'a> {
@@ -31,6 +32,8 @@ struct Probe<'a> {
     accesses: usize,
     last: Option<Access>,
     data_fault: Option<BusFault>,
+    /// Isolated stores accepted, or `None` to refuse them.
+    isolated: Option<usize>,
 }
 
 fn boot(origin: u32, code: &[u32]) -> (Cpu, Probe<'_>) {
@@ -42,6 +45,7 @@ fn boot(origin: u32, code: &[u32]) -> (Cpu, Probe<'_>) {
         accesses: 0,
         last: None,
         data_fault: None,
+        isolated: None,
     };
     (Cpu::new(origin), probe)
 }
@@ -94,6 +98,16 @@ impl Bus for Probe<'_> {
 
     fn write_masked32(&mut self, aligned: u32, value: u32, lanes: u8) -> Result<(), BusFault> {
         self.access(Access::Masked(aligned, value, lanes))
+    }
+
+    fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
+        self.access(Access::Discarded(addr, width))
+    }
+
+    fn isolated_store(&mut self, _addr: u32) -> Result<(), BusFault> {
+        let count = self.isolated.as_mut().ok_or(BusFault::Unsupported)?;
+        *count += 1;
+        Ok(())
     }
 }
 
@@ -489,4 +503,143 @@ fn software_pending_bits_are_writable_but_other_cause_fields_are_not() {
         (0x104, 0x300, ENTRY + 8)
     );
     assert_eq!(bus.fetches, 2);
+}
+
+#[test]
+fn power_on_enters_the_rom_vector_and_bev_routes_exceptions_into_rom() {
+    let code = [0x0c];
+    let mut cpu = Cpu::power_on();
+    assert_eq!(
+        (cpu.pc(), cpu.cp0(12), cpu.cp0(15)),
+        (0xbfc0_0000, 1 << 22, 2)
+    );
+    let mut bus = boot(0xbfc0_0000, &code).1;
+    assert_eq!(cpu.step(&mut bus), Step::Exception(8));
+    assert_eq!((cpu.pc(), cpu.cp0(14)), (0xbfc0_0180, 0xbfc0_0000));
+    assert_eq!(cpu.cp0(12), 1 << 22);
+}
+
+#[test]
+fn isolated_stores_reach_the_cache_and_never_memory() {
+    // SW, SH, SB, SWL and SWR while SR bit 16 is set; then a load, which
+    // would read the cache and is refused.
+    let code = [
+        cop(4, 1, 12),
+        i(0x2b, 0, 2, -8),
+        i(0x29, 0, 2, -8),
+        i(0x28, 0, 2, -7),
+        i(0x2a, 0, 2, -7),
+        i(0x2e, 0, 2, -5),
+        i(0x23, 0, 2, -8),
+    ];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(1, 1 << 16);
+    bus.isolated = Some(0);
+    bus.run(&mut cpu, 6);
+    assert_eq!((bus.isolated, bus.accesses), (Some(5), 0));
+    assert_eq!(cpu.step(&mut bus), Step::Unsupported);
+    // Alignment is still checked first.
+    let code = [cop(4, 1, 12), i(0x2b, 0, 2, -6)];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(1, 1 << 16);
+    bus.isolated = Some(0);
+    bus.run(&mut cpu, 1);
+    assert_eq!(cpu.step(&mut bus), Step::Exception(5));
+    assert_eq!(bus.isolated, Some(0));
+}
+
+#[test]
+fn loads_into_r0_reach_the_bus_without_a_value() {
+    // A load into r0 still reads the device: a read can have side effects.
+    // The bus learns the value is discarded; LWL/LWR read the aligned word.
+    for (op, at, width) in [
+        (0x20, DATA + 1, Width::Byte),
+        (0x24, DATA + 1, Width::Byte),
+        (0x21, DATA + 2, Width::Half),
+        (0x25, DATA + 2, Width::Half),
+        (0x23, DATA, Width::Word),
+        (0x22, DATA, Width::Word),
+        (0x26, DATA, Width::Word),
+    ] {
+        let offset = (at - DATA) as i16 + i16::from(op == 0x22 || op == 0x26);
+        let code = [i(op, 2, 0, offset)];
+        let (mut cpu, mut bus) = boot(ENTRY, &code);
+        cpu.set_reg(2, DATA);
+        bus.run(&mut cpu, 1);
+        assert_eq!(bus.last, Some(Access::Discarded(at, width)), "op={op:#x}");
+        assert_eq!((bus.accesses, cpu.reg(0)), (1, 0));
+    }
+    // A misaligned discarded load still faults before the bus sees it, and a
+    // refused one still raises a bus error.
+    let code = [i(0x23, 2, 0, 2)];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(2, DATA);
+    assert_eq!(cpu.step(&mut bus), Step::Exception(4));
+    assert_eq!(bus.accesses, 0);
+    let code = [i(0x23, 2, 0, 0)];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(2, DATA);
+    bus.data_fault = Some(BusFault::Unsupported);
+    assert_eq!(cpu.step(&mut bus), Step::Unsupported);
+}
+
+/// Counts commands; declines while `busy`.
+struct Gte {
+    commands: u32,
+    busy: bool,
+}
+
+impl crate::Cop2 for Gte {
+    fn read_data(&self, _: u8) -> u32 {
+        0
+    }
+    fn write_data(&mut self, _: u8, _: u32) {}
+    fn read_control(&self, _: u8) -> u32 {
+        0
+    }
+    fn write_control(&mut self, _: u8, _: u32) {}
+    fn command(&mut self, _: u32) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.commands += 1;
+        true
+    }
+}
+
+#[test]
+fn an_interrupt_at_a_gte_command_executes_it_and_leaves_epc_on_it() {
+    const RTPS: u32 = 0x4a18_0001;
+    // CU2 and IE with IP2 unmasked; a load whose delay slot is the command.
+    let code = [cop(4, 1, 12), i(0x23, 0, 3, -8), RTPS, 0];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(1, (1 << 30) | (1 << 10) | 1);
+    let mut gte = Gte {
+        commands: 0,
+        busy: true,
+    };
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Retired);
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Retired);
+    cpu.set_external_irq(true);
+    // A busy GTE declines it: nothing happens until the machine retries.
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Unsupported);
+    assert_eq!(
+        (cpu.pc(), cpu.cp0(13) & 0x7c, cpu.reg(3)),
+        (ENTRY + 8, 0, 0)
+    );
+    gte.busy = false;
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Exception(0));
+    assert_eq!(gte.commands, 1);
+    assert_eq!(
+        (cpu.cp0(14), cpu.pc(), cpu.reg(3)),
+        (ENTRY + 8, 0x8000_0080, 0x4433_2211)
+    );
+    // Any other instruction at the interrupted PC waits for the return.
+    let code = [cop(4, 1, 12), 0];
+    let (mut cpu, mut bus) = boot(ENTRY, &code);
+    cpu.set_reg(1, (1 << 30) | (1 << 10) | 1);
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Retired);
+    cpu.set_external_irq(true);
+    assert_eq!(cpu.step_with_cop2(&mut bus, &mut gte), Step::Exception(0));
+    assert_eq!((gte.commands, cpu.cp0(14)), (1, ENTRY + 4));
 }

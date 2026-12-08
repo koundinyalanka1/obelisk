@@ -20,6 +20,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CHDS = (
     ("ps1.chd", "createcd", "ps1.cue", b"cdzl", 8 * CD_UNIT, CD_UNIT),
     ("ps2.chd", "createdvd", "ps2.iso", b"zlib", 4 * BLOCK, BLOCK),
+    ("trailing.chd", "createcd", "trailing-multi.cue", b"cdzl", 8 * CD_UNIT, CD_UNIT),
 )
 LOOP = struct.pack("<2I", 0x1000FFFF, 0)
 
@@ -161,7 +162,28 @@ def _sources():
     ps2 = _iso(b"PS2", b"PS2.ELF;1", b"BOOT2 = cdrom0:\\PS2.ELF;1\r\nVER = 1.00\r\nVMODE = NTSC\r\n", _ee_elf())
     blocks = [ps1[start:start + BLOCK] for start in range(0, len(ps1), BLOCK)]
     pregap = [bytes((0xD0 + i,)) * BLOCK for i in range(PREGAP)]
+    # Track 2 has INDEX 00 in its four stored frames. Track 3 has
+    # four stored frames plus two unstored PREGAP frames on the timeline.
+    trailing_iso = bytearray(ps1)
+    trailing_iso[16 * BLOCK + 80:16 * BLOCK + 88] = _both("I", SECTORS + 2 * AUDIO_FRAMES + PREGAP)
+    data = b"".join(_xa_sector(i, trailing_iso[i * BLOCK:(i + 1) * BLOCK]) for i in range(SECTORS))
+    audio = bytes(AUDIO_FRAMES * RAW)
     return {
+        "trailing-reference.iso": bytes(trailing_iso),
+        "trailing-data.bin": data,
+        "trailing-all.bin": data + audio + audio,
+        "trailing-multi.cue": (
+            b'FILE "trailing-data.bin" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n'
+            b'FILE "mixed-audio.bin" BINARY\n TRACK 02 AUDIO\n INDEX 00 00:00:00\n INDEX 01 00:00:02\n'
+            b'FILE "trailing-audio.bin" BINARY\n TRACK 03 AUDIO\n PREGAP 00:00:02\n INDEX 01 00:00:00\n'
+        ),
+        "trailing-single.cue": (
+            b'FILE "trailing-all.bin" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n'
+            b' TRACK 02 AUDIO\n INDEX 00 00:00:40\n INDEX 01 00:00:42\n'
+            b' TRACK 03 AUDIO\n PREGAP 00:00:02\n INDEX 01 00:00:44\n'
+        ),
+        "trailing-audio.bin": audio,
+        "audio-only.cue": b'FILE "mixed-audio.bin" BINARY\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n',
         "ps1.iso": ps1,
         "ps2.iso": ps2,
         "ps1.bin": b"".join(_xa_sector(i, block) for i, block in enumerate(blocks)),
@@ -192,9 +214,12 @@ def _write_images(out, images):
 
 
 def _chd_assets(directory, sources):
-    raw = sources["ps1.bin"]
-    cd = b"".join(raw[i:i + RAW] + bytes(CD_UNIT - RAW) for i in range(0, len(raw), RAW))
-    logical = {"ps1.chd": cd, "ps2.chd": sources["ps2.iso"]}
+    def cd(raw):
+        return b"".join(raw[i:i + RAW] + bytes(CD_UNIT - RAW) for i in range(0, len(raw), RAW))
+    logical = {
+        "ps1.chd": cd(sources["ps1.bin"]), "ps2.chd": sources["ps2.iso"],
+        "trailing.chd": cd(sources["trailing-all.bin"]),
+    }
     assets = {}
     for name, _, _, codec, hunk, unit in CHDS:
         path = directory / name

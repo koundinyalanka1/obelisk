@@ -1,15 +1,15 @@
 use super::{Phase, negotiation, runtime};
 use core::ffi::{CStr, c_int, c_void};
 use core::ptr;
-use gpu_hal::{Renderer, Tier};
+use gpu_hal::vulkan::diagnostic::{Renderer, Tier};
 use obelisk_abi::raw::{ENVIRONMENT_SET_MESSAGE, EnvironmentFn, RetroMessage};
 use obelisk_abi::vulkan::{
     CONTEXT_VULKAN, GET_HW_RENDER_INTERFACE, GET_PREFERRED_HW_RENDER, GET_VARIABLE,
-    HW_FRAME_BUFFER_VALID, HwRenderCallback, INTERFACE_VULKAN, InterfaceHeader, SET_HW_RENDER,
-    SET_VARIABLES, VULKAN_INTERFACE_VERSION, Variable, VulkanInterface, vk,
+    HW_FRAME_BUFFER_VALID, HwRenderCallback, InterfaceHeader, SET_HW_RENDER, Variable,
+    VulkanInterface, vk,
 };
 
-const OPTION: &CStr = c"obelisk_vk_feedback";
+pub(super) const OPTION: &CStr = c"obelisk_vk_feedback";
 
 #[derive(Clone, Copy)]
 enum Choice {
@@ -85,22 +85,6 @@ fn current(token: Token) -> bool {
         && rt.hardware.choice.is_some()
 }
 
-pub(super) fn register(env: EnvironmentFn) {
-    let mut options = [
-        Variable {
-            key: OPTION.as_ptr(),
-            value: c"Diagnostic Vulkan feedback (reload); auto|local|subpass|copy".as_ptr(),
-        },
-        Variable {
-            key: ptr::null(),
-            value: ptr::null(),
-        },
-    ];
-    unsafe {
-        env(SET_VARIABLES, options.as_mut_ptr().cast());
-    }
-}
-
 fn choice(env: EnvironmentFn) -> Choice {
     let mut option = Variable {
         key: OPTION.as_ptr(),
@@ -161,32 +145,10 @@ pub(super) fn request(env: EnvironmentFn, epoch: u64) -> Option<bool> {
 
 fn interface(env: EnvironmentFn, token: Token) -> Option<VulkanInterface> {
     let mut base: *const InterfaceHeader = ptr::null();
-    if !unsafe { env(GET_HW_RENDER_INTERFACE, (&raw mut base).cast()) }
-        || !current(token)
-        || base.is_null()
-        || !base.is_aligned()
-    {
+    if !unsafe { env(GET_HW_RENDER_INTERFACE, (&raw mut base).cast()) } || !current(token) {
         return None;
     }
-    let header = unsafe { base.read() };
-    if header.interface_type != INTERFACE_VULKAN
-        || header.interface_version != VULKAN_INTERFACE_VERSION
-    {
-        return None;
-    }
-    let full = base.cast::<VulkanInterface>();
-    if !full.is_aligned() {
-        return None;
-    }
-    let api = unsafe { full.read() };
-    api.get_sync_index?;
-    api.get_sync_index_mask?;
-    api.wait_sync_index?;
-    api.set_image?;
-    api.set_command_buffers?;
-    api.lock_queue?;
-    api.unlock_queue?;
-    Some(api)
+    unsafe { VulkanInterface::from_header(base) }
 }
 
 fn message(env: EnvironmentFn, text: &CStr) {

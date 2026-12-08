@@ -1,0 +1,224 @@
+//! PS1-compatible I/O registers and peripherals on the R3000 bus.
+//! Console boards supply address translation, memory, and the DMA graphics endpoint.
+use super::cdrom::{Cdrom, Tray};
+use super::dma::{Dma, GpuPort, Register as DmaRegister};
+use super::raster::Video;
+use super::sio::Sio0;
+use super::timing::{Register as TimingRegister, Timing};
+use audio_spu::Spu;
+use cpu_r3000a::{BusFault, Width};
+
+const CDROM: u32 = 0x1f80_1800;
+const SIO0: u32 = 0x1f80_1040;
+
+pub(crate) enum Register {
+    Spu(usize),
+    Cdrom(u32),
+    Sio(u32),
+    Dma(DmaRegister),
+    Timing(TimingRegister),
+}
+
+impl Register {
+    /// The common peripheral apertures in PS1 compatibility mode.
+    pub(crate) fn decode(addr: u32, len: usize) -> Option<Self> {
+        if addr & (len as u32 - 1) != 0 {
+            return None;
+        }
+        match addr {
+            p @ 0x1f80_1c00..=0x1f80_1fff => Some(Self::Spu((p - 0x1f80_1c00) as usize)),
+            p @ CDROM..=0x1f80_1803 if len == 1 => Some(Self::Cdrom(p - CDROM)),
+            p @ SIO0..=0x1f80_104f => Some(Self::Sio(p - SIO0)),
+            p @ 0x1f80_1080..=0x1f80_10ff => DmaRegister::decode(p & !3).map(Self::Dma),
+            p if len == 2 || len == 4 => TimingRegister::decode(p).map(Self::Timing),
+            _ => None,
+        }
+    }
+}
+
+/// Shared I/O hardware in PS1 compatibility mode. The board provides RAM and graphics.
+pub struct IopDevices {
+    spu: Spu,
+    cdrom: Cdrom,
+    pub(crate) sio: Sio0,
+    dma: Dma,
+    pub(crate) timing: Timing,
+}
+
+impl IopDevices {
+    /// Powers on the compatible peripheral bank with the supplied drive state.
+    pub fn power_on(tray: Tray) -> Option<Self> {
+        Some(Self {
+            spu: Spu::new()?,
+            cdrom: Cdrom::new(tray),
+            sio: Sio0::new()?,
+            dma: Dma::new(),
+            timing: Timing::new(Video::RESET),
+        })
+    }
+
+    pub(crate) fn reset(&mut self, video: Video) {
+        self.spu.reset();
+        self.cdrom.reset();
+        self.sio.reset();
+        self.dma = Dma::new();
+        self.timing = Timing::new(video);
+    }
+
+    /// Reads a physical peripheral address at the specified bus width.
+    pub fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
+        let len = bytes(width);
+        match Register::decode(addr, len).ok_or(BusFault::Unsupported)? {
+            Register::Spu(off) => {
+                let low = u32::from(self.spu.read16(off & !1));
+                Ok(match len {
+                    1 => (low >> ((off & 1) * 8)) & 0xff,
+                    2 => low,
+                    _ => low | (u32::from(self.spu.read16(off + 2)) << 16),
+                })
+            }
+            Register::Cdrom(offset) => self
+                .cdrom
+                .read(offset)
+                .map(u32::from)
+                .map_err(|_| BusFault::Unsupported),
+            Register::Sio(offset) => self
+                .sio
+                .read(offset, len)
+                .map_err(|_| BusFault::Unsupported),
+            Register::Dma(reg) => Ok((self.dma.read(reg) >> ((addr & 3) * 8)) & width_mask(len)),
+            Register::Timing(reg) => Ok(u32::from(self.timing.read(reg))),
+        }
+    }
+
+    /// Writes a physical peripheral address at the specified bus width.
+    pub fn write(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault> {
+        let len = bytes(width);
+        match Register::decode(addr, len).ok_or(BusFault::Unsupported)? {
+            Register::Spu(off) => {
+                if off & 1 == 0 {
+                    self.spu
+                        .write16(off, value as u16)
+                        .map_err(|_| BusFault::Unsupported)?;
+                    if len == 4 {
+                        self.spu
+                            .write16(off + 2, (value >> 16) as u16)
+                            .map_err(|_| BusFault::Unsupported)?;
+                    }
+                }
+            }
+            Register::Sio(offset) => {
+                let result = self.sio.write(offset, len, value);
+                self.latch_sio_irq();
+                result.map_err(|_| BusFault::Unsupported)?;
+            }
+            Register::Cdrom(offset) => {
+                let result = self.cdrom.write(offset, value as u8);
+                self.latch_cdrom_irq();
+                result.map_err(|_| BusFault::Unsupported)?;
+            }
+            Register::Dma(reg) => {
+                let shift = (addr & 3) * 8;
+                self.write_dma(reg, value << shift, width_mask(len) << shift);
+            }
+            Register::Timing(reg) => self.timing.write(reg, value as u16),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
+        let len = bytes(width);
+        if let Some(Register::Sio(offset)) = Register::decode(addr, len) {
+            self.sio
+                .read_discarded(offset, len)
+                .map_err(|_| BusFault::Unsupported)
+        } else {
+            self.read(addr, width).map(drop)
+        }
+    }
+
+    /// Advances peripheral clocks and delivers their IRQ edges. DMA service
+    /// also needs the board's RAM and graphics endpoint at arbitration time.
+    pub fn advance(&mut self, ticks: u32) -> Result<(), BusFault> {
+        self.timing.advance(ticks);
+        self.advance_spu(ticks);
+        let serial = self.advance_sio(ticks);
+        let disc = self.advance_cdrom(ticks);
+        serial.and(disc)
+    }
+
+    pub(crate) fn advance_spu(&mut self, ticks: u32) {
+        self.spu.advance(ticks);
+        if self.spu.take_irq_edge() {
+            self.timing.spu_irq();
+        }
+    }
+
+    /// Runs SIO0 and latches IRQ7 on an /ACK interrupt edge.
+    pub(crate) fn advance_sio(&mut self, ticks: u32) -> Result<(), BusFault> {
+        if self.sio.idle() {
+            return Ok(());
+        }
+        let result = self.sio.advance(ticks);
+        self.latch_sio_irq();
+        result.map_err(|_| BusFault::Unsupported)
+    }
+
+    fn latch_sio_irq(&mut self) {
+        if self.sio.take_irq_edge() {
+            self.timing.sio_irq();
+        }
+    }
+
+    /// Runs the CD controller and latches IRQ2 on an interrupt edge.
+    pub(crate) fn advance_cdrom(&mut self, ticks: u32) -> Result<(), BusFault> {
+        if self.cdrom.idle() {
+            return Ok(());
+        }
+        let result = self.cdrom.advance(ticks);
+        self.latch_cdrom_irq();
+        result.map_err(|_| BusFault::Unsupported)
+    }
+
+    fn latch_cdrom_irq(&mut self) {
+        if self.cdrom.take_irq_edge() {
+            self.timing.cdrom_irq();
+        }
+    }
+
+    fn latch_dma_irq(&mut self) {
+        if self.dma.take_irq_edge() {
+            self.timing.dma_irq();
+        }
+    }
+
+    pub(crate) fn step_dma(
+        &mut self,
+        ram: &mut [u8],
+        gpu: &mut impl GpuPort,
+        stable_read: bool,
+    ) -> Result<Option<u32>, BusFault> {
+        if !self.dma.armed() {
+            return Ok(None);
+        }
+        let ticks = self.dma.step(ram, gpu, &mut self.spu, stable_read)?;
+        self.latch_dma_irq();
+        Ok(ticks)
+    }
+    pub(crate) fn write_dma(&mut self, reg: DmaRegister, value: u32, mask: u32) {
+        self.dma.write(reg, value, mask);
+        self.latch_dma_irq();
+    }
+}
+
+pub(crate) fn width_mask(len: usize) -> u32 {
+    u32::MAX >> ((4 - len) * 8)
+}
+
+pub(crate) fn bytes(width: Width) -> usize {
+    match width {
+        Width::Byte => 1,
+        Width::Half => 2,
+        Width::Word => 4,
+    }
+}

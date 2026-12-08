@@ -1,0 +1,147 @@
+use crate::ps1::{Machine, Picture};
+use obelisk_abi::raw::{EnvironmentFn, VideoRefresh};
+
+#[cfg(test)]
+use crate::ps1::MAX_PIXELS;
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub(super) enum Output {
+    #[cfg(not(target_os = "ios"))]
+    Vulkan(Arc<Mutex<super::playstation_vulkan::Context>>),
+    #[cfg(test)]
+    Pixels(Box<[u32; MAX_PIXELS]>),
+    #[cfg(target_os = "ios")]
+    Metal(Arc<Mutex<gpu_hal::metal::Scanout>>),
+}
+
+// Kept alive by the session's single running-frame guard across frontend
+// callbacks. This lets a frontend re-enter reset/unload without the guest lock.
+pub(super) enum Frame {
+    #[cfg(not(target_os = "ios"))]
+    Vulkan(
+        Arc<Mutex<super::playstation_vulkan::Context>>,
+        u64,
+        [u32; 4],
+    ),
+    #[cfg(test)]
+    Pixels(*const u32),
+    #[cfg(target_os = "ios")]
+    Metal(Arc<Mutex<gpu_hal::metal::Scanout>>, [u32; 4]),
+}
+
+impl Output {
+    #[cfg(test)]
+    pub(super) fn pixels() -> Option<Self> {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(MAX_PIXELS).ok()?;
+        pixels.resize(MAX_PIXELS, 0);
+        Some(Self::Pixels(pixels.into_boxed_slice().try_into().ok()?))
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn negotiate(env: EnvironmentFn) -> Option<Self> {
+        super::playstation_vulkan::request(env).map(Self::Vulkan)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn negotiate(env: EnvironmentFn) -> Option<Self> {
+        use obelisk_abi::retropal_metal::{GET_METAL_V1, Interface};
+        let mut iface = Interface {
+            version: 1,
+            render: None,
+        };
+        if !unsafe { env(GET_METAL_V1, (&raw mut iface).cast()) } || iface.version != 1 {
+            return None;
+        }
+        let scanout = unsafe { gpu_hal::metal::Scanout::new(iface.render?) }?;
+        Some(Self::Metal(Arc::new(Mutex::new(scanout))))
+    }
+
+    pub(super) fn attach(&self, _machine: &mut Machine) {
+        match self {
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal) => _machine.set_renderer(Box::new(Arc::clone(metal))),
+            #[cfg(test)]
+            Self::Pixels(_) => {}
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => _machine.set_renderer(Box::new(Arc::clone(vk))),
+        }
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => vk.lock().unwrap_or_else(PoisonError::into_inner).ready(),
+            #[cfg(target_os = "ios")]
+            Self::Metal(_) => true,
+            #[cfg(test)]
+            Self::Pixels(_) => true,
+        }
+    }
+
+    pub(super) fn prepare(&mut self, machine: &Machine) -> (Frame, Picture) {
+        match self {
+            #[cfg(test)]
+            Self::Pixels(pixels) => {
+                let picture = machine.scanout(pixels);
+                (Frame::Pixels(pixels.as_ptr()), picture)
+            }
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => {
+                let (vram, display) = machine.scanout_source();
+                let generation = vk
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stage(vram);
+                (
+                    Frame::Vulkan(Arc::clone(vk), generation, display),
+                    machine.picture(),
+                )
+            }
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal) => {
+                let (vram, display) = machine.scanout_source();
+                metal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stage(vram);
+                (Frame::Metal(Arc::clone(metal), display), machine.picture())
+            }
+        }
+    }
+}
+
+impl Frame {
+    pub(super) fn present(self, picture: Picture, _video: VideoRefresh) {
+        match self {
+            #[cfg(test)]
+            Self::Pixels(data) => {
+                if let Some(video) = _video {
+                    unsafe {
+                        video(
+                            data.cast(),
+                            picture.width as u32,
+                            picture.height as u32,
+                            picture.width * size_of::<u32>(),
+                        )
+                    }
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk, generation, display) => super::playstation_vulkan::present(
+                &vk,
+                generation,
+                [picture.width as u32, picture.height as u32],
+                display,
+                _video,
+            ),
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal, display) => {
+                metal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .present(picture.width as u32, picture.height as u32, display);
+            }
+        }
+    }
+}

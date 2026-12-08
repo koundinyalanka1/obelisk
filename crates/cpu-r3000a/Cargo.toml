@@ -1,5 +1,6 @@
 [package]
 name = "cpu-r3000a"
+description = "Portable R3000A CPU interpreter and coprocessor interface for PS1 and the PS2 IOP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

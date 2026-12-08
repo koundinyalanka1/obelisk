@@ -4,7 +4,7 @@ Obelisk is a JIT-less Libretro core written in Rust. One library, `obelisk_psx_l
 
 ## Status
 
-Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-X EXE`). That includes the R3000A CPU, interrupts, timers, DMA, a software GPU with textured and blended polygons, and the GTE for guest-projected, lit 3D geometry. It identifies PS1 and PS2 discs (ISO, BIN/CUE, CHD) but does not boot them yet. BIOS boot, controllers, memory cards, CD-ROM, sound, video decoding, save states and all PS2 emulation are still to come. See the [roadmap](AGENTS.md#roadmap-and-exit-gates).
+Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-X EXE`). That includes the R3000A CPU, interrupts, timers, DMA, GPU rendering of textured and blended polygons, rectangles, sprites, lines and VRAM copies, and the GTE for guest-projected, lit 3D geometry. It identifies PS1 and PS2 discs (ISO, BIN/CUE, CHD) but does not boot them yet. With no content, the default core can start a known Sony BIOS or OpenBIOS through the frontend’s system directory and read-only VFS. The tested Sony BIOS reaches its menu screen. The frontend can select a digital pad or DualShock in either port, including analog sticks and rumble. It persists memory card 1 as save RAM. The tested OpenBIOS finds no disc and waits. [Firmware setup](docs/firmware.md). A second memory card, disc boot, sound, video decoding, save states and all PS2 emulation are still to come. See the [roadmap](AGENTS.md#roadmap-and-exit-gates).
 
 ## Platforms
 
@@ -16,7 +16,23 @@ Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-
 | Linux (x86_64, aarch64, armv7) | `obelisk_psx_libretro.so` |
 | Windows (x86_64, i686) | `obelisk_psx_libretro.dll` |
 
+Production PS1 rendering uses Vulkan on the frontend’s device and queue, or native Metal on iOS. On iOS, RetroPal lends Obelisk a command buffer and a texture for the completed field. Both backends use shaders built from the same drawing and scanout sources. [Rendering evidence](docs/session-handoff.md#production-ps1-rendering)
+
 The test suite and conformance probes run on macOS, Linux, the iOS Simulator and Android. Mobile performance has not yet been measured on physical devices.
+
+## Workspace
+
+| Crate | Responsibility |
+|---|---|
+| `obelisk-core-psx` | Exports the core. `src/ps1/` owns the PS1 boot path, memory map and board wiring. `src/ps2/` exposes the IOP compatibility registers and handles verified PS2 disc status. `src/devices/` owns the guest peripherals, GTE, GPU command decoder and display clock. |
+| `cpu-r3000a` | Executes guest CPU instructions and models exceptions and pipeline delays. |
+| `audio-spu` | Implements sound registers, sound RAM, transfers, timing and interrupts. Voice synthesis is pending. |
+| `gpu-hal` | Executes drawing and scanout on the frontend’s GPU. The independent CPU pixel oracle is available to tests, benchmarks and the firmware example. |
+| `obelisk-media` | Reads disc containers and track layouts and identifies the boot executable using bounded reads. |
+| `obelisk-abi` | Defines the C layouts for Libretro and the versioned RetroPal Metal interface. |
+| `emu-common` | Provides aligned guest memory and SHA-1. |
+
+The PS1 bus and `ps2::Ps1ModeIo` use the same device state and register dispatch for compatible serial, CD, DMA, timer, interrupt and sound hardware. The parity test exercises both interfaces, including DMA writes to RAM and CD interrupts. Native PS2 execution still requires the EE, GS, SIO2, CDVD and PS2-specific DMA channels. [Device wiring](crates/obelisk-core-psx/src/devices/iop.rs) · [IOP memory map](https://psi-rockin.github.io/ps2tek/#memorymap)
 
 ## Building
 

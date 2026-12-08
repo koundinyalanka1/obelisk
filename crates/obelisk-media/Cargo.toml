@@ -1,5 +1,6 @@
 [package]
 name = "obelisk-media"
+description = "Bounded optical media readers, track layout and PlayStation executable identification"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

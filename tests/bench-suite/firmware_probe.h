@@ -1,0 +1,283 @@
+/* No-content boot through the actual Libretro library. */
+static void RETRO_CALLCONV firmware_video(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+    CHECK(frame.active && frame.polls == 1 && data && width == 256 && height == 240);
+    CHECK(pitch == width * sizeof(uint32_t));
+    ++frame.videos;
+}
+
+static void firmware_environment(bool allow_no_game, enum vfs_mode service)
+{
+    vfs.firmware = true;
+    vfs.mode = service;
+    frontend = (struct frontend){
+        .allow_no_game = allow_no_game, .allow_xrgb = true, .may_map_ram = true,
+        .setting_environment = true, .batch = true,
+    };
+    core.retro_set_environment(environment);
+    frontend.setting_environment = false;
+    CHECK(frontend.advertised_no_game && frontend.option_sets == 1 && !frontend.vk_option);
+    CHECK(frontend.controller_info && frontend.input_descriptors);
+    set_video_callback(firmware_video);
+    core.retro_set_input_poll(poll_input);
+    core.retro_set_input_state(read_input);
+    core.retro_set_audio_sample_batch(audio_batch);
+    core.retro_init();
+}
+
+static bool load_firmware(const char *dir, const char *option)
+{
+    frontend.messages = 0;
+    frontend.firmware_message[0] = 0;
+    frontend.system_dir = dir;
+    frontend.bios = option;
+    begin_io(dir ? dir : "");
+    bool loaded = core.retro_load_game(NULL);
+    end_io();
+    if (!loaded)
+        check_storage(NULL);
+    return loaded;
+}
+
+static void boot_fixture(const char *dir, const char *option, uint32_t signature, bool pal)
+{
+    CHECK(load_firmware(dir, option));
+    CHECK(frontend.messages == 0 && io.bytes >= 524288 && io.partial_reads);
+    CHECK(core.retro_get_region() == (pal ? RETRO_REGION_PAL : RETRO_REGION_NTSC));
+    struct retro_system_av_info av;
+    core.retro_get_system_av_info(&av);
+    double rate = pal ? 107386350.0 / (6810 * 314) : 1431818.0 / 23933;
+    CHECK(fabs(av.timing.fps - rate) < 1e-9 && av.timing.sample_rate == 44100.0);
+    uint8_t *ram = ps1_ram();
+    check_storage(ram);
+    unsigned queries = frontend.bios_queries;
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(ram_word(ram, 0x100) == 0);
+        run_frame((size_t)(44100 / rate));
+        CHECK(ram_word(ram, 0x100) == signature && frontend.messages == 0);
+        frontend.bios = "invalid-after-load";
+        core.retro_reset();
+        CHECK(ps1_ram() == ram && frontend.bios_queries == queries);
+    }
+    core.retro_unload_game();
+    check_storage(NULL);
+    CHECK(core.retro_get_region() == RETRO_REGION_NTSC);
+}
+
+static void check_firmware(bool synthetic)
+{
+    scenario = "firmware no-content negotiation";
+    firmware_environment(false, VFS_AVAILABLE);
+    CHECK(!load_firmware(FIXTURE("system"), NULL));
+    CHECK(!io.attempts && !frontend.dir_queries && !frontend.bios_queries);
+    firmware_environment(true, VFS_REFUSED);
+    CHECK(!load_firmware(FIXTURE("system"), NULL));
+    CHECK(!io.attempts && strstr(frontend.firmware_message, "VFS"));
+    firmware_environment(true, VFS_AVAILABLE);
+    CHECK(!load_firmware(NULL, "auto") && !io.attempts);
+    CHECK(strstr(frontend.firmware_message, "system directory"));
+    CHECK(!load_firmware("", "sony") && !io.attempts);
+    CHECK(!load_firmware(FIXTURE("system"), "unlisted") && !io.attempts);
+    CHECK(strstr(frontend.firmware_message, "obelisk_ps1_bios"));
+    scenario = "firmware refusal reasons and handle closure";
+    CHECK(!load_firmware(FIXTURE("fallback"), "sony"));
+    CHECK(io.attempts == 4 && io.opens == 3 && io.bytes == 2 * 524288);
+    CHECK(strstr(frontend.firmware_message, "scph5501.bin: unknown SHA-1"));
+    CHECK(strstr(frontend.firmware_message, "scph5500.bin: missing or inaccessible"));
+    CHECK(strstr(frontend.firmware_message, "scph5502.bin: wrong size"));
+    CHECK(strstr(frontend.firmware_message, synthetic ? "openbios.bin: wrong firmware type" :
+                                                     "openbios.bin: unknown SHA-1"));
+    vfs.fault = EARLY_EOF;
+    CHECK(!load_firmware(FIXTURE("system/"), "openbios") && io.early_eofs);
+    CHECK(strstr(frontend.firmware_message, "openbios.bin: read failed"));
+    vfs.fault = CANCEL_ON_READ;
+    CHECK(!load_firmware(FIXTURE("system"), NULL));
+    CHECK(io.attempts == 1 && !frontend.messages);
+    vfs.fault = NORMAL_IO;
+    if (synthetic) {
+        scenario = "firmware selection, guest signature and reset";
+        boot_fixture(FIXTURE("system"), NULL, 0x5502, true);
+        boot_fixture(FIXTURE("system/"), "sony", 0x5502, true);
+        boot_fixture(FIXTURE("system"), "openbios", 0xb105, false);
+        boot_fixture(FIXTURE("fallback"), "auto", 0xb105, false);
+        frontend.allow_xrgb = false;
+        CHECK(!load_firmware(FIXTURE("system"), "auto"));
+        frontend.allow_xrgb = true;
+        frontend.cancel_map = true;
+        CHECK(!load_firmware(FIXTURE("system"), "auto") && !frontend.cancel_map);
+    } else {
+        CHECK(!load_firmware(FIXTURE("system"), "auto"));
+        CHECK(strstr(frontend.firmware_message, "scph5501.bin: unknown SHA-1"));
+        CHECK(strstr(frontend.firmware_message, "openbios.bin: unknown SHA-1"));
+    }
+    core.retro_deinit();
+    vfs.firmware = false;
+}
+
+/* The last operator frame, written out when OBELISK_OPERATOR_FRAME names a
+   PPM file. */
+static struct {
+    uint32_t pixels[PS1_MAX_WIDTH * PS1_MAX_HEIGHT];
+    unsigned width, height;
+} operator_frame;
+
+static void RETRO_CALLCONV operator_video(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+    struct retro_system_av_info av;
+    core.retro_get_system_av_info(&av);
+    CHECK(frame.active && !frame.videos && frame.polls && data);
+    CHECK(width == av.geometry.base_width && height == av.geometry.base_height);
+    CHECK(width > 0 && width <= av.geometry.max_width && height > 0 && height <= av.geometry.max_height);
+    CHECK(pitch == width * sizeof(uint32_t));
+    memcpy(operator_frame.pixels, data, (size_t)width * height * sizeof(uint32_t));
+    operator_frame.width = width;
+    operator_frame.height = height;
+    ++frame.videos;
+}
+
+static void write_operator_frame(void)
+{
+    const char *path = getenv("OBELISK_OPERATOR_FRAME");
+    if (!path)
+        return;
+    FILE *out = fopen(path, "wb");
+    CHECK(out);
+    fprintf(out, "P6\n%u %u\n255\n", operator_frame.width, operator_frame.height);
+    for (size_t i = 0; i < (size_t)operator_frame.width * operator_frame.height; ++i) {
+        uint32_t p = operator_frame.pixels[i];
+        const uint8_t rgb[3] = { (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
+        CHECK(fwrite(rgb, 1, 3, out) == 3);
+    }
+    CHECK(fclose(out) == 0);
+}
+
+/* The first RetroPad's buttons at `field` under OBELISK_OPERATOR_SCRIPT:
+   "FIELD:MASK,..." in field order, MASK holding one bit per joypad ID in
+   hex. The default presses B (Cross) for fields 800-805. */
+static uint16_t operator_buttons(unsigned field)
+{
+    const char *script = getenv("OBELISK_OPERATOR_SCRIPT");
+    if (!script)
+        script = "800:1,806:0";
+    uint16_t buttons = 0;
+    while (*script) {
+        char *end;
+        unsigned long at = strtoul(script, &end, 10);
+        CHECK(*end == ':');
+        unsigned long mask = strtoul(end + 1, &end, 16);
+        CHECK(mask <= 0xffff && (*end == ',' || *end == '\0'));
+        if (at > field)
+            break;
+        buttons = (uint16_t)mask;
+        script = *end ? end + 1 : end;
+    }
+    return buttons;
+}
+
+static void operator_file(const char *variable, void *bytes, size_t size, bool write)
+{
+    const char *path = getenv(variable);
+    if (!path)
+        return;
+    FILE *file = fopen(path, write ? "wb" : "rb");
+    CHECK(file);
+    CHECK((write ? fwrite(bytes, 1, size, file) : fread(bytes, 1, size, file)) == size);
+    CHECK(fclose(file) == 0);
+}
+
+/* Optional operator run: argv[3] is a system directory with BIOS slots.
+ * OBELISK_OPERATOR_FIELDS (default 1200) fields run with the scripted input
+ * above. Memory card 1 starts as the core formats it, or as the 128 KiB
+ * image OBELISK_OPERATOR_CARD names, loaded the way a frontend loads save
+ * RAM; OBELISK_OPERATOR_CARD_OUT receives it after the first run. The run
+ * is then repeated in a new session with the same starting card, as a
+ * frontend reloading the same save file would, and the final RAM, halt and
+ * card must match. OBELISK_OPERATOR_DEVICE plugs a Libretro device id into
+ * port 1 (default the joypad; 517 is the DualShock), and
+ * OBELISK_OPERATOR_ANALOG sets obelisk_ps1_analog. */
+enum operator_result { OPERATOR_REFUSED, OPERATOR_IDENTIFIED, OPERATOR_RUNNING, OPERATOR_HALTED };
+
+static enum operator_result check_operator_content(const char *system_dir, const char *rom)
+{
+    static uint8_t start_card[128 * 1024], first_card[sizeof(start_card)];
+    scenario = rom ? "operator-supplied ROM" : "operator-supplied firmware";
+    firmware_environment(true, VFS_AVAILABLE);
+    set_video_callback(operator_video);
+    const char *limit = getenv("OBELISK_OPERATOR_FIELDS");
+    unsigned max_fields = limit ? (unsigned)strtoul(limit, NULL, 10) : 1200;
+    CHECK(max_fields > 0);
+    uint8_t *snapshot = malloc(PS1_RAM_SIZE);
+    CHECK(snapshot);
+    char first_message[sizeof(frontend.firmware_message)];
+    size_t first_audio = 0;
+    unsigned first_fields = 0;
+    frontend.pad_script = true;
+    frontend.pad_buttons[1] = 0;
+    const char *device = getenv("OBELISK_OPERATOR_DEVICE");
+    frontend.analog = getenv("OBELISK_OPERATOR_ANALOG");
+    enum operator_result outcome = OPERATOR_RUNNING;
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        core.retro_set_controller_port_device(0, device ? (unsigned)strtoul(device, NULL, 10) : RETRO_DEVICE_JOYPAD);
+        frontend.messages = 0;
+        frontend.firmware_message[0] = '\0';
+        struct retro_game_info game = { .path = rom };
+        bool loaded = rom ? core.retro_load_game(&game) : load_firmware(system_dir, "auto");
+        if (!loaded) {
+            const char *message = frontend.firmware_message;
+            printf("%s (0 fields executed)\n", *message ? message : "Core refused content");
+            bool disc = !strcmp(message, ps1_message) || !strcmp(message, ps2_message);
+            outcome = rom && !replay && disc ? OPERATOR_IDENTIFIED : OPERATOR_REFUSED;
+            check_storage(NULL);
+            break;
+        }
+        uint8_t *card = core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+        CHECK(card && core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) == sizeof(start_card));
+        if (!replay) {
+            memcpy(start_card, card, sizeof(start_card));
+            operator_file("OBELISK_OPERATOR_CARD", start_card, sizeof(start_card), false);
+        }
+        memcpy(card, start_card, sizeof(start_card));
+        size_t audio = 0;
+        unsigned fields = 0;
+        while (fields < max_fields && !frontend.messages) {
+            frontend.pad_buttons[0] = operator_buttons(fields);
+            frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
+            core.retro_run();
+            frame.active = false;
+            CHECK(frame.videos == 1 && frame.audio_frames > 0 && frame.polls == 1);
+            audio += frame.audio_frames;
+            ++fields;
+        }
+        const char *result = frontend.messages ? frontend.firmware_message : "running";
+        unsigned changed = 0;
+        for (size_t sector = 0; sector < sizeof(start_card) / 128; ++sector)
+            changed += memcmp(card + sector * 128, start_card + sector * 128, 128) != 0;
+        printf("%s field %u: %s (%zu stereo frames, %ux%u, %u card sectors changed)\n",
+               rom ? "Executable" : "Firmware", fields - 1, result, audio, operator_frame.width, operator_frame.height, changed);
+        if (frontend.messages)
+            outcome = OPERATOR_HALTED;
+        uint8_t *ram = ps1_ram();
+        if (!replay) {
+            write_operator_frame();
+            operator_file("OBELISK_OPERATOR_CARD_OUT", card, sizeof(first_card), true);
+            memcpy(first_card, card, sizeof(first_card));
+            memcpy(snapshot, ram, PS1_RAM_SIZE);
+            strcpy(first_message, result);
+            first_fields = fields;
+            first_audio = audio;
+        } else {
+            CHECK(fields == first_fields && audio == first_audio && strcmp(result, first_message) == 0);
+            CHECK(memcmp(snapshot, ram, PS1_RAM_SIZE) == 0);
+            CHECK(memcmp(first_card, card, sizeof(first_card)) == 0);
+        }
+        core.retro_unload_game();
+        check_storage(NULL);
+    }
+    free(snapshot);
+    frontend.pad_script = false;
+    frontend.analog = NULL;
+    core.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+    core.retro_deinit();
+    vfs.firmware = false;
+    return outcome;
+}

@@ -1,3 +1,7 @@
+mod sha1;
+
+pub use sha1::sha1;
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::slice;
@@ -42,38 +46,6 @@ impl Drop for PageRam {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct FrameClock {
-    numerator: u64,
-    denominator: u64,
-    remainder: u64,
-}
-
-impl FrameClock {
-    pub fn new(source_hz: u32, fps_num: u32, fps_den: u32) -> Option<Self> {
-        if source_hz == 0 || fps_num == 0 || fps_den == 0 {
-            return None;
-        }
-        let numerator = u64::from(source_hz) * u64::from(fps_den);
-        let denominator = u64::from(fps_num);
-        (numerator.div_ceil(denominator) <= u64::from(u32::MAX)).then_some(Self {
-            numerator,
-            denominator,
-            remainder: 0,
-        })
-    }
-
-    pub fn next_budget(&mut self) -> u32 {
-        let total = self.numerator + self.remainder;
-        self.remainder = total % self.denominator;
-        (total / self.denominator) as u32
-    }
-
-    pub fn reset(&mut self) {
-        self.remainder = 0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,24 +62,5 @@ mod tests {
         assert_eq!(moved.as_slice().len(), 2 << 20);
         assert_eq!(moved.as_slice().last(), Some(&7));
         assert!(PageRam::new(usize::MAX).is_none());
-    }
-
-    #[test]
-    fn rational_frame_budgets_have_no_drift_and_reset_repeats_the_sequence() {
-        let mut clock = FrameClock::new(44_100, 60_000, 1_001).unwrap();
-        let first = clock.next_budget();
-        let total = u64::from(first)
-            + (1..60_000)
-                .map(|_| u64::from(clock.next_budget()))
-                .sum::<u64>();
-        assert_eq!(total, 44_100 * 1_001);
-        clock.reset();
-        assert_eq!(clock.next_budget(), first);
-        assert_eq!(
-            FrameClock::new(33_868_800, 60, 1).unwrap().next_budget(),
-            564_480
-        );
-        assert!(FrameClock::new(1, 0, 1).is_none());
-        assert!(FrameClock::new(u32::MAX, 1, 2).is_none());
     }
 }

@@ -27,7 +27,25 @@ pub trait Bus {
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault>;
     fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault>;
     fn write(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault>;
+    /// SB retains the source register on the bus. Ordinary byte devices
+    /// sample the low lane, but the PS1 SPU samples the low halfword.
+    fn write_byte(&mut self, addr: u32, source: u32) -> Result<(), BusFault> {
+        self.write(addr, Width::Byte, source & 0xff)
+    }
     fn write_masked32(&mut self, aligned: u32, value: u32, lanes: u8) -> Result<(), BusFault>;
+
+    /// A store while COP0 SR bit 16 isolates the cache. It reaches the cache,
+    /// never memory; a bus that models no cache can refuse it.
+    fn isolated_store(&mut self, _addr: u32) -> Result<(), BusFault> {
+        Err(BusFault::Unsupported)
+    }
+
+    /// A load into r0: the program cannot observe the value. The access still
+    /// happens, with any read side effects, but a device whose current value
+    /// is unknown can answer without inventing one.
+    fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
+        self.read(addr, width).map(drop)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +130,14 @@ impl Cpu {
         }
     }
 
+    /// The state after a hardware reset: the ROM reset vector with SR.BEV set,
+    /// so exceptions also vector into ROM until the firmware clears it.
+    pub fn power_on() -> Self {
+        let mut cpu = Self::new(0xbfc0_0000);
+        cpu.cop0[cop0::STATUS] = cop0::BEV;
+        cpu
+    }
+
     pub fn reg(&self, index: u8) -> u32 {
         self.regs.get(usize::from(index)).copied().unwrap_or(0)
     }
@@ -147,15 +173,15 @@ impl Cpu {
     }
 
     /// Step with a machine-owned COP2. The CPU retains no reference to the unit.
-    /// CU2 changes apply at instruction boundaries. IRQ sampling still precedes
-    /// fetch, so this does not model a GTE command issuing concurrently with IRQ entry.
+    /// CU2 changes apply at instruction boundaries. An interrupt taken at a
+    /// GTE command first executes the command, as below.
     pub fn step_with_cop2<B: Bus>(&mut self, bus: &mut B, cop2: &mut impl Cop2) -> Step {
         self.step_inner(bus, Some(cop2))
     }
 
     fn step_inner<B: Bus>(&mut self, bus: &mut B, cop2: Option<&mut dyn Cop2>) -> Step {
         if self.interrupt_pending() {
-            return self.raise(Fault::Interrupt);
+            return self.interrupt(bus, cop2);
         }
         let result = self.check_address(self.pc, 3, false).and_then(|()| {
             let word = bus
@@ -170,6 +196,28 @@ impl Cpu {
             }
             Err(fault) => self.raise(fault),
         }
+    }
+
+    /// On hardware a GTE command at the interrupted PC has already issued
+    /// when the interrupt is taken, and EPC still points at it; the BIOS
+    /// handler skips such a command on return (psx-spx, GTE and BIOS
+    /// interrupt notes). So execute it, then take the interrupt with EPC at
+    /// the command. A busy GTE declines it without effects, and the machine
+    /// retries the whole step.
+    fn interrupt<B: Bus>(&mut self, bus: &mut B, cop2: Option<&mut dyn Cop2>) -> Step {
+        if cop2.is_some()
+            && self.coprocessor_enabled(2)
+            && self.check_address(self.pc, 3, false).is_ok()
+            && let Ok(word) = bus.fetch32(self.pc)
+            && word >> 25 == 0x25
+        {
+            match self.execute(bus, word, cop2) {
+                Ok(_) => {}
+                Err(Fault::Unsupported) => return Step::Unsupported,
+                Err(fault) => return self.raise(fault),
+            }
+        }
+        self.raise(Fault::Interrupt)
     }
 
     fn check_address(&self, addr: u32, align_mask: u32, store: bool) -> Result<(), Fault> {

@@ -446,8 +446,10 @@ fn irq_commits_a_cop2_load_before_the_next_fetch_or_transfer() {
         (r.cpu.cp0(EPC), r.cpu.cp0(CAUSE), r.cpu.reg(5)),
         (TEXT + 4, 1 << 10, 0x8765_4321)
     );
+    // With CU2 set, interrupt entry reads the instruction at EPC to find a
+    // GTE command it must execute first; an SWC2 is not one.
     assert_eq!(
         (r.bus.fetches, r.bus.accesses, r.unit.calls.get()),
-        (fetched, 0, 1)
+        (fetched + 1, 0, 1)
     );
 }

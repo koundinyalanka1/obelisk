@@ -3,7 +3,7 @@ use crate::{Cpu, Effect, Fault, Step};
 const TAR: usize = 6;
 const DCIC: usize = 7;
 const BAD_VADDR: usize = 8;
-const STATUS: usize = 12;
+pub(super) const STATUS: usize = 12;
 const CAUSE: usize = 13;
 const EPC: usize = 14;
 pub(super) const PRID: usize = 15;
@@ -11,7 +11,7 @@ pub(super) const PRID: usize = 15;
 const IE: u32 = 1;
 const USER: u32 = 1 << 1;
 const ISOLATE: u32 = 1 << 16;
-const BEV: u32 = 1 << 22;
+pub(super) const BEV: u32 = 1 << 22;
 const REVERSE_ENDIAN: u32 = 1 << 25;
 const IP: u32 = 0xff00;
 const SOFTWARE_IP: u32 = 0x0300;
@@ -25,8 +25,11 @@ impl Cpu {
     }
 
     pub(super) fn unsupported_data_mode(&self) -> bool {
-        let status = self.cop0[STATUS];
-        status & ISOLATE != 0 || (self.user_mode() && status & REVERSE_ENDIAN != 0)
+        self.user_mode() && self.cop0[STATUS] & REVERSE_ENDIAN != 0
+    }
+
+    pub(super) fn isolated(&self) -> bool {
+        self.cop0[STATUS] & ISOLATE != 0
     }
 
     pub(super) fn coprocessor_enabled(&self, num: u8) -> bool {

@@ -1,13 +1,18 @@
-use super::{Callbacks, Phase, runtime};
+use super::{Callbacks, Phase, Ports, input, runtime};
+use crate::playstation_video::Output;
+use crate::ps1::{
+    AUDIO_HZ, Access, Halt, MAX_AUDIO_FRAMES, MAX_HEIGHT, MAX_WIDTH, Machine, Picture, RAM_SIZE,
+    Region, Rumble,
+};
 use core::ffi::{CStr, c_void};
 use core::ptr;
 use obelisk_abi::raw::{
-    ENVIRONMENT_SET_MEMORY_MAPS, ENVIRONMENT_SET_MESSAGE, ENVIRONMENT_SET_PIXEL_FORMAT,
-    EnvironmentFn, MEMDESC_SYSTEM_RAM, PIXEL_FORMAT_XRGB8888, RetroMemoryDescriptor,
-    RetroMemoryMap, RetroMessage,
+    ENVIRONMENT_SET_GEOMETRY, ENVIRONMENT_SET_MEMORY_MAPS, ENVIRONMENT_SET_MESSAGE,
+    ENVIRONMENT_SET_SYSTEM_AV_INFO, EnvironmentFn, MEMDESC_SYSTEM_RAM, RetroGameGeometry,
+    RetroMemoryDescriptor, RetroMemoryMap, RetroMessage, RetroSystemAvInfo, RetroSystemTiming,
+    SetRumbleState,
 };
 use obelisk_media::{Console, Content, identify, open_content};
-use ps1_core::{HEIGHT, Halt, MAX_AUDIO_FRAMES, Machine, PIXELS, RAM_SIZE, WIDTH};
 use std::io::Write;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
@@ -18,11 +23,48 @@ static SILENCE: [i16; MAX_AUDIO_FRAMES * 2] = [0; MAX_AUDIO_FRAMES * 2];
 
 struct Guest {
     machine: Machine,
-    pixels: Box<[u32; PIXELS]>,
+    output: Output,
+    /// The picture size and rate the frontend last heard of.
+    reported: Picture,
+    /// The motors the frontend last heard of, per port.
+    rumbled: [Rumble; 2],
+}
+
+fn av_info(picture: Picture) -> RetroSystemAvInfo {
+    RetroSystemAvInfo {
+        geometry: geometry(picture),
+        timing: RetroSystemTiming {
+            fps: picture.field_rate,
+            sample_rate: AUDIO_HZ.into(),
+        },
+    }
+}
+
+/// Every mode keeps the 4:3 picture of a television.
+fn geometry(picture: Picture) -> RetroGameGeometry {
+    RetroGameGeometry {
+        base_width: picture.width as u32,
+        base_height: picture.height as u32,
+        max_width: MAX_WIDTH as u32,
+        max_height: MAX_HEIGHT as u32,
+        aspect_ratio: 4.0 / 3.0,
+    }
+}
+
+/// What the frontend must hear before a frame: a new rate needs the whole
+/// AV info, a new size only the geometry.
+enum Change {
+    None,
+    Geometry(RetroGameGeometry),
+    AvInfo(RetroSystemAvInfo),
 }
 
 pub(super) struct Session {
     guest: Mutex<Guest>,
+    pub(super) region: u32,
+    /// A DualShock starts in analog mode.
+    analog: bool,
+    rumble: Option<SetRumbleState>,
     generation: AtomicU64,
     running: AtomicBool,
 }
@@ -35,23 +77,44 @@ impl Drop for Running<'_> {
 }
 
 impl Session {
-    pub(super) fn new(machine: Machine) -> Option<Arc<Self>> {
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(PIXELS).ok()?;
-        pixels.resize(PIXELS, 0);
-        let pixels = pixels.into_boxed_slice().try_into().ok()?;
-        Some(Arc::new(Self {
-            guest: Mutex::new(Guest { machine, pixels }),
+    pub(super) fn new(
+        mut machine: Machine,
+        analog: bool,
+        rumble: Option<SetRumbleState>,
+        output: Output,
+    ) -> Arc<Self> {
+        output.attach(&mut machine);
+        let region = if machine.firmware_region() == Some(Region::Europe) {
+            obelisk_abi::raw::REGION_PAL
+        } else {
+            obelisk_abi::raw::REGION_NTSC
+        };
+        Arc::new(Self {
+            region,
+            analog,
+            rumble,
+            guest: Mutex::new(Guest {
+                reported: machine.picture(),
+                machine,
+                output,
+                rumbled: [Rumble::default(); 2],
+            }),
             generation: AtomicU64::new(0),
             running: AtomicBool::new(false),
-        }))
+        })
     }
 
     fn guest(&self) -> MutexGuard<'_, Guest> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub(super) fn av_info(&self) -> RetroSystemAvInfo {
+        av_info(self.guest().reported)
+    }
     pub(super) fn ram(&self) -> *mut c_void {
         self.guest().machine.ram_ptr().cast()
+    }
+    pub(super) fn card(&self) -> *mut c_void {
+        self.guest().machine.card_ptr().cast()
     }
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -65,7 +128,25 @@ impl Session {
         guest.machine.reset();
     }
 
-    pub(super) fn run(&self, cb: Callbacks, token: u64) {
+    /// Stops any motor the frontend last heard running, on unload.
+    fn stop_rumble(&self) {
+        let Some(set) = self.rumble else {
+            return;
+        };
+        let told = core::mem::take(&mut self.guest().rumbled);
+        for (port, told) in told.into_iter().enumerate() {
+            for (effect, strength) in input::rumble_changes(told, Rumble::default())
+                .into_iter()
+                .flatten()
+            {
+                unsafe {
+                    set(port as u32, effect, strength);
+                }
+            }
+        }
+    }
+
+    pub(super) fn run(&self, cb: Callbacks, ports: Ports, token: u64) {
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -78,34 +159,92 @@ impl Session {
                 poll();
             }
         }
-        let (pixels, halt, audio_frames) = {
+        if self.generation() != token {
+            return;
+        }
+        let inputs = input::read(cb, ports, self.analog);
+        let (frame, picture, change, halt, audio_frames, rumble) = {
             let mut guest = self.guest();
             if self.generation() != token {
                 return;
             }
-            let Guest { machine, pixels } = &mut *guest;
+            if !guest.output.ready() {
+                return;
+            }
+            let Guest {
+                machine,
+                output,
+                reported,
+                rumbled,
+            } = &mut *guest;
+            for (port, input) in inputs.into_iter().enumerate() {
+                machine.set_controller(port, input.map(|i| i.controller));
+                if let Some(input) = input {
+                    machine.set_input(port, input.buttons, input.sticks);
+                }
+            }
             let halt = machine.run_frame();
-            machine.scanout(pixels);
-            (pixels.as_ptr(), halt, machine.audio_frames())
+            // Told once, even if the frontend has no rumble.
+            let mut rumble = [[None; 2]; 2];
+            for (port, (changes, told)) in rumble.iter_mut().zip(rumbled).enumerate() {
+                let now = machine.rumble(port);
+                *changes = input::rumble_changes(*told, now);
+                *told = now;
+            }
+            let (frame, picture) = output.prepare(machine);
+            let change = if picture.field_rate != reported.field_rate {
+                Change::AvInfo(av_info(picture))
+            } else if (picture.width, picture.height) != (reported.width, reported.height) {
+                Change::Geometry(geometry(picture))
+            } else {
+                Change::None
+            };
+            (frame, picture, change, halt, machine.audio_frames(), rumble)
         };
         if let (Some(halt), Some(env)) = (halt, cb.environment)
             && self.generation() == token
         {
             report_halt(env, halt);
         }
+        if !matches!(change, Change::None) {
+            if self.generation() != token {
+                return;
+            }
+            if let Some(env) = cb.environment {
+                match change {
+                    Change::None => {}
+                    Change::Geometry(mut geometry) => unsafe {
+                        env(ENVIRONMENT_SET_GEOMETRY, (&raw mut geometry).cast());
+                    },
+                    Change::AvInfo(mut info) => unsafe {
+                        env(ENVIRONMENT_SET_SYSTEM_AV_INFO, (&raw mut info).cast());
+                    },
+                }
+            }
+            // Announced once, even if the frontend refused it. A reset or
+            // unload during the call leaves it to the next frame.
+            let mut guest = self.guest();
+            if self.generation() != token {
+                return;
+            }
+            guest.reported = picture;
+        }
+        if let Some(set) = self.rumble {
+            for (port, changes) in rumble.into_iter().enumerate() {
+                for (effect, strength) in changes.into_iter().flatten() {
+                    if self.generation() != token {
+                        return;
+                    }
+                    unsafe {
+                        set(port as u32, effect, strength);
+                    }
+                }
+            }
+        }
         if self.generation() != token {
             return;
         }
-        if let Some(video) = cb.video {
-            unsafe {
-                video(
-                    pixels.cast(),
-                    WIDTH as u32,
-                    HEIGHT as u32,
-                    WIDTH * size_of::<u32>(),
-                );
-            }
-        }
+        frame.present(picture, cb.video);
         if self.generation() != token {
             return;
         }
@@ -126,7 +265,7 @@ impl Session {
     }
 }
 
-fn message(env: EnvironmentFn, text: &CStr) {
+pub(super) fn message(env: EnvironmentFn, text: &CStr) {
     let mut msg = RetroMessage {
         msg: text.as_ptr(),
         frames: 180,
@@ -143,10 +282,24 @@ fn report_halt(env: EnvironmentFn, halt: Halt) {
         Halt::Exception { pc, code } => {
             write!(dst, "PS1 halted: exception {code} at guest PC {pc:#010x}.")
         }
-        Halt::Unsupported { pc } => write!(
+        Halt::Unsupported { pc, access: None } => write!(
             dst,
             "PS1 halted: unsupported instruction or device at guest PC {pc:#010x}."
         ),
+        Halt::Unsupported {
+            pc,
+            access: Some(access),
+        } => {
+            let (kind, addr, bytes) = match access {
+                Access::Fetch(addr) => ("fetch", addr, 4),
+                Access::Read { addr, bytes } => ("read", addr, bytes),
+                Access::Write { addr, bytes, .. } => ("write", addr, bytes),
+            };
+            write!(
+                dst,
+                "PS1 halted: unsupported {bytes}-byte {kind} at {addr:#010x}, guest PC {pc:#010x}."
+            )
+        }
     };
     if written.is_ok()
         && let Ok(text) = CStr::from_bytes_until_nul(&bytes)
@@ -181,37 +334,63 @@ pub(super) fn unmap(session: Option<Arc<Session>>, env: Option<EnvironmentFn>) {
     {
         memory_map(env, None);
     }
+    if let Some(session) = &session {
+        session.stop_rumble();
+    }
     drop(session);
 }
 
-fn probing(epoch: u64) -> bool {
+pub(super) fn probing(epoch: u64) -> bool {
     let rt = runtime();
     rt.epoch == epoch && rt.phase == Phase::Probing
 }
 
 enum Candidate {
-    Homebrew(Arc<Session>),
+    Machine(Arc<Session>),
+    Refused(String),
     Disc(Console),
 }
 
-pub(super) fn load(path: &CStr) -> bool {
-    if path.is_empty() || path.to_bytes().len() > 16 * 1024 {
+pub(super) fn load(path: Option<&CStr>) -> bool {
+    if path.is_some_and(|p| p.is_empty() || p.to_bytes().len() > 16 * 1024) {
         return false;
     }
     let (vfs, env, epoch) = {
         let mut rt = runtime();
-        let (Phase::Ready, Some(vfs), Some(env)) = (rt.phase, rt.vfs, rt.callbacks.environment)
-        else {
+        let (Phase::Ready, Some(env)) = (rt.phase, rt.callbacks.environment) else {
             return false;
         };
+        if path.is_none() && (!rt.no_game_accepted || rt.callbacks.video.is_none()) {
+            return false;
+        }
         rt.phase = Phase::Probing;
-        (vfs, env, rt.epoch)
+        (rt.vfs, env, rt.epoch)
     };
-    let result = std::panic::catch_unwind(|| match open_content(&vfs, path).ok()? {
-        Content::PsxExe(mut file) => Some(Candidate::Homebrew(Session::new(
-            Machine::load(&mut file).ok()?,
-        )?)),
-        Content::Disc(mut disc) => Some(Candidate::Disc(identify(&mut disc).ok()?)),
+    let analog = input::analog_option(env);
+    let rumble = input::rumble_interface(env);
+    let result = std::panic::catch_unwind(|| {
+        let analog = match analog {
+            Ok(analog) => analog,
+            Err(reason) => return Some(Candidate::Refused(reason.into())),
+        };
+        let machine = if let Some(path) = path {
+            match open_content(&vfs?, path).ok()? {
+                Content::PsxExe(mut file) => Machine::load(&mut file).ok()?,
+                Content::Disc(mut disc) => return Some(Candidate::Disc(identify(&mut disc).ok()?)),
+            }
+        } else {
+            match super::firmware::lookup(env, vfs, epoch) {
+                Ok(image) if probing(epoch) => Machine::boot(image).ok()?,
+                Ok(_) => return None,
+                Err(reason) => return Some(Candidate::Refused(reason)),
+            }
+        };
+        if !probing(epoch) || runtime().callbacks.video.is_none() {
+            return None;
+        }
+        let output = Output::negotiate(env)?;
+        let session = Session::new(machine, analog, rumble, output);
+        Some(Candidate::Machine(session))
     })
     .ok()
     .flatten();
@@ -219,29 +398,31 @@ pub(super) fn load(path: &CStr) -> bool {
         return false;
     }
     match result {
-        Some(Candidate::Homebrew(session)) => {
-            let has_video = runtime().callbacks.video.is_some();
-            let mut format = PIXEL_FORMAT_XRGB8888;
-            if has_video && unsafe { env(ENVIRONMENT_SET_PIXEL_FORMAT, (&raw mut format).cast()) } {
-                {
-                    let mut rt = runtime();
-                    if rt.epoch != epoch || rt.phase != Phase::Probing {
-                        return false;
-                    }
-                    rt.ps1 = Some(Arc::clone(&session));
-                    rt.phase = Phase::Loaded;
+        Some(Candidate::Machine(session)) => {
+            {
+                let mut rt = runtime();
+                if rt.epoch != epoch || rt.phase != Phase::Probing {
+                    return false;
                 }
-                memory_map(env, Some(&session));
-                let rt = runtime();
-                return rt.phase == Phase::Loaded
-                    && rt.ps1.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session));
+                rt.ps1 = Some(Arc::clone(&session));
+                rt.phase = Phase::Loaded;
             }
+            memory_map(env, Some(&session));
+            let rt = runtime();
+            return rt.phase == Phase::Loaded
+                && rt.ps1.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session));
+        }
+        Some(Candidate::Refused(reason)) => {
+            message(
+                env,
+                &std::ffi::CString::new(reason).expect("NUL-free firmware message"),
+            );
         }
         Some(Candidate::Disc(console)) => message(
             env,
             match console {
                 Console::Ps1 => c"PS1 disc identified; PS1 disc boot is not implemented.",
-                Console::Ps2 => c"PS2 disc identified; PS2 emulation is not implemented.",
+                Console::Ps2 => crate::ps2::DISC_STATUS,
             },
         ),
         None => {}

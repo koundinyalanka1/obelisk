@@ -1,5 +1,6 @@
 [package]
 name = "gpu-hal"
+description = "GPU command execution and scanout on Vulkan and native iOS Metal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +11,15 @@ repository.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[features]
+reference = []
+diagnostic = ["vulkan"]
+default = ["vulkan"]
+vulkan = ["dep:ash", "obelisk-abi/vulkan"]
+
 [dependencies]
-ash.workspace = true
-obelisk-abi = { workspace = true, features = ["vulkan"] }
+ash = { workspace = true, optional = true }
+obelisk-abi.workspace = true
 
 [lints]
 workspace = true

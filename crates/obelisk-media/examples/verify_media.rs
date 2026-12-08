@@ -57,11 +57,12 @@ impl ReadAt for FixtureFile {
     }
 }
 
-fn verify(source: &FixtureDir, image: &CStr, iso: &CStr, console: Console) {
+fn verify(source: &FixtureDir, image: &CStr, iso: &CStr, console: Console, span: u32) {
     let mut reference = source.open(iso).unwrap();
     let mut disc = open_disc(source, image).unwrap_or_else(|e| panic!("mount {image:?}: {e:?}"));
     assert_eq!(identify(&mut disc), Ok(console), "identify {image:?}");
     let count = disc.sector_count();
+    assert_eq!(disc.disc_span(), span, "{image:?} timeline");
     assert_eq!(u64::from(count) * 2048, reference.byte_len(), "{image:?}");
     let mut expected: Sector = [0; 2048];
     let mut actual: Sector = [0; 2048];
@@ -101,9 +102,22 @@ fn main() {
         bytes: Rc::default(),
     };
     for image in [c"ps1.iso", c"ps1.bin", c"ps1.cue", c"mixed.cue", c"ps1.chd"] {
-        verify(&source, image, c"ps1.iso", Console::Ps1);
+        verify(&source, image, c"ps1.iso", Console::Ps1, 40);
     }
     for image in [c"ps2.iso", c"ps2.chd"] {
-        verify(&source, image, c"ps2.iso", Console::Ps2);
+        verify(&source, image, c"ps2.iso", Console::Ps2, 40);
     }
+    for image in [
+        c"trailing-multi.cue",
+        c"trailing-single.cue",
+        c"trailing.chd",
+    ] {
+        verify(&source, image, c"trailing-reference.iso", Console::Ps1, 50);
+    }
+    let mut orphan = open_disc(&source, c"trailing-data.bin").unwrap();
+    assert_eq!(identify(&mut orphan), Err(MediaError::Truncated));
+    assert!(matches!(
+        open_disc(&source, c"audio-only.cue"),
+        Err(MediaError::Unsupported)
+    ));
 }

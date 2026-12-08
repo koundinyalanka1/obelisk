@@ -1,6 +1,6 @@
 use super::indexed_workload;
 
-pub(super) const READBACK_WORDS: usize = 8;
+pub(super) const READBACK_WORDS: usize = 11;
 
 #[derive(Clone, Copy)]
 pub(super) struct Field {
@@ -22,7 +22,14 @@ impl Field {
         let [source, raw, a4, b4, a8, b8] =
             indexed_workload::expected_readback(self.upload, alternate_clut);
         let [back, overlap] = self.composed;
-        [source, raw, a4, b4, a8, b8, back, overlap]
+        let line = 0x03e0_0000 | (self.upload & 31);
+        [
+            source, raw, a4, b4, a8, b8, back, overlap, source, line, source,
+        ]
+    }
+
+    pub(super) fn line_command(self) -> u32 {
+        0x5000_0000 | ((self.upload & 31) << 3)
     }
 }
 

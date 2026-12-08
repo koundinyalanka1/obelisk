@@ -1,0 +1,49 @@
+#version 450
+#ifdef METAL_FRAGMENT
+layout(location = 0) out vec4 fragmentColor;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, binding = 2) uniform writeonly image2D outputImage;
+#endif
+layout(std430, binding = 0) readonly buffer Vram { uint words[]; };
+#ifdef METAL_FRAGMENT
+layout(std140, binding = 1) uniform Display
+#else
+layout(push_constant) uniform Display
+#endif
+{ uvec4 display; };
+
+uint pixel(uint row, uint x) {
+    uint at = row | (x & 1023u);
+    return (words[at >> 1] >> ((at & 1u)*16u)) & 65535u;
+}
+
+void main() {
+#ifdef METAL_FRAGMENT
+    ivec2 p = ivec2(gl_FragCoord.xy);
+#else
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,imageSize(outputImage)))) return;
+#endif
+    uint row = ((uint(p.y) + display.y) & 511u) * 1024u;
+    uvec3 rgb = uvec3(0);
+    if (display.w != 0u) {
+        if (display.z != 0u) {
+            uint first = display.x*2u + uint(p.x)*3u;
+            for (uint c=0; c<3; ++c) {
+                uint b = first+c;
+                rgb[c] = (pixel(row,b/2u) >> ((b & 1u)*8u)) & 255u;
+            }
+        } else {
+            uint color = pixel(row,uint(p.x)+display.x);
+            rgb = uvec3(color,color>>5,color>>10) & 31u;
+            rgb = (rgb << 3) | (rgb >> 2);
+        }
+    }
+    vec4 color = vec4(vec3(rgb)/255.0,1.0);
+#ifdef METAL_FRAGMENT
+    fragmentColor = color;
+#else
+    imageStore(outputImage,p,color);
+#endif
+}

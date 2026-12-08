@@ -48,6 +48,35 @@ def _mtc0(rt, rd):
     return _i(0x10, 4, rt, rd << 11)
 
 
+# GPUSTAT bits a guest waits on, as PS1 software does: 26 when the GPU is
+# idle and ready for a command, 27 before reading VRAM through GPUREAD, and
+# 28 when the GP0 FIFO is empty.
+GPU_IDLE, GPU_READABLE, GPU_EMPTY = 1 << 26, 1 << 27, 1 << 28
+WAIT_COUNT, WAIT_POLL, WAIT_MASK = 23, 24, 25
+
+
+def _gpu_wait(io, bits, attempts=1 << 20):
+    """Polls GPUSTAT until every bit in `bits` is set; BREAK on timeout."""
+    return (
+        *_li(WAIT_MASK, bits), *_li(WAIT_COUNT, attempts),
+        _lw(WAIT_POLL, 0x814, io), 0, _r(0x24, WAIT_POLL, WAIT_MASK, WAIT_POLL),
+        _i(BEQ, WAIT_POLL, WAIT_MASK, 4), _addiu(WAIT_COUNT, WAIT_COUNT, -1),
+        _i(BNE, WAIT_COUNT, ZERO, -6), 0, 0x0000000D,
+    )
+
+
+def _gp0_stream(io, start, count):
+    """Stores `count` words from `start` to GP0. Before each store it waits
+    for an empty FIFO, so a drawing GPU never receives a word it has no room
+    for. The R3000A load delay is covered; the store is in the delay slot."""
+    return (
+        *_li(T1, start), _addiu(T2, T1, 4 * count), *_li(WAIT_MASK, GPU_EMPTY),
+        _lw(WAIT_POLL, 0x814, io), 0, _r(0x24, WAIT_POLL, WAIT_MASK, WAIT_POLL),
+        _i(BEQ, WAIT_POLL, ZERO, -4), _lw(T0, 0, T1),
+        _addiu(T1, T1, 4), _i(BNE, T1, T2, -7), _sw(T0, 0x810, io),
+    )
+
+
 def _image(words, *, bss_size=64, fill_command=0, blocks=1):
     size = blocks * BLOCK
     if ENTRY + size > BSS:
@@ -329,6 +358,187 @@ def _polygon_exe():
     return _scene_exe(first, second, 0x1D06C1EA, 0x1D50C0DE)
 
 
+def _line_exe():
+    first = (
+        _area(0xE4, 255, 239), 0xE1000020,             # additive flat strip
+        0x4A000008, _xy(33, 33), _xy(43, 33), _xy(43, 43), _xy(33, 43), _xy(33, 33),
+        0x50085008, 0xE1000000,
+        0x58000000, _xy(48, 32), 0x000000FF,           # split between color and position
+    )
+    second = (
+        _xy(63, 32), 0x0000FF00, _xy(63, 40), 0x55555555,
+        0xE6000001, 0x400000FF, _xy(48, 44), _xy(56, 40),
+    )
+    return _scene_exe(first, second, 0x4C4E5244, 0x4C4EC0DE)
+
+
+def _copy_exe():
+    # RGB555 A..H; the downward copy replaces row 33's E..H before it is read.
+    a, b, c, d, e, f, g, h = 0x001F, 0x03E0, 0x7C00, 0x7FFF, 0x0010, 0x0200, 0x4000, 0x0421
+    first = (                                          # drawing area left at its 1-pixel reset
+        0xA0000000, _xy(32, 32), _xy(4, 2), b << 16 | a, d << 16 | c, f << 16 | e, h << 16 | g,
+        0x80000000, _xy(32, 32), _xy(33, 32), _xy(4, 2),   # one pixel right: buffered, exact
+        0x80000000, _xy(32, 32), _xy(32, 33), _xy(5, 2),   # one row down: row 32 repeats twice
+        0xE6000001, 0x80000000, _xy(32, 32),               # set mask; split before destination
+    )
+    second = (
+        _xy(40, 32), _xy(2, 1),
+        0xE6000002, 0x9F000000, _xy(32, 34), _xy(39, 32), _xy(4, 1),   # check mask keeps 40..41
+        0xE6000000,
+    )
+    return _scene_exe(first, second, 0x43505244, 0x4350C0DE)
+
+
+def _state_exe():
+    # GP1(10h) info, captured NOPs and IRQ1, after the SCPH-5501 gpustate tests.
+    # Interrupts stay masked; the guest polls I_STAT and records each result.
+    io, heartbeat = 16, 17
+    gp0, gp1, i_stat, dma2, dpcr = 0x810, 0x814, 0x70, 0xA0, 0xF0
+    signature, beat = 0, 4
+    log = iter(range(8, 0x5C, 4))
+    packet = 0x60
+    words = list(_li(io, 0x1F801000))
+
+    def put(base, offset, word):
+        words.extend((*_li(T0, word), _sw(T0, offset, base)))
+
+    def capture(port):
+        words.extend((_lw(T0, port, io), 0, _sw(T0, next(log), GP)))
+
+    def load_latch():
+        # Two uploaded pixels read back leave 2BCD1234h in GPUREAD.
+        for word in (0xA0000000, _xy(1000, 500), _xy(2, 1), 0x2BCD1234,
+                     0xC0000000, _xy(1000, 500), _xy(2, 1)):
+            put(io, gp0, word)
+        words.extend((_lw(T0, gp0, io), 0))
+
+    capture(gp1)                                       # boot GPUSTAT
+    for word in (0xE205A5A5, 0xE304B011, 0xE40781F4, 0xE5155923):
+        put(io, gp0, word)
+    load_latch()
+    capture(gp0)                                       # the latch, read again
+    for command in (0x10000002, 0x10000003, 0x10000004, 0x10000005, 0x50000003):
+        load_latch()
+        put(io, gp1, command)
+        capture(gp0)
+    for command in (0x10000007, 0x10000003, 0x10000008):  # version, partial, zero
+        put(io, gp1, command)
+        capture(gp0)
+    for word in (0x04FFFFFF, 0x1EFFFFFF, 0xE0FFFFFF, 0xE7FFFFFF, 0xEFFFFFFF):
+        put(io, gp0, word)
+    capture(gp1)
+    for word in (0x020000FF, _xy(0, 16), _xy(16, 1), 0xC0000000, _xy(0, 16), _xy(2, 1)):
+        put(io, gp0, word)                             # decoded only if no NOP took a word
+    words.extend(_gpu_wait(io, GPU_READABLE))         # the readback waits for the fill
+    capture(gp0)
+    put(io, i_stat, 0xFFFD)
+    capture(i_stat)
+    put(io, gp0, 0x1F000000)
+    capture(gp1)
+    capture(i_stat)
+    put(io, i_stat, 0xFFFD)
+    put(io, gp0, 0x1FFFFFFF)                           # still requested: no new edge
+    capture(i_stat)
+    put(io, gp1, 0x02FFFFFF)
+    capture(gp1)
+    put(GP, packet, 0x1F000000)
+    put(io, dpcr, 0x07654B21)
+    put(io, dma2, (BSS & 0xFFFFFF) + packet)
+    put(io, dma2 + 4, 1)
+    put(io, dma2 + 8, 0x11000001)                      # one word from RAM, forced start
+    words.extend((
+        *_li(T1, 0x11000000), _addiu(T2, ZERO, 1024),
+        _lw(T0, dma2 + 8, io), 0, _r(0x24, T0, T1, T3),
+        _i(BEQ, T3, ZERO, 4), _addiu(T2, T2, -1), _i(BNE, T2, ZERO, -6), 0, 0x0000000D,
+    ))
+    capture(gp1)
+    capture(i_stat)
+    capture(dma2 + 8)
+    put(io, gp1, 0)
+    capture(gp1)
+    if next(log, None) is not None:
+        raise ValueError("PS1 state fixture left log slots unused")
+    put(GP, signature, 0x5354C0DE)
+    words.extend((
+        _addiu(heartbeat, ZERO, 0), _addiu(heartbeat, heartbeat, 1),
+        _i(BEQ, ZERO, ZERO, -2), _sw(heartbeat, beat, GP),
+    ))
+    return _image(words, bss_size=packet + 4)
+
+
+# Display modes, one change per VBlank. Each GP1(08h) or (07h) write in a
+# field's VBlank takes effect at the next field start; GPUSTAT is logged at
+# each IRQ0 before that field's writes.
+DISPLAY_STEPS = (
+    (0x08000037,),                                  # 640x480 interlaced, 24-bit
+    (0x03000000,),                                  # display on
+    (0x08000008, 0x07000000 | (1000 << 10)),        # PAL 256, range past the field
+    (0x08000009,),                                  # PAL 320: size change only
+    (0x08000000, 0x07000000 | (256 << 10) | 16),    # back to NTSC 256x240
+    (),
+    (),
+)
+
+
+def _display_exe():
+    io, heartbeat = 16, 17
+    gp0, gp1, i_stat = 0x810, 0x814, 0x70
+    signature, beat, log = 0, 4, 8
+    words = list(_li(io, 0x1F801000))
+
+    def put(offset, word):
+        words.extend((*_li(T0, word), _sw(T0, offset, io)))
+
+    # Two fills and an upload with bit 15 set in some halfwords.
+    for word in (0x020080FF, _xy(96, 48), _xy(64, 32)):
+        put(gp0, word)
+    words.extend(_gpu_wait(io, GPU_IDLE | GPU_EMPTY))
+    for word in (0x02FF4010, _xy(160, 64), _xy(48, 300)):
+        put(gp0, word)
+    words.extend(_gpu_wait(io, GPU_IDLE | GPU_EMPTY))
+    halfwords = (0x8001, 0x1234, 0xFEDC, 0x0F0F, 0x7C00, 0x83E0,
+                 0xABCD, 0x5555, 0xAAAA, 0x0000, 0xFFFF, 0x4321)
+    put(gp0, 0xA0000000)
+    put(gp0, _xy(101, 50))
+    put(gp0, _xy(6, 2))
+    for i in range(0, len(halfwords), 2):
+        put(gp0, halfwords[i] | (halfwords[i + 1] << 16))
+    words.extend(_gpu_wait(io, GPU_IDLE | GPU_EMPTY))
+    put(gp1, 0x05000000 | (48 << 10) | 96)
+    for index, step in enumerate(DISPLAY_STEPS):
+        words.extend((
+            *_li(WAIT_COUNT, 1 << 20),
+            _lhu(T0, i_stat, io), 0, _i(0x0C, T0, T0, 1),
+            _i(BNE, T0, ZERO, 4), _addiu(WAIT_COUNT, WAIT_COUNT, -1),
+            _i(BNE, WAIT_COUNT, ZERO, -6), 0, 0x0000000D,
+        ))
+        put(i_stat, 0xFFFE)
+        words.extend((_lw(T0, gp1, io), 0, _sw(T0, log + 4 * index, GP)))
+        for word in step:
+            put(gp1, word)
+    words.extend((*_li(T0, 0x4453C0DE), _sw(T0, signature, GP)))
+    words.extend((
+        _addiu(heartbeat, ZERO, 0), _addiu(heartbeat, heartbeat, 1),
+        _i(BEQ, ZERO, ZERO, -2), _sw(heartbeat, beat, GP),
+    ))
+    return _image(words, bss_size=log + 4 * len(DISPLAY_STEPS))
+
+
+def _sprite_exe():
+    first = (
+        _area(0xE4, 255, 239),
+        0x78FF0000, _xy(32, 32),                      # blue 16x16
+        0x7000FF00, _xy(50, 34),                      # green 8x8
+        0xE6000001, 0x680000FF, _xy(33, 33), 0xE6000000,
+        0xA0000000, _xy(512, 256), _xy(4, 2),
+        0x0000001F, 0x03E08000, 0x7C1F2468, 0x0000801F,
+        0xE1003318,                                    # direct, both flips, dither enabled
+        0x67000000, _xy(34, 36),                      # split before UV
+    )
+    second = (0x0103, _xy(3, 2))
+    return _scene_exe(first, second, 0x31495244, 0x3149C0DE)
+
+
 def _texture_exe():
     page = (2 << 7) | (2 << 5) | (1 << 4) | 5
     mode = 0xE10006CA
@@ -489,13 +699,14 @@ def _composition_exe():
     words.extend((
         *_li(T2, 1 << 18), _lw(T0, gate, GP), 0, _i(BNE, T0, ZERO, 4), _addiu(T2, T2, -1),
         _i(BNE, T2, ZERO, -5), 0, 0x0000000D,
-        *_li(T1, ENTRY + BLOCK), _addiu(T2, T1, 4 * len(stream)),
-        _lw(T0, 0, T1), _addiu(T1, T1, 4), _i(BNE, T1, T2, -3), _sw(T0, gp0, io),
+        *_gp0_stream(io, ENTRY + BLOCK, len(stream)),
+        *_gpu_wait(io, GPU_IDLE),
     ))
     capture(gp1, draw_gpu)
     for command in (0xC0000000, 0, (512 << 16) | 1024):
         put(io, gp0, command)
     put(io, gp1, 0x04000003)
+    words.extend(_gpu_wait(io, GPU_READABLE))
     capture(gp1, read_gpu)
     put(io, dpcr, 0x07654B21)
     put(io, dma2, readback)
@@ -530,7 +741,7 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
     read_words = read_width * read_height // 2
     ram = BSS & 0xFFFFFF
     ot_head = ram + ot + (ot_words - 1) * 4
-    nodes = ((2, 0x400, first), (1, 0x600, second))
+    nodes = ((2, 0x600, first), (1, 0x700, second))
     words = list(_li(io, 0x1F801000))
 
     def put(base, address, word):
@@ -553,12 +764,8 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
 
     capture(gp1, boot_gpu)
     if setup:
-        # Stream the second text sector's GP0 words. The pointer increment
-        # covers the R3000A load delay; the last store is in the branch delay slot.
-        words.extend((
-            *_li(T1, ENTRY + BLOCK), _addiu(T2, T1, 4 * len(setup)),
-            _lw(T0, 0, T1), _addiu(T1, T1, 4), _i(BNE, T1, T2, -3), _sw(T0, gp0, io),
-        ))
+        # Stream the second text sector's GP0 words.
+        words.extend(_gp0_stream(io, ENTRY + BLOCK, len(setup)))
     if mode_probe is not None:
         mode, triangle = mode_probe
         put(io, gp0, mode)
@@ -566,6 +773,8 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
         for pos, uv, slot in zip(triangle[1::2], triangle[2::2], (uv0_gpu, uv1_gpu, tri_gpu)):
             put(io, gp0, pos)
             put(io, gp0, uv)
+            # The GPU has taken the UV word; after the last, it has drawn.
+            words.extend(_gpu_wait(io, GPU_IDLE if slot == tri_gpu else GPU_EMPTY))
             capture(gp1, slot)
         put(io, gp0, mode)
     put(io, dpcr, 0x0F654B21)
@@ -598,6 +807,7 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
     put(io, gp1, 0x04000001)
     transfer(dma2, ot_head, None, 0x01000401, link_chcr)
     capture(dma2, link_madr)
+    words.extend(_gpu_wait(io, GPU_IDLE))             # DrawSync: the list is drawn
     capture(gp1, draw_gpu)
     if guard_origins:
         # Read actual VRAM guards into the RAM redzones before the bulk DMA.
@@ -605,10 +815,12 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
         for origin, dest in ((before, readback - 4), (after, readback + read_words * 4)):
             for word in (0xC0000000, origin, _xy(2, 1)):
                 put(io, gp0, word)
+            words.extend(_gpu_wait(io, GPU_READABLE))
             capture(gp0, dest)
     for word in (0xC0000000, _xy(32, 32), _xy(read_width, read_height)):
         put(io, gp0, word)
     put(io, gp1, 0x04000003)
+    words.extend(_gpu_wait(io, GPU_READABLE))
     capture(gp1, read_gpu)
     block_words = 16
     transfer(dma2, ram + readback, ((read_words // block_words) << 16) | block_words, 0x01000200, read_chcr)
@@ -634,7 +846,7 @@ def _scene_exe(first, second, otc_signature, final_signature, *, mode_probe=None
         ))
     for _, start, payload in nodes:
         if len(words) * 4 > start:
-            raise ValueError("PS1 polygon fixture overlaps a DMA packet")
+            raise ValueError(f"PS1 scene code ({len(words) * 4} bytes) overlaps its DMA packet at {start:#x}")
         if len(payload) > 255:
             raise ValueError("PS1 DMA node exceeds its 8-bit word count")
         words.extend([0] * (start // 4 - len(words)))
@@ -654,12 +866,415 @@ def _fields(image, updates):
     return result
 
 
+def _spu_exe():
+    # SPU and DMA registers share the I/O base in s0. GP points at the
+    # mailbox, source and guarded destination. All waits poll guest MMIO.
+    io = 16
+    words = [*_li(io, 0x1f801000)]
+
+    def put(offset, value, store=_sh):
+        words.extend([*_li(T0, value), store(T0, offset, io)])
+
+    def log(offset, mailbox, load=_lhu):
+        words.extend([load(T0, offset, io), 0, _sw(T0, mailbox, GP)])
+
+    def wait(offset, mask, expected, load=_lhu):
+        words.extend([*_li(T1, mask), *_li(T2, expected), load(T0, offset, io), 0,
+                      _r(0x24, T0, T1, T0), _i(BNE, T0, T2, -4), 0])
+
+    def dma(address, blocks, control):
+        put(0xc0, address, _sw)
+        put(0xc4, blocks, _sw)
+        put(0xc8, control, _sw)
+        wait(0xc8, 1 << 24, 0, _lw)
+
+    put(0x014, 0x220931e1, _sw)    # stable DEV4 read timing
+    put(0x0f0, 0x00080000, _sw)
+    put(0x0f4, 0x00900000, _sw)   # DMA4 completion and master IRQ
+    put(0xdac, 4)
+    put(0xd74, 0x13572468, _sw)   # voice 23 pitch + start
+    put(0xd74, 0x12345678, lambda rt, off, base: _i(0x28, base, rt, off))
+    put(0xd75, 0xaa, lambda rt, off, base: _i(0x28, base, rt, off))
+    log(0xd74, 4, _lw)
+    put(0xda4, 0x6001)
+    put(0xda6, 0x6000)
+    for half in [0x0123, 0x4567, 0x89ab, 0xcdef]:
+        put(0xda8, half)
+    put(0xdaa, 0x8050)
+    wait(0xdae, 0x47f, 0x50)
+    log(0x070, 8)
+    log(0xdae, 12)
+    put(0x070, 0xfdff)           # CPU IRQ ack independent of SPUSTAT
+    log(0x070, 16)
+    put(0xdaa, 0x8000)
+    wait(0xdae, 0x7f, 0)
+    log(0xdae, 20)
+    for i in range(16):
+        words.extend([*_li(T0, 0xa001a000 + 0x20002 * i), _sw(T0, 0x80 + 4*i, GP)])
+    put(0xda6, 0x6001)
+    put(0xdaa, 0x8020)
+    dma(BSS + 0x80, 0x00020008, 0x01000201)
+    wait(0xdae, 0x7ff, 0x2a0)
+    log(0x0f4, 24, _lw)
+    log(0x070, 28)
+    put(0x0f4, 0x10900000, _sw)
+    put(0x070, 0xfff7)
+    put(0xdaa, 0x8000)
+    wait(0xdae, 0x3f, 0)
+    put(0xda6, 0x6000)
+    put(0xda4, 0x6008)           # immediately after the read block
+    put(0xdaa, 0x8070)
+    words.extend([*_li(T0, 0xfeedbeef), _sw(T0, 0x100, GP), _sw(T0, 0x144, GP)])
+    dma(BSS + 0x104, 0x00010010, 0x01000200)
+    log(0x070, 32)
+    log(0x0c0, 36, _lw)
+    log(0x0c4, 40, _lw)
+    log(0xda6, 44)
+    words.extend([*_li(T0, 0x53505534), _sw(T0, 0, GP), _i(BEQ, ZERO, ZERO, -1), 0])
+    return _image(words, bss_size=0x148)
+
+
+def _cdrom_exe():
+    # The CD controller with the lid open, as a no-content session starts.
+    # Each command gets a 16-byte record in BSS from +0x10: HSTS just after
+    # the command, the interrupt type, I_STAT (bit 2 is IRQ2), the response
+    # length, then up to 12 response bytes.
+    io, rec = 16, 17
+    words = [*_li(io, 0x1F801000), *_li(rec, BSS + 0x10)]
+
+    def sb(value, offset):
+        words.extend([_addiu(T0, ZERO, value), _i(0x28, io, T0, offset)])
+
+    def lbu(rt, offset, base=io):
+        return _i(0x24, base, rt, offset)
+
+    def send(command, params):
+        sb(0, 0x800)
+        for p in params:
+            sb(p, 0x802)
+        sb(command, 0x801)
+        words.extend([lbu(T0, 0x800), 0, _i(0x28, rec, T0, 0)])
+
+    def wait_and_log(acknowledge=True):
+        sb(1, 0x800)
+        # Poll HINTSTS until an interrupt type is flagged.
+        words.extend([lbu(T0, 0x803), 0, _i(0x0C, T0, T0, 7),
+                      _i(BEQ, T0, ZERO, -4), 0, _i(0x28, rec, T0, 1)])
+        words.extend([_lhu(T0, 0x070, io), 0, _i(0x28, rec, T0, 2)])
+        # Copy response bytes while RSLRRDY is set.
+        words.extend([_addiu(T2, rec, 4),
+                      lbu(T0, 0x800), 0, _i(0x0C, T0, T0, 0x20),
+                      _i(BEQ, T0, ZERO, 5), 0,
+                      lbu(T1, 0x801), _addiu(T2, T2, 1),
+                      _i(BEQ, ZERO, ZERO, -8), _i(0x28, T2, T1, -1),
+                      _r(0x23, T2, rec, T0), _addiu(T0, T0, -4), _i(0x28, rec, T0, 3)])
+        words.extend([*_li(T0, 0xFFFB), _sh(T0, 0x070, io)])
+        if acknowledge:
+            sb(0x1F, 0x803)
+        words.append(_addiu(rec, rec, 16))
+
+    sb(1, 0x800)
+    sb(0x1F, 0x802)                # enable every interrupt
+    sb(0x1F, 0x803)
+    words.append(_sh(ZERO, 0x070, io))
+    for command, params in [
+        (0x19, [0x20]),            # Test 20h: controller version
+        (0x01, []),                # Getstat: shell open
+        (0x1A, []),                # GetID: no disc with the lid open
+        (0x00, []),                # invalid command
+        (0x02, [0]),               # Setloc with one parameter
+        (0x0E, [0x00]),            # Setmode
+        (0x02, [0x00, 0x02, 0x00]),  # Setloc needs a disc
+    ]:
+        send(command, params)
+        wait_and_log()
+    # Getstat left unacknowledged holds a Test 20h back: log HSTS and the
+    # interrupt type after about 60,000 clocks, then acknowledge.
+    send(0x01, [])
+    wait_and_log(acknowledge=False)
+    send(0x19, [0x20])
+    words.extend([*_li(T1, 20000), _addiu(T1, T1, -1), _i(BNE, T1, ZERO, -2), 0,
+                  lbu(T0, 0x800), 0, _i(0x28, rec, T0, 0)])
+    sb(1, 0x800)
+    words.extend([lbu(T0, 0x803), 0, _i(0x0C, T0, T0, 7), _i(0x28, rec, T0, 1),
+                  _addiu(rec, rec, 16)])
+    sb(0x1F, 0x803)
+    wait_and_log()
+    words.extend([*_li(T0, 0x4344C0DE), _sw(T0, 0, GP), _i(BEQ, ZERO, ZERO, -1), 0])
+    return _image(words, bss_size=0xC0)
+
+
+def _pad_exe():
+    # Reads a pad as the kernel does, once after each of eight VBlanks,
+    # alternating ports 1 and 2. Each poll gets an 8-byte record in BSS from
+    # +0x10: the bytes received (up to five), the /ACK interrupts (IRQ7)
+    # seen, the port, then 0. A missing /ACK ends the exchange, as in the
+    # kernel. After each /ACK it waits for the line to rise before
+    # acknowledging, as psx-spx advises.
+    io, rec, field = 16, 17, 18
+
+    def sb(rt, offset, base):
+        return _i(0x28, base, rt, offset)
+
+    words = [*_li(io, 0x1F801000), *_li(rec, BSS + 0x10), _addiu(field, ZERO, 0),
+             _sh(ZERO, 0x074, io),
+             _addiu(T0, ZERO, 0x0D), _sh(T0, 0x048, io),   # 8-bit, factor 1
+             _addiu(T0, ZERO, 0x88), _sh(T0, 0x04E, io)]   # 250 kHz
+    loop = len(words)
+    words += [_lhu(T0, 0x070, io), 0, _i(0x0C, T0, T0, 1)]
+    words += [_i(BEQ, T0, ZERO, loop - len(words) - 1), 0]
+    words += [*_li(T0, 0xFFFE), _sh(T0, 0x070, io)]
+    # CR: TX enable, /CS on the port, /ACK interrupt.
+    words += [_i(0x0C, field, T0, 1), sb(T0, 6, rec),
+              _r(0x00, 0, T0, T1, 13), _i(0x0D, T1, T1, 0x1003), _sh(T1, 0x04A, io),
+              _addiu(T3, ZERO, 0)]
+    done = []
+    for k, tx in enumerate([0x01, 0x42, 0, 0, 0]):
+        words += [_addiu(T0, ZERO, tx), sb(T0, 0x040, io)]
+        rx = len(words)
+        words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 2)]
+        words += [_i(BEQ, T0, ZERO, rx - len(words) - 1), 0]
+        words += [_i(0x24, io, T0, 0x040), 0, sb(T0, k, rec)]
+        if k == 4:
+            break
+        # Up to 400 tries for IRQ7, then wait for /ACK to rise.
+        words.append(_addiu(T2, ZERO, 400))
+        irq = len(words)
+        words += [_lhu(T0, 0x070, io), 0, _i(0x0C, T0, T0, 0x80),
+                  _i(BNE, T0, ZERO, 5), _addiu(T2, T2, -1),
+                  _i(BNE, T2, ZERO, -6), 0]
+        done.append(len(words))
+        words += [None, 0]
+        high = len(words)
+        assert high == irq + 9
+        words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 0x80)]
+        words += [_i(BNE, T0, ZERO, high - len(words) - 1), 0]
+        words += [_addiu(T3, T3, 1), _addiu(T0, ZERO, -0x81), _sh(T0, 0x070, io),
+                  _i(0x0D, T1, T0, 0x10), _sh(T0, 0x04A, io)]
+    end = len(words)
+    for at in done:
+        words[at] = _i(BEQ, ZERO, ZERO, end - at - 1)
+    words += [_sh(ZERO, 0x04A, io), sb(T3, 5, rec), _addiu(rec, rec, 8),
+              _addiu(field, field, 1), _addiu(T0, ZERO, 8)]
+    words += [_i(BNE, field, T0, loop - len(words) - 1), 0]
+    words += [*_li(T0, 0x5041C0DE), _sw(T0, 0, GP), _i(BEQ, ZERO, ZERO, -1), 0]
+    return _image(words, bss_size=0x50)
+
+
+def _card_exe():
+    # Memory card 1 through SIO0. Every byte goes through one exchange
+    # routine that logs the reply in BSS from +0x10 and, unless it is a
+    # command's last byte, waits for IRQ7 and the rising /ACK before
+    # acknowledging. BSS+4..+9 count the /ACKs of each command: Get ID, a
+    # read of sector 0, a good write of sector 3Fh, a write of sector 40h
+    # with a bad checksum, then reads of sectors 3FFh (which the frontend
+    # wrote) and 3Fh.
+    io, log, acks, ackp, pat, chk, cnt = 16, 17, 18, 19, 20, 21, 22
+    a0, a1, v0, ra = 4, 5, 2, 31
+    words = [*_li(io, 0x1F801000), *_li(log, BSS + 0x10), *_li(ackp, BSS + 4),
+             _sh(ZERO, 0x074, io),
+             _addiu(T0, ZERO, 0x0D), _sh(T0, 0x048, io),
+             _addiu(T0, ZERO, 0x88), _sh(T0, 0x04E, io)]
+    calls = []
+
+    def call(load_a0, ack=True):
+        words.append(load_a0)
+        calls.append(len(words))
+        words.extend([None, _addiu(a1, ZERO, int(ack))])
+
+    def send(byte, ack=True):
+        call(_addiu(a0, ZERO, byte), ack)
+
+    def repeat(body):
+        words.append(_addiu(cnt, ZERO, 128))
+        top = len(words)
+        body()
+        words.append(_addiu(cnt, cnt, -1))
+        words.extend([_i(BNE, cnt, ZERO, top - len(words) - 1), 0])
+
+    def command(index, body):
+        words.extend([_addiu(T0, ZERO, 0x1003), _sh(T0, 0x04A, io), _addiu(acks, ZERO, 0)])
+        body()
+        words.extend([_sh(ZERO, 0x04A, io), _i(0x28, ackp, acks, index)])
+
+    def read(sector):
+        def body():
+            for byte in (0x81, 0x52, 0, 0, sector >> 8, sector & 0xFF, 0, 0, 0, 0):
+                send(byte)
+            repeat(lambda: send(0))
+            send(0)
+            send(0, ack=False)
+        return body
+
+    def write(sector, first, bad):
+        def body():
+            for byte in (0x81, 0x57, 0, 0, sector >> 8, sector & 0xFF):
+                send(byte)
+            words.extend([_addiu(pat, ZERO, first),
+                          _addiu(chk, ZERO, (sector >> 8) ^ (sector & 0xFF))])
+
+            def data():
+                call(_r(0x21, pat, ZERO, a0))
+                words.extend([_r(0x26, chk, pat, chk), _addiu(pat, pat, 7),
+                              _i(0x0C, pat, pat, 0xFF)])
+            repeat(data)
+            call(_i(0x0E, chk, a0, 0xFF if bad else 0))
+            send(0)
+            send(0)
+            send(0, ack=False)
+        return body
+
+    def get_id():
+        for byte in (0x81, 0x53, 0, 0, 0, 0, 0, 0, 0):
+            send(byte)
+        send(0, ack=False)
+
+    command(0, get_id)
+    command(1, read(0))
+    command(2, write(0x3F, 1, False))
+    command(3, write(0x40, 0x80, True))
+    command(4, read(0x3FF))
+    command(5, read(0x3F))
+    words += [*_li(T0, 0x4D43C0DE), _sw(T0, 0, GP), _i(BEQ, ZERO, ZERO, -1), 0]
+    # The exchange: a0 is sent, a1 says whether /ACK follows.
+    xfer = len(words)
+    words += [_i(0x28, io, a0, 0x040)]
+    rx = len(words)
+    words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 2)]
+    words += [_i(BEQ, T0, ZERO, rx - len(words) - 1), 0]
+    words += [_i(0x24, io, v0, 0x040), 0, _i(0x28, log, v0, 0), _addiu(log, log, 1)]
+    ret = []
+    ret.append(len(words))
+    words += [None, 0]
+    # Up to 20,000 tries for IRQ7: a read's seventh byte takes about 31,000
+    # clocks longer.
+    words.append(_addiu(T1, ZERO, 20000))
+    irq = len(words)
+    words += [_lhu(T0, 0x070, io), 0, _i(0x0C, T0, T0, 0x80),
+              _i(BNE, T0, ZERO, 5), _addiu(T1, T1, -1),
+              _i(BNE, T1, ZERO, -6), 0]
+    ret.append(len(words))
+    words += [None, 0]
+    high = len(words)
+    assert high == irq + 9
+    words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 0x80)]
+    words += [_i(BNE, T0, ZERO, high - len(words) - 1), 0]
+    words += [_addiu(acks, acks, 1), _addiu(T0, ZERO, -0x81), _sh(T0, 0x070, io),
+              _addiu(T0, ZERO, 0x1013), _sh(T0, 0x04A, io)]
+    end = len(words)
+    words += [_r(0x08, ra, 0, 0), 0]   # jr ra
+    words[ret[0]] = _i(BEQ, a1, ZERO, end - ret[0] - 1)
+    words[ret[1]] = _i(BEQ, ZERO, ZERO, end - ret[1] - 1)
+    jal = 0x0C000000 | (((ENTRY + 4 * xfer) >> 2) & 0x03FFFFFF)
+    for at in calls:
+        words[at] = jal
+    return _image(words, bss_size=0x2E0)
+
+
+DUALSHOCK_COMMANDS = [
+    (0, [0x01, 0x42]),                          # 0 port 1, digital at power-on
+    (1, [0x01, 0x42]),                          # 1 port 2
+    (0, [0x01, 0x43, 0, 0x01]),                 # 2 enter config mode
+    (0, [0x01, 0x45]),                          # 3 status
+    (0, [0x01, 0x46, 0, 0x01]),                 # 4 table, ii = 1
+    (0, [0x01, 0x47]),                          # 5
+    (0, [0x01, 0x4C, 0, 0x01]),                 # 6 table, ii = 1
+    (0, [0x01, 0x44, 0, 0x01, 0x03]),           # 7 analog mode, locked
+    (0, [0x01, 0x4D, 0, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]),  # 8 motor map
+    (0, [0x01, 0x43, 0, 0x00]),                 # 9 leave config mode
+    (0, [0x01, 0x42, 0, 0x00, 0x00]),           # 10 analog read
+    (0, [0x01, 0x42, 0, 0x01, 0x80]),           # 11 small on, large 80h
+    (1, [0x01, 0x42]),                          # 12 port 2 again
+    (0, [0x01, 0x42, 0, 0x00, 0xFF]),           # 13 small off, large FFh
+    (0, [0x01, 0x42, 0, 0x40, 0x01]),           # 14 one-motor method
+    (0, [0x01, 0x42, 0, 0x40, 0x01]),           # 15
+]
+
+
+def _dualshock_exe():
+    # One nine-byte command per field from DUALSHOCK_COMMANDS, through one
+    # exchange routine. The first runs at once; each later one waits for the
+    # VBlank of the field before, then about 24,000 clocks, which carries it
+    # past the field end (VBlank lasts about 15,000) into the field whose
+    # input the core read. Each command gets a 16-byte record in BSS from
+    # +0x10: the nine bytes received, then the /ACKs seen (IRQ7). Bytes past
+    # a command's end get the idle line and no /ACK.
+    io, log, acks, cr, n, k, tab = 16, 17, 18, 19, 20, 21, 22
+    a0, v0, ra = 4, 2, 31
+    table = b"".join(bytes([port, *tx, *[0] * (9 - len(tx))])
+                     for port, tx in DUALSHOCK_COMMANDS)
+    words = [*_li(io, 0x1F801000), *_li(log, BSS + 0x10), None, None,
+             _sh(ZERO, 0x074, io),
+             _addiu(T0, ZERO, 0x0D), _sh(T0, 0x048, io),
+             _addiu(T0, ZERO, 0x88), _sh(T0, 0x04E, io),
+             _addiu(n, ZERO, 0)]
+    table_li = 4
+    command = len(words)
+    skip = len(words)
+    words += [None, 0]
+    vblank = len(words)
+    words += [_lhu(T0, 0x070, io), 0, _i(0x0C, T0, T0, 1)]
+    words += [_i(BEQ, T0, ZERO, vblank - len(words) - 1), 0]
+    words += [*_li(T0, 0xFFFE), _sh(T0, 0x070, io), _addiu(T0, ZERO, 8000)]
+    delay = len(words)
+    words += [_addiu(T0, T0, -1)]
+    words += [_i(BNE, T0, ZERO, delay - len(words) - 1), 0]
+    first = len(words)
+    words[skip] = _i(BEQ, n, ZERO, first - skip - 1)
+    # CR: TX enable, /CS on the table's port, /ACK interrupt.
+    words += [_i(0x24, tab, cr, 0), 0, _r(0x00, 0, cr, cr, 13), _i(0x0D, cr, cr, 0x1003),
+              _sh(cr, 0x04A, io), _addiu(acks, ZERO, 0), _addiu(k, ZERO, 9)]
+    byte = len(words)
+    words += [_i(0x24, tab, a0, 1), None, _addiu(tab, tab, 1)]
+    call = byte + 1
+    words.append(_addiu(k, k, -1))
+    words += [_i(BNE, k, ZERO, byte - len(words) - 1), 0]
+    words += [_sh(ZERO, 0x04A, io), _i(0x28, log, acks, 0), _addiu(log, log, 7),
+              _addiu(tab, tab, 1), _addiu(n, n, 1), _addiu(T0, ZERO, len(DUALSHOCK_COMMANDS))]
+    words += [_i(BNE, n, T0, command - len(words) - 1), 0]
+    words += [*_li(T0, 0x414EC0DE), _sw(T0, 0, GP), _i(BEQ, ZERO, ZERO, -1), 0]
+    # The exchange: sends a0, logs the reply, and counts an /ACK if one comes
+    # within 400 tries, waiting for the line to rise before acknowledging.
+    xfer = len(words)
+    words += [_i(0x28, io, a0, 0x040)]
+    rx = len(words)
+    words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 2)]
+    words += [_i(BEQ, T0, ZERO, rx - len(words) - 1), 0]
+    words += [_i(0x24, io, v0, 0x040), 0, _i(0x28, log, v0, 0), _addiu(log, log, 1)]
+    words.append(_addiu(T1, ZERO, 400))
+    irq = len(words)
+    words += [_lhu(T0, 0x070, io), 0, _i(0x0C, T0, T0, 0x80),
+              _i(BNE, T0, ZERO, 5), _addiu(T1, T1, -1),
+              _i(BNE, T1, ZERO, -6), 0]
+    timeout = len(words)
+    words += [None, 0]
+    high = len(words)
+    assert high == irq + 9
+    words += [_lhu(T0, 0x044, io), 0, _i(0x0C, T0, T0, 0x80)]
+    words += [_i(BNE, T0, ZERO, high - len(words) - 1), 0]
+    words += [_addiu(acks, acks, 1), _addiu(T0, ZERO, -0x81), _sh(T0, 0x070, io),
+              _i(0x0D, cr, T0, 0x10), _sh(T0, 0x04A, io)]
+    end = len(words)
+    words += [_r(0x08, ra, 0, 0), 0]   # jr ra
+    words[timeout] = _i(BEQ, ZERO, ZERO, end - timeout - 1)
+    words[call] = 0x0C000000 | (((ENTRY + 4 * xfer) >> 2) & 0x03FFFFFF)
+    words[table_li:table_li + 2] = _li(tab, ENTRY + 4 * len(words))
+    table += bytes(-len(table) % 4)
+    words += list(struct.unpack(f"<{len(table) // 4}I", table))
+    return _image(words, bss_size=0x110)
+
+
 def make_exes(out):
     from ps1_projection_fixture import projection_exe
 
     first = _exe(0x13579BCE, 0x020F0517)
     images = {
         "phase1a-a.exe": first,
+        "phase1m-spu.exe": _spu_exe(),
+        "phase1l-cdrom.exe": _cdrom_exe(),
+        "phase1k-pad.exe": _pad_exe(),
+        "phase1k-card.exe": _card_exe(),
+        "phase1k-dualshock.exe": _dualshock_exe(),
         "phase1a-b.iso": _exe(0x2468ACCF, 0x0206170B),
         "phase1a-break.exe": first[:BLOCK] + struct.pack("<I", 0x0000000D).ljust(BLOCK, b"\0"),
         "phase1b-irq.exe": _irq_exe(),
@@ -669,6 +1284,11 @@ def make_exes(out):
         "phase1f-indexed.exe": _indexed_texture_exe(),
         "phase1g-composition.exe": _composition_exe(),
         "phase1h-projection.exe": projection_exe(),
+        "phase1i-sprites.exe": _sprite_exe(),
+        "phase1i-lines.exe": _line_exe(),
+        "phase1i-copy.exe": _copy_exe(),
+        "phase1i-state.exe": _state_exe(),
+        "phase1i-display.exe": _display_exe(),
         "phase1a-bad-magic.exe": b"PS-X BAD" + first[8:],
         "phase1a-short-header.exe": first[:0x18],
         "phase1a-short-payload.exe": first[:-1],

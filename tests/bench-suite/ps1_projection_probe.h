@@ -127,7 +127,9 @@ static void check_projection_dma(const uint8_t *ram, bool drawn)
         expect_ram(ram, POLY_LINK_CHCR, 0x401);
         expect_ram(ram, POLY_LINK_MADR, 0x00ffffff);
         expect_dma_bits(ram, POLY_DRAW_GPU, control, (1u << 29) | GPU_DREQ | ready | 0x515);
-        expect_dma_bits(ram, POLY_READ_GPU, control, GPU_DIR | GPU_DREQ | GPU_READ_READY | 0x515);
+        /* The FIFO is empty during a readback (05SDR). */
+        expect_dma_bits(ram, POLY_READ_GPU, control,
+                        GPU_DIR | GPU_DREQ | GPU_READ_READY | GPU_WRITE_READY | 0x515);
         expect_ram(ram, POLY_READ_CHCR, 0x200);
         expect_ram(ram, POLY_READ_BCR, PROJ_WIDTH / 2);
         expect_ram(ram, POLY_READ_MADR, PROJ_READBACK + PROJ_BYTES);

@@ -5,6 +5,7 @@
 
 enum { PS1_TEXT = 0x10000, PS1_BLOCK = 2048, PS1_BSS = 0x11000, PS1_BSS_SIZE = 64 };
 enum { PS1_FPS_NUM = 1431818, PS1_FPS_DEN = 23933, PS1_AUDIO_HZ = 44100 };
+enum { PS1_MAX_WIDTH = 852, PS1_MAX_HEIGHT = 624 };
 enum {
     IRQ_VECTOR = 0x80, IRQ_JUMP = 0x08004080,
     VBLANK = 1, TMR0 = 0x10, TMR1 = 0x20, TMR2 = 0x40,
@@ -42,7 +43,7 @@ enum {
     POLY_OT = PS1_BSS + 0x40, POLY_READBACK = PS1_BSS + 0x60, POLY_READ_X = 32, POLY_READ_Y = 32,
     POLY_WIDTH = 40, POLY_HEIGHT = 16, POLY_READ_BYTES = POLY_WIDTH * POLY_HEIGHT * 2,
     POLY_BSS_SIZE = POLY_READBACK - PS1_BSS + POLY_READ_BYTES + 4,
-    POLY_FIRST = PS1_TEXT + 0x400, POLY_SECOND = PS1_TEXT + 0x600, GPU_DRAW_BITS = 0x1fff,
+    POLY_FIRST = PS1_TEXT + 0x600, POLY_SECOND = PS1_TEXT + 0x700, GPU_DRAW_BITS = 0x1fff,
 };
 
 struct ps1_scene {
@@ -58,6 +59,8 @@ struct ps1_exe {
 };
 
 static uint16_t polygon_pixel(unsigned x, unsigned y);
+static const struct ps1_exe ps1_display;
+static void display_video(const void *data, unsigned width, unsigned height, size_t pitch);
 static uint16_t texture_pixel(unsigned x, unsigned y);
 static uint16_t indexed_pixel(unsigned x, unsigned y);
 static uint16_t composition_pixel(unsigned x, unsigned y);
@@ -77,6 +80,73 @@ static const struct ps1_scene composition_scene = {
     .pixel = composition_pixel, .description = "PS1 composition: crossed flat indexed/Gouraud direct quads",
     .ready_signature = 0x31475244,
 };
+static uint16_t sprite_pixel(unsigned x, unsigned y)
+{
+    if (x == 33 && y == 33)
+        return 0x801f;
+    if (x >= 34 && x <= 36 && y >= 36 && y <= 37) {
+        static const uint16_t flipped[2][3] = {
+            { 0x7c00, 0xbc0f, 0x7c1f }, { 0x03e0, 0xbc00, 0x7c00 },
+        };
+        return flipped[y - 36][x - 34];
+    }
+    if (x >= 32 && x < 48 && y >= 32 && y < 48)
+        return 0x7c00;
+    return x >= 50 && x < 58 && y >= 34 && y < 42 ? 0x03e0 : 0;
+}
+static const struct ps1_scene sprite_scene = {
+    sprite_pixel, "PS1 sprites: fixed tiles and FIFO-split flipped 3x2 STP sprite",
+    0x31495244, 19u << 24, 2u << 24, 0x318, 0,
+};
+static const struct ps1_exe ps1_sprites = {
+    .uri = FIXTURE("phase1i-sprites.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x3149c0de, .scene = &sprite_scene,
+};
+static uint16_t line_pixel(unsigned x, unsigned y)
+{
+    bool vertical = (x == 33 || x == 43) && y >= 33 && y <= 43;
+    bool horizontal = (y == 33 || y == 43) && x >= 33 && x <= 43;
+    if (vertical || horizontal)
+        return (uint16_t)(vertical + horizontal);
+    if (y == 32 && x >= 48 && x <= 63)
+        return (uint16_t)((17 * (x - 48)) >> 3);
+    if (x == 63 && y >= 32 && y <= 40) {
+        unsigned t = y - 32;
+        unsigned r = ((255 * (8 - t) + 4) / 8) >> 3;
+        unsigned g = ((255 * t + 4) / 8) >> 3;
+        return (uint16_t)(r | (g << 5));
+    }
+    return x >= 48 && x <= 56 && y == 44 - (x - 48 + 1) / 2 ? 0x801f : 0;
+}
+static const struct ps1_scene line_scene = {
+    line_pixel, "PS1 lines: additive joints, DMA-split Gouraud strip and masked-bit endpoint",
+    0x4c4e5244, 13u << 24, 8u << 24, 0x800, 0,
+};
+static const struct ps1_exe ps1_lines = {
+    .uri = FIXTURE("phase1i-lines.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x4c4ec0de, .scene = &line_scene,
+};
+static uint16_t copy_pixel(unsigned x, unsigned y)
+{
+    static const uint16_t row[5] = { 0x001f, 0x001f, 0x03e0, 0x7c00, 0x7fff };
+    static const uint16_t masked[4] = { 0x001f, 0x801f, 0x801f, 0x7c00 };
+    if (y >= 32 && y <= 34 && x >= 32 && x <= 36)
+        return row[x - 32];
+    return y == 32 && x >= 39 && x <= 42 ? masked[x - 39] : 0;
+}
+static const struct ps1_scene copy_scene = {
+    copy_pixel, "PS1 VRAM copy: buffered row overlap, downward repeat, set/check masks and a DMA-split packet",
+    0x43505244, 18u << 24, 8u << 24, 0, 0,
+};
+static const struct ps1_exe ps1_copy = {
+    .uri = FIXTURE("phase1i-copy.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x4350c0de, .scene = &copy_scene,
+};
+enum { STATE_SIGNATURE = PS1_BSS, STATE_BEAT = PS1_BSS + 4, STATE_BSS_SIZE = 0x64 };
+static const struct ps1_exe ps1_state = {
+    .uri = FIXTURE("phase1i-state.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x5354c0de,
+};
 static const struct ps1_exe ps1_a = {
     FIXTURE("phase1a-a.exe"), PS1_BLOCK, 0x0c004003, 0x13579bdf, 0x020f0517, 0x100008, NULL,
 };
@@ -88,6 +158,29 @@ static const struct ps1_exe ps1_break = {
 };
 static const struct ps1_exe ps1_irq = {
     .uri = FIXTURE("phase1b-irq.exe"), .text_size = PS1_BLOCK, .entry_word = 0x3c088000,
+};
+static const struct ps1_exe ps1_spu = {
+    .uri = FIXTURE("phase1m-spu.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x53505534,
+};
+static const struct ps1_exe ps1_cdrom = {
+    .uri = FIXTURE("phase1l-cdrom.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x4344c0de,
+};
+enum { PAD_BSS_SIZE = 0x50 };
+static const struct ps1_exe ps1_pad = {
+    .uri = FIXTURE("phase1k-pad.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x5041c0de,
+};
+enum { CARD_BSS_SIZE = 0x2e0, CARD_SIZE = 128 * 1024, CARD_SECTOR = 128 };
+static const struct ps1_exe ps1_card = {
+    .uri = FIXTURE("phase1k-card.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x4d43c0de,
+};
+enum { DUALSHOCK_BSS_SIZE = 0x110 };
+static const struct ps1_exe ps1_dualshock = {
+    .uri = FIXTURE("phase1k-dualshock.exe"), .text_size = PS1_BLOCK,
+    .entry_word = 0x3c101f80, .signature = 0x414ec0de,
 };
 static const struct ps1_exe ps1_dma = {
     .uri = FIXTURE("phase1c-dma.exe"), .text_size = PS1_BLOCK, .entry_word = 0x3c088000,
@@ -159,6 +252,14 @@ static void check_ps1_boot_memory(void)
         expect_ram(ram, IRQ_VECTOR, 0);
         expect_ram(ram, IRQ_VECTOR + 4, 0);
         bss_size = guest.exe == &ps1_irq ? IRQ_BSS_SIZE : DMA_BSS_SIZE;
+    } else if (guest.exe == &ps1_state) {
+        bss_size = STATE_BSS_SIZE;
+    } else if (guest.exe == &ps1_pad) {
+        bss_size = PAD_BSS_SIZE;
+    } else if (guest.exe == &ps1_card) {
+        bss_size = CARD_BSS_SIZE;
+    } else if (guest.exe == &ps1_dualshock) {
+        bss_size = DUALSHOCK_BSS_SIZE;
     } else if (guest.exe->scene && guest.exe->scene->first_header) {
         bss_size = POLY_BSS_SIZE;
         expect_ram(ram, POLY_FIRST, guest.exe->scene->first_header);
@@ -292,6 +393,11 @@ static void ps1_video(const void *data, unsigned width, unsigned height, size_t 
     CHECK(frame.active && frame.videos == 0 && guest.exe != NULL);
     CHECK(frontend.requested_xrgb && frontend.allow_xrgb);
     CHECK(data != NULL && data != RETRO_HW_FRAME_BUFFER_VALID);
+    if (guest.exe == &ps1_display) {
+        display_video(data, width, height, pitch);
+        ++frame.videos;
+        return;
+    }
     CHECK(width == 256 && height == 240 && pitch == 1024);
     const uint8_t *ram = ps1_ram();
     bool dma = guest.exe == &ps1_dma;
@@ -300,7 +406,10 @@ static void ps1_video(const void *data, unsigned width, unsigned height, size_t 
         expect_ram(ram, DMA_STAGE, guest.dma_gate + 1);
     } else if (scene) {
         expect_ram(ram, POLY_SIGNATURE, guest.dma_gate ? guest.exe->signature : scene->ready_signature);
-    } else if (guest.exe != &ps1_irq) {
+    } else if (guest.exe == &ps1_state || guest.exe == &ps1_spu || guest.exe == &ps1_cdrom) {
+        expect_ram(ram, STATE_SIGNATURE, guest.exe->signature);
+    } else if (guest.exe != &ps1_irq && guest.exe != &ps1_pad && guest.exe != &ps1_card &&
+               guest.exe != &ps1_dualshock) {
         expect_ram(ram, PS1_BSS + 4, guest.exe->signature);
         expect_ram(ram, PS1_BSS + 8, guest.position);
         expect_ram(ram, PS1_BSS + 12, guest.exe == &ps1_break ? 0 : 0x801f0ff0);
@@ -333,8 +442,10 @@ static double check_ps1_av(void)
     struct retro_system_av_info av = {0};
     core.retro_get_system_av_info(&av);
     CHECK(av.geometry.base_width == 256 && av.geometry.base_height == 240);
-    CHECK(av.geometry.max_width >= 256 && av.geometry.max_height >= 240);
-    CHECK(isfinite(av.geometry.aspect_ratio));
+    /* The largest picture of any mode: 640-pixel dots across a whole line,
+     * and both 312-line fields of PAL interlace. */
+    CHECK(av.geometry.max_width == PS1_MAX_WIDTH && av.geometry.max_height == PS1_MAX_HEIGHT);
+    CHECK(av.geometry.aspect_ratio == 4.0f / 3.0f);
     const double fps = (double)PS1_FPS_NUM / PS1_FPS_DEN;
     CHECK(av.timing.fps >= fps - 1e-9 && av.timing.fps <= fps + 1e-9);
     CHECK(av.timing.sample_rate == PS1_AUDIO_HZ && core.retro_get_region() == RETRO_REGION_NTSC);
@@ -610,6 +721,72 @@ static void check_ps1_dma(void)
     run_idle();
 }
 
+/* GP1(10h), NOP and IRQ1 results from the SCPH-5501 gpustate captures. The
+ * GPUSTAT checks drop bit 31 (line parity); the I_STAT checks keep only IRQ1. */
+static void check_ps1_gpu_state(void)
+{
+    enum { FIELDS = 4, IDLE = 0x14802000, REQUESTED = IDLE | (1u << 24) };
+    static const struct { uint32_t offset, mask, value; } log[] = {
+        { 0x08, 0x7fffffff, IDLE },
+        { 0x0c, ~0u, 0x2bcd1234 }, /* two pixels read back */
+        { 0x10, ~0u, 0x2bc5a5a5 }, /* indices 2-5 keep the latch's upper bits */
+        { 0x14, ~0u, 0x2bc4b011 },
+        { 0x18, ~0u, 0x2bc781f4 },
+        { 0x1c, ~0u, 0x2bd55923 },
+        { 0x20, ~0u, 0x2bc4b011 }, /* GP1(50h) acts as GP1(10h) */
+        { 0x24, ~0u, 2 },          /* GPU version */
+        { 0x28, ~0u, 0x0004b011 }, /* index 3 over the version */
+        { 0x2c, ~0u, 0 },          /* index 8 */
+        { 0x30, 0x7fffffff, IDLE }, /* five NOPs with parameter bits */
+        { 0x34, ~0u, 0x001f001f }, /* the fill after them */
+        { 0x38, 2, 0 },
+        { 0x3c, 0x7fffffff, REQUESTED },
+        { 0x40, 2, 2 },
+        { 0x44, 2, 0 },            /* GP0(1Fh) again: no new edge */
+        { 0x48, 0x7fffffff, IDLE }, /* GP1(02h) */
+        { 0x4c, 0x7fffffff, REQUESTED }, /* GP0(1Fh) by DMA2 */
+        { 0x50, 2, 2 },
+        { 0x54, ~0u, 1 },          /* DMA2 CHCR after the transfer */
+        { 0x58, 0x7fffffff, IDLE }, /* GP1(00h) */
+    };
+    uint8_t original[FIELDS][STATE_BSS_SIZE];
+    load_ps1(&ps1_state);
+    uint8_t *ram = ps1_ram();
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        if (replay)
+            reset_ps1();
+        uint32_t heartbeat = 0;
+        size_t total = 0;
+        for (unsigned field = 0; field < FIELDS; ++field) {
+            run_ps1_field();
+            CHECK(ps1_ram() == ram);
+            total += frame.audio_frames;
+            expect_ram(ram, STATE_SIGNATURE, ps1_state.signature);
+            for (size_t i = 0; i < sizeof log / sizeof *log; ++i) {
+                size_t address = PS1_BSS + log[i].offset;
+                expect_word("GPU state", address, ram_word(ram, address) & log[i].mask, log[i].value);
+            }
+            uint32_t beat = ram_word(ram, STATE_BEAT);
+            CHECK(beat > heartbeat);
+            heartbeat = beat;
+            if (replay) {
+                for (size_t offset = 0; offset < STATE_BSS_SIZE; offset += 4)
+                    expect_word("GPU state reset replay", PS1_BSS + offset, ram_word(ram, PS1_BSS + offset),
+                                ram_word(original[field], offset));
+            } else {
+                memcpy(original[field], ram + PS1_BSS, STATE_BSS_SIZE);
+            }
+        }
+        CHECK(total == (uint64_t)FIELDS * PS1_AUDIO_HZ * PS1_FPS_DEN / PS1_FPS_NUM);
+        if (replay)
+            printf("PS1 GPU state: GP1(10h) indices and mirror, NOPs, IRQ1 from CPU and DMA2; signature %08" PRIx32
+                   ", heartbeat %" PRIu32 ", %zu silent frames/%u fields; exact reset replay\n",
+                   ps1_state.signature, heartbeat, total, (unsigned)FIELDS);
+    }
+    unload_ps1();
+    run_idle();
+}
+
 static size_t polygon_pair_address(unsigned x, unsigned y)
 {
     return POLY_READBACK + ((y - POLY_READ_Y) * POLY_WIDTH + (x - POLY_READ_X)) * 2;
@@ -619,14 +796,15 @@ static void check_polygon_dma(const uint8_t *ram, bool drawn)
 {
     const struct ps1_scene *scene = guest.exe->scene;
     bool textured = scene->uv1_bits != 0, indexed = scene == &indexed_scene;
-    uint32_t draw_mask = textured ? GPU_DRAW_BITS : (1u << 9) | (3u << 11);
+    uint32_t draw_mask = GPU_DRAW_BITS;
     expect_ram(ram, POLY_GATE, guest.dma_gate);
     expect_dma_bits(ram, POLY_BOOT_GPU, GPU_DIR | draw_mask, 0);
     if (textured) {
         uint32_t mask = GPU_DRAW_BITS | GPU_COMMAND_READY | GPU_WRITE_READY;
         expect_ram(ram, TEX_STAGE, guest.dma_gate + 1);
-        expect_dma_bits(ram, TEX_UV0_GPU, mask, 0x6ca);
-        expect_dma_bits(ram, TEX_UV1_GPU, mask, scene->uv1_bits);
+        /* Mid-packet the FIFO is empty: bit 28 is set and bit 26 clear. */
+        expect_dma_bits(ram, TEX_UV0_GPU, mask, GPU_WRITE_READY | 0x6ca);
+        expect_dma_bits(ram, TEX_UV1_GPU, mask, GPU_WRITE_READY | scene->uv1_bits);
         expect_dma_bits(ram, TEX_TRI_GPU, mask, GPU_COMMAND_READY | GPU_WRITE_READY | scene->uv1_bits);
     }
     expect_ram(ram, POLY_OTC_CHCR, 2);
@@ -783,7 +961,416 @@ static void check_ps1_refusals(void)
 }
 
 #include "ps1_composition_probe.h"
+#include "ps1_display_probe.h"
 #include "ps1_projection_probe.h"
+
+static void check_ps1_spu(void)
+{
+    load_ps1(&ps1_spu);
+    uint8_t *ram = ps1_ram();
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        if (replay)
+            reset_ps1();
+        run_ps1_field();
+        CHECK(ps1_ram() == ram);
+        const uint32_t mailbox[] = {
+            0x53505534, 0x13575678, 0x200, 0x50, 0, 0, 0x90900000, 8,
+            0x208, PS1_BSS + 0x144, 16, 0x6000,
+        };
+        for (size_t i = 0; i < sizeof(mailbox)/sizeof(mailbox[0]); ++i)
+            expect_ram(ram, PS1_BSS + 4*i, mailbox[i]);
+        expect_ram(ram, PS1_BSS + 0x100, 0xfeedbeef);
+        expect_ram(ram, PS1_BSS + 0x104, 0x45670123);
+        expect_ram(ram, PS1_BSS + 0x108, 0xcdef89ab);
+        for (unsigned i = 0; i < 14; ++i)
+            expect_ram(ram, PS1_BSS + 0x10c + 4*i, 0xa001a000 + i * 0x20002);
+        expect_ram(ram, PS1_BSS + 0x144, 0xfeedbeef);
+    }
+    unload_ps1();
+    puts("SPU manual/DMA4 transfers, IRQ3/IRQ9, guards and reset replay verified");
+}
+
+/* The lid-open drive: each record holds HSTS after the command, the
+ * interrupt type, I_STAT's low byte, the response length and its bytes. */
+static void check_ps1_cdrom(void)
+{
+    load_ps1(&ps1_cdrom);
+    uint8_t *ram = ps1_ram();
+    static const uint32_t records[][2] = {
+        { 0x04040390, 0xc2100197 }, /* Test 20h: the PU-18 controller */
+        { 0x01040398, 0x00000010 }, /* Getstat: shell open */
+        { 0x02040598, 0x00008011 }, /* GetID: no disc */
+        { 0x02040598, 0x00004011 }, /* invalid command */
+        { 0x02040590, 0x00002011 }, /* Setloc, one parameter */
+        { 0x01040390, 0x00000010 }, /* Setmode */
+        { 0x02040590, 0x00008011 }, /* Setloc needs a disc */
+        { 0x01040398, 0x00000010 }, /* Getstat, left unacknowledged */
+        { 0x00000390, 0x00000000 }, /* Test 20h held back: busy, INT3 kept */
+        { 0x04040300, 0xc2100197 }, /* ... delivered after the acknowledgement */
+    };
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        if (replay)
+            reset_ps1();
+        run_ps1_field();
+        CHECK(ps1_ram() == ram);
+        expect_ram(ram, PS1_BSS, 0x4344c0de);
+        for (size_t i = 0; i < sizeof(records)/sizeof(records[0]); ++i) {
+            uint32_t at = PS1_BSS + 0x10 + 16*(uint32_t)i;
+            expect_ram(ram, at, records[i][0]);
+            expect_ram(ram, at + 4, records[i][1]);
+            expect_ram(ram, at + 8, 0);
+            expect_ram(ram, at + 12, 0);
+        }
+    }
+    unload_ps1();
+    puts("CD controller responses, IRQ2, queued command and reset replay verified");
+}
+
+#define PAD(id) (1u << RETRO_DEVICE_ID_JOYPAD_##id)
+static void check_ps1_pad(void)
+{
+    load_ps1(&ps1_pad);
+    uint8_t *ram = ps1_ram();
+    /* The guest polls port 1 after even VBlanks and port 2 after odd ones,
+       each within the frame whose input the core read. */
+    static const struct {
+        unsigned device;  /* set before the frame; ~0u keeps the last */
+        uint16_t buttons;
+        uint32_t record[2];
+    } script[] = {
+        { RETRO_DEVICE_JOYPAD, 0, { 0xff5a41ff, 0x000004ff } },
+        { ~0u, PAD(X) | PAD(SELECT), { 0xfe5a41ff, 0x000104ef } },
+        /* L3 is reported released by a digital pad. */
+        { ~0u, PAD(B) | PAD(START) | PAD(L3) | PAD(UP), { 0xe75a41ff, 0x000004bf } },
+        /* Unplugged: the line idles high and nothing pulls /ACK low. */
+        { RETRO_DEVICE_NONE, PAD(B), { 0x000000ff, 0x00010000 } },
+        { RETRO_DEVICE_NONE, PAD(B), { 0x000000ff, 0x00000000 } },
+        { RETRO_DEVICE_JOYPAD, PAD(A) | PAD(R) | PAD(LEFT) | PAD(RIGHT), { 0x5f5a41ff, 0x000104d7 } },
+        /* A joypad subclass is still a joypad. */
+        { RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1), PAD(Y) | PAD(L2) | PAD(R2) | PAD(DOWN),
+          { 0xbf5a41ff, 0x0000047c } },
+        { ~0u, 0xffff, { 0x065a41ff, 0x00010400 } },
+    };
+    enum { POLLS = sizeof(script) / sizeof(script[0]) };
+    frontend.pad_script = true;
+    for (unsigned replay = 0; replay < 2; ++replay) {
+        if (replay)
+            reset_ps1();
+        unsigned devices[2] = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+        core.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+        core.retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+        for (unsigned i = 0; i < POLLS; ++i) {
+            unsigned port = i & 1;
+            if (script[i].device != ~0u) {
+                core.retro_set_controller_port_device(port, script[i].device);
+                devices[port] = script[i].device;
+            }
+            frontend.pad_buttons[port] = script[i].buttons;
+            frontend.pad_buttons[port ^ 1] = PAD(START);
+            unsigned queries[2] = { frontend.pad_queries[0], frontend.pad_queries[1] };
+            run_ps1_field();
+            /* Sixteen buttons for each plugged port, none for an empty one. */
+            for (unsigned q = 0; q < 2; ++q) {
+                bool plugged = (devices[q] & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD;
+                CHECK(frontend.pad_queries[q] - queries[q] == (plugged ? 16u : 0u));
+            }
+            uint32_t at = PS1_BSS + 0x10 + 8 * i;
+            expect_ram(ram, at, script[i].record[0]);
+            expect_ram(ram, at + 4, script[i].record[1]);
+        }
+        CHECK(ps1_ram() == ram);
+        expect_ram(ram, PS1_BSS, ps1_pad.signature);
+    }
+    frontend.pad_script = false;
+    unload_ps1();
+    puts("Digital pads: switch bytes, /ACK and IRQ7, unplugging, subclasses and reset replay verified");
+}
+#undef PAD
+
+#define PAD(id) (1u << RETRO_DEVICE_ID_JOYPAD_##id)
+enum { DS_FIELDS = 16, DUALSHOCK = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1) };
+struct ds_record { uint8_t rx[9], acks; };
+
+/* One pass of phase1k-dualshock.exe: the guest sends one nine-byte command
+   per field (see ps1_fixtures.py) while this script plugs devices, presses
+   buttons and moves sticks. `analog` is the obelisk_ps1_analog value. */
+static void run_dualshock(const char *analog)
+{
+    static const struct {
+        unsigned device[2];   /* set before the field; ~0u keeps the last */
+        uint16_t buttons;     /* port 1; port 2 holds Start */
+        int16_t sticks[4];    /* port 1: right X, right Y, left X, left Y */
+    } script[DS_FIELDS] = {
+        { { DUALSHOCK, RETRO_DEVICE_JOYPAD }, PAD(B) | PAD(L3), { 0 } },
+        { { ~0u, ~0u }, PAD(B), { 0 } },
+        { { ~0u, ~0u }, PAD(Y), { 0 } },
+        { { ~0u, ~0u }, 0, { 0 } }, { { ~0u, ~0u }, 0, { 0 } }, { { ~0u, ~0u }, 0, { 0 } },
+        { { ~0u, ~0u }, 0, { 0 } }, { { ~0u, ~0u }, 0, { 0 } }, { { ~0u, ~0u }, 0, { 0 } },
+        { { ~0u, ~0u }, 0, { 0 } },
+        { { ~0u, ~0u }, PAD(B) | PAD(L3) | PAD(R3), { -32768, -1, 0, 32767 } },
+        { { ~0u, ~0u }, PAD(X) | PAD(SELECT), { 0x1234, -0x4000, 0x4000, -0x7f00 } },
+        { { ~0u, DUALSHOCK }, 0, { 0 } },
+        { { ~0u, ~0u }, 0, { 0 } },
+        /* A digital pad has no motors; plugging a DualShock back in starts
+           it at power-on. */
+        { { RETRO_DEVICE_JOYPAD, ~0u }, PAD(L3) | PAD(A), { 0 } },
+        { { DUALSHOCK, ~0u }, PAD(R3), { 0 } },
+    };
+    /* With the option at digital; the analog pass differs where noted. */
+    static const struct ds_record digital[DS_FIELDS] = {
+        { { 0xff, 0x41, 0x5a, 0xff, 0xbf, 0xff, 0xff, 0xff, 0xff }, 4 },  /* L3 not reported */
+        { { 0xff, 0x41, 0x5a, 0xf7, 0xff, 0xff, 0xff, 0xff, 0xff }, 4 },  /* port 2 */
+        { { 0xff, 0x41, 0x5a, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff }, 4 },  /* 43h: enter config */
+        { { 0xff, 0xf3, 0x5a, 0x01, 0x02, 0x00, 0x02, 0x01, 0x00 }, 8 },  /* 45h: LED off */
+        { { 0xff, 0xf3, 0x5a, 0x00, 0x00, 0x01, 0x01, 0x01, 0x14 }, 8 },  /* 46h, 01h */
+        { { 0xff, 0xf3, 0x5a, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00 }, 8 },  /* 47h */
+        { { 0xff, 0xf3, 0x5a, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00 }, 8 },  /* 4Ch, 01h */
+        { { 0xff, 0xf3, 0x5a, 0, 0, 0, 0, 0, 0 }, 8 },                   /* 44h: analog */
+        { { 0xff, 0xf3, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, 8 },  /* 4Dh: old map */
+        { { 0xff, 0xf3, 0x5a, 0, 0, 0, 0, 0, 0 }, 8 },                   /* 43h: leave */
+        { { 0xff, 0x73, 0x5a, 0xf9, 0xbf, 0x00, 0x7f, 0x80, 0xff }, 8 },  /* analog read */
+        { { 0xff, 0x73, 0x5a, 0xfe, 0xef, 0x92, 0x40, 0xc0, 0x01 }, 8 },
+        { { 0xff, 0x41, 0x5a, 0xf7, 0xff, 0xff, 0xff, 0xff, 0xff }, 4 },  /* new DualShock */
+        { { 0xff, 0x73, 0x5a, 0xff, 0xff, 0x80, 0x80, 0x80, 0x80 }, 8 },
+        { { 0xff, 0x41, 0x5a, 0xff, 0xdf, 0xff, 0xff, 0xff, 0xff }, 4 },  /* digital pad */
+        { { 0xff, 0x41, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, 4 },  /* R3 not reported */
+    };
+    static const struct { unsigned field; struct ds_record record; } analog_start[] = {
+        { 0, { { 0xff, 0x73, 0x5a, 0xfd, 0xbf, 0x80, 0x80, 0x80, 0x80 }, 8 } },
+        { 2, { { 0xff, 0x73, 0x5a, 0xff, 0x7f, 0x80, 0x80, 0x80, 0x80 }, 8 } },
+        { 3, { { 0xff, 0xf3, 0x5a, 0x01, 0x02, 0x01, 0x02, 0x01, 0x00 }, 8 } },  /* LED on */
+        { 12, { { 0xff, 0x73, 0x5a, 0xf7, 0xff, 0x00, 0xff, 0x80, 0x7f }, 8 } },
+        { 15, { { 0xff, 0x73, 0x5a, 0xfb, 0xff, 0x80, 0x80, 0x80, 0x80 }, 8 } },
+    };
+    /* Strong is the large motor at 257 per step, weak the small one. */
+    static const struct rumble_call rumble[] = {
+        { 11, 0, RETRO_RUMBLE_STRONG, 0x80 * 257 }, { 11, 0, RETRO_RUMBLE_WEAK, 0xffff },
+        { 13, 0, RETRO_RUMBLE_STRONG, 0xffff }, { 13, 0, RETRO_RUMBLE_WEAK, 0 },
+        { 14, 0, RETRO_RUMBLE_STRONG, 0 },
+        { 15, 0, RETRO_RUMBLE_WEAK, 0xffff },
+        /* Unload stops the motor still running. */
+        { DS_FIELDS, 0, RETRO_RUMBLE_WEAK, 0 },
+    };
+    bool start_analog = analog && strcmp(analog, "analog") == 0;
+    frontend.analog = analog;
+    frontend.offer_rumble = true;
+    frontend.rumbles = 0;
+    unsigned requests = frontend.rumble_requests;
+    load_ps1(&ps1_dualshock);
+    CHECK(frontend.rumble_requests == requests + 1);
+    uint8_t *ram = ps1_ram();
+    frontend.pad_script = true;
+    unsigned devices[2] = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+    const int16_t port2_sticks[4] = { -32768, 32767, 0, -256 };
+    memcpy(frontend.pad_sticks[1], port2_sticks, sizeof(port2_sticks));
+    for (unsigned field = 0; field < DS_FIELDS; ++field) {
+        for (unsigned port = 0; port < 2; ++port) {
+            if (script[field].device[port] != ~0u) {
+                devices[port] = script[field].device[port];
+                core.retro_set_controller_port_device(port, devices[port]);
+            }
+        }
+        frontend.pad_buttons[0] = script[field].buttons;
+        frontend.pad_buttons[1] = PAD(START);
+        memcpy(frontend.pad_sticks[0], script[field].sticks, sizeof(script[field].sticks));
+        unsigned buttons[2] = { frontend.pad_queries[0], frontend.pad_queries[1] };
+        unsigned sticks[2] = { frontend.stick_queries[0], frontend.stick_queries[1] };
+        frontend.field = field;
+        run_ps1_field();
+        /* Sixteen buttons for each port, four axes for a DualShock. */
+        for (unsigned q = 0; q < 2; ++q) {
+            bool dualshock = (devices[q] & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG;
+            CHECK(frontend.pad_queries[q] - buttons[q] == 16);
+            CHECK(frontend.stick_queries[q] - sticks[q] == (dualshock ? 4u : 0u));
+        }
+        struct ds_record expected = digital[field];
+        for (size_t i = 0; start_analog && i < sizeof(analog_start) / sizeof(analog_start[0]); ++i)
+            if (analog_start[i].field == field)
+                expected = analog_start[i].record;
+        const uint8_t *record = ram + PS1_BSS + 0x10 + 16 * field;
+        if (memcmp(record, expected.rx, 9) != 0 || record[9] != expected.acks) {
+            fprintf(stderr, "%s: field %u received", scenario, field);
+            for (unsigned i = 0; i < 10; ++i)
+                fprintf(stderr, " %02x", record[i]);
+            fprintf(stderr, "\n");
+            exit(EXIT_FAILURE);
+        }
+        for (unsigned i = 10; i < 16; ++i)
+            CHECK(record[i] == 0);
+    }
+    CHECK(ps1_ram() == ram);
+    expect_ram(ram, PS1_BSS, ps1_dualshock.signature);
+    frontend.pad_script = false;
+    frontend.field = DS_FIELDS;
+    unload_ps1();
+    enum { CALLS = sizeof(rumble) / sizeof(rumble[0]) };
+    CHECK(frontend.rumbles == CALLS);
+    for (unsigned i = 0; i < CALLS; ++i) {
+        const struct rumble_call *got = &frontend.rumble[i], *want = &rumble[i];
+        if (got->field != want->field || got->port != want->port || got->effect != want->effect ||
+            got->strength != want->strength) {
+            fprintf(stderr, "%s: rumble call %u: field %u port %u effect %u strength %u\n", scenario,
+                    i, got->field, got->port, got->effect, got->strength);
+            exit(EXIT_FAILURE);
+        }
+    }
+    frontend.offer_rumble = false;
+    frontend.analog = NULL;
+    core.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+    core.retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);
+}
+
+static void check_ps1_dualshock(void)
+{
+    /* A reload replays the digital pass exactly: each session's
+       controllers start at power-on. */
+    run_dualshock(NULL);
+    run_dualshock("digital");
+    run_dualshock("analog");
+    /* An invalid value refuses the load, naming the option. */
+    frontend.analog = "dual";
+    const struct retro_game_info game = { .path = ps1_dualshock.uri };
+    begin_io(game.path);
+    CHECK(!core.retro_load_game(&game));
+    end_io();
+    frontend.analog = NULL;
+    check_storage(NULL);
+    puts("DualShock: config mode, analog sticks, motor map, rumble calls, device switching and reload replay verified");
+}
+#undef PAD
+
+/* An empty card formatted as psx-spx's Memory Card Data Format describes;
+   frames 0-35 as the SCPH-5501 shell formats them. */
+static void format_card(uint8_t *card)
+{
+    memset(card, 0, CARD_SIZE);
+    for (unsigned n = 0; n < 64; ++n) {
+        uint8_t *frame = card + n * CARD_SECTOR;
+        if (n == 0 || n == 63) {
+            frame[0] = 'M';
+            frame[1] = 'C';
+        } else if (n < 16) {
+            frame[0] = 0xa0;
+            frame[8] = frame[9] = 0xff;
+        } else if (n < 36) {
+            memset(frame, 0xff, 4);
+            frame[8] = frame[9] = 0xff;
+        } else {
+            memset(frame, 0xff, CARD_SECTOR);
+            continue;
+        }
+        for (unsigned i = 0; i < 0x7f; ++i)
+            frame[0x7f] ^= frame[i];
+    }
+}
+
+static uint8_t card_pattern(uint8_t first, unsigned i)
+{
+    return (uint8_t)(first + 7 * i);
+}
+
+/* Appends what the card sends during a read of `sector`, holding `data`. */
+static size_t card_read_reply(uint8_t *out, uint8_t flag, unsigned sector, const uint8_t *data)
+{
+    uint8_t msb = (uint8_t)(sector >> 8), lsb = (uint8_t)sector, sum = msb ^ lsb;
+    const uint8_t head[] = { 0xff, flag, 0x5a, 0x5d, 0x00, msb, 0x5c, 0x5d, msb, lsb };
+    memcpy(out, head, sizeof(head));
+    for (unsigned i = 0; i < CARD_SECTOR; ++i) {
+        out[10 + i] = data[i];
+        sum ^= data[i];
+    }
+    out[138] = sum;
+    out[139] = 0x47;
+    return 140;
+}
+
+/* Appends what the card sends while the guest writes its pattern from
+   `first` to `sector`: each byte after the MSB echoes the one before. */
+static size_t card_write_reply(uint8_t *out, uint8_t flag, unsigned sector, uint8_t first, uint8_t end)
+{
+    uint8_t msb = (uint8_t)(sector >> 8), lsb = (uint8_t)sector;
+    const uint8_t head[] = { 0xff, flag, 0x5a, 0x5d, 0x00, msb, lsb };
+    memcpy(out, head, sizeof(head));
+    for (unsigned i = 0; i < CARD_SECTOR; ++i)
+        out[7 + i] = card_pattern(first, i);
+    out[135] = 0x5c;
+    out[136] = 0x5d;
+    out[137] = end;
+    return 138;
+}
+
+/* Runs the card guest to its signature and checks every reply, given the
+   FLAG a freshly inserted card reports (08h) or one already written (00h). */
+static void run_card_guest(const uint8_t *before, uint8_t flag)
+{
+    uint8_t *ram = ps1_ram();
+    for (unsigned field = 0; ram_word(ram, PS1_BSS) != ps1_card.signature; ++field) {
+        CHECK(field < 8);
+        run_ps1_field();
+    }
+    static uint8_t expected[706];
+    uint8_t good[CARD_SECTOR];
+    for (unsigned i = 0; i < CARD_SECTOR; ++i)
+        good[i] = card_pattern(1, i);
+    size_t n = 0;
+    const uint8_t id[] = { 0xff, flag, 0x5a, 0x5d, 0x5c, 0x5d, 0x04, 0x00, 0x00, 0x80 };
+    memcpy(expected, id, sizeof(id));
+    n += sizeof(id);
+    n += card_read_reply(expected + n, flag, 0, before);
+    n += card_write_reply(expected + n, flag, 0x3f, 1, 0x47);
+    /* The good write cleared FLAG bit 3. */
+    n += card_write_reply(expected + n, 0, 0x40, 0x80, 0x4e);
+    n += card_read_reply(expected + n, 0, 0x3ff, before + 0x3ff * CARD_SECTOR);
+    n += card_read_reply(expected + n, 0, 0x3f, good);
+    CHECK(n == sizeof(expected));
+    for (size_t i = 0; i < n; ++i) {
+        if (ram[PS1_BSS + 0x10 + i] != expected[i]) {
+            fprintf(stderr, "card reply byte %zu: %02x, expected %02x\n", i,
+                    ram[PS1_BSS + 0x10 + i], expected[i]);
+            CHECK(false);
+        }
+    }
+    /* /ACK after every byte but each command's last. */
+    const uint8_t acks[] = { 9, 139, 137, 137, 139, 139 };
+    CHECK(memcmp(ram + PS1_BSS + 4, acks, sizeof(acks)) == 0);
+}
+
+static void check_ps1_card(void)
+{
+    static uint8_t image[CARD_SIZE], saved[CARD_SIZE];
+    load_ps1(&ps1_card);
+    uint8_t *card = core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    CHECK(card && core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) == CARD_SIZE);
+    format_card(image);
+    CHECK(memcmp(card, image, CARD_SIZE) == 0);
+    /* The frontend writes a sector, as loading a save file would. */
+    for (unsigned i = 0; i < CARD_SECTOR; ++i)
+        card[0x3ff * CARD_SECTOR + i] = image[0x3ff * CARD_SECTOR + i] = (uint8_t)(0xa5 ^ (3 * i));
+    memcpy(saved, image, CARD_SIZE);
+    run_card_guest(saved, 0x08);
+    for (unsigned i = 0; i < CARD_SECTOR; ++i)
+        image[0x3f * CARD_SECTOR + i] = card_pattern(1, i);
+    CHECK(memcmp(card, image, CARD_SIZE) == 0);
+    /* Reset keeps the card, its address and its cleared FLAG. */
+    memcpy(saved, image, CARD_SIZE);
+    reset_ps1();
+    CHECK(core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM) == card);
+    run_card_guest(saved, 0x00);
+    CHECK(memcmp(card, image, CARD_SIZE) == 0);
+    /* The frontend persists the image over unload and loads it into the
+       next session, whose card is freshly inserted. */
+    memcpy(saved, card, CARD_SIZE);
+    unload_ps1();
+    load_ps1(&ps1_card);
+    card = core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    format_card(image);
+    CHECK(card && memcmp(card, image, CARD_SIZE) == 0);
+    memcpy(card, saved, CARD_SIZE);
+    run_card_guest(saved, 0x08);
+    CHECK(memcmp(card, saved, CARD_SIZE) == 0);
+    unload_ps1();
+    puts("Memory card 1: Get ID, reads, writes, bad checksum, FLAG, reset and save-RAM persistence verified");
+}
 
 static void check_ps1(void)
 {
@@ -799,11 +1386,21 @@ static void check_ps1(void)
         play_ps1(&ps1_a, (29u << 16) | 16u, false);
         check_ps1_irq();
         check_ps1_dma();
+        check_ps1_spu();
+        check_ps1_cdrom();
+        check_ps1_pad();
+        check_ps1_card();
+        check_ps1_dualshock();
         check_ps1_scene(&ps1_polygon);
         check_ps1_scene(&ps1_texture);
         check_ps1_scene(&ps1_indexed);
         check_ps1_composition();
         check_ps1_projection();
+        check_ps1_scene(&ps1_sprites);
+        check_ps1_scene(&ps1_lines);
+        check_ps1_scene(&ps1_copy);
+        check_ps1_gpu_state();
+        check_ps1_display();
         check_ps1_break();
         printf("PS1 EXE signatures %08" PRIx32 "/%08" PRIx32 "; reset replay and BREAK reporting verified\n",
                ps1_a.signature, ps1_b.signature);

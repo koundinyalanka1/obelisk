@@ -2,7 +2,8 @@
 
 from ps1_fixtures import (
     BEQ, BNE, BLOCK, BSS, ENTRY, GP, T0, T1, T2, T3, ZERO,
-    _addiu, _area, _i, _image, _li, _lw, _mfc0, _mtc0, _r, _sw, _xy,
+    GPU_IDLE, GPU_READABLE, _addiu, _area, _gp0_stream, _gpu_wait, _i, _image, _li, _lw,
+    _mfc0, _mtc0, _r, _sw, _xy,
 )
 
 
@@ -136,10 +137,7 @@ def projection_exe():
     label("draw")
     data_start = ENTRY + BLOCK
     setup_start = data_start + 4 * len(mesh)
-    words.extend((*_li(T1, setup_start), _addiu(T2, T1, 4 * len(setup))))
-    label("upload")
-    words.extend((_lw(T0, 0, T1), _addiu(T1, T1, 4)))
-    branch(BNE, T1, T2, "upload", _sw(T0, gp0, io))
+    words.extend(_gp0_stream(io, setup_start, len(setup)))
     words.extend((*_li(model, data_start), *_li(model_end, setup_start), _addiu(record, GP, logs),
                   *_li(packet, ram + packets), *_li(buckets, ram + ot)))
     label("face")
@@ -176,10 +174,12 @@ def projection_exe():
     put(io, gp1, 0x04000001)
     transfer(dma2, head, None, 0x01000401, link_chcr)
     capture(dma2, link_madr)
+    words.extend(_gpu_wait(io, GPU_IDLE))  # DrawSync: the list is drawn
     capture(gp1, draw_gpu)
     for word in (0xC0000000, _xy(x, y), _xy(width, height)):
         put(io, gp0, word)
     put(io, gp1, 0x04000003)
+    words.extend(_gpu_wait(io, GPU_READABLE))
     capture(gp1, read_gpu)
     transfer(dma2, ram + readback, (height << 16) | (width // 2), 0x01000200, read_chcr)
     capture(dma2, read_madr)

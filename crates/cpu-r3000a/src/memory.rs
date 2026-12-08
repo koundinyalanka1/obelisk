@@ -8,10 +8,20 @@ impl Cpu {
         store: bool,
     ) -> Result<(), Fault> {
         self.check_address(addr, align_mask, store)?;
-        if self.unsupported_data_mode() {
+        // Loads from the isolated cache are not modeled.
+        if self.unsupported_data_mode() || (self.isolated() && !store) {
             return Err(Fault::Unsupported);
         }
         Ok(())
+    }
+
+    /// Whether a checked store went to the isolated cache instead of memory.
+    pub(super) fn isolated_store<B: Bus>(&self, bus: &mut B, addr: u32) -> Result<bool, Fault> {
+        if self.isolated() {
+            bus.isolated_store(addr)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn access_memory<B: Bus>(
@@ -28,6 +38,20 @@ impl Cpu {
             _ => 0,
         };
         self.check_data_address(addr, align_mask, op >= 0x28)?;
+        if op >= 0x28 && self.isolated_store(bus, addr)? {
+            return Ok(Effect::Next);
+        }
+        if rt == 0 && op < 0x28 {
+            let (at, width) = match op {
+                0x20 | 0x24 => (addr, Width::Byte),
+                0x21 | 0x25 => (addr, Width::Half),
+                0x23 => (addr, Width::Word),
+                0x22 | 0x26 => (addr & !3, Width::Word),
+                _ => return Err(Fault::Reserved),
+            };
+            bus.read_discarded(at, width)?;
+            return Ok(Effect::Load(0, 0));
+        }
         let value = match op {
             0x20 => bus.read(addr, Width::Byte)? as i8 as i32 as u32,
             0x21 => bus.read(addr, Width::Half)? as i16 as i32 as u32,
@@ -51,12 +75,11 @@ impl Cpu {
                 }
             }
             0x28 | 0x29 | 0x2b => {
-                let (width, value) = match op {
-                    0x28 => (Width::Byte, t & 0xff),
-                    0x29 => (Width::Half, t & 0xffff),
-                    _ => (Width::Word, t),
-                };
-                bus.write(addr, width, value)?;
+                match op {
+                    0x28 => bus.write_byte(addr, t)?,
+                    0x29 => bus.write(addr, Width::Half, t & 0xffff)?,
+                    _ => bus.write(addr, Width::Word, t)?,
+                }
                 return Ok(Effect::Next);
             }
             0x2a | 0x2e => {

@@ -1,5 +1,6 @@
 [package]
 name = "emu-common"
+description = "Aligned guest memory and SHA-1 used by the core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

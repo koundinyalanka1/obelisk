@@ -1,0 +1,84 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+// The retained objects live until the session ends. A single staging buffer
+// suffices because the frame sink waits for the command buffer to finish.
+void *ob_metal_create(const char *source, const char *raster, size_t batchBytes) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) return NULL;
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:&error];
+        if (!library) return NULL;
+        MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"screen_vertex"];
+        desc.fragmentFunction = [library newFunctionWithName:@"ps1_scanout"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        id<MTLBuffer> vram = [device newBufferWithLength:1024 * 512 * 2 options:MTLResourceStorageModeShared];
+        id<MTLLibrary> kernels = [device newLibraryWithSource:@(raster) options:nil error:&error];
+        id<MTLFunction> function = [kernels newFunctionWithName:@"ps1_raster"];
+        if (!function) return NULL;
+        id<MTLComputePipelineState> draw = [device newComputePipelineStateWithFunction:function error:&error];
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLBuffer> batch = [device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared];
+        if (!pipeline || !vram || !draw || !queue || !batch) return NULL;
+        return (__bridge_retained void *)@[pipeline, vram, draw, queue, batch];
+    }
+}
+
+void ob_metal_destroy(void *objects) { (void)CFBridgingRelease(objects); }
+
+void ob_metal_stage(void *objects, const uint16_t *vram) {
+    NSArray *resources = (__bridge NSArray *)objects;
+    id<MTLBuffer> buffer = resources[1];
+    memcpy(buffer.contents, vram, buffer.length);
+}
+
+bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, void *target) {
+    @autoreleasepool {
+        NSArray *resources = (__bridge NSArray *)objects;
+        id<MTLRenderPipelineState> pipeline = resources[0];
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command;
+        id<MTLTexture> texture = (__bridge id<MTLTexture>)target;
+        if (!cb || !texture || cb.device != pipeline.device || texture.device != pipeline.device ||
+            texture.pixelFormat != MTLPixelFormatBGRA8Unorm) return false;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!encoder) return false;
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setFragmentBuffer:resources[1] offset:0 atIndex:0];
+        [encoder setFragmentBytes:display length:4 * sizeof(uint32_t) atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+        return true;
+    }
+}
+
+bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, const size_t ranges[4]) {
+    @autoreleasepool {
+        NSArray *resources = (__bridge NSArray *)objects;
+        id<MTLBuffer> pixels = resources[1], spans = resources[4];
+        id<MTLCommandQueue> queue = resources[3];
+        if (bytes > spans.length) return false;
+        memcpy((uint8_t *)pixels.contents + ranges[0], (uint8_t *)vram + ranges[0], ranges[1]);
+        memcpy(spans.contents, batch, bytes);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        if (!encoder) return false;
+        [encoder setComputePipelineState:resources[2]];
+        [encoder setBuffer:pixels offset:0 atIndex:0];
+        [encoder setBuffer:spans offset:0 atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        memcpy((uint8_t *)vram + ranges[2], (uint8_t *)pixels.contents + ranges[2], ranges[3]);
+        memcpy(batch, spans.contents, bytes);
+        return true;
+    }
+}

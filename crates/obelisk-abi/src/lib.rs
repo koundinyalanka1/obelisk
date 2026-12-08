@@ -3,6 +3,8 @@
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
+pub mod retropal_metal;
+
 pub mod raw {
     use core::ffi::{c_char, c_double, c_float, c_uint, c_void};
 
@@ -10,6 +12,7 @@ pub mod raw {
     pub const ENVIRONMENT_SET_MESSAGE: u32 = 6;
     pub const ENVIRONMENT_SET_MEMORY_MAPS: u32 = 36 | 0x10000;
     pub const ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: u32 = 42 | 0x10000;
+    pub const MEMORY_SAVE_RAM: u32 = 0;
     pub const MEMORY_SYSTEM_RAM: u32 = 2;
     pub const MEMDESC_SYSTEM_RAM: u64 = 1 << 2;
     pub const ENVIRONMENT_GET_VFS_INTERFACE: u32 = 45 | 0x10000;
@@ -17,9 +20,90 @@ pub mod raw {
     pub const VFS_FILE_ACCESS_HINT_NONE: u32 = 0;
     pub const VFS_SEEK_POSITION_START: core::ffi::c_int = 0;
     pub const ENVIRONMENT_SET_PIXEL_FORMAT: u32 = 10;
+    pub const ENVIRONMENT_SET_SYSTEM_AV_INFO: u32 = 32;
+    pub const ENVIRONMENT_SET_GEOMETRY: u32 = 37;
     pub const ENVIRONMENT_SET_SUPPORT_NO_GAME: u32 = 18;
     pub const PIXEL_FORMAT_XRGB8888: u32 = 1;
+    pub const ENVIRONMENT_GET_SYSTEM_DIRECTORY: u32 = 9;
+    pub const GET_VARIABLE: u32 = 15;
+    pub const SET_VARIABLES: u32 = 16;
+    pub const REGION_PAL: u32 = 1;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Variable {
+        pub key: *const c_char,
+        pub value: *const c_char,
+    }
     pub const REGION_NTSC: u32 = 0;
+    pub const DEVICE_NONE: u32 = 0;
+    pub const DEVICE_JOYPAD: u32 = 1;
+    /// A device subclass keeps its base type in the low 8 bits.
+    pub const DEVICE_TYPE_SHIFT: u32 = 8;
+    pub const DEVICE_ID_JOYPAD_B: u32 = 0;
+    pub const DEVICE_ID_JOYPAD_Y: u32 = 1;
+    pub const DEVICE_ID_JOYPAD_SELECT: u32 = 2;
+    pub const DEVICE_ID_JOYPAD_START: u32 = 3;
+    pub const DEVICE_ID_JOYPAD_UP: u32 = 4;
+    pub const DEVICE_ID_JOYPAD_DOWN: u32 = 5;
+    pub const DEVICE_ID_JOYPAD_LEFT: u32 = 6;
+    pub const DEVICE_ID_JOYPAD_RIGHT: u32 = 7;
+    pub const DEVICE_ID_JOYPAD_A: u32 = 8;
+    pub const DEVICE_ID_JOYPAD_X: u32 = 9;
+    pub const DEVICE_ID_JOYPAD_L: u32 = 10;
+    pub const DEVICE_ID_JOYPAD_R: u32 = 11;
+    pub const DEVICE_ID_JOYPAD_L2: u32 = 12;
+    pub const DEVICE_ID_JOYPAD_R2: u32 = 13;
+    pub const DEVICE_ID_JOYPAD_L3: u32 = 14;
+    pub const DEVICE_ID_JOYPAD_R3: u32 = 15;
+    pub const DEVICE_ANALOG: u32 = 5;
+    pub const DEVICE_INDEX_ANALOG_LEFT: u32 = 0;
+    pub const DEVICE_INDEX_ANALOG_RIGHT: u32 = 1;
+    pub const DEVICE_ID_ANALOG_X: u32 = 0;
+    pub const DEVICE_ID_ANALOG_Y: u32 = 1;
+    pub const ENVIRONMENT_SET_INPUT_DESCRIPTORS: u32 = 11;
+    pub const ENVIRONMENT_GET_RUMBLE_INTERFACE: u32 = 23;
+    pub const ENVIRONMENT_SET_CONTROLLER_INFO: u32 = 35;
+    pub const RUMBLE_STRONG: c_uint = 0;
+    pub const RUMBLE_WEAK: c_uint = 1;
+
+    /// `RETRO_DEVICE_SUBCLASS(base, id)`.
+    pub const fn device_subclass(base: u32, id: u32) -> u32 {
+        ((id + 1) << DEVICE_TYPE_SHIFT) | base
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RetroControllerDescription {
+        pub desc: *const c_char,
+        pub id: c_uint,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RetroControllerInfo {
+        pub types: *const RetroControllerDescription,
+        pub num_types: c_uint,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RetroInputDescriptor {
+        pub port: c_uint,
+        pub device: c_uint,
+        pub index: c_uint,
+        pub id: c_uint,
+        pub description: *const c_char,
+    }
+
+    /// `retro_set_rumble_state_t`; the effect is a `retro_rumble_effect`.
+    pub type SetRumbleState =
+        unsafe extern "C" fn(port: c_uint, effect: c_uint, strength: u16) -> bool;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct RetroRumbleInterface {
+        pub set_rumble_state: Option<SetRumbleState>,
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone)]

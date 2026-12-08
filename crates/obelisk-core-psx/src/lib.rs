@@ -2,21 +2,32 @@ use core::ffi::{CStr, c_char, c_uint, c_void};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use obelisk_abi::raw::{
-    API_VERSION, AudioSample, AudioSampleBatch, ENVIRONMENT_SET_PIXEL_FORMAT,
+    API_VERSION, AudioSample, AudioSampleBatch, DEVICE_JOYPAD, ENVIRONMENT_SET_PIXEL_FORMAT,
     ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, ENVIRONMENT_SET_SUPPORT_NO_GAME, Environment, InputPoll,
-    InputState, MEMORY_SYSTEM_RAM, PIXEL_FORMAT_XRGB8888, REGION_NTSC, RetroGameGeometry,
-    RetroGameInfo, RetroSystemAvInfo, RetroSystemInfo, RetroSystemTiming, VideoRefresh,
+    InputState, MEMORY_SAVE_RAM, MEMORY_SYSTEM_RAM, PIXEL_FORMAT_XRGB8888, REGION_NTSC,
+    RetroGameGeometry, RetroGameInfo, RetroSystemAvInfo, RetroSystemInfo, RetroSystemTiming,
+    VideoRefresh,
 };
 use vfs::FrontendVfs;
 
+mod devices;
 #[cfg(feature = "diagnostic")]
 mod diagnostic;
+mod firmware;
 #[cfg(feature = "diagnostic")]
 mod hardware;
+mod input;
 #[cfg(feature = "diagnostic")]
 mod negotiation;
 mod playstation;
+mod playstation_video;
+#[cfg(not(target_os = "ios"))]
+mod playstation_vulkan;
+pub mod ps1;
+pub mod ps2;
 mod vfs;
+#[cfg(any(not(target_os = "ios"), feature = "diagnostic"))]
+mod vulkan_context;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +44,17 @@ struct Callbacks {
     batch: AudioSampleBatch,
     poll: InputPoll,
     input: InputState,
+}
+
+/// The device the frontend plugged into each PS1 controller port. Libretro
+/// assumes a joypad in every port until told otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ports([c_uint; 2]);
+
+impl Default for Ports {
+    fn default() -> Self {
+        Self([DEVICE_JOYPAD; 2])
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +77,7 @@ struct Runtime {
     phase: Phase,
     epoch: u64,
     no_game_accepted: bool,
+    ports: Ports,
 }
 
 impl Runtime {
@@ -119,22 +142,23 @@ extern "C" fn retro_set_environment(callback: Environment) {
         if runtime().epoch != epoch {
             return;
         }
-        let mut enabled = cfg!(feature = "diagnostic");
+        let mut enabled = true;
         let accepted = unsafe { env(ENVIRONMENT_SET_SUPPORT_NO_GAME, (&raw mut enabled).cast()) };
         if runtime().epoch != epoch {
             return;
         }
         let vfs = FrontendVfs::negotiate(env);
-        #[cfg(feature = "diagnostic")]
-        {
-            if runtime().epoch != epoch {
-                return;
-            }
-            hardware::register(env);
+        if runtime().epoch != epoch {
+            return;
         }
+        firmware::register_options(env);
+        if runtime().epoch != epoch {
+            return;
+        }
+        input::register(env);
         let mut rt = runtime();
         if rt.epoch == epoch {
-            rt.no_game_accepted = cfg!(feature = "diagnostic") && accepted;
+            rt.no_game_accepted = accepted;
             rt.vfs = vfs;
         }
     }
@@ -200,17 +224,14 @@ unsafe extern "C" fn retro_get_system_av_info(info: *mut RetroSystemAvInfo) {
     if info.is_null() {
         return;
     }
-    let (w, h, ratio, fps, rate) = if runtime().ps1.is_some() {
-        (
-            ps1_core::WIDTH as u32,
-            ps1_core::HEIGHT as u32,
-            4.0 / 3.0,
-            ps1_core::FRAME_RATE,
-            ps1_core::AUDIO_HZ,
-        )
-    } else {
-        (SIDE, SIDE, 1.0, f64::from(FPS), SAMPLE_RATE)
-    };
+    let session = runtime().ps1.clone();
+    if let Some(session) = session {
+        unsafe {
+            info.write(session.av_info());
+        }
+        return;
+    }
+    let (w, h, ratio, fps, rate) = (SIDE, SIDE, 1.0, f64::from(FPS), SAMPLE_RATE);
     unsafe {
         info.write(RetroSystemAvInfo {
             geometry: RetroGameGeometry {
@@ -231,10 +252,11 @@ unsafe extern "C" fn retro_get_system_av_info(info: *mut RetroSystemAvInfo) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn retro_load_game(game: *const RetroGameInfo) -> bool {
     if let Some(game) = unsafe { game.as_ref() } {
-        return !game.path.is_null() && playstation::load(unsafe { CStr::from_ptr(game.path) });
+        return !game.path.is_null()
+            && playstation::load(Some(unsafe { CStr::from_ptr(game.path) }));
     }
     if !cfg!(feature = "diagnostic") {
-        return false;
+        return playstation::load(None);
     }
     let (env, epoch) = {
         let mut rt = runtime();
@@ -300,8 +322,9 @@ extern "C" fn retro_run() {
     if let Some(session) = &rt.ps1 {
         let session = Arc::clone(session);
         let token = session.generation();
+        let ports = rt.ports;
         drop(rt);
-        session.run(callbacks, token);
+        session.run(callbacks, ports, token);
     } else {
         #[cfg(feature = "diagnostic")]
         {
@@ -321,12 +344,19 @@ extern "C" fn retro_reset() {
     }
 }
 
+/// Takes effect at the next `retro_run`. A port beyond the second is
+/// ignored. A joypad plugs a digital pad, an analog device a DualShock, and
+/// anything else leaves the port empty.
 #[unsafe(no_mangle)]
-extern "C" fn retro_set_controller_port_device(_: c_uint, _: c_uint) {}
+extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint) {
+    if let Some(slot) = runtime().ports.0.get_mut(port as usize) {
+        *slot = device;
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_region() -> c_uint {
-    REGION_NTSC
+    runtime().ps1.as_ref().map_or(REGION_NTSC, |s| s.region)
 }
 
 #[unsafe(no_mangle)]
@@ -352,20 +382,23 @@ extern "C" fn retro_cheat_set(_: c_uint, _: bool, _: *const c_char) {}
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
-    if id != MEMORY_SYSTEM_RAM {
+    let rt = runtime();
+    let Some(session) = rt.ps1.as_ref() else {
         return core::ptr::null_mut();
+    };
+    match id {
+        MEMORY_SYSTEM_RAM => session.ram(),
+        // Memory card 1, which the frontend loads and persists.
+        MEMORY_SAVE_RAM => session.card(),
+        _ => core::ptr::null_mut(),
     }
-    runtime()
-        .ps1
-        .as_ref()
-        .map_or(core::ptr::null_mut(), |s| s.ram())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
-    if id == MEMORY_SYSTEM_RAM && runtime().ps1.is_some() {
-        ps1_core::RAM_SIZE
-    } else {
-        0
+    match (id, runtime().ps1.is_some()) {
+        (MEMORY_SYSTEM_RAM, true) => crate::ps1::RAM_SIZE,
+        (MEMORY_SAVE_RAM, true) => crate::ps1::CARD_SIZE,
+        _ => 0,
     }
 }

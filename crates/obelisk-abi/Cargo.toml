@@ -1,5 +1,6 @@
 [package]
 name = "obelisk-abi"
+description = "Pinned Libretro C layouts and frontend callback contracts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

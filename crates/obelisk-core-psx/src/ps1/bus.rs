@@ -1,0 +1,468 @@
+use cpu_r3000a::{Bus, BusFault, Width};
+use emu_common::PageRam;
+
+use crate::devices::cdrom::Tray;
+use crate::devices::gpu::Gpu;
+use crate::devices::iop::{IopDevices, Register, bytes, width_mask};
+use crate::devices::raster::Video;
+use crate::ps1::RAM_SIZE;
+
+#[cfg(test)]
+mod display_tests;
+#[cfg(test)]
+mod dma_tests;
+#[cfg(test)]
+mod tests;
+
+const SCRATCH_BASE: u32 = 0x1f80_0000;
+const SCRATCH_SIZE: usize = 1024;
+const GP0: u32 = 0x1f80_1810;
+const GP1: u32 = 0x1f80_1814;
+const BIOS_BASE: u32 = 0x1fc0_0000;
+const CACHE_CONTROL: u32 = 0xfffe_0130;
+/// DEV0 (expansion 1) with its 512 KiB window.
+const DEV0: core::ops::RangeInclusive<u32> = 0x1f00_0000..=0x1f07_ffff;
+const POST: u32 = 0x1f80_2041;
+
+/// Memory control (psx-spx): two base addresses, six delay/size registers
+/// and COM_DELAY, then DRAM_CTRL, at the values the BIOS writes.
+const CONTROL_BASE: u32 = 0x1f80_1000;
+const DRAM_CTRL: u32 = 0x1f80_1060;
+const CONTROL_RESET: [u32; 9] = [
+    0x1f00_0000,
+    0x1f80_2000,
+    0x0013_243f,
+    0x0000_3022,
+    0x0013_243f,
+    0x2009_31e1,
+    0x0002_0843,
+    0x0007_0777,
+    0x0003_1125,
+];
+const DRAM_RESET: u32 = 0x0000_0b88;
+/// Cache control after the BIOS: scratchpad (bits 3 and 7) and code cache
+/// (bit 11) enabled. A direct-boot program starts here.
+const CACHE_AFTER_BIOS: u32 = 0x0001_e988;
+const SCRATCH_ENABLE: u32 = (1 << 3) | (1 << 7);
+const CODE_CACHE: u32 = 1 << 11;
+
+/// A bus access the model refused, recorded for the halt report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Fetch(u32),
+    Read { addr: u32, bytes: u8 },
+    Write { addr: u32, bytes: u8, value: u32 },
+}
+
+enum Target {
+    Ram(usize),
+    Scratch(usize),
+    Bios(usize),
+    Dev0,
+    Dev8,
+    Post,
+    Control(usize),
+    Dram,
+    CacheControl,
+    Device(u32),
+    Gp0,
+    Gp1,
+}
+
+/// The /RAS0 bank size DRAM_CTRL selects, if the model supports it: 2, 4
+/// or 8 MiB over the 2 MiB of RAM, which then repeats. A 1 MiB bank or an
+/// enabled /RAS1 bank is refused: a retail console has no chips there.
+fn ram_window(dram: u32) -> Option<u32> {
+    if dram & (1 << 10) != 0 {
+        return None;
+    }
+    let size = (1 << 20) << ((((dram >> 9) & 1) << 1) | ((dram >> 11) & 1));
+    (size >= RAM_SIZE as u32).then_some(size)
+}
+
+fn read_le(data: &[u8], offset: usize, len: usize) -> Result<u32, BusFault> {
+    let src = data.get(offset..offset + len).ok_or(BusFault::Unmapped)?;
+    let mut word = [0; 4];
+    word[..len].copy_from_slice(src);
+    Ok(u32::from_le_bytes(word))
+}
+
+pub(crate) struct Ps1Bus {
+    ram: PageRam,
+    scratch: [u8; SCRATCH_SIZE],
+    /// The firmware ROM of a firmware boot; a direct boot has none.
+    bios: Option<Box<[u8]>>,
+    reset_video: Video,
+    control: [u32; 9],
+    dram: u32,
+    /// Bytes of physical address space DRAM_CTRL maps to RAM.
+    ram_window: u32,
+    cache_control: u32,
+    /// The last value written to the POST port.
+    post: u8,
+    refused: Option<Access>,
+    pub(crate) io: IopDevices,
+    pub(super) gpu: Gpu,
+}
+
+impl Ps1Bus {
+    pub(crate) fn new() -> Option<Self> {
+        Some(Self {
+            ram: PageRam::new(RAM_SIZE)?,
+            scratch: [0; SCRATCH_SIZE],
+            bios: None,
+            reset_video: Video::RESET,
+            control: CONTROL_RESET,
+            dram: DRAM_RESET,
+            ram_window: 8 << 20,
+            cache_control: CACHE_AFTER_BIOS,
+            post: 0,
+            refused: None,
+            io: IopDevices::power_on(Tray::Open)?,
+            gpu: Gpu::new()?,
+        })
+    }
+
+    /// Installs a firmware ROM. Reset then starts with the cache control
+    /// cleared, so the scratchpad stays off until the firmware enables it.
+    pub(crate) fn install_bios(&mut self, rom: Box<[u8]>, pal: bool) {
+        self.reset_video.mode = u8::from(pal) << 3;
+        self.bios = Some(rom);
+        self.reset();
+    }
+
+    pub(crate) fn has_bios(&self) -> bool {
+        self.bios.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn post(&self) -> u8 {
+        self.post
+    }
+
+    pub(crate) fn take_refused(&mut self) -> Option<Access> {
+        self.refused.take()
+    }
+
+    fn decode(&self, addr: u32, len: usize) -> Result<Target, BusFault> {
+        if addr & (len as u32 - 1) != 0 {
+            return Err(BusFault::Unsupported);
+        }
+        let segment = addr >> 29;
+        if !matches!(segment, 0 | 4 | 5) {
+            return match addr {
+                CACHE_CONTROL if len == 4 => Ok(Target::CacheControl),
+                0xfffe_0000..=0xfffe_01ff => Err(BusFault::Unsupported),
+                _ => Err(BusFault::Unmapped),
+            };
+        }
+        match addr & 0x1fff_ffff {
+            p @ 0..=0x007f_ffff if p < self.ram_window => {
+                Ok(Target::Ram(p as usize & (RAM_SIZE - 1)))
+            }
+            0..=0x007f_ffff => Err(BusFault::Unmapped),
+            p @ SCRATCH_BASE..=0x1f80_03ff if segment != 5 => {
+                if self.cache_control & SCRATCH_ENABLE == SCRATCH_ENABLE {
+                    Ok(Target::Scratch((p - SCRATCH_BASE) as usize))
+                } else {
+                    Err(BusFault::Unsupported)
+                }
+            }
+            p @ CONTROL_BASE..=0x1f80_1023 if len == 4 => {
+                Ok(Target::Control(((p - CONTROL_BASE) >> 2) as usize))
+            }
+            DRAM_CTRL if len == 4 => Ok(Target::Dram),
+            GP0 if len == 4 => Ok(Target::Gp0),
+            GP1 if len == 4 => Ok(Target::Gp1),
+            p @ 0x1f80_2000..=0x1f80_3fff => {
+                let window = 1u32 << ((self.control[7] >> 16) & 31);
+                // An 8-bit wide region splits wider accesses into bytes
+                // (psx-spx memory control): a wide read is four, or two,
+                // reads of an unattached device.
+                let eight_bit = self.control[7] & (1 << 12) == 0;
+                if p - 0x1f80_2000 + len as u32 > window {
+                    Err(BusFault::Unmapped)
+                } else if p == POST && len == 1 {
+                    Ok(Target::Post)
+                } else if (p..p + len as u32).contains(&POST) || (len != 1 && !eight_bit) {
+                    Err(BusFault::Unsupported)
+                } else {
+                    Ok(Target::Dev8)
+                }
+            }
+            p @ 0x1f80_1000..=0x1f80_1fff => Ok(Target::Device(p)),
+            p if DEV0.contains(&p) => Ok(Target::Dev0),
+            p @ BIOS_BASE..=0x1fc7_ffff if self.bios.is_some() => {
+                Ok(Target::Bios((p - BIOS_BASE) as usize))
+            }
+            0x1f00_0000..=0x1f7f_ffff | 0x1fc0_0000..=0x1fc7_ffff => Err(BusFault::Unsupported),
+            _ => Err(BusFault::Unmapped),
+        }
+    }
+
+    fn write_control(&mut self, index: usize, value: u32) -> Result<(), BusFault> {
+        match index {
+            // Moving an expansion region is not modeled; the BIOS writes
+            // the usual bases.
+            0 | 1 if value & 0x00ff_ffff != CONTROL_RESET[index] & 0x00ff_ffff => {
+                Err(BusFault::Unsupported)
+            }
+            0 | 1 => Ok(()),
+            // Bits 21-23 read zero and bit 28 is a write-one-to-clear error
+            // flag that the model never sets. Timings are not modeled.
+            2..=7 => {
+                self.control[index] = value & 0xef1f_ffff;
+                Ok(())
+            }
+            8 => {
+                self.control[8] = value & 0xffff;
+                Ok(())
+            }
+            _ => Err(BusFault::Unsupported),
+        }
+    }
+
+    pub(crate) fn ram(&self) -> &[u8] {
+        self.ram.as_slice()
+    }
+    pub(crate) fn ram_mut(&mut self) -> &mut [u8] {
+        self.ram.as_mut_slice()
+    }
+    pub(crate) fn ram_ptr(&mut self) -> *mut u8 {
+        self.ram.as_mut_ptr()
+    }
+    pub(crate) fn reset(&mut self) {
+        self.ram_mut().fill(0);
+        self.scratch.fill(0);
+        self.control = CONTROL_RESET;
+        self.dram = DRAM_RESET;
+        self.ram_window = 8 << 20;
+        self.cache_control = if self.bios.is_some() {
+            0
+        } else {
+            CACHE_AFTER_BIOS
+        };
+        self.post = 0;
+        self.refused = None;
+        self.io.reset(self.reset_video);
+        self.gpu.reset(self.reset_video);
+    }
+
+    /// Advances the GPU, which draws alongside the CPU, by `ticks` of guest
+    /// time, and latches an IRQ1 it raises.
+    pub(crate) fn advance_gpu(&mut self, ticks: u32) -> Result<(), BusFault> {
+        if self.gpu.busy() {
+            self.gpu.advance(ticks)?;
+            self.latch_gpu_irq();
+        }
+        Ok(())
+    }
+
+    /// Lets the GPU finish its queue at once and returns the ticks it took.
+    #[cfg(test)]
+    pub(crate) fn finish_gpu(&mut self) -> u32 {
+        let spent = self.gpu.finish();
+        self.latch_gpu_irq();
+        spent
+    }
+
+    fn latch_gpu_irq(&mut self) {
+        if self.gpu.take_irq_edge() {
+            self.io.timing.gpu_irq();
+        }
+    }
+
+    pub(super) fn step_dma(&mut self) -> Result<Option<u32>, BusFault> {
+        let stable_read = self.control[5] & 0x0f00_0000 != 0;
+        let ticks = self
+            .io
+            .step_dma(self.ram.as_mut_slice(), &mut self.gpu, stable_read)?;
+        self.latch_gpu_irq();
+        Ok(ticks)
+    }
+
+    fn memory_mut(&mut self, target: Target, len: usize) -> Result<&mut [u8], BusFault> {
+        let (memory, offset) = match target {
+            Target::Ram(offset) => (self.ram_mut(), offset),
+            Target::Scratch(offset) => (self.scratch.as_mut_slice(), offset),
+            _ => return Err(BusFault::Unsupported),
+        };
+        memory
+            .get_mut(offset..offset + len)
+            .ok_or(BusFault::Unmapped)
+    }
+}
+
+impl Ps1Bus {
+    fn fetch(&mut self, addr: u32) -> Result<u32, BusFault> {
+        match self.decode(addr, 4)? {
+            // Without firmware there is no kernel behind the A0h, B0h and C0h
+            // call vectors.
+            Target::Ram(0xa0 | 0xb0 | 0xc0) if self.bios.is_none() => Err(BusFault::Unsupported),
+            Target::Ram(offset) => read_le(self.ram(), offset, 4),
+            Target::Bios(offset) => read_le(self.bios.as_deref().unwrap_or(&[]), offset, 4),
+            // The scratchpad is not executable (psx-spx).
+            Target::Scratch(_) => Err(BusFault::Unmapped),
+            _ => Err(BusFault::Unsupported),
+        }
+    }
+
+    fn load(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
+        let len = bytes(width);
+        match self.decode(addr, len)? {
+            Target::Ram(offset) => read_le(self.ram(), offset, len),
+            Target::Scratch(offset) => read_le(&self.scratch, offset, len),
+            Target::Bios(offset) => read_le(self.bios.as_deref().unwrap_or(&[]), offset, len),
+            // No expansion is attached: the bus reads all ones.
+            Target::Dev0 | Target::Dev8 => Ok(width_mask(len)),
+            Target::Control(index) => Ok(self.control[index]),
+            Target::Dram => Ok(self.dram),
+            Target::CacheControl => Ok(self.cache_control),
+            Target::Device(p) => self.io.read(p, width),
+            Target::Gp0 => self.gpu.read_gp0(),
+            Target::Gp1 => Ok(self.gpu.status_at(self.io.timing.beam())),
+            Target::Post => Err(BusFault::Unsupported),
+        }
+    }
+
+    fn store(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault> {
+        let len = bytes(width);
+        match self.decode(addr, len)? {
+            Target::Device(p) => self.io.write(p, width, value)?,
+            Target::Gp0 => {
+                self.gpu.write_gp0(value)?;
+                self.latch_gpu_irq();
+            }
+            Target::Gp1 => {
+                self.gpu.write_gp1(value)?;
+                self.io.timing.set_video(self.gpu.video());
+            }
+            Target::Control(index) => self.write_control(index, value)?,
+            Target::Dram => {
+                self.ram_window = ram_window(value).ok_or(BusFault::Unsupported)?;
+                self.dram = value;
+            }
+            // Bits 6 and 10 read zero.
+            Target::CacheControl => self.cache_control = value & !0x440,
+            // No peripheral drives this bus. Wide writes are not needed yet.
+            Target::Dev8 if len != 1 => return Err(BusFault::Unsupported),
+            Target::Dev8 => {}
+            Target::Post => self.post = value as u8,
+            Target::Bios(_) | Target::Dev0 => return Err(BusFault::Unsupported),
+            target => self
+                .memory_mut(target, len)?
+                .copy_from_slice(&value.to_le_bytes()[..len]),
+        }
+        Ok(())
+    }
+
+    fn store_masked(&mut self, aligned: u32, value: u32, lanes: u8) -> Result<(), BusFault> {
+        if lanes & !0x0f != 0 {
+            return Err(BusFault::Unsupported);
+        }
+        if lanes == 0x0f {
+            return self.store(aligned, Width::Word, value);
+        }
+        let target = self.decode(aligned, 4)?;
+        if let Target::Device(p) = target
+            && let Some(Register::Dma(reg)) = Register::decode(p, 4)
+        {
+            let mask = u32::from_le_bytes(core::array::from_fn(|i| {
+                if lanes & (1 << i) != 0 { 255 } else { 0 }
+            }));
+            self.io.write_dma(reg, value, mask);
+            return Ok(());
+        }
+        let dst = self.memory_mut(target, 4)?;
+        for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
+            if lanes & (1 << i) != 0 {
+                dst[i] = byte;
+            }
+        }
+        Ok(())
+    }
+
+    fn record<T>(&mut self, result: Result<T, BusFault>, access: Access) -> Result<T, BusFault> {
+        if matches!(result, Err(BusFault::Unsupported)) {
+            self.refused = Some(access);
+        }
+        result
+    }
+}
+
+impl Bus for Ps1Bus {
+    fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault> {
+        let result = self.fetch(addr);
+        self.record(result, Access::Fetch(addr))
+    }
+
+    fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
+        let result = self.load(addr, width);
+        let bytes = bytes(width) as u8;
+        self.record(result, Access::Read { addr, bytes })
+    }
+
+    /// GPUREAD outside a readback returns a latch whose power-on and
+    /// post-GP1(00h) values were never captured, and an empty SIO0 FIFO a
+    /// byte psx-spx leaves open. A discarded read, such as the GPU detection
+    /// psx-spx lists or the kernel draining the FIFO, needs no value.
+    fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
+        let len = bytes(width);
+        let result = match self.decode(addr, len) {
+            Ok(Target::Gp0) => self.gpu.read_gp0_discarded(),
+            Ok(Target::Device(p)) => self.io.read_discarded(p, width),
+            _ => self.load(addr, width).map(drop),
+        };
+        let bytes = len as u8;
+        self.record(result, Access::Read { addr, bytes })
+    }
+
+    fn write(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault> {
+        let result = self.store(addr, width, value);
+        let bytes = bytes(width) as u8;
+        self.record(result, Access::Write { addr, bytes, value })
+    }
+
+    fn write_byte(&mut self, addr: u32, source: u32) -> Result<(), BusFault> {
+        let result = self.store(addr, Width::Byte, source);
+        self.record(
+            result,
+            Access::Write {
+                addr,
+                bytes: 1,
+                value: source & 0xff,
+            },
+        )
+    }
+
+    fn write_masked32(&mut self, aligned: u32, value: u32, lanes: u8) -> Result<(), BusFault> {
+        let result = self.store_masked(aligned, value, lanes);
+        let bytes = lanes.count_ones() as u8;
+        self.record(
+            result,
+            Access::Write {
+                addr: aligned,
+                bytes,
+                value,
+            },
+        )
+    }
+
+    /// The code cache takes isolated stores while it is enabled; it is not
+    /// modeled, so they change nothing. Otherwise their target is unknown.
+    fn isolated_store(&mut self, addr: u32) -> Result<(), BusFault> {
+        let result = if self.cache_control & CODE_CACHE != 0 {
+            Ok(())
+        } else {
+            Err(BusFault::Unsupported)
+        };
+        self.record(
+            result,
+            Access::Write {
+                addr,
+                bytes: 4,
+                value: 0,
+            },
+        )
+    }
+}

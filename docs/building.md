@@ -1,6 +1,10 @@
 # Building, verification and regenerating artifacts
 
-Everything under `target/`, `.tools/` and `.venv/` can be regenerated and is not source. The production core needs only Cargo plus the vendored crates; it does not need network access, Python, a C compiler, a Vulkan SDK or `chdman`.
+Everything under `target/`, `.tools/` and `.venv/` can be regenerated and is not source. Production builds use Cargo and the vendored crates. Linking the iOS Metal backend also uses Xcode and the iOS SDK. The shaders are checked in so ordinary builds work offline.
+
+The desktop PS1 release probes create a Vulkan device and read back the images returned by the core. On Linux use Vulkan development headers, a loader and an ICD. On macOS set `VULKAN_SDK`, or install the Android Studio emulator and NDK. The latter includes a host loader, SwiftShader and Vulkan headers. On Android the Vulkan test frontend is built for API 24 or newer.
+
+To verify or regenerate PS1 shader assets, run `python3 crates/gpu-hal/shaders/compile_ps1.py --check` with `glslc` and `spirv-cross` on PATH. Omit `--check` to regenerate after editing the GLSL. Metal compilation consumes the generated MSL directly on the frontend’s device. The machine-only firmware example uses `cargo run --release -p obelisk-core-psx --features reference --example firmware_bringup -- BIOS.bin`.
 
 ## Scripts
 
@@ -17,7 +21,7 @@ scripts/clean.sh --dry-run          # list what would be removed
 |---|---|---|
 | `release` (default) | `cargo build --release -p obelisk-core-psx` → `target/release/libobelisk_psx_libretro.{dylib,so}` | `cargo` |
 | `diagnostic` | The same build with `--features diagnostic` → `target/diagnostic/release/` | `cargo` |
-| `check` | fmt, workspace Clippy (all targets/features), release Clippy for `ps1-core`, default and all-feature tests, `check_core.py` C probes, then `release` | `cargo`, `python3`, `cc` |
+| `check` | fmt, workspace Clippy (all targets/features), release Clippy for `obelisk-core-psx`, default and all-feature tests, `check_core.py` C probes, then `release` | `cargo`, `python3`, `cc` |
 | `msrv` | Rust 1.88.0: all-feature tests, `check_core.py`, ARM64 Android and iOS `cargo check` into `target/msrv` | [`.tools/rustup-msrv`](#rust-188-toolchain) |
 | `vulkan` | `check_vulkan.py --require-local` and `compile_shaders.py --check` | **Linux only**: [`.tools/vk-sdk`](#vulkan-sdk), Mesa llvmpipe ICD |
 | `bench` | Serial release microbenchmarks (`--ignored --test-threads=1`) | `cargo` |
@@ -76,7 +80,7 @@ The script **never** removes these generated inputs. They are checked in so that
 |---|---|---|
 | `vendor/`, `Cargo.lock` | Offline, locked builds via `.cargo/config.toml` | `cargo vendor --locked --versioned-dirs vendor` with the source replacement temporarily disabled; review the diff |
 | `crates/gpu-hal/shaders/*.spv` | Diagnostic builds embed them without a shader compiler | Stage the [Vulkan SDK](#vulkan-sdk), then `python3 crates/gpu-hal/shaders/compile_shaders.py --compiler .tools/vk-sdk/usr/bin/glslangValidator --validator .tools/vk-sdk/usr/bin/spirv-val` (omit `--check`) |
-| `tests/bench-suite/fixtures/ps1.chd`, `ps2.chd` | Compressed-media tests without `chdman` | Stage the [CHD tools](#chd-tools-optional), then `python3 tests/bench-suite/media_fixtures.py --regenerate-chd .tools/chd-tools/usr/bin/chdman` |
+| `tests/bench-suite/fixtures/ps1.chd`, `ps2.chd`, `trailing.chd` | Compressed-media tests without `chdman` | Stage the [CHD tools](#chd-tools-optional), then `python3 tests/bench-suite/media_fixtures.py --regenerate-chd .tools/chd-tools/usr/bin/chdman` |
 | `tests/bench-suite/fixtures/gte/test-all.le32` | 1,150 GTE hardware vectors | `python3 tests/bench-suite/import_gte_vectors.py /path/to/ps1-tests/gte/test-all/tests.c`; pins are in the [fixture README](../tests/bench-suite/fixtures/gte/README.md) |
 | `tests/bench-suite/upstream/libretro*.h` and `.sha256` | Pinned C ABI used by the probes | `python3 tests/bench-suite/upstream/refresh_libretro.py --refresh` (checks offline with `--check`) |
 
@@ -137,7 +141,7 @@ export VK_LAYER_PATH="$sdk/share/vulkan/explicit_layer.d" VK_DRIVER_FILES=/usr/s
 
 ### CHD tools (optional)
 
-These are only needed to regenerate the two CHD fixtures. Normal verification reads the checked-in files.
+These are only needed to regenerate the three CHD fixtures. Normal verification reads the checked-in files.
 
 On macOS, `brew install rom-tools` provides `chdman` (MAME 0.289 at the time of writing); pass `$(command -v chdman)`. On Linux, unpack the packages without installing them:
 
@@ -153,4 +157,4 @@ export LD_LIBRARY_PATH="$lib:$lib/pulseaudio"   # libpulsecommon lives in pulsea
 .tools/chd-tools/usr/bin/chdman --help | head -n 1
 ```
 
-The fixtures were last regenerated with `mame-tools` 0.285+dfsg1-1 (MAME 0.285). Alternatively, install `mame-tools` system-wide and pass `$(command -v chdman)`. A different `chdman` version can produce different compressed bytes; the media tests compare decoded sectors, so review any fixture diff before replacing the checked-in files.
+MAME 0.289 generated the three-track fixture and reproduced the original MAME 0.285 single-track fixtures byte for byte. Alternatively, install `mame-tools` system-wide and pass `$(command -v chdman)`. A different `chdman` version can produce different compressed bytes; the media tests compare decoded sectors, so review any fixture diff before replacing the checked-in files.

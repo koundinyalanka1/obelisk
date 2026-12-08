@@ -48,7 +48,9 @@ impl Cpu {
                 if !cop2.ready_for_read(word) {
                     return Err(Fault::Unsupported);
                 }
-                bus.write(addr, Width::Word, cop2.read_data(rt))?;
+                if !self.isolated_store(bus, addr)? {
+                    bus.write(addr, Width::Word, cop2.read_data(rt))?;
+                }
             } else {
                 let value = bus.read(addr, Width::Word)?;
                 cop2.write_data(rt, value);

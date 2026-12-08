@@ -89,12 +89,12 @@ stage_check() {
     say "Clippy (workspace, all targets and features)"
     cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
     say "Clippy (release-only PS1 benchmark modules)"
-    cargo clippy --release -p ps1-core --tests --all-features --locked --offline -- -D warnings
+    cargo clippy --release -p obelisk-core-psx --tests --all-features --locked --offline -- -D warnings
     say "Tests (default features)"
     cargo test --workspace --locked --offline
     say "Tests (all features)"
     cargo test --workspace --all-features --locked --offline
-    say "C release-library probes (default and diagnostic)"
+    say "C release-library probes (default, diagnostic and synthetic firmware)"
     python3 tests/bench-suite/check_core.py
     stage_release
 }
@@ -185,7 +185,7 @@ stage_android() {
 
 stage_bench() {
     say "Serial release microbenchmarks (host time only; not game or mobile speed)"
-    cargo test --release --locked --offline -p ps1-core --lib -- --ignored --nocapture --test-threads=1
+    cargo test --release --locked --offline -p obelisk-core-psx --lib -- --ignored --nocapture --test-threads=1
 }
 
 [ $# -gt 0 ] || set -- release
