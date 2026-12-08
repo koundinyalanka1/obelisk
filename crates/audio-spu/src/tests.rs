@@ -187,6 +187,27 @@ fn scph5501_voice_capture_and_stereo_playback() {
 }
 
 #[test]
+fn disabled_sample_clock_consumes_key_pulses_and_stops_voice_envelopes() {
+    let mut spu = voice_fixture();
+    spu.advance(12 * SAMPLE_TICKS);
+    assert_ne!(spu.read16(0x1c), 0);
+
+    spu.write16(0x1aa, 0).unwrap();
+    spu.write16(0x188, 2).unwrap();
+    spu.advance(SAMPLE_TICKS);
+    assert_eq!(spu.read16(0x1c), 0);
+    spu.write16(0x18c, 2).unwrap();
+    spu.advance(SAMPLE_TICKS);
+    spu.write16(0x1aa, 0xc000).unwrap();
+    spu.advance(12 * SAMPLE_TICKS);
+    assert_eq!(spu.read16(0x1c), 0);
+
+    spu.write16(0x188, 2).unwrap();
+    spu.advance(12 * SAMPLE_TICKS);
+    assert_ne!(spu.read16(0x1c), 0);
+}
+
+#[test]
 fn voice_predictor_end_and_fetch_irq() {
     let mut spu = voice_fixture();
     // Predictor one decays by 60/64 after a positive impulse.

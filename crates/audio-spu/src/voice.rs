@@ -49,6 +49,11 @@ impl Voice {
         }
     }
 
+    pub(super) fn stop(&mut self, regs: &mut [u16]) {
+        self.phase = Phase::Off;
+        regs[6] = 0;
+    }
+
     fn envelope(&mut self, regs: &mut [u16]) {
         let a = regs[4];
         let b = regs[5];
@@ -170,8 +175,7 @@ impl Voice {
             ended = self.flags & 1 != 0;
             self.address = if ended {
                 if self.flags & 2 == 0 {
-                    self.phase = Phase::Off;
-                    regs[6] = 0;
+                    self.stop(regs);
                 }
                 usize::from(regs[7] & !1) * 4
             } else {

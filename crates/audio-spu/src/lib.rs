@@ -286,7 +286,13 @@ impl Spu {
 
     fn mix_voices(&mut self, capture: &mut [u16; 4]) -> [i32; 2] {
         let control = self.regs[CONTROL];
+        // The sample clock consumes KON/KOFF even with the voice engine off.
+        let key_on = core::mem::take(&mut self.key_on);
+        let key_off = core::mem::take(&mut self.key_off);
         if control & 0x8000 == 0 {
+            for (voice, regs) in self.voices.iter_mut().zip(self.regs.as_chunks_mut::<8>().0) {
+                voice.stop(regs);
+            }
             return [0; 2];
         }
         self.noise_timer -= i32::from(4 + ((control >> 8) & 3));
@@ -313,10 +319,10 @@ impl Spu {
             let noise = (self.regs[0x194 / 2 + half] & bit != 0).then_some(self.noise as i16);
             let regs = &mut self.regs[8 * n..8 * n + 8];
             let voice = &mut self.voices[n];
-            if self.key_off & (1 << n) != 0 {
+            if key_off & (1 << n) != 0 {
                 voice.key_off();
             }
-            if self.key_on & (1 << n) != 0 {
+            if key_on & (1 << n) != 0 {
                 voice.key_on(regs);
             }
             let (sample, end, fetched) = voice.render(&self.ram, regs, modulation, noise);
@@ -336,8 +342,6 @@ impl Spu {
                 *acc += (i32::from(sample) * i32::from(volume)) >> 15;
             }
         }
-        self.key_on = 0;
-        self.key_off = 0;
         if control & 0x4000 == 0 {
             return [0; 2];
         }
