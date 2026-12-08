@@ -204,6 +204,16 @@ enum Packet {
     Readback(ImageCursor),
 }
 
+#[derive(Clone, Copy, Default)]
+enum ReadLatch {
+    #[default]
+    PowerOn,
+    /// 07SRS measured zero in bits 31..20 after GP1(00h). The low bits of
+    /// a direct GPUREAD after reset have not been characterized.
+    AfterReset,
+    Word(u32),
+}
+
 #[derive(Default)]
 struct Registers {
     packet: Packet,
@@ -217,10 +227,7 @@ struct Registers {
     display_y: usize,
     /// GP1(06h)-(08h); the raster applies them at each field start.
     video: Video,
-    /// GPUREAD outside a VRAM readback: the last word read back or loaded by
-    /// GP1(10h). Unknown (`None`) at power-on and after GP1(00h), when the
-    /// SCPH-5501 returned a value not yet explained.
-    read_latch: Option<u32>,
+    read_latch: ReadLatch,
     /// GPUSTAT bit 24, set by GP0(1Fh); `irq_edge` records each rising edge.
     irq: bool,
     irq_edge: bool,
@@ -427,7 +434,10 @@ impl Gpu {
 
     pub(crate) fn read_gp0(&mut self) -> Result<u32, BusFault> {
         let Packet::Readback(cursor) = &mut self.regs.packet else {
-            return self.regs.read_latch.ok_or(BusFault::Unsupported);
+            return match self.regs.read_latch {
+                ReadLatch::Word(word) => Ok(word),
+                _ => Err(BusFault::Unsupported),
+            };
         };
         let (low, high) = cursor.next_pair();
         if cursor.rows_left == 0 {
@@ -436,7 +446,7 @@ impl Gpu {
         }
         let high = high.unwrap_or((low & !X_MASK) | ((low + 1) & X_MASK));
         let word = u32::from(self.vram[low]) | (u32::from(self.vram[high]) << 16);
-        self.regs.read_latch = Some(word);
+        self.regs.read_latch = ReadLatch::Word(word);
         Ok(word)
     }
 
@@ -738,6 +748,7 @@ impl Gpu {
                 let packet = self.regs.packet;
                 self.regs = Registers::default();
                 self.regs.packet = packet;
+                self.regs.read_latch = ReadLatch::AfterReset;
                 self.render.batch.clear_cache();
                 self.command_reset();
             }
@@ -779,11 +790,12 @@ impl Gpu {
         if self.read_ready() {
             return Err(BusFault::Unsupported);
         }
-        let kept = match bits {
-            32 => 0,
-            _ => self.regs.read_latch.ok_or(BusFault::Unsupported)? & (u32::MAX << bits),
+        let kept = match (bits, self.regs.read_latch) {
+            (32, _) | (_, ReadLatch::AfterReset) => 0,
+            (_, ReadLatch::Word(word)) => word & (u32::MAX << bits),
+            (_, ReadLatch::PowerOn) => return Err(BusFault::Unsupported),
         };
-        self.regs.read_latch = Some(kept | value);
+        self.regs.read_latch = ReadLatch::Word(kept | value);
         Ok(())
     }
 

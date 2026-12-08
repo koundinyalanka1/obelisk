@@ -323,15 +323,20 @@ fn report_halt(env: EnvironmentFn, halt: Halt) {
             pc,
             access: Some(access),
         } => {
-            let (kind, addr, bytes) = match access {
-                Access::Fetch(addr) => ("fetch", addr, 4),
-                Access::Read { addr, bytes } => ("read", addr, bytes),
-                Access::Write { addr, bytes, .. } => ("write", addr, bytes),
+            let access = match access {
+                Access::Fetch(addr) => {
+                    write!(dst, "PS1 halted: unsupported 4-byte fetch at {addr:#010x}")
+                }
+                Access::Read { addr, bytes } => write!(
+                    dst,
+                    "PS1 halted: unsupported {bytes}-byte read at {addr:#010x}"
+                ),
+                Access::Write { addr, bytes, value } => write!(
+                    dst,
+                    "PS1 halted: unsupported {bytes}-byte write at {addr:#010x} (value {value:#010x})"
+                ),
             };
-            write!(
-                dst,
-                "PS1 halted: unsupported {bytes}-byte {kind} at {addr:#010x}, guest PC {pc:#010x}."
-            )
+            access.and_then(|()| write!(dst, ", guest PC {pc:#010x}."))
         }
     };
     if written.is_ok()

@@ -129,11 +129,15 @@ fn the_latch_starts_unknown_survives_drawing_and_refuses_info_during_readback() 
     // yet. Index 7 still reads the version, and indices 2-5 read zero.
     gpu.write_gp1(0x00ff_ffff).unwrap();
     assert_eq!(gpu.read_gp0(), Err(BusFault::Unsupported));
-    assert_eq!(gpu.write_gp1(0x1000_0005), Err(BusFault::Unsupported));
-    assert_eq!(info(&mut gpu, 0x1000_0007), 2);
     for index in 2..=5 {
+        load_latch(&mut gpu, 0x2bcd_1234);
+        gpu.write_gp1(0).unwrap();
         assert_eq!(info(&mut gpu, 0x1000_0000 | index), 0);
     }
+    gpu.write_gp1(0).unwrap();
+    no_work(&mut gpu, &[0xe304_b011]);
+    assert_eq!(info(&mut gpu, 0x1000_0003), 0x0004_b011);
+    assert_eq!(info(&mut gpu, 0x1000_0007), 2);
 }
 
 #[test]
