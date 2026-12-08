@@ -64,6 +64,7 @@ enum Target {
     Control(usize),
     Dram,
     CacheControl,
+    TimerPadding,
     Device(u32),
     Gp0,
     Gp1,
@@ -186,6 +187,14 @@ impl Ps1Bus {
                     Ok(Target::Dev8)
                 }
             }
+            // The three timers drive only the low half of COUNT, MODE and TARGET.
+            // The rest of their 64-byte aperture is unlocked, including the final slot.
+            p @ 0x1f80_1100..=0x1f80_113f
+                if p >= 0x1f80_1130 || matches!(p & 15, 2..=3 | 6..=7 | 10..=15) =>
+            {
+                Ok(Target::TimerPadding)
+            }
+            0x1f80_1140..=0x1f80_17ff => Err(BusFault::Unmapped),
             p @ 0x1f80_1000..=0x1f80_1fff => Ok(Target::Device(p)),
             p if DEV0.contains(&p) => Ok(Target::Dev0),
             p @ BIOS_BASE..=0x1fc7_ffff if self.bios.is_some() => {
@@ -317,6 +326,13 @@ impl Ps1Bus {
             Target::Control(index) => Ok(self.control[index]),
             Target::Dram => Ok(self.dram),
             Target::CacheControl => Ok(self.cache_control),
+            // Typical cache-on reads of undriven lanes are zero, with the low
+            // address byte appearing at 16-byte boundaries (psx-spx).
+            Target::TimerPadding if self.cache_control & CODE_CACHE != 0 => {
+                Ok(if addr & 15 == 0 { addr & 255 } else { 0 })
+            }
+            // Cache-off reads can see the instruction bus. Its value is unmodeled.
+            Target::TimerPadding => Err(BusFault::Unsupported),
             Target::Device(p) => self.io.read(p, width),
             Target::Gp0 => self.gpu.read_gp0(),
             Target::Gp1 => Ok(self.gpu.status_at(self.io.timing.beam())),
@@ -343,8 +359,8 @@ impl Ps1Bus {
             }
             // Bits 6 and 10 read zero.
             Target::CacheControl => self.cache_control = value & !0x440,
-            // An unattached expansion device does not latch any byte lane.
-            Target::Dev8 => {}
+            // Neither the empty expansion port nor timer padding latches writes.
+            Target::Dev8 | Target::TimerPadding => {}
             Target::Post => self.post = value as u8,
             Target::Bios(_) | Target::Dev0 => return Err(BusFault::Unsupported),
             target => self
@@ -362,6 +378,9 @@ impl Ps1Bus {
             return self.store(aligned, Width::Word, value);
         }
         let target = self.decode(aligned, 4)?;
+        if matches!(target, Target::TimerPadding) {
+            return Ok(());
+        }
         if let Target::Device(p) = target
             && let Some(Register::Dma(reg)) = Register::decode(p, 4)
         {
@@ -400,11 +419,12 @@ impl Bus for Ps1Bus {
         self.record(result, Access::Read { addr, bytes })
     }
 
-    /// A discarded GPUREAD needs no value for the uninitialized latch.
+    /// A discarded load still performs device side effects, including GPUREAD.
     fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
         let len = bytes(width);
         let result = match self.decode(addr, len) {
             Ok(Target::Gp0) => self.gpu.read_gp0_discarded(),
+            Ok(Target::TimerPadding) => Ok(()),
             _ => self.load(addr, width).map(drop),
         };
         let bytes = len as u8;

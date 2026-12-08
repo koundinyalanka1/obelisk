@@ -189,6 +189,42 @@ fn a_queued_gp0_1f_latches_irq1_when_the_gpu_reaches_it() {
 }
 
 #[test]
+fn timer_padding_has_no_storage_and_ends_before_the_locked_io_gap() {
+    let mut bus = Ps1Bus::new().unwrap();
+    bus.write(0x1f80_1128, Half, 0x789a).unwrap();
+    for phys in [
+        0x1f80_1102,
+        0x1f80_1106,
+        0x1f80_110a,
+        0x1f80_110c,
+        0x1f80_1112,
+        0x1f80_1116,
+        0x1f80_111a,
+        0x1f80_1122,
+        0x1f80_1126,
+        0x1f80_112a,
+        0x1f80_1132,
+        0x1f80_113e,
+    ] {
+        bus.write(phys, Half, 0xbeef).unwrap();
+        assert_eq!(bus.read(phys, Half), Ok(0));
+    }
+    for alias in [0x1f80_1130, 0x9f80_1130, 0xbf80_1130] {
+        bus.write(alias, Word, u32::MAX).unwrap();
+        bus.write_masked32(alias, u32::MAX, 0b0011).unwrap();
+        assert_eq!(bus.read(alias, Word), Ok(0x30));
+        assert_eq!(bus.read(alias, Half), Ok(0x30));
+        assert_eq!(bus.read(alias + 1, Byte), Ok(0));
+    }
+    assert_eq!(bus.read(0x1f80_113f, Byte), Ok(0));
+    assert_eq!(bus.read(0x1f80_1128, Half), Ok(0x789a));
+    assert_eq!(bus.read(0x1f80_1140, Half), Err(Unmapped));
+    bus.write(CACHE_CONTROL, Word, 0).unwrap();
+    assert_eq!(bus.read(0x1f80_1130, Half), Err(Unsupported));
+    assert_eq!(bus.read_discarded(0x1f80_1130, Half), Ok(()));
+}
+
+#[test]
 fn interrupt_and_timer_ports_are_16_bit_and_segment_aliased() {
     let mut bus = Ps1Bus::new().unwrap();
     assert_eq!(bus.read(0x1f80_1070, Word), Ok(0));
@@ -199,9 +235,7 @@ fn interrupt_and_timer_ports_are_16_bit_and_segment_aliased() {
     assert_eq!(bus.read(0xbf80_1120, Half), Ok(0xcdef));
     bus.write(0x1f80_1128, Word, 0xabcd_3456).unwrap();
     assert_eq!(bus.read(0x9f80_1128, Word), Ok(0x3456));
-    for bad in [0x1f80_1072, 0x1f80_1102, 0x1f80_110c] {
-        assert_eq!(bus.read(bad, Half), Err(Unsupported));
-    }
+    assert_eq!(bus.read(0x1f80_1072, Half), Err(Unsupported));
     assert_eq!(bus.read(0x1f80_1124, Byte), Err(Unsupported));
     assert_eq!(bus.fetch32(0x1f80_1120), Err(Unsupported));
     assert_eq!(bus.write_masked32(0x1f80_1124, 0, 1), Err(Unsupported));
