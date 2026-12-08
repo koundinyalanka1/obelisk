@@ -19,7 +19,18 @@ Two release runs per platform on the same Apple M4 Pro measured the intervals be
 | Tekken 3 fight, 1.335 s | 10.757–11.276 s → 1.150–1.327 s | 24.081–25.523 s → 1.246–1.252 s |
 | Dragon Ball Z boot, 3.003 s | 3.521–3.752 s → 1.129–1.131 s | 6.015–6.884 s → 1.162–1.196 s |
 
+Extending the same Tekken 3 replay to field 5519 gave 1,800 fields and 30.030 seconds of game time. Timings immediately around each `retro_run` included synchronous GPU readback. The final image and 1,324,324 stereo frames matched across platforms. Android had one 156.78 ms outlier in the first run. On iOS, 14–23% of fields took longer than the guest's approximately 16.68 ms field interval. Both completed the full interval at real time on average.
+
+| Tekken 3, two 1,800-field runs | Elapsed host time | Median field | 95th-percentile field |
+|---|---:|---:|---:|
+| Android emulator, Vulkan through SwiftShader | 26.83–26.99 s | 14.86–14.87 ms | 15.46–15.54 ms |
+| iOS Simulator, native Metal | 29.16–29.56 s | 15.83–15.85 ms | 18.43–19.68 ms |
+
+The RetroPal iOS Runner test with Dragon Ball Z passed its 1,200-field boot at **145.74 fields/s uncapped**, up from 12.94 against the requested 59.83. The test also verified changing Metal frames, PCM, Start input, save/reload and three rewind steps. Each mobile emulator passed 412 default and 421 all-feature Rust tests and the C release probes. The portable checks, Rust 1.88, benchmarks, cross-target checks and shader byte regeneration all passed.
+
 To reproduce from boot with RetroPal’s operator probe, pass the US Tekken 3 CUE, the known BIOS system directory, and `--fields 3800 --buttons 1650:8,1655:0,2200:8,2205:0,2700:1,2706:0,2920:1,2926:0,3100:1,3106:0 --measure-from 3720 --audio-from 3720`. The final PPM SHA-256 was `00343032c0474f52ae29ed7d92d7ede6de9401922fa0f254a2af006e8496eb7d` and the stereo WAV SHA-256 was `2ff291dd7775db778e5ad8cf5e080e6b4962b60e717a3a0fa2a4aa64e8dacf07`. For Dragon Ball Z – The Legend, use the CHD with `--fields 360 --measure-from 180 --audio-from 180`.
+
+For the longer fight change `--fields` to `5520`. With `--measure-from`, the operator now reports median and 95th-percentile upper bounds in 0.25 ms buckets, plus the observed peak. These measure time inside the frontend's call to the core. Panel presentation and thermal behavior require separate instrumentation.
 
 RetroPal includes the ahead-of-time compiled core and its shaders in the app. Gameplay requires public graphics APIs and an interpreter for guest instructions. Apple's §§2.5.1–2.5.2 and 4.7 and Google's executable-code distribution policy inform this design. Each store reviews the complete app. Sustained frame pacing, thermals and peak process RSS on named mid-range phones still require physical measurements. [Apple App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) · [Google Play Device and Network Abuse](https://support.google.com/googleplay/android-developer/answer/16559646)
 

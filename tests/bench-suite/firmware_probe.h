@@ -333,6 +333,32 @@ static void operator_file(const char *variable, void *bytes, size_t size, bool w
     CHECK(fclose(file) == 0);
 }
 
+/* Host-only histogram with 0.25 ms buckets. In the overflow bucket the
+   actual maximum bounds the percentile, independently of the run length. */
+struct operator_field_times {
+    unsigned bins[1024];
+    uint64_t maximum_ns;
+};
+
+static uint64_t operator_now_ns(void)
+{
+    struct timespec now;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static double operator_percentile_bound(const struct operator_field_times *times,
+                                        unsigned count, unsigned percentile)
+{
+    uint64_t rank = ((uint64_t)count * percentile + 99) / 100;
+    for (unsigned i = 0; i < 1023; ++i) {
+        if (rank <= times->bins[i])
+            return (i + 1) * 0.25;
+        rank -= times->bins[i];
+    }
+    return times->maximum_ns * 1e-6;
+}
+
 /* Optional operator run: argv[3] is a system directory with BIOS slots.
  * OBELISK_OPERATOR_FIELDS (default 1200) fields run with the scripted input
  * above. Memory card 1 starts as the core formats it, or as the 128 KiB
@@ -403,10 +429,11 @@ static enum operator_result check_operator_content(const char *system_dir, const
         const char *pcm_from = getenv("OBELISK_OPERATOR_PCM_FROM");
         unsigned capture_from = pcm_from ? (unsigned)strtoul(pcm_from, NULL, 10) : 0;
         size_t start_audio = 0;
-        struct timespec start;
+        uint64_t start = 0;
+        struct operator_field_times times = {0};
         while (fields < max_fields && !frontend.messages) {
             if (fields == first) {
-                CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+                start = operator_now_ns();
                 start_audio = audio;
             }
             /* Boot independently up to the same point. On the second boot
@@ -421,7 +448,14 @@ static enum operator_result check_operator_content(const char *system_dir, const
                 CHECK(operator_pcm.capture);
             }
             frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
+            uint64_t field_start = fields >= first ? operator_now_ns() : 0;
             core.retro_run();
+            if (fields >= first) {
+                uint64_t ns = operator_now_ns() - field_start;
+                uint64_t bin = ns / 250000;
+                ++times.bins[bin < 1023 ? bin : 1023];
+                if (times.maximum_ns < ns) times.maximum_ns = ns;
+            }
             frame.active = false;
             CHECK(frame.videos == 1 && frame.audio_frames > 0 && frame.polls == 1);
             if (operator_pcm.capture)
@@ -434,12 +468,13 @@ static enum operator_result check_operator_content(const char *system_dir, const
             operator_pcm.capture = NULL;
         }
         if (fields > first) {
-            struct timespec end;
-            CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
-            double elapsed = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) * 1e-9;
+            double elapsed = (operator_now_ns() - start) * 1e-9;
             double guest = (double)(audio - start_audio) / 44100.0;
             printf("Fields %u..%u including GPU readback: %.3f s host, %.3f s guest, %.2fx real time\n",
                    first, fields - 1, elapsed, guest, guest / elapsed);
+            printf("retro_run host time: p50 <= %.2f ms, p95 <= %.2f ms, peak %.2f ms\n",
+                   operator_percentile_bound(&times, fields - first, 50),
+                   operator_percentile_bound(&times, fields - first, 95), times.maximum_ns * 1e-6);
         }
         const char *result = frontend.messages ? frontend.firmware_message : "running";
         unsigned changed = 0;
