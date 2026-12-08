@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn ob_metal_create(
         source: *const c_char,
         raster: *const c_char,
+        fill: *const c_char,
         batch_bytes: usize,
     ) -> *mut c_void;
     fn ob_metal_destroy(objects: *mut c_void);
@@ -18,6 +19,7 @@ unsafe extern "C" {
         batch: *mut crate::raster::Batch,
         bytes: usize,
         ranges: *const usize,
+        fill_rows: u32,
     ) -> bool;
     fn ob_metal_stage(objects: *mut c_void, vram: *const u16);
     fn ob_metal_encode(
@@ -48,11 +50,13 @@ impl Scanout {
         ))
         .ok()?;
         let raster = CString::new(include_str!("metal/raster.metal")).ok()?;
+        let fill = CString::new(include_str!("metal/fill.metal")).ok()?;
         Some(Self {
             objects: NonNull::new(unsafe {
                 ob_metal_create(
                     shader.as_ptr(),
                     raster.as_ptr(),
+                    fill.as_ptr(),
                     size_of::<crate::raster::Batch>(),
                 )
             })?,
@@ -121,6 +125,7 @@ impl crate::raster::Rasterizer for Scanout {
                 batch,
                 batch.byte_len(),
                 ranges.as_ptr(),
+                batch.parallel_fill_rows(),
             )
         }
     }

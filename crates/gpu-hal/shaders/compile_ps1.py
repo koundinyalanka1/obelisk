@@ -16,16 +16,18 @@ def main():
     args = parser.parse_args()
     outputs = {}
     with tempfile.TemporaryDirectory() as temp:
-        for kernel, stage in (("raster", "comp"), ("scanout", "comp"), ("scanout", "frag")):
+        for kernel, stage in (("raster", "comp"), ("fill", "comp"), ("scanout", "comp"), ("scanout", "frag")):
             name = "ps1_" + kernel
-            source = SHADERS / (name + ".comp")
+            source = SHADERS / ("ps1_raster.comp" if kernel == "fill" else name + ".comp")
             spv = Path(temp, name + "." + stage + ".spv")
             defines = ["-DMETAL_FRAGMENT=1"] if stage == "frag" else []
+            if kernel == "fill":
+                defines.append("-DPARALLEL_FILL=1")
             subprocess.run([args.glslc, "--target-env=vulkan1.1", "-O", "-fshader-stage=" + stage,
                             *defines, source, "-o", spv], check=True)
             if stage == "comp":
                 outputs[SHADERS / spv.name] = spv.read_bytes()
-            if kernel == "raster" or stage == "frag":
+            if kernel in ("raster", "fill") or stage == "frag":
                 msl = subprocess.check_output([args.spirv_cross, spv, "--msl", "--msl-decoration-binding",
                                                "--msl-version", "20100", "--rename-entry-point", "main", name, stage])
                 lines = [line.rstrip() for line in msl.rstrip().splitlines()]

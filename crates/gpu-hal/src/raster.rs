@@ -155,6 +155,30 @@ impl Batch {
     pub fn byte_len(&self) -> usize {
         core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
     }
+
+    /// Each GPU group can fill its row independently when every packed pair
+    /// belongs to one invocation. Unaligned or overlapping spans use guest order.
+    #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn parallel_fill_rows(&self) -> u32 {
+        if self.kind != FILL || self.count > 512 || self.color > u32::from(u16::MAX) {
+            return 0;
+        }
+        let mut seen = [0u64; 8];
+        for span in &self.rows[..self.count as usize] {
+            let y = (span.address >> 10) as usize;
+            let bit = 1u64 << (y & 63);
+            if y >= 512
+                || span.length > 1024
+                || (span.address | span.length) & 1 != 0
+                || seen[y / 64] & bit != 0
+                || span.transparent != 0
+            {
+                return 0;
+            }
+            seen[y / 64] |= bit;
+        }
+        self.count
+    }
 }
 
 #[cfg(any(test, feature = "reference"))]
@@ -202,5 +226,25 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute(vram, batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_fills_require_unique_rows_and_whole_pixel_pairs() {
+        let mut batch = Batch::new();
+        batch.begin(FILL, 0, 0);
+        batch.push(Span::new(511 * 1024 + 1008, 32));
+        batch.push(Span::new(1008, 32));
+        assert_eq!(batch.parallel_fill_rows(), 2);
+        batch.rows[1].length = 31;
+        assert_eq!(batch.parallel_fill_rows(), 0);
+        batch.rows[1] = Span::new(1009, 32);
+        assert_eq!(batch.parallel_fill_rows(), 0);
+        batch.rows[1] = Span::new(511 * 1024, 32);
+        assert_eq!(batch.parallel_fill_rows(), 0);
     }
 }

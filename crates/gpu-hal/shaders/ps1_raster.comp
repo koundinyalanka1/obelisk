@@ -1,7 +1,11 @@
 #version 450
 // Commands observe each other's VRAM writes, including overlap within one
 // primitive. The reference compute kernel processes spans in command order.
+#ifdef PARALLEL_FILL
+layout(local_size_x = 64) in;
+#else
 layout(local_size_x = 1) in;
+#endif
 layout(std430, binding = 0) buffer Vram { uint words[262144]; };
 struct Span {
     uint address, width;
@@ -15,6 +19,17 @@ layout(std430, binding = 1) buffer Batch {
 } draw;
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
+#ifdef PARALLEL_FILL
+// GP0(02h) fills whole packed words. Each workgroup owns one physical VRAM row.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint start = draw.rows[row].address;
+    uint width = draw.rows[row].width;
+    uint pair = draw.color | (draw.color << 16);
+    for (uint x = 2u * gl_LocalInvocationID.x; x < width; x += 2u * gl_WorkGroupSize.x)
+        words[lane(start, x) >> 1] = pair;
+}
+#else
 uint loadPixel(uint at) { return (words[at >> 1] >> ((at & 1u) * 16u)) & 65535u; }
 void writePixel(uint at, uint value) {
     uint shift = (at & 1u) * 16u;
@@ -112,3 +127,4 @@ void main() {
         draw.rows[r].transparent = transparent;
     }
 }
+#endif

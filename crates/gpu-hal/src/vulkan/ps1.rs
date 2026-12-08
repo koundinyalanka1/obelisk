@@ -90,6 +90,7 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     set: vk::DescriptorSet,
     draw: vk::Pipeline,
+    fill: vk::Pipeline,
     scanout: vk::Pipeline,
     outputs: [Output; 8],
     needs_vram: bool,
@@ -132,6 +133,7 @@ impl Renderer {
             layout: Default::default(),
             set: Default::default(),
             draw: Default::default(),
+            fill: Default::default(),
             scanout: Default::default(),
             outputs: Default::default(),
             needs_vram: true,
@@ -240,6 +242,7 @@ impl Renderer {
                 })
             };
             self.draw = pipeline(include_bytes!("../../shaders/ps1_raster.comp.spv"))?;
+            self.fill = pipeline(include_bytes!("../../shaders/ps1_fill.comp.spv"))?;
             self.scanout = pipeline(include_bytes!("../../shaders/ps1_scanout.comp.spv"))?;
         }
         Ok(())
@@ -412,6 +415,7 @@ impl Renderer {
             d.destroy_descriptor_pool(self.descriptors, None);
             d.destroy_pipeline(self.scanout, None);
             d.destroy_pipeline(self.draw, None);
+            d.destroy_pipeline(self.fill, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
             for slot in self.outputs {
@@ -449,10 +453,14 @@ impl Rasterizer for Renderer {
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
             ptr::copy_nonoverlapping(data, self.work.mapped, bytes);
-            if self.record(self.draw).is_err() {
+            let rows = batch.parallel_fill_rows();
+            if self
+                .record(if rows == 0 { self.draw } else { self.fill })
+                .is_err()
+            {
                 return false;
             }
-            self.device.cmd_dispatch(self.cmd, 1, 1, 1);
+            self.device.cmd_dispatch(self.cmd, rows.max(1), 1, 1);
             self.device.cmd_pipeline_barrier(
                 self.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -471,7 +479,9 @@ impl Rasterizer for Renderer {
             if self.finish().is_err() {
                 return false;
             }
-            ptr::copy_nonoverlapping(self.work.mapped, data, bytes);
+            if rows == 0 {
+                ptr::copy_nonoverlapping(self.work.mapped, data, bytes);
+            }
             let offset = 2 * written.start;
             let dst = &mut vram[written];
             ptr::copy_nonoverlapping(
