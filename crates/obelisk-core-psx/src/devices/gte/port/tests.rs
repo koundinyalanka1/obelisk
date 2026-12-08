@@ -340,6 +340,24 @@ fn depths(g: &mut Gte) {
 }
 
 #[test]
+fn pending_transfers_feed_the_outer_product_and_middle_projected_depth() {
+    let rotation: fn(&mut Gte) = |g| identity(g, 0);
+    for memory in [false, true] {
+        // One instruction between the write and command: the new low half
+        // (4) lands one cycle after issue. OP consumes it in X and Z.
+        assert_eq!(
+            observe(0x0c, 10, 25, memory, false, 1, outer),
+            (-4i32) as u32
+        );
+        assert_eq!(observe(0x0c, 10, 27, memory, false, 1, outer), 4);
+        assert_eq!(observe(SF | 0x30, 3, 18, memory, false, 1, rotation), 4);
+        // The old input (2) was already sampled by the time these writes land.
+        assert_eq!(observe(0x0c, 10, 27, memory, true, 2, outer), 2);
+        assert_eq!(observe(SF | 0x30, 3, 18, memory, true, 4, rotation), 2);
+    }
+}
+
+#[test]
 fn cached_gti_gtl_gtz_before_command_selected_readbacks() {
     type Before = (u32, u8, u8, bool, fn(&mut Gte), &'static [u32]);
     let unit: fn(&mut Gte) = |g| g.write_data(9, 4096);

@@ -103,6 +103,7 @@ fn sample_tick(word: u32, reg: u8) -> u8 {
     match (word & 63, reg) {
         (0x10 | 0x29, 6) => 1, // DPCS / DCPL: RGBC
         (0x01 | 0x30, 1) => 2, // RTPS / RTPT: VZ0
+        (0x30, 3) => 4,        // RTPT: middle depth between the VZ0 and VZ2 stages
         (0x30, 4) => 4,        // RTPT: VXY2
         (0x30, 5) => 6,        // RTPT: VZ2
         (0x12, 1 | 3 | 5) if u32::from(reg / 2) == (word >> 15) & 3 => 5, // MVMVA: selected VZ
@@ -114,7 +115,7 @@ fn sample_tick(word: u32, reg: u8) -> u8 {
         (0x1e, 1) => 4,         // NCS: VZ0
         (0x20, 5) => 12,        // NCT: VZ2
         (0x1b, 6) => 12,        // NCCS: RGBC
-        (0x0c, 9 | 11) => 2,    // OP: IR1/IR3 as observed through MAC2
+        (0x0c, 9..=11) => 2,    // OP vector; the console MAC2 sweep observes IR1/IR3
         (0x3d | 0x3e, 11) => 2, // GPF lane 3; same multiplier path for GPL
         (0x2e, 16) => 2,        // AVSZ4: SZ0
         _ => 0,
