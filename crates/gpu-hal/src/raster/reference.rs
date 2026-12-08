@@ -8,13 +8,28 @@ pub struct Reference {
     cache: TextureCache,
 }
 
-impl Rasterizer for Reference {
-    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+impl Reference {
+    fn invalidate(&mut self, batch: &mut Batch) {
         match core::mem::take(&mut batch.reference_invalidation) {
             1 => self.cache.clear_texels(),
             2 => self.cache.clear(),
             _ => {}
         }
+    }
+}
+
+impl Rasterizer for Reference {
+    fn cache_state(
+        &mut self,
+        batch: &mut Batch,
+        stream: &mut emu_common::state::Stream<'_>,
+    ) -> emu_common::state::Result {
+        self.invalidate(batch);
+        self.cache.state(stream)
+    }
+
+    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+        self.invalidate(batch);
         let writer = PixelWriter::new(batch.flags & SEMI != 0, batch.mode, batch.mask);
         let textured = batch.flags & TEXTURED != 0;
         let page = TexturePage::new(batch.mode, batch.window, batch.clut as u16);

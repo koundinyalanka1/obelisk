@@ -233,3 +233,34 @@ impl Mdec {
         Ok(result)
     }
 }
+
+emu_common::state_enum!(Command, 0 => Idle, 1 => Quant(offset), 2 => Scale(offset), 3 => Decode);
+
+emu_common::state_fields!(
+    Mdec,
+    quant, scale, command, remaining, count_status, flags, enables, input, head, buffered,
+    block, coeff, position, qscale, chroma, output, output_block, words, cursor; |s| s.valid_state()
+);
+
+impl Mdec {
+    fn valid_state(&self) -> bool {
+        self.head < 64
+            && self.buffered <= 64
+            && self.block < 6
+            && self.output_block < 6
+            && self.position.unwrap_or(0) < 64
+            && self.words <= 48
+            && self.cursor <= self.words
+            && (0..64).contains(&self.qscale)
+            && match self.command {
+                Command::Idle => self.remaining == 0,
+                Command::Quant(o) => {
+                    o.is_multiple_of(4) && o <= 128 && usize::from(self.remaining) <= (128 - o) / 4
+                }
+                Command::Scale(o) => {
+                    o.is_multiple_of(2) && o <= 64 && usize::from(self.remaining) <= (64 - o) / 2
+                }
+                Command::Decode => true,
+            }
+    }
+}

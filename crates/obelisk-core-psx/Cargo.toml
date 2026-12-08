@@ -18,6 +18,7 @@ reference = ["gpu-hal/reference"]
 diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
 
 [dependencies]
+crc = "=3.4.0"
 audio-spu.workspace = true
 cpu-r3000a.workspace = true
 emu-common.workspace = true

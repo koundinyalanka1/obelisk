@@ -510,3 +510,48 @@ impl Cdrom {
         Ok(())
     }
 }
+
+emu_common::state_enum!(Tray, 0 => Open, 1 => Empty);
+
+emu_common::state_fields!(Response, int, len, bytes ; |s| (1..=5).contains(&s.int) && s.len <= 8);
+
+emu_common::state_fields!(Scheduled, ticks, response);
+
+impl emu_common::state::State for Cdrom {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.tray.state(stream)?;
+        self.index.state(stream)?;
+        self.params.state(stream)?;
+        self.param_len.state(stream)?;
+        self.result.state(stream)?;
+        self.result_len.state(stream)?;
+        self.result_pos.state(stream)?;
+        self.unread.state(stream)?;
+        self.enable.state(stream)?;
+        self.flags.state(stream)?;
+        self.command.state(stream)?;
+        self.command_ticks.state(stream)?;
+        self.second.state(stream)?;
+        self.play_response.state(stream)?;
+        self.last_command.state(stream)?;
+        self.mode.state(stream)?;
+        self.shell_open.state(stream)?;
+        self.volume.state(stream)?;
+        self.applied_volume.state(stream)?;
+        self.adpctl.state(stream)?;
+        self.coding.state(stream)?;
+        self.line.state(stream)?;
+        self.edge.state(stream)?;
+        stream.existing(self.mounted.as_deref_mut())?;
+        if stream.reading()
+            && !(self.index <= 3
+                && self.param_len <= 16
+                && self.result_len <= 16
+                && self.result_pos < 16
+                && self.unread <= 16)
+        {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
+}

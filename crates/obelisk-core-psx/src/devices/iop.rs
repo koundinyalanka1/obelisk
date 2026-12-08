@@ -243,3 +243,5 @@ pub(crate) fn bytes(width: Width) -> usize {
         Width::Word => 4,
     }
 }
+
+emu_common::state_fields!(IopDevices, mdec, spu, cdrom, sio, link, dma, timing);

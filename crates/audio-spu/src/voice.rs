@@ -159,3 +159,11 @@ impl Voice {
         (out, ended, fetched)
     }
 }
+
+emu_common::state_enum!(Phase, 0 => Off, 1 => Attack, 2 => Decay, 3 => Sustain, 4 => Release);
+
+emu_common::state_fields!(
+    Voice,
+    phase, envelope_counter, address, pitch_counter, samples, flags, need_block, key_delay;
+    |s| s.address < super::RAM_WORDS && s.address.is_multiple_of(8) && s.pitch_counter < SAMPLES * 0x1000
+);

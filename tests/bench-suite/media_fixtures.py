@@ -187,6 +187,7 @@ def _sources():
         "ps1.iso": ps1,
         "ps2.iso": ps2,
         "ps1.bin": b"".join(_xa_sector(i, block) for i, block in enumerate(blocks)),
+        "discs.m3u": b"#EXTM3U\r\nps1.cue\r\nps1.chd\r\n",
         "ps1.cue": b'FILE "ps1.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n',
         "mixed-audio.bin": bytes(AUDIO_FRAMES * RAW),
         "mixed-data.bin": b"".join(_xa_sector(i, block) for i, block in enumerate(pregap + blocks, AUDIO_FRAMES)),

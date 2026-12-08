@@ -140,3 +140,11 @@ impl RectanglePacket {
         }
     }
 }
+
+emu_common::state_fields!(RectanglePacket, command, xy, uv_clut, received ; |s| s.received < 4);
+
+impl Default for RectanglePacket {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}

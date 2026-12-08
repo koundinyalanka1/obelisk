@@ -60,6 +60,7 @@ pub struct Machine {
     pub(crate) gte: gte::GtePort,
     pub(crate) bus: Ps1Bus,
     boot: Boot,
+    pub(crate) identity: [u8; 20],
     /// Subticks of field time not yet paid out as 44.1 kHz audio frames.
     audio_remainder: u64,
     audio_frames: usize,
@@ -77,7 +78,8 @@ impl Machine {
         let image = Executable::load(source)?;
         let mut bus = Ps1Bus::new().ok_or(LoadError::Allocation)?;
         let cpu = image.start(bus.ram_mut());
-        Ok(Self::with(cpu, bus, Boot::Executable(image)))
+        let identity = image.identity();
+        Ok(Self::with(cpu, bus, Boot::Executable(image), identity))
     }
 
     /// Starts at the reset vector of a firmware ROM, which the machine keeps
@@ -88,17 +90,24 @@ impl Machine {
             Some(Kind::Sony(region)) => Some(region),
             _ => None,
         };
+        let identity = firmware.sha1();
         bus.install_bios(firmware.rom, region == Some(Region::Europe));
-        Ok(Self::with(Cpu::power_on(), bus, Boot::Firmware(region)))
+        Ok(Self::with(
+            Cpu::power_on(),
+            bus,
+            Boot::Firmware(region),
+            identity,
+        ))
     }
 
-    fn with(cpu: Cpu, mut bus: Ps1Bus, boot: Boot) -> Self {
+    fn with(cpu: Cpu, mut bus: Ps1Bus, boot: Boot, identity: [u8; 20]) -> Self {
         let field = bus.io.timing.field().video;
         Self {
             cpu,
             gte: gte::GtePort::default(),
             bus,
             boot,
+            identity,
             audio_remainder: 0,
             audio_frames: 0,
             field,
@@ -324,5 +333,27 @@ impl Machine {
 
     pub fn halt(&self) -> Option<Halt> {
         self.halted
+    }
+}
+
+emu_common::state_enum!(Halt, 0 => Exception {pc,code}, 1 => Unsupported {pc,access});
+
+impl Default for Halt {
+    fn default() -> Self {
+        Self::Exception { pc: 0, code: 0 }
+    }
+}
+
+emu_common::state_fields!(
+    Machine,
+    cpu, gte, bus, audio_remainder, audio_frames, field, size, blank, overrun, halted; |s| s.valid_state()
+);
+
+impl Machine {
+    fn valid_state(&self) -> bool {
+        self.audio_remainder < AUDIO_FRAME
+            && self.audio_frames <= MAX_AUDIO_FRAMES
+            && (1..=MAX_WIDTH).contains(&self.size.0)
+            && (1..=MAX_HEIGHT).contains(&self.size.1)
     }
 }

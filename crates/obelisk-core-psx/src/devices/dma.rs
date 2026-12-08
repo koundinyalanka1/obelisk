@@ -418,3 +418,17 @@ fn ram_word(ram: &mut [u8], addr: u32) -> Option<&mut [u8; 4]> {
     let offset = addr as usize & 0x001f_fffc;
     ram.get_mut(offset..offset + 4)?.try_into().ok()
 }
+
+emu_common::state_fields!(
+    Channel,
+    madr,
+    bcr,
+    chcr,
+    addr,
+    remaining,
+    next_node,
+    window_words,
+    resume_at
+);
+
+emu_common::state_fields!(Dma, channels, dpcr, dicr, armed, cpu_turn, clock, irq_edge);

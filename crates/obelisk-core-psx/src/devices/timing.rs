@@ -191,6 +191,12 @@ impl Timing {
     }
 }
 
+emu_common::state_fields!(
+    Timing,
+    raster, timers, irq, queued, deadline;
+    |s| s.deadline > 0 && s.queued < s.deadline
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

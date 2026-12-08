@@ -282,3 +282,11 @@ impl Drawing {
         work
     }
 }
+
+emu_common::state_fields!(
+    Vertex,
+    x, y, color, uv;
+    |s| (-1024..=1023).contains(&s.x) && (-1024..=1023).contains(&s.y)
+);
+
+emu_common::state_fields!(Drawing, top_left, bottom_right, offset, skip);

@@ -480,3 +480,17 @@ impl Bus for Ps1Bus {
         )
     }
 }
+
+emu_common::state_enum!(Access, 0 => Fetch(addr), 1 => Read {addr,bytes}, 2 => Write {addr,bytes,value});
+
+impl Default for Access {
+    fn default() -> Self {
+        Self::Fetch(0)
+    }
+}
+
+emu_common::state_fields!(
+    Ps1Bus,
+    ram, scratch, control, dram, ram_window, cache_control, post, refused, io, gpu;
+    |s| ram_window(s.dram) == Some(s.ram_window)
+);

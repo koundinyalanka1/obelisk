@@ -347,3 +347,29 @@ impl Sio0 {
         Ok(())
     }
 }
+
+emu_common::state_enum!(Ack, 0 => High, 1 => Pending(ticks), 2 => Low(ticks));
+
+impl emu_common::state::State for Sio0 {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.rx.state(stream)?;
+        self.rx_len.state(stream)?;
+        self.shifting.state(stream)?;
+        self.shift_ticks.state(stream)?;
+        self.byte_ticks.state(stream)?;
+        self.bit_ticks.state(stream)?;
+        self.pending.state(stream)?;
+        self.ack.state(stream)?;
+        self.mode.state(stream)?;
+        self.ctrl.state(stream)?;
+        self.baud.state(stream)?;
+        self.irq.state(stream)?;
+        self.edge.state(stream)?;
+        self.pads.state(stream)?;
+        stream.existing(self.card.as_mut())?;
+        if stream.reading() && !(self.rx_len <= 8) {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
+}

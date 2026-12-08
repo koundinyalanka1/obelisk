@@ -70,6 +70,38 @@ impl Default for TextureCache {
 }
 
 impl TextureCache {
+    pub(super) fn state(
+        &mut self,
+        stream: &mut emu_common::state::Stream<'_>,
+    ) -> emu_common::state::Result {
+        use emu_common::state::{InvalidState, State};
+        let mut transfer = |word: &mut u16, tag: bool| {
+            let mut wire = if tag && *word == INVALID {
+                u32::MAX
+            } else {
+                u32::from(*word)
+            };
+            wire.state(stream)?;
+            *word = if tag && wire == u32::MAX {
+                INVALID
+            } else {
+                u16::try_from(wire).map_err(|_| InvalidState)?
+            };
+            Ok(())
+        };
+        for tag in &mut self.tags {
+            transfer(tag, true)?;
+        }
+        for word in self.words.iter_mut().flatten() {
+            transfer(word, false)?;
+        }
+        for color in &mut self.palette.colors {
+            transfer(color, false)?;
+        }
+        transfer(&mut self.palette.prefix_tag, true)?;
+        transfer(&mut self.palette.tail_tag, true)
+    }
+
     pub(super) fn clear(&mut self) {
         self.clear_texels();
         self.palette.prefix_tag = INVALID;

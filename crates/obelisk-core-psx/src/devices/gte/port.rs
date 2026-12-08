@@ -348,3 +348,34 @@ impl Cop2 for GtePort {
         true
     }
 }
+
+emu_common::state_fields!(Transfer, at, value, reg ; |s| s.reg < 64);
+
+emu_common::state_fields!(
+    GtePort,
+    regs, now, ready, next, stage, calc, writes, head, len, retry, saved, valid; |s| s.valid_state()
+);
+
+impl GtePort {
+    fn valid_state(&self) -> bool {
+        self.head < WRITE_DELAY
+            && self.len <= WRITE_DELAY
+            && self.now < u64::MAX / 2
+            && self.next
+                == self.stage.min(if self.len == 0 {
+                    NEVER
+                } else {
+                    self.writes[self.head].at
+                })
+            && self.next >= self.now
+            && match self.calc {
+                Calculation::Idle => self.stage == NEVER,
+                Calculation::Command { start, .. } => start <= self.now && self.stage < NEVER,
+                Calculation::Square { lane, input, .. } => {
+                    lane < 3 && i16::try_from(input).is_ok() && self.stage < NEVER
+                }
+            }
+    }
+}
+
+emu_common::state_enum!(Calculation, 0 => Idle, 1 => Command {word,start,pending_outputs}, 2 => Square {word,lane,input});

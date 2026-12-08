@@ -148,3 +148,15 @@ fn draw_segment(gpu: &mut Gpu, mut a: Endpoint, mut b: Endpoint, semi: bool) -> 
     gpu.meter.add(time);
     work
 }
+
+emu_common::state_enum!(Word, 0 => FirstPosition, 1 => Color, 2 => Position, 3 => Continuation);
+
+emu_common::state_fields!(Endpoint, xy, color);
+
+emu_common::state_fields!(LinePacket, previous, color, op, next, drawn);
+
+impl Default for LinePacket {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}

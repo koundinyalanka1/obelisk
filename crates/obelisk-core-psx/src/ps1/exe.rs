@@ -139,6 +139,23 @@ impl Executable {
         })
     }
 
+    pub(super) fn identity(&self) -> [u8; 20] {
+        let mut bytes = [0; 48];
+        for (dst, word) in bytes[..28].as_chunks_mut::<4>().0.iter_mut().zip([
+            self.entry,
+            self.gp,
+            self.sp,
+            self.text.start as u32,
+            self.text.end as u32,
+            self.bss.start as u32,
+            self.bss.end as u32,
+        ]) {
+            *dst = word.to_le_bytes();
+        }
+        bytes[28..].copy_from_slice(&emu_common::sha1(&self.payload));
+        emu_common::sha1(&bytes)
+    }
+
     pub(super) fn start(&self, ram: &mut [u8]) -> Cpu {
         ram[self.bss.clone()].fill(0);
         ram[self.text.clone()].copy_from_slice(&self.payload);

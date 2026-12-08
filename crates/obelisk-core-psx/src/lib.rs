@@ -211,7 +211,7 @@ unsafe extern "C" fn retro_get_system_info(info: *mut RetroSystemInfo) {
             info.write(RetroSystemInfo {
                 library_name: c"Obelisk PSX".as_ptr(),
                 library_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
-                valid_extensions: c"exe|cue|chd|iso|bin".as_ptr(),
+                valid_extensions: c"exe|cue|chd|iso|bin|m3u".as_ptr(),
                 need_fullpath: true,
                 block_extract: false,
             });
@@ -361,17 +361,42 @@ extern "C" fn retro_get_region() -> c_uint {
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_serialize_size() -> usize {
-    0
+    runtime()
+        .ps1
+        .as_ref()
+        .map_or(0, |_| playstation::state::SIZE)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn retro_serialize(_: *mut c_void, _: usize) -> bool {
-    false
+extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
+    if data.is_null() || size < playstation::state::SIZE {
+        return false;
+    }
+    let (session, ports) = {
+        let rt = runtime();
+        (rt.ps1.clone(), rt.ports)
+    };
+    session.is_some_and(|s| {
+        // The frontend supplies a writable buffer for this serialized ABI call.
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(data.cast(), playstation::state::SIZE) };
+        s.write_state(bytes, ports)
+    })
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn retro_unserialize(_: *const c_void, _: usize) -> bool {
-    false
+extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
+    if data.is_null() || size < playstation::state::SIZE {
+        return false;
+    }
+    let (session, ports) = {
+        let rt = runtime();
+        (rt.ps1.clone(), rt.ports)
+    };
+    session.is_some_and(|s| {
+        let bytes = unsafe { core::slice::from_raw_parts(data.cast(), playstation::state::SIZE) };
+        s.read_state(bytes, ports)
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -1260,3 +1260,51 @@ mod sio {
         );
     }
 }
+
+#[test]
+fn save_state_rejection_restores_live_memory_and_processor_state() {
+    use crate::{
+        Ports,
+        playstation::{Session, state::SIZE},
+        playstation_video::Output,
+    };
+    fn session(word: u32) -> std::sync::Arc<Session> {
+        let machine = Machine::load(&mut File::program(&[word, 0x0800_4000, 0])).unwrap();
+        Session::new(machine, false, None, Output::pixels().unwrap(), None)
+    }
+    let first = session(0x2442_0001);
+    let ports = Ports::default();
+    let mut original = vec![0; SIZE];
+    assert!(first.write_state(&mut original, ports));
+    let other = session(0x2442_0002);
+    assert!(!other.read_state(&original, ports));
+
+    let mut bad = original.clone();
+    bad[8] ^= 1;
+    assert!(!first.read_state(&bad, ports));
+    bad.clone_from(&original);
+    bad[100] ^= 1;
+    assert!(!first.read_state(&bad, ports));
+
+    // A CRC-valid truncated payload forces the decoder to fail *after* writing RAM.
+    bad.clone_from(&original);
+    let len = u32::from_le_bytes(bad[12..16].try_into().unwrap()) - 1;
+    bad[12..16].copy_from_slice(&len.to_le_bytes());
+    let checksum =
+        crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&bad[72..72 + len as usize]);
+    bad[16..20].copy_from_slice(&checksum.to_le_bytes());
+    let ram = first.ram().cast::<u8>();
+    let card = first.card().cast::<u8>();
+    unsafe {
+        *ram.add(128) = 0xa5;
+        *card.add(128) = 0x3c;
+    }
+    let mut before = vec![0; SIZE];
+    assert!(first.write_state(&mut before, ports));
+    assert!(!first.read_state(&bad, ports));
+    assert!(first.write_state(&mut bad, ports));
+    assert_eq!(before.as_slice(), bad.as_slice());
+    assert!(first.read_state(&original, ports));
+    assert_eq!(first.ram().cast::<u8>(), ram);
+    assert_eq!(first.card().cast::<u8>(), card);
+}

@@ -499,11 +499,24 @@ pub fn identify_boot(disc: &mut impl SectorReader) -> MediaResult<(Console, Opti
     DiscPolicy::Strict.identify_boot(disc)
 }
 
+/// The validated boot record, including the executable extent in the data track.
+pub struct BootRecord {
+    pub console: Console,
+    pub region: Option<Region>,
+    pub executable_lba: u32,
+    pub executable_bytes: u32,
+}
+
 impl DiscPolicy {
     pub fn identify_boot(
         self,
         disc: &mut impl SectorReader,
     ) -> MediaResult<(Console, Option<Region>)> {
+        let record = self.boot_record(disc)?;
+        Ok((record.console, record.region))
+    }
+
+    pub fn boot_record(self, disc: &mut impl SectorReader) -> MediaResult<BootRecord> {
         let mut reader = Reader {
             policy: self,
             blocks: disc.sector_count(),
@@ -535,6 +548,11 @@ impl DiscPolicy {
                 None
             }
         };
-        Ok((console, region))
+        Ok(BootRecord {
+            console,
+            region,
+            executable_lba: executable.lba,
+            executable_bytes: executable.bytes,
+        })
     }
 }

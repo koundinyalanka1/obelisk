@@ -500,7 +500,7 @@ static void check_identity(void)
     core.retro_get_system_info(&info);
     CHECK(info.library_name && strcmp(info.library_name, "Obelisk PSX") == 0);
     CHECK(info.library_version && info.library_version[0] != '\0');
-    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|cue|chd|iso|bin") == 0);
+    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|cue|chd|iso|bin|m3u") == 0);
     CHECK(info.need_fullpath);
     info = (struct retro_system_info){0};
 }
@@ -530,7 +530,7 @@ static void check_storage(const uint8_t *ram)
     CHECK(ram ? card != NULL && card != ram : card == NULL);
     CHECK(core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) == (ram ? 128u * 1024 : 0));
     uint8_t state[16] = {0};
-    CHECK(core.retro_serialize_size() == 0);
+    CHECK(core.retro_serialize_size() == (ram ? 4u * 1024 * 1024 : 0));
     CHECK(!core.retro_serialize(state, sizeof(state)));
     CHECK(!core.retro_unserialize(state, sizeof(state)));
 }

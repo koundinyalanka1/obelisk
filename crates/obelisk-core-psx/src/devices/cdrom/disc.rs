@@ -481,3 +481,10 @@ impl Mounted {
         Some(result)
     }
 }
+
+emu_common::state_fields!(
+    Mounted,
+    target, next, last, motor, reading, playing, muted, xa, audio, audio_pos, ticks, filter,
+    header, sector, length, fifo, pos, end;
+    |s| s.audio_pos <= 2356 && s.audio_pos.is_multiple_of(4) && s.length <= s.sector.len() && s.pos <= s.end && s.end <= s.fifo.len()
+);

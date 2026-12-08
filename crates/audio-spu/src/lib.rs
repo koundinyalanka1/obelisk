@@ -485,3 +485,47 @@ impl Spu {
 
 #[cfg(test)]
 mod tests;
+
+emu_common::state_fields!(Fifo, words, head, len ; |s| s.head < FIFO_SIZE && s.len <= FIFO_SIZE);
+
+impl emu_common::state::State for Spu {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.regs.state(stream)?;
+        self.fifo.state(stream)?;
+        self.cursor.state(stream)?;
+        self.applied.state(stream)?;
+        self.control_pending.state(stream)?;
+        self.manual_left.state(stream)?;
+        self.transfer_ticks.state(stream)?;
+        self.sample_ticks.state(stream)?;
+        self.capture_pos.state(stream)?;
+        self.irq.state(stream)?;
+        self.irq_edge.state(stream)?;
+        self.status_override.state(stream)?;
+        self.voices.state(stream)?;
+        self.reverb.state(stream)?;
+        self.volume_clocks.state(stream)?;
+        self.active_volumes.state(stream)?;
+        self.key_on.state(stream)?;
+        self.key_off.state(stream)?;
+        self.noise_timer.state(stream)?;
+        self.noise.state(stream)?;
+        self.samples.state(stream)?;
+        self.read_sample.state(stream)?;
+        self.num_samples.state(stream)?;
+        stream.words(&mut self.ram)?;
+        if stream.reading()
+            && !(self.cursor < RAM_WORDS
+                && self.manual_left <= FIFO_SIZE
+                && self.transfer_ticks < TRANSFER_TICKS
+                && self.sample_ticks < SAMPLE_TICKS
+                && self.capture_pos < 512
+                && self.read_sample < self.samples.len()
+                && self.num_samples <= self.samples.len()
+                && self.active_volumes >> 50 == 0)
+        {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
+}

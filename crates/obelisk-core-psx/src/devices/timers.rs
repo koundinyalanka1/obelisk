@@ -461,3 +461,16 @@ impl Timers {
         earliest
     }
 }
+
+emu_common::state_fields!(
+    Counter,
+    count,
+    target,
+    mode,
+    hold_zero,
+    initial_zero,
+    shot_fired,
+    sync_released
+);
+
+emu_common::state_fields!(Timers, counters, hblank, vblank, div8_phase ; |s| s.div8_phase < 8);

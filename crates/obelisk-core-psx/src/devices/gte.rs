@@ -160,3 +160,5 @@ impl Gte {
         self.set_ir(lane, mac, lm);
     }
 }
+
+emu_common::state_fields!(Gte, data, ctrl);

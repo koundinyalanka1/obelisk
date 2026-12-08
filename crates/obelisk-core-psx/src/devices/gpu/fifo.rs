@@ -51,8 +51,9 @@ impl Fifo {
 }
 
 /// What follows the last parameter word of a fixed-length packet.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(super) enum Then {
+    #[default]
     Command,
     Polyline {
         shaded: bool,
@@ -156,3 +157,13 @@ impl Then {
         }
     }
 }
+
+emu_common::state_fields!(
+    Fifo,
+    words, head, len;
+    |s| usize::from(s.head) < CAPACITY && usize::from(s.len) <= CAPACITY
+);
+
+emu_common::state_enum!(Then, 0 => Command, 1 => Polyline {shaded}, 2 => Upload, 3 => Readback);
+
+emu_common::state_enum!(Framer, 0 => Command, 1 => Fixed {left,then}, 2 => Polyline {shaded,vertex}, 3 => Upload {left}, 4 => Readback);

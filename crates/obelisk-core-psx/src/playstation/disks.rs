@@ -25,23 +25,62 @@ pub(super) fn policy(env: EnvironmentFn) -> Result<DiscPolicy, &'static str> {
     }
 }
 
+struct Slot {
+    path: CString,
+    identity: [u8; 20],
+}
+
 pub(crate) struct Disks {
     policy: DiscPolicy,
-    paths: Vec<Option<CString>>,
+    paths: Vec<Option<Slot>>,
     index: Option<usize>,
     ejected: bool,
     reader: Option<Arc<Mutex<Disc<File>>>>,
 }
 
 impl Disks {
-    pub(super) fn new(path: CString, disc: Disc<File>, policy: DiscPolicy) -> Self {
+    pub(super) fn new(
+        path: CString,
+        disc: Disc<File>,
+        policy: DiscPolicy,
+        identity: [u8; 20],
+    ) -> Self {
         Self {
             policy,
-            paths: vec![Some(path)],
+            paths: vec![Some(Slot { path, identity })],
             index: Some(0),
             ejected: false,
             reader: Some(Arc::new(Mutex::new(disc))),
         }
+    }
+
+    pub(super) fn append_images(
+        &mut self,
+        vfs: FrontendVfs,
+        paths: &[CString],
+        bios: Option<Region>,
+    ) -> Option<()> {
+        for path in paths {
+            let (_, _, identity) = verify(vfs, path, bios, self.policy)?;
+            self.paths.push(Some(Slot {
+                path: path.clone(),
+                identity,
+            }));
+        }
+        Some(())
+    }
+
+    pub(super) fn state_identity(&self) -> [u8; 20] {
+        let mut tag = [0; 46];
+        tag[0] = self.ejected as u8;
+        tag[1] = (self.policy == DiscPolicy::AllowIncompletePs1) as u8;
+        tag[2..6].copy_from_slice(&(self.index.map_or(u32::MAX, |i| i as u32)).to_le_bytes());
+        for slot in &self.paths {
+            tag[26..].copy_from_slice(&slot.as_ref().map_or([0; 20], |s| s.identity));
+            let digest = emu_common::sha1(&tag);
+            tag[6..26].copy_from_slice(&digest);
+        }
+        emu_common::sha1(&tag)
     }
 
     pub(super) fn reader(&self) -> Option<Arc<Mutex<Disc<File>>>> {
@@ -62,24 +101,52 @@ pub(super) fn territory(
     Some(Region::from_license(&license).or(boot_region))
 }
 
+/// Normalize identity across container formats and frontend paths. Hash the CD
+/// layout, primary descriptor, and up to one PS1 RAM image of the boot file.
+pub(super) fn fingerprint(
+    disc: &mut Disc<File>,
+    record: &obelisk_media::BootRecord,
+) -> Option<[u8; 20]> {
+    let toc = disc.toc();
+    let mut parts = Vec::new();
+    parts.extend_from_slice(&toc.leadout().to_le_bytes());
+    parts.extend_from_slice(&toc.data_start().to_le_bytes());
+    for start in toc.starts() {
+        parts.extend_from_slice(&start.to_le_bytes());
+    }
+    parts.extend_from_slice(&record.executable_lba.to_le_bytes());
+    parts.extend_from_slice(&record.executable_bytes.to_le_bytes());
+    let mut sector = [0; 2048];
+    disc.read_user_sector(16, &mut sector).ok()?;
+    parts.extend_from_slice(&emu_common::sha1(&sector));
+    let length = (record.executable_bytes as usize).min(RAM_SIZE + 2048);
+    for offset in (0..length).step_by(2048) {
+        disc.read_user_sector(record.executable_lba + (offset / 2048) as u32, &mut sector)
+            .ok()?;
+        parts.extend_from_slice(&emu_common::sha1(&sector[..(length - offset).min(2048)]));
+    }
+    Some(emu_common::sha1(&parts))
+}
+
 fn verify(
     vfs: FrontendVfs,
     path: &CStr,
     bios: Option<Region>,
     policy: DiscPolicy,
-) -> Option<(Disc<File>, Option<Region>)> {
+) -> Option<(Disc<File>, Option<Region>, [u8; 20])> {
     let Content::Disc(mut disc) = policy.open(&vfs, path).ok()? else {
         return None;
     };
-    let (console, boot_region) = policy.identify_boot(&mut disc).ok()?;
-    if console != Console::Ps1 {
+    let record = policy.boot_record(&mut disc).ok()?;
+    if record.console != Console::Ps1 {
         return None;
     }
-    let region = territory(&mut disc, boot_region)?;
+    let region = territory(&mut disc, record.region)?;
     if bios.is_some() && bios != region {
         return None;
     }
-    Some((disc, region))
+    let identity = fingerprint(&mut disc, &record)?;
+    Some((disc, region, identity))
 }
 
 fn session() -> Option<Arc<Session>> {
@@ -159,13 +226,16 @@ unsafe extern "C" fn replace(index: u32, info: *const RetroGameInfo) -> bool {
             return false;
         }
         let path = unsafe { CStr::from_ptr(info.path) };
-        if path.is_empty()
-            || path.to_bytes().len() > 16 * 1024
-            || verify(vfs, path, bios, policy).is_none()
-        {
+        if path.is_empty() || path.to_bytes().len() > 16 * 1024 {
             return false;
         }
-        Some(path.to_owned())
+        let Some((_, _, identity)) = verify(vfs, path, bios, policy) else {
+            return false;
+        };
+        Some(Slot {
+            path: path.to_owned(),
+            identity,
+        })
     } else {
         None
     };
@@ -215,7 +285,9 @@ extern "C" fn set_ejected(open: bool) -> bool {
         return true;
     }
     let policy = d.policy;
-    let path = d.index.and_then(|i| d.paths[i].clone());
+    let path = d
+        .index
+        .and_then(|i| d.paths[i].as_ref().map(|slot| slot.path.clone()));
     let token = s.generation();
     let bios = guest.machine.firmware_region();
     drop(guest);
@@ -233,10 +305,15 @@ extern "C" fn set_ejected(open: bool) -> bool {
     }
     let tray = image
         .as_ref()
-        .map(|(disc, region)| (disc.toc().clone(), *region));
+        .map(|(disc, region, _)| (disc.toc().clone(), *region));
     guest.machine.bus.io.cdrom.close(tray);
     let d = guest.disks.as_mut().expect("disc session");
-    d.reader = image.map(|(disc, _)| Arc::new(Mutex::new(disc)));
+    if let (Some((_, _, identity)), Some(slot)) =
+        (&image, d.index.and_then(|i| d.paths[i].as_mut()))
+    {
+        slot.identity = *identity;
+    }
+    d.reader = image.map(|(disc, _, _)| Arc::new(Mutex::new(disc)));
     d.ejected = false;
     s.cancel_frame();
     true

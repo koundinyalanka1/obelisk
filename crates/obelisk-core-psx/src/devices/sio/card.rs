@@ -205,3 +205,9 @@ pub(crate) fn format(image: &mut [u8]) {
     // Frame 63, the write-test frame, repeats the header.
     block0.copy_within(..SECTOR, 63 * SECTOR);
 }
+
+emu_common::state_fields!(
+    Card,
+    image, flag, step, command, sector, checksum, previous, data;
+    |s| s.step.unwrap_or(0) < 141 && !(s.command == READ && (6..138).contains(&s.step.unwrap_or(0)) && s.sector >= SECTORS)
+);

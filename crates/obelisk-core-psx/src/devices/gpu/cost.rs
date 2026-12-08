@@ -189,3 +189,5 @@ pub(super) fn copy_row(width: usize, chunk: usize, check: bool) -> u64 {
     };
     COPY_CHUNK * width.div_ceil(chunk) as u64 + COPY_PIXEL * width as u64 + check
 }
+
+emu_common::state_fields!(Meter, 0 ; |s| s.0 < (1 << 60));

@@ -1,3 +1,6 @@
+mod paths;
+mod playlist;
+pub use playlist::read_playlist;
 use std::ffi::CStr;
 
 mod cd;
@@ -6,7 +9,7 @@ pub use cd::{CdSector, DiscToc, Region, SectorFormat};
 mod iso;
 mod tracks;
 
-pub use iso::{identify, identify_boot};
+pub use iso::{BootRecord, identify, identify_boot};
 
 pub const SECTOR_SIZE: usize = 2048;
 pub type Sector = [u8; SECTOR_SIZE];

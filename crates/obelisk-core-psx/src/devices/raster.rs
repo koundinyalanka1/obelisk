@@ -329,3 +329,22 @@ impl Raster {
         self.line
     }
 }
+
+emu_common::state_fields!(Video, mode, h_range, v_range);
+
+impl emu_common::state::State for Raster {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.x_subticks.state(stream)?;
+        self.line.state(stream)?;
+        self.video.state(stream)?;
+        self.pending.state(stream)?;
+        self.long.state(stream)?;
+        if stream.reading() {
+            self.derive();
+        }
+        if stream.reading() && !(self.line < self.lines && self.x_subticks < self.line_len) {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
+}

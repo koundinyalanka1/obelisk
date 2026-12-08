@@ -241,6 +241,35 @@ static uint8_t *ps1_ram(void)
     return ram;
 }
 
+/* Round-trip across frame calls and preserve the host's published mappings. */
+static uint8_t *save_ps1_state(void)
+{
+    size_t size = core.retro_serialize_size();
+    CHECK(size > PS1_RAM_SIZE && size <= 4u * 1024 * 1024);
+    uint8_t *bytes = malloc(size);
+    CHECK(bytes && core.retro_serialize(bytes, size));
+    return bytes;
+}
+
+static void restore_ps1_state(const uint8_t *bytes)
+{
+    size_t size = core.retro_serialize_size();
+    uint8_t *ram = ps1_ram();
+    uint8_t *card = core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    core.retro_reset();
+    const size_t last = core.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) - 1;
+    uint8_t before = card[last];
+    card[last] ^= 0x5a;
+    CHECK(!core.retro_unserialize(bytes, size - 1));
+    CHECK(card[last] == (uint8_t)(before ^ 0x5a));
+    CHECK(core.retro_unserialize(bytes, size));
+    CHECK(ps1_ram() == ram && card == core.retro_get_memory_data(RETRO_MEMORY_SAVE_RAM));
+    CHECK(card[last] == before);
+    uint8_t *again = save_ps1_state();
+    CHECK(memcmp(bytes, again, size) == 0);
+    free(again);
+}
+
 static void check_ps1_boot_memory(void)
 {
     uint8_t *ram = ps1_ram();
@@ -682,6 +711,7 @@ static void check_ps1_dma(void)
 {
     enum { FIELDS = 8 };
     uint8_t original[FIELDS][DMA_BSS_SIZE];
+    uint8_t *checkpoint = NULL;
     load_ps1(&ps1_dma);
     uint8_t *ram = ps1_ram();
     for (unsigned replay = 0; replay < 2; ++replay) {
@@ -694,6 +724,10 @@ static void check_ps1_dma(void)
             if (field == 1 || field == 2) {
                 guest.dma_gate = field;
                 write_ram(ram, DMA_GATE, field);
+            }
+            if (field == 1) {
+                if (replay) restore_ps1_state(checkpoint);
+                else checkpoint = save_ps1_state();
             }
             run_ps1_field();
             CHECK(ps1_ram() == ram);
@@ -724,6 +758,7 @@ static void check_ps1_dma(void)
                    " IRQ3 entries, heartbeat %" PRIu32 ", %zu silent frames/%u fields; exact reset replay\n",
                    (unsigned)OT_WORDS, ram_word(ram, DMA_ENTRIES), heartbeat, total, (unsigned)FIELDS);
     }
+    free(checkpoint);
     unload_ps1();
     run_idle();
 }
@@ -872,6 +907,7 @@ static void check_ps1_scene(const struct ps1_exe *exe)
 {
     enum { FIELDS = 8 };
     uint8_t original[FIELDS][POLY_BSS_SIZE];
+    uint8_t *checkpoint = NULL;
     bool indexed = exe == &ps1_indexed;
     load_ps1(exe);
     uint8_t *ram = ps1_ram();
@@ -888,6 +924,10 @@ static void check_ps1_scene(const struct ps1_exe *exe)
             } else if (indexed && field == FIELDS - 2) {
                 guest.dma_gate = 2;
                 write_ram(ram, POLY_GATE, 2);
+            }
+            if (field == 2 && indexed) {
+                if (replay) restore_ps1_state(checkpoint);
+                else checkpoint = save_ps1_state();
             }
             run_ps1_field();
             CHECK(ps1_ram() == ram);
@@ -911,6 +951,7 @@ static void check_ps1_scene(const struct ps1_exe *exe)
                    (unsigned)(POLY_READ_BYTES / 4), ram_word(ram, POLY_SIGNATURE), heartbeat,
                    indexed ? " (parked)" : "", total, (unsigned)FIELDS);
     }
+    free(checkpoint);
     unload_ps1();
     run_idle();
 }

@@ -32,6 +32,8 @@ impl Interrupts {
     }
 }
 
+emu_common::state_fields!(Interrupts, stat, mask);
+
 #[cfg(test)]
 mod tests {
     use super::Interrupts;

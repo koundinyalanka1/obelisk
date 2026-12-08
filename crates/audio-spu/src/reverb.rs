@@ -164,3 +164,9 @@ impl Reverb {
         (out, irq)
     }
 }
+
+emu_common::state_fields!(
+    Reverb,
+    base, cursor, input, output, clock;
+    |s| s.base <= s.cursor && s.cursor < RAM_WORDS && s.clock < 64
+);

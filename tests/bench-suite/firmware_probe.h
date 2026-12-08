@@ -72,6 +72,7 @@ static void check_disc_reader(void)
     int fd = openat(vfs.root_fd, "ps1.iso", O_RDONLY);
     CHECK(fd >= 0 && pread(fd, expected, sizeof(expected), 16 * 2048) == sizeof(expected));
     CHECK(close(fd) == 0);
+    uint8_t *checkpoint = NULL;
     const char *paths[] = { FIXTURE("ps1.iso"), FIXTURE("ps1.cue"), FIXTURE("ps1.chd") };
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
         scenario = paths[i];
@@ -90,6 +91,10 @@ static void check_disc_reader(void)
                 core.retro_run();
                 frame.active = false;
                 CHECK(frame.videos == 1 && frame.audio_frames > 0 && !frontend.messages);
+                if (field == 0) {
+                    if (!checkpoint) checkpoint = save_ps1_state();
+                    else restore_ps1_state(checkpoint);
+                }
             }
             CHECK(ram_word(ram, 0x100) == 0xcd03);
             CHECK(!memcmp(ram + 0x1000, expected, sizeof(expected)));
@@ -102,6 +107,8 @@ static void check_disc_reader(void)
             CHECK(!disk.set_image_index(0) && !disk.replace_image_index(0, NULL));
             CHECK(disk.set_eject_state(true) && disk.set_eject_state(true) && disk.get_eject_state());
             CHECK(io.opens == io.closes);
+            CHECK(!core.retro_unserialize(checkpoint, core.retro_serialize_size()));
+            CHECK(disk.get_eject_state());
             CHECK(disk.add_image_index() && disk.get_num_images() == 2 && !disk.set_image_index(1));
             struct retro_game_info replacement = { .path = FIXTURE("ps2.iso") };
             CHECK(!disk.replace_image_index(1, &replacement));
@@ -130,6 +137,17 @@ static void check_disc_reader(void)
         }
         end_io();
     }
+    begin_io(FIXTURE("discs.m3u"));
+    struct retro_game_info playlist = { .path = FIXTURE("discs.m3u") };
+    frontend.system_dir = FIXTURE("disc-reader");
+    CHECK(core.retro_load_game(&playlist));
+    CHECK(frontend.disks.get_num_images() == 2);
+    CHECK(!core.retro_unserialize(checkpoint, core.retro_serialize_size()));
+    CHECK(frontend.disks.set_eject_state(true) && frontend.disks.set_image_index(1));
+    CHECK(frontend.disks.set_eject_state(false) && frontend.disks.get_image_index() == 1);
+    core.retro_unload_game();
+    CHECK(io.opens == io.closes);
+    free(checkpoint);
 }
 
 /* This generated data track has a complete boot program but no final audio
@@ -342,6 +360,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
     size_t first_audio = 0;
     uint64_t first_pcm = 0;
     unsigned first_fields = 0;
+    uint8_t *checkpoint = NULL;
     frontend.pad_script = true;
     frontend.pad_buttons[1] = 0;
     const char *device = getenv("OBELISK_OPERATOR_DEVICE");
@@ -389,6 +408,12 @@ static enum operator_result check_operator_content(const char *system_dir, const
             if (fields == first) {
                 CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
                 start_audio = audio;
+            }
+            /* Boot independently up to the same point. On the second boot
+               reset the hardware before restoring the first boot's snapshot. */
+            if (fields == max_fields / 2) {
+                if (!replay) checkpoint = save_ps1_state();
+                else restore_ps1_state(checkpoint);
             }
             frontend.pad_buttons[0] = operator_buttons(fields);
             if (pcm_path && fields == capture_from) {
@@ -446,6 +471,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
         core.retro_unload_game();
         check_storage(NULL);
     }
+    free(checkpoint);
     free(snapshot);
     frontend.pad_script = false;
     frontend.analog = NULL;

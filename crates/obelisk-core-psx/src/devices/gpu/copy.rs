@@ -58,3 +58,5 @@ impl CopyPacket {
 fn origin(word: u32) -> (usize, usize) {
     (word as usize & X_MASK, (word >> 16) as usize & Y_MASK)
 }
+
+emu_common::state_fields!(CopyPacket, source, destination, received ; |s| s.received < 3);

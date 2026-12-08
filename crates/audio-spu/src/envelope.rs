@@ -67,3 +67,5 @@ impl EnvelopeClock {
         }
     }
 }
+
+emu_common::state_fields!(EnvelopeClock, 0 ; |s| s.0 < 0x8000);

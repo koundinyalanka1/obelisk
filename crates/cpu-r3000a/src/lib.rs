@@ -61,6 +61,7 @@ struct Load {
     value: u32,
 }
 
+#[derive(Default)]
 struct DelaySlot {
     branch_pc: u32,
     taken: bool,
@@ -263,3 +264,13 @@ impl Cpu {
         }
     }
 }
+
+emu_common::state_fields!(Load, reg, value ; |s| s.reg < 32);
+
+emu_common::state_fields!(DelaySlot, branch_pc, taken);
+
+emu_common::state_fields!(
+    Cpu,
+    regs, pc, next_pc, hi, lo, pending, delay_slot, cop0;
+    |s| s.regs[0] == 0
+);

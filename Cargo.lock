@@ -17,6 +17,9 @@ checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 [[package]]
 name = "audio-spu"
 version = "0.1.0"
+dependencies = [
+ "emu-common",
+]
 
 [[package]]
 name = "autocfg"
@@ -73,6 +76,9 @@ checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
 [[package]]
 name = "cpu-r3000a"
 version = "0.1.0"
+dependencies = [
+ "emu-common",
+]
 
 [[package]]
 name = "crc"
@@ -107,6 +113,7 @@ name = "gpu-hal"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "emu-common",
  "obelisk-abi",
 ]
 
@@ -153,6 +160,7 @@ version = "0.1.0"
 dependencies = [
  "audio-spu",
  "cpu-r3000a",
+ "crc",
  "emu-common",
  "gpu-hal",
  "obelisk-abi",

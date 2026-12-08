@@ -101,3 +101,24 @@ impl XaDecoder {
         }
     }
 }
+
+emu_common::state_fields!(Interpolator, samples, next, count ; |s| s.next < 32 && s.count < 6);
+
+impl emu_common::state::State for XaDecoder {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.history.state(stream)?;
+        self.interpolator.state(stream)?;
+        let mut frames = self.output.len();
+        frames.state(stream)?;
+        if frames > 2 * MAX_SECTOR_FRAMES {
+            return Err(emu_common::state::InvalidState);
+        }
+        if stream.reading() {
+            self.output.resize(frames, [0; 2]);
+        }
+        for sample in &mut self.output {
+            sample.state(stream)?;
+        }
+        Ok(())
+    }
+}

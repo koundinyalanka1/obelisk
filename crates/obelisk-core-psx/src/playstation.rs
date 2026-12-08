@@ -1,4 +1,5 @@
 pub(super) mod disks;
+pub(super) mod state;
 use super::{Callbacks, Phase, Ports, input, runtime};
 use crate::playstation_video::Output;
 use crate::ps1::{
@@ -426,13 +427,20 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
             Ok(policy) => policy.unwrap_or(DiscPolicy::Strict),
             Err(reason) => return Some(Candidate::Refused(reason.into())),
         };
+        let playlist = match path {
+            Some(path) if path.to_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".m3u")) =>
+                Some(obelisk_media::read_playlist(&vfs?, path).ok()?),
+            _ => None,
+        };
+        let path = playlist.as_ref().map(|list| list[0].as_c_str()).or(path);
         let mut mounted = None;
         let machine = match path {
             Some(path) => match policy.open(&vfs?, path).ok()? {
-                Content::PsxExe(mut file) => Machine::load(&mut file).ok()?,
+                Content::PsxExe(mut file) if playlist.is_none() => Machine::load(&mut file).ok()?,
+                Content::PsxExe(_) => return None,
                 Content::Disc(mut disc) => {
-                    let (console, boot_region) = policy.identify_boot(&mut disc).ok()?;
-                    if console == Console::Ps2 {
+                    let record = policy.boot_record(&mut disc).ok()?;
+                    if record.console == Console::Ps2 {
                         return Some(Candidate::Ps2);
                     }
                     if !probing(epoch) {
@@ -442,7 +450,7 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                         const MESSAGE: &str = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
                         return Some(Candidate::Refused(MESSAGE.into()));
                     };
-                    let region = disks::territory(&mut disc, boot_region)?;
+                    let region = disks::territory(&mut disc, record.region)?;
                     let firmware = match super::firmware::lookup(env, vfs, epoch, Some((&dir, region))) {
                         Ok(firmware) if probing(epoch) => firmware,
                         Ok(_) => return None,
@@ -450,7 +458,12 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                     };
                     let mut machine = Machine::boot(firmware).ok()?;
                     machine.bus.io.cdrom.mount(disc.toc().clone(), region);
-                    mounted = Some(disks::Disks::new(path.to_owned(), disc, policy));
+                    let identity = disks::fingerprint(&mut disc, &record)?;
+                    let mut disks = disks::Disks::new(path.to_owned(), disc, policy, identity);
+                    if let Some(list) = playlist.as_ref() {
+                        disks.append_images(vfs?, &list[1..], machine.firmware_region())?;
+                    }
+                    mounted = Some(disks);
                     machine
                 }
             },

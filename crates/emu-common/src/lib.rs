@@ -1,4 +1,5 @@
 mod sha1;
+pub mod state;
 
 pub use sha1::sha1;
 

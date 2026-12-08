@@ -47,7 +47,7 @@ struct UploadBuffer {
     pixels: [u16; 16],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ImageCursor {
     origin_x: u16,
     y: u16,
@@ -91,9 +91,10 @@ impl ImageCursor {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum Rectangle {
     Fill(u16),
+    #[default]
     Upload,
     Readback,
 }
@@ -972,4 +973,89 @@ fn xrgb8888(pixel: u16) -> u32 {
         (c << 3) | (c >> 2)
     }
     (expand(pixel) << 16) | (expand(pixel >> 5) << 8) | expand(pixel >> 10)
+}
+
+emu_common::state_fields!(
+    ImageCursor,
+    origin_x, y, column, width, rows_left; |s| s.valid_state()
+);
+
+impl ImageCursor {
+    fn valid_state(&self) -> bool {
+        usize::from(self.origin_x) < VRAM_WIDTH
+            && usize::from(self.y) <= Y_MASK
+            && (1..=1024).contains(&self.width)
+            && self.column < self.width
+            && (1..=512).contains(&self.rows_left)
+    }
+}
+
+emu_common::state_fields!(
+    UploadBuffer,
+    row, x, len, pixels;
+    |s| s.row < VRAM_WIDTH * (Y_MASK + 1) && s.row.is_multiple_of(VRAM_WIDTH) && s.x <= X_MASK && s.len < 16
+);
+
+emu_common::state_enum!(Rectangle, 0 => Fill(color), 1 => Upload, 2 => Readback);
+
+emu_common::state_enum!(PolygonWord, 0 => Color, 1 => Position, 2 => Uv(xy));
+
+emu_common::state_fields!(PolygonOp, 0);
+
+impl Default for PolygonPacket {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+emu_common::state_fields!(
+    PolygonPacket,
+    previous, next, color, clut, received, op;
+    |s| s.received < s.op.vertex_count()
+);
+
+emu_common::state_enum!(Packet, 0 => Command, 1 => Polygon(p), 2 => Line(p), 3 => Rectangle(p), 4 => Copy(p), 5 => Origin(r), 6 => Size {rectangle,origin}, 7 => Upload(p), 8 => Readback(p));
+
+emu_common::state_enum!(ReadLatch, 0 => PowerOn, 1 => AfterReset, 2 => Word(word));
+
+emu_common::state_fields!(
+    Registers,
+    packet, drawing, draw_mode, texture_window, dma_direction, mask_bits, display_enabled,
+    display_x, display_y, video, read_latch, irq, irq_edge;
+    |s| s.display_x <= X_MASK && s.display_y <= Y_MASK && s.dma_direction < 4
+);
+
+impl emu_common::state::State for Gpu {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.regs.state(stream)?;
+        self.upload.state(stream)?;
+        self.fifo.state(stream)?;
+        self.framer.state(stream)?;
+        self.busy.state(stream)?;
+        self.meter.state(stream)?;
+        self.field.state(stream)?;
+        self.second_megabyte.state(stream)?;
+        stream.words(&mut self.vram)?;
+        let render = &mut self.render;
+        if render.failed || render.untextured.as_ref().is_some_and(|b| b.count != 0) {
+            return Err(emu_common::state::InvalidState);
+        }
+        let renderer = render
+            .renderer
+            .as_mut()
+            .ok_or(emu_common::state::InvalidState)?;
+        renderer.cache_state(&mut render.batch, stream)?;
+        if stream.reading() {
+            render.batch.upload_all();
+        }
+        if stream.reading()
+            && matches!(
+                self.framer,
+                Framer::Fixed { left: 0, .. } | Framer::Upload { left: 0 }
+            )
+        {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
 }

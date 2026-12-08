@@ -45,6 +45,8 @@ impl LinkPort {
     }
 }
 
+emu_common::state_fields!(LinkPort, mode, control, baud);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -172,12 +172,32 @@ const X_MASK: usize = 1023;
 #[cfg(any(test, feature = "reference"))]
 const Y_MASK: usize = 511;
 
+emu_common::state_fields!(Batch, tags, texels, palette, prefix, tail);
+
 pub trait Rasterizer: Send {
+    /// Save or restore the guest texture and palette caches at a field boundary.
+    fn cache_state(
+        &mut self,
+        batch: &mut Batch,
+        stream: &mut emu_common::state::Stream<'_>,
+    ) -> emu_common::state::Result {
+        emu_common::state::State::state(batch, stream)
+    }
+
     /// Submit in guest order and return after VRAM and counters are visible.
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool;
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    fn cache_state(
+        &mut self,
+        batch: &mut Batch,
+        stream: &mut emu_common::state::Stream<'_>,
+    ) -> emu_common::state::Result {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache_state(batch, stream)
+    }
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

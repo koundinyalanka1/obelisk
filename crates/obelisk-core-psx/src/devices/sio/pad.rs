@@ -235,3 +235,19 @@ impl Pad {
         self.rumble = rumble;
     }
 }
+
+emu_common::state_enum!(Controller, 0 => Digital, 1 => DualShock {analog});
+
+emu_common::state_fields!(Rumble, small, large);
+
+emu_common::state_fields!(
+    Pad,
+    model, buttons, sticks, analog, config, step, command, length, params, motor_map, rumble;
+    |s| matches!(s.length, 0 | 5 | 9) && s.step.unwrap_or(0) <= 9
+);
+
+impl Default for Pad {
+    fn default() -> Self {
+        Self::new(Controller::Digital)
+    }
+}
