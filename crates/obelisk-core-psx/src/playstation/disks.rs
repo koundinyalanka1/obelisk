@@ -3,11 +3,30 @@
 use super::*;
 use crate::vfs::FrontendVfs;
 use obelisk_abi::raw::{
-    ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, RetroDiskControlCallback, RetroGameInfo,
+    ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, GET_VARIABLE, RetroDiskControlCallback, RetroGameInfo,
+    Variable,
 };
 use std::ffi::CString;
 
-pub(super) struct Disks {
+pub(crate) const POLICY_OPTION: &CStr = c"obelisk_ps1_incomplete_disc";
+
+pub(super) fn policy(env: EnvironmentFn) -> Result<DiscPolicy, &'static str> {
+    let mut var = Variable {
+        key: POLICY_OPTION.as_ptr(),
+        value: ptr::null(),
+    };
+    if !unsafe { env(GET_VARIABLE, (&raw mut var).cast()) } || var.value.is_null() {
+        return Ok(DiscPolicy::Strict);
+    }
+    match unsafe { CStr::from_ptr(var.value) }.to_bytes() {
+        b"disabled" => Ok(DiscPolicy::Strict),
+        b"enabled" => Ok(DiscPolicy::AllowIncompletePs1),
+        _ => Err("Invalid obelisk_ps1_incomplete_disc value."),
+    }
+}
+
+pub(crate) struct Disks {
+    policy: DiscPolicy,
     paths: Vec<Option<CString>>,
     index: Option<usize>,
     ejected: bool,
@@ -15,8 +34,9 @@ pub(super) struct Disks {
 }
 
 impl Disks {
-    pub(super) fn new(path: CString, disc: Disc<File>) -> Self {
+    pub(super) fn new(path: CString, disc: Disc<File>, policy: DiscPolicy) -> Self {
         Self {
+            policy,
             paths: vec![Some(path)],
             index: Some(0),
             ejected: false,
@@ -46,11 +66,12 @@ fn verify(
     vfs: FrontendVfs,
     path: &CStr,
     bios: Option<Region>,
+    policy: DiscPolicy,
 ) -> Option<(Disc<File>, Option<Region>)> {
-    let Content::Disc(mut disc) = open_content(&vfs, path).ok()? else {
+    let Content::Disc(mut disc) = policy.open(&vfs, path).ok()? else {
         return None;
     };
-    let (console, boot_region) = identify_boot(&mut disc).ok()?;
+    let (console, boot_region) = policy.identify_boot(&mut disc).ok()?;
     if console != Console::Ps1 {
         return None;
     }
@@ -125,20 +146,22 @@ unsafe extern "C" fn replace(index: u32, info: *const RetroGameInfo) -> bool {
         return false;
     };
     let index = index as usize;
-    let (token, bios) = {
+    let (token, bios, policy) = {
         let guest = s.guest();
         let Some(d) = &guest.disks else { return false };
         if !d.ejected || index >= d.paths.len() {
             return false;
         }
-        (s.generation(), guest.machine.firmware_region())
+        (s.generation(), guest.machine.firmware_region(), d.policy)
     };
     let replacement = if let Some(info) = unsafe { info.as_ref() } {
         if info.path.is_null() {
             return false;
         }
         let path = unsafe { CStr::from_ptr(info.path) };
-        if path.is_empty() || path.to_bytes().len() > 16 * 1024 || verify(vfs, path, bios).is_none()
+        if path.is_empty()
+            || path.to_bytes().len() > 16 * 1024
+            || verify(vfs, path, bios, policy).is_none()
         {
             return false;
         }
@@ -191,12 +214,13 @@ extern "C" fn set_ejected(open: bool) -> bool {
         drop(old);
         return true;
     }
+    let policy = d.policy;
     let path = d.index.and_then(|i| d.paths[i].clone());
     let token = s.generation();
     let bios = guest.machine.firmware_region();
     drop(guest);
     let image = if let Some(path) = path {
-        let Some(image) = verify(vfs, &path, bios) else {
+        let Some(image) = verify(vfs, &path, bios, policy) else {
             return false;
         };
         Some(image)

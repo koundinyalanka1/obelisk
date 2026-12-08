@@ -132,6 +132,33 @@ static void check_disc_reader(void)
     }
 }
 
+/* This generated data track has a complete boot program but no final audio
+ * tracks. Only the explicit session option may accept it, including tray I/O. */
+static void check_incomplete_disc(void)
+{
+    struct retro_game_info game = { .path = FIXTURE("trailing-reference.iso") };
+    scenario = "incomplete PS1 disc option";
+    begin_io(game.path);
+    frontend.system_dir = FIXTURE("disc-reader");
+    frontend.bios = "auto";
+    frontend.incomplete_disc = NULL;
+    CHECK(!core.retro_load_game(&game) && io.opens == io.closes);
+    frontend.incomplete_disc = "unexpected";
+    CHECK(!core.retro_load_game(&game) && io.opens == io.closes);
+    CHECK(strstr(frontend.firmware_message, "obelisk_ps1_incomplete_disc"));
+    frontend.incomplete_disc = "enabled";
+    CHECK(core.retro_load_game(&game) && io.opens == io.closes + 1);
+    struct retro_disk_control_callback disk = frontend.disks;
+    CHECK(disk.set_eject_state(true) && io.opens == io.closes);
+    frontend.incomplete_disc = "disabled"; /* Takes effect on the next load. */
+    CHECK(disk.replace_image_index(0, &game) && disk.set_eject_state(false));
+    CHECK(io.opens == io.closes + 1);
+    core.retro_unload_game();
+    CHECK(!core.retro_load_game(&game) && io.opens == io.closes);
+    frontend.incomplete_disc = NULL;
+    end_io();
+}
+
 static void check_firmware(bool synthetic)
 {
     scenario = "firmware no-content negotiation";
@@ -169,6 +196,7 @@ static void check_firmware(bool synthetic)
         boot_fixture(FIXTURE("system"), "openbios", 0xb105, false);
         boot_fixture(FIXTURE("fallback"), "auto", 0xb105, false);
         check_disc_reader();
+        check_incomplete_disc();
         frontend.allow_xrgb = false;
         CHECK(!load_firmware(FIXTURE("system"), "auto"));
         frontend.allow_xrgb = true;
@@ -324,6 +352,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
         struct retro_game_info game = { .path = rom };
         unsigned bios_queries = frontend.bios_queries;
         frontend.system_dir = system_dir;
+        frontend.incomplete_disc = getenv("OBELISK_OPERATOR_INCOMPLETE_DISC");
         bool loaded = rom ? core.retro_load_game(&game) : load_firmware(system_dir, "auto");
         if (!loaded) {
             const char *message = frontend.firmware_message;

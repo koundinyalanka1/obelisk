@@ -284,7 +284,7 @@ impl Spu {
         out[count..].fill([0; 2]);
     }
 
-    fn mix_voices(&mut self, capture: &mut [u16; 4]) -> [i16; 2] {
+    fn mix_voices(&mut self, capture: &mut [u16; 4]) -> [i32; 2] {
         let control = self.regs[CONTROL];
         if control & 0x8000 == 0 {
             return [0; 2];
@@ -341,19 +341,26 @@ impl Spu {
         if control & 0x4000 == 0 {
             return [0; 2];
         }
-        core::array::from_fn(|i| {
-            let volume = self.regs[0x1b8 / 2 + i] as i16;
-            ((sum[i].clamp(-32768, 32767) * i32::from(volume)) >> 15) as i16
-        })
+        sum
     }
 
-    fn sample(&mut self) {
+    fn sample(&mut self, cd: [i16; 2]) {
         self.status_override = None;
         if self.control_pending {
             self.apply_control();
         }
-        let mut capture = [0; 4];
-        let sample = self.mix_voices(&mut capture);
+        let mut capture = [cd[0] as u16, cd[1] as u16, 0, 0];
+        let sum = self.mix_voices(&mut capture);
+        let sample = core::array::from_fn(|i| {
+            let cd_volume = self.regs[0x1b0 / 2 + i] as i16;
+            let disc = if self.applied & 1 != 0 {
+                (i32::from(cd[i]) * i32::from(cd_volume)) >> 15
+            } else {
+                0
+            };
+            let volume = self.regs[0x1b8 / 2 + i] as i16;
+            (((sum[i] + disc).clamp(-32768, 32767) * i32::from(volume)) >> 15) as i16
+        });
         let write = (self.read_sample + self.num_samples) % self.samples.len();
         self.samples[write] = sample;
         if self.num_samples == self.samples.len() {
@@ -371,7 +378,11 @@ impl Spu {
         }
     }
 
-    pub fn advance(&mut self, mut ticks: u32) {
+    pub fn advance(&mut self, ticks: u32) {
+        self.advance_with_cd(ticks, || [0; 2]);
+    }
+
+    pub fn advance_with_cd(&mut self, mut ticks: u32, mut cd: impl FnMut() -> [i16; 2]) {
         while ticks != 0 {
             let busy = self.transferring();
             let mut step = ticks.min(SAMPLE_TICKS - self.sample_ticks);
@@ -389,7 +400,7 @@ impl Spu {
             self.sample_ticks += step;
             if self.sample_ticks == SAMPLE_TICKS {
                 self.sample_ticks = 0;
-                self.sample();
+                self.sample(cd());
             }
         }
     }

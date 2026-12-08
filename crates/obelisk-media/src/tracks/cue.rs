@@ -376,35 +376,56 @@ pub(super) fn open<S: Source>(
     let mut timeline = 0u64;
     let mut starts = Vec::new();
     let mut data_track = 0;
+    let mut files = Vec::with_capacity(sheet.len());
+    let mut audio = Vec::new();
+    let mut pregaps = Vec::new();
     for entry in sheet {
         let child = sibling(parent, entry.name)?;
         let file = fs.open(&child)?;
         let layout = entry.layout(file.byte_len())?;
-        for track in &entry.tracks {
+        for (index, track) in entry.tracks.iter().enumerate() {
+            let first = track.index01.ok_or(MediaError::Invalid)?;
+            let stored = track.index00.unwrap_or(if index == 0 { 0 } else { first });
+            let start = timeline.checked_add(stored).ok_or(MediaError::Limit)?;
+            pregaps.push(start);
             timeline = timeline
                 .checked_add(track.synthetic_gap.unwrap_or(0))
                 .ok_or(MediaError::Limit)?;
             if track.mode.is_some() {
                 data_track = starts.len();
+            } else {
+                let end = entry
+                    .tracks
+                    .get(index + 1)
+                    .and_then(|t| t.index00.or(t.index01))
+                    .unwrap_or(layout.frames);
+                let stored_end = timeline.checked_add(end).ok_or(MediaError::Limit)?;
+                audio.push(super::AudioExtent {
+                    start,
+                    stored_start: timeline.checked_add(stored).ok_or(MediaError::Limit)?,
+                    stored_end,
+                    end: stored_end,
+                    file: files.len(),
+                    first_frame: stored,
+                });
             }
-            starts.push(
-                timeline
-                    .checked_add(track.index01.ok_or(MediaError::Invalid)?)
-                    .ok_or(MediaError::Limit)?,
-            );
+            starts.push(timeline.checked_add(first).ok_or(MediaError::Limit)?);
         }
         if let Some((mode, first, end)) = layout.data {
-            let mut track = Track::window(file, mode, first, end)?;
-            if mode != Mode::Cooked {
-                track.read_user_sector(0, &mut [0; SECTOR_SIZE])?;
-            }
-            selected = Some(track);
+            selected = Some((files.len(), mode, first, end));
         }
+        files.push(file);
         timeline = timeline
             .checked_add(layout.frames)
             .ok_or(MediaError::Limit)?;
     }
-    let mut track = selected.ok_or(MediaError::Unsupported)?;
+    let (index, mode, first, end) = selected.ok_or(MediaError::Unsupported)?;
+    let mut track = Track::from_files(files, index, mode, first, end)?;
+    if mode != Mode::Cooked {
+        track.read_user_sector(0, &mut [0; SECTOR_SIZE])?;
+    }
+    track.audio = audio;
     track.toc = crate::DiscToc::from_timeline(&starts, data_track, timeline)?;
+    track.toc.set_pregaps(&pregaps);
     Ok(track)
 }

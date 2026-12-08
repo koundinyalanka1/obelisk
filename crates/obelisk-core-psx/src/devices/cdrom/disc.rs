@@ -32,9 +32,13 @@ pub(crate) struct Mounted {
     last: Option<u32>,
     motor: bool,
     reading: bool,
+    playing: bool,
+    muted: bool,
+    audio: CdSector,
+    audio_pos: usize,
     ticks: u32,
     filter: [u8; 2],
-    header: [u8; 8],
+    header: Option<[u8; 8]>,
     sector: CdSector,
     length: usize,
     fifo: CdSector,
@@ -52,9 +56,13 @@ impl Mounted {
             last: None,
             motor: true,
             reading: false,
+            playing: false,
+            muted: false,
+            audio: [0; 2352],
+            audio_pos: 2352,
             ticks: 0,
             filter: [0; 2],
-            header: [0; 8],
+            header: None,
             sector: [0; 2352],
             length: 0,
             fifo: [0; 2352],
@@ -67,8 +75,12 @@ impl Mounted {
         self.target = None;
         self.next = 0;
         self.last = None;
+        self.header = None;
         self.motor = true;
         self.reading = false;
+        self.playing = false;
+        self.muted = false;
+        self.audio_pos = 2352;
         self.ticks = 0;
         self.filter = [0; 2];
         self.length = 0;
@@ -77,19 +89,115 @@ impl Mounted {
     }
 
     pub(super) fn stat(&self) -> u8 {
-        (u8::from(self.motor) << 1) | (u8::from(self.reading) << 5)
+        (u8::from(self.motor) << 1) | (u8::from(self.reading) << 5) | (u8::from(self.playing) << 7)
     }
-    pub(super) fn reading(&self) -> bool {
-        self.reading
+    pub(super) fn streaming(&self) -> bool {
+        self.reading || self.playing
+    }
+    pub(super) fn playing(&self) -> bool {
+        self.playing
     }
     pub(super) fn advance(&mut self, ticks: u32) {
         self.ticks = self.ticks.saturating_sub(ticks);
     }
     pub(super) fn due(&self) -> bool {
-        self.reading && self.ticks == 0
+        self.streaming() && self.ticks == 0
     }
     pub(super) fn next_lba(&self) -> u32 {
         self.next
+    }
+
+    pub(super) fn audio_sample(&mut self, double: bool) -> [i16; 2] {
+        if !self.playing || self.audio_pos >= self.audio.len() {
+            return [0; 2];
+        }
+        let [a, b, c, d] = self.audio[self.audio_pos..self.audio_pos + 4]
+            .try_into()
+            .unwrap();
+        self.audio_pos += if double { 8 } else { 4 };
+        if self.muted {
+            [0; 2]
+        } else {
+            [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]
+        }
+    }
+
+    pub(super) fn end_audio(&mut self, mode: u8) -> Option<Response> {
+        if !self.playing || self.ticks != 0 {
+            return None;
+        }
+        let leadout = self.next >= self.toc.leadout();
+        let change = self
+            .last
+            .is_some_and(|last| self.toc.position(last).0 != self.toc.position(self.next).0);
+        if !(leadout || mode & 2 != 0 && change) {
+            return None;
+        }
+        self.playing = false;
+        self.motor = !leadout;
+        self.audio_pos = self.audio.len();
+        Some(Response::new(4, &[self.stat()]))
+    }
+
+    pub(super) fn accept_audio(
+        &mut self,
+        data: &CdSector,
+        kind: Option<SectorFormat>,
+        mode: u8,
+    ) -> Option<Response> {
+        self.update_header(data, kind);
+        match kind {
+            Some(SectorFormat::Audio) => self.audio.copy_from_slice(data),
+            Some(_) => self.audio.fill(0), // Play on a data track is muted by the drive.
+            None => {
+                self.playing = false;
+                return Some(Response::new(INT_ERROR, &[self.stat() | 1, 4]));
+            }
+        }
+        self.audio_pos = 0;
+        let lba = self.next;
+        self.last = Some(lba);
+        self.next += 1;
+        self.ticks = SECTOR_TICKS >> (mode >> 7);
+        let absolute = msf(lba + 150);
+        if mode & 4 == 0 || absolute[2] & 15 != 0 {
+            return None;
+        }
+        let (track, index, relative) = self.toc.position(lba);
+        let time = if absolute[2] & 0x10 != 0 {
+            let [m, s, f] = msf(relative);
+            [m, s | 0x80, f]
+        } else {
+            absolute
+        };
+        let channel = (lba & 1) as usize;
+        let peak = self
+            .audio
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|sample| {
+                let i = 2 * channel;
+                i16::from_le_bytes([sample[i], sample[i + 1]]).unsigned_abs()
+            })
+            .max()
+            .unwrap_or(0)
+            .min(0x7fff)
+            | ((channel as u16) << 15);
+        let [lo, hi] = peak.to_le_bytes();
+        Some(Response::new(
+            1,
+            &[
+                self.stat(),
+                bcd(track as u32 + 1),
+                index,
+                time[0],
+                time[1],
+                time[2],
+                lo,
+                hi,
+            ],
+        ))
     }
 
     pub(super) fn request(&mut self, enable: bool) {
@@ -105,9 +213,18 @@ impl Mounted {
     pub(super) fn available(&self) -> usize {
         self.end - self.pos
     }
+    pub(super) fn fifo_loaded(&self) -> bool {
+        self.end != 0
+    }
     pub(super) fn pop(&mut self) -> Option<u8> {
-        if self.available() == 0 {
-            return None;
+        if self.pos == self.end {
+            // RDDATA repeats a sector-size-dependent byte after the payload.
+            // DRQSTS still goes low when the final real byte is consumed.
+            return match self.end {
+                2048 => Some(self.fifo[2048 - 8]),
+                2340 => Some(self.fifo[2340 - 4]),
+                _ => None,
+            };
         }
         let byte = self.fifo[self.pos];
         self.pos += 1;
@@ -127,22 +244,31 @@ impl Mounted {
             (Some(SectorFormat::Cooked), false) => 0..2048,
             _ => {
                 self.reading = false;
+                self.header = None;
+                self.length = 0;
                 return Response::new(INT_ERROR, &[self.stat() | 1, 4]);
             }
         };
         self.last = Some(self.next);
-        if kind == Some(SectorFormat::Cooked) {
-            self.header[..3].copy_from_slice(&msf(self.next + 150));
-            self.header[3] = 1;
-            self.header[4..].copy_from_slice(&data[..4]);
-        } else {
-            self.header.copy_from_slice(&data[12..20]);
-        }
+        self.update_header(data, kind);
         self.next += 1;
         self.ticks = SECTOR_TICKS >> (mode >> 7);
         self.length = range.len();
         self.sector[..self.length].copy_from_slice(&data[range]);
         Response::new(1, &[self.stat()])
+    }
+
+    fn update_header(&mut self, data: &CdSector, kind: Option<SectorFormat>) {
+        self.header = match kind {
+            Some(SectorFormat::Cooked) => {
+                let [m, s, f] = msf(self.next + 150);
+                Some([m, s, f, 1, data[0], data[1], data[2], data[3]])
+            }
+            Some(SectorFormat::Mode1 | SectorFormat::Mode2) => {
+                Some(data[12..20].try_into().unwrap())
+            }
+            _ => None,
+        };
     }
 
     pub(super) fn command(
@@ -171,12 +297,39 @@ impl Mounted {
                 self.target = Some(lba);
                 (ack, None)
             }
+            (0x03, [] | [_]) => {
+                if let Some(&track) = p.first().filter(|&&n| n != 0) {
+                    let Some(track) = decimal(track) else {
+                        return invalid();
+                    };
+                    let current = self.toc.position(self.next).0;
+                    self.next = self
+                        .toc
+                        .starts()
+                        .get(track as usize - 1)
+                        .copied()
+                        .unwrap_or(self.toc.starts()[current]);
+                    self.target = None;
+                } else if let Some(target) = self.target.take() {
+                    self.next = target;
+                }
+                self.motor = true;
+                self.reading = false;
+                self.playing = true;
+                self.last = None;
+                self.header = None;
+                self.audio_pos = self.audio.len();
+                self.ticks = SECTOR_TICKS >> (mode >> 7);
+                (ack, None)
+            }
             (0x06 | 0x1b, []) => {
                 if let Some(target) = self.target.take() {
                     self.next = target;
                 }
                 self.motor = true;
+                self.header = None;
                 self.reading = true;
+                self.playing = false;
                 self.ticks = SECTOR_TICKS >> (mode >> 7);
                 (ack, None)
             }
@@ -186,7 +339,7 @@ impl Mounted {
                 // measurements). Software may poll DMA between INT3 and INT2.
                 let double = mode & 0x80 != 0;
                 let ticks = match op {
-                    0x09 if !self.reading => 0x1df2,
+                    0x09 if !self.streaming() => 0x1df2,
                     0x09 if double => 0x10bd93,
                     0x09 => 0x21181c,
                     0x08 if !self.motor => 0x1d7b,
@@ -203,12 +356,17 @@ impl Mounted {
                     self.target = None;
                     self.next = 0;
                     self.last = None;
+                    self.header = None;
                 }
                 self.motor = op != 8;
                 self.reading = false;
+                self.playing = false;
                 (first, complete(self.stat(), ticks))
             }
-            (0x0b | 0x0c, []) => (ack, None),
+            (0x0b | 0x0c, []) => {
+                self.muted = op == 0x0b;
+                (ack, None)
+            }
             (0x0d, [file, channel]) => {
                 self.filter = [*file, *channel];
                 (ack, None)
@@ -220,23 +378,19 @@ impl Mounted {
                 ),
                 None,
             ),
-            (0x10, []) if self.last.is_some() => {
-                (Response::new(INT_ACKNOWLEDGE, &self.header), None)
-            }
-            (0x10, []) => (Response::new(INT_ERROR, &[stat | 1, 0x80]), None),
+            (0x10, []) => match self.header {
+                Some(header) => (Response::new(INT_ACKNOWLEDGE, &header), None),
+                None => (Response::new(INT_ERROR, &[stat | 1, 0x80]), None),
+            },
             (0x11, []) => {
                 let lba = self.last.unwrap_or(self.next);
-                let track = self
-                    .toc
-                    .starts()
-                    .partition_point(|&s| s <= lba)
-                    .saturating_sub(1);
-                let [m, s, f] = msf(lba - self.toc.starts()[track]);
+                let (track, index, relative) = self.toc.position(lba);
+                let [m, s, f] = msf(relative);
                 let [am, as_, af] = msf(lba + 150);
                 (
                     Response::new(
                         INT_ACKNOWLEDGE,
-                        &[bcd(track as u32 + 1), 1, m, s, f, am, as_, af],
+                        &[bcd(track as u32 + 1), index, m, s, f, am, as_, af],
                     ),
                     None,
                 )
@@ -267,8 +421,10 @@ impl Mounted {
                     self.next = target;
                 }
                 self.last = None;
+                self.header = None;
                 self.motor = true;
                 self.reading = false;
+                self.playing = false;
                 (ack, complete(self.stat(), SECTOR_TICKS))
             }
             (0x1a, []) => {

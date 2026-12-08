@@ -344,3 +344,75 @@ fn raw_sector_fifo_is_stable_across_subsequent_drive_reads() {
     assert_eq!(cd.available(), 0);
     assert_eq!(cd.stat(), 2);
 }
+
+#[test]
+fn cdda_plays_sectors_with_volume_routing_and_pauses_at_the_next_track() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(
+        DiscToc::from_timeline(&[0, 10, 12], 0, 14).unwrap(),
+        Some(Region::NorthAmerica),
+    );
+    exchange(&mut cd, 0x0e, &[0x02], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    assert_eq!(exchange(&mut cd, 3, &[2], ACK_STOPPED), (3, vec![2]));
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    let mut audio = [0; 2352];
+    for frame in audio.as_chunks_mut::<4>().0 {
+        frame.copy_from_slice(&[0x34, 0x12, 0xfe, 0xff]);
+    }
+    assert_eq!(cd.sector_request(), Some(10));
+    cd.supply(&audio, Some(SectorFormat::Audio));
+    assert_eq!(cd.audio_sample(), [0x1234, -2]);
+    assert_eq!(
+        exchange(&mut cd, 0x10, &[], ACK_STOPPED),
+        (5, vec![0x83, 0x80])
+    );
+    acknowledge(&mut cd, 7);
+    // Route left to right, right to left. The new matrix applies on ADPCTL.
+    select(&mut cd, 2);
+    cd.write(2, 0).unwrap();
+    cd.write(3, 0x80).unwrap();
+    select(&mut cd, 3);
+    cd.write(1, 0).unwrap();
+    cd.write(2, 0x80).unwrap();
+    assert_eq!(cd.audio_sample(), [0x1234, -2]);
+    cd.write(3, 0x20).unwrap();
+    for _ in 2..588 {
+        assert_eq!(cd.audio_sample(), [-2, 0x1234]);
+    }
+    assert_eq!(cd.audio_sample(), [0, 0]);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    assert_eq!(cd.sector_request(), Some(11));
+    cd.supply(&audio, Some(SectorFormat::Audio));
+    assert_eq!(flags(&mut cd) & 7, 0);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    assert_eq!(flags(&mut cd) & 7, 4);
+    assert_eq!(response(&mut cd), vec![2]);
+    assert_eq!(cd.sector_request(), None);
+    assert_eq!(cd.audio_sample(), [0, 0]);
+}
+
+#[test]
+fn missing_sector_raises_a_drive_error_and_cannot_rearm_the_old_sector() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(
+        DiscToc::from_timeline(&[0], 0, 1).unwrap(),
+        Some(Region::NorthAmerica),
+    );
+    exchange(&mut cd, 0x06, &[], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    cd.supply(&[0x55; 2352], Some(SectorFormat::Mode1));
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    assert_eq!(cd.sector_request(), Some(1));
+    cd.supply(&[0; 2352], None);
+    assert_eq!(flags(&mut cd) & 7, INT_ERROR);
+    assert_eq!(response(&mut cd), [3, 4]);
+    acknowledge(&mut cd, 7);
+    select(&mut cd, 0);
+    cd.write(3, 0x80).unwrap();
+    assert_eq!(cd.available(), 0);
+    assert_eq!(cd.sector_request(), None);
+}

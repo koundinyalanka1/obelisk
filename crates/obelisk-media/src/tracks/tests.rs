@@ -493,7 +493,7 @@ fn partial_frames_and_unrepresentable_extents_fail() {
         Some(MediaError::Limit)
     );
     let mut shortened = open(&fs, c"disc", Image::iso(18 * COOKED)).unwrap();
-    shortened.file.len -= 1;
+    shortened.files[0].len -= 1;
     assert_eq!(
         shortened.read_user_sector(17, &mut [0; SECTOR_SIZE]),
         Err(MediaError::Truncated)
@@ -531,4 +531,33 @@ fn controller_reads_the_full_xa_form2_frame() {
     assert_eq!(track.read_cd(1, &mut dst), Ok(crate::SectorFormat::Mode2));
     assert_eq!(dst.as_slice(), raw);
     assert_eq!(track.read_cd(2, &mut dst), Err(MediaError::Truncated));
+}
+
+#[test]
+fn audio_keeps_its_file_and_separates_stored_and_synthetic_pregaps() {
+    let fs = Files::new([
+        (c"data.bin", Image::blank(COOKED)),
+        (
+            c"a.bin",
+            Image::blank(3 * RAW)
+                .at(0, [11; RAW_SIZE])
+                .at(RAW, [12; RAW_SIZE]),
+        ),
+        (c"b.bin", Image::blank(RAW).at(0, [19; RAW_SIZE])),
+    ]);
+    let cue = format!(
+        "{DATA}INDEX 01 00:00:00\nFILE a.bin BINARY\nTRACK 02 AUDIO\nPREGAP 00:00:01\nINDEX 00 00:00:00\nINDEX 01 00:00:01\nFILE b.bin BINARY\nTRACK 03 AUDIO\nINDEX 01 00:00:00\n"
+    );
+    let mut track = sheet(&fs, c"disc.cue", &cue).unwrap();
+    let mut bytes = [0; RAW_SIZE];
+    for (lba, expected) in [(3, 12), (5, 19), (1, 0), (2, 11)] {
+        assert_eq!(
+            track.read_cd(lba, &mut bytes),
+            Ok(crate::SectorFormat::Audio)
+        );
+        assert_eq!(bytes, [expected; RAW_SIZE]);
+    }
+    assert_eq!(track.toc.position(2), (1, 0, 1));
+    assert_eq!(track.read_cd(6, &mut bytes), Err(MediaError::Truncated));
+    assert!(track.read_user_sector(3, &mut [0; SECTOR_SIZE]).is_err());
 }

@@ -10,10 +10,13 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 pub(super) struct DataTrack {
     pub(super) first: u32,
+    /// Logical LBA and stored frame for each continuation, excluding CHD padding.
+    pub(super) continuations: Vec<(u32, u32)>,
     pub(super) count: u32,
     /// Timeline frames from the data track's LBA 0 to the end of the disc.
     pub(super) toc: crate::DiscToc,
     pub(super) mode: Mode,
+    pub(super) audio: Vec<crate::cd::AudioExtent>,
 }
 
 struct Track {
@@ -109,30 +112,57 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
     tracks.sort_unstable_by_key(|track| track.number);
     let mut stored = 0u32;
     let mut timeline = 0u64;
-    let mut data = None;
+    let mut data: Option<DataTrack> = None;
     let mut starts = Vec::with_capacity(tracks.len());
     let mut data_index = 0;
+    let mut audio = Vec::new();
+    let mut pregaps = Vec::new();
     for (index, track) in tracks.into_iter().enumerate() {
         if track.number != index as u32 + 1 {
             return Err(MediaError::Invalid);
         }
+        pregaps.push(timeline);
         starts.push(
             timeline + track.timeline_frames - u64::from(track.frames) - u64::from(track.postgap)
                 + u64::from(track.stored_gap),
         );
         if let Some(mode) = track.mode {
-            data_index = index;
-            if data.is_some() {
-                return Err(MediaError::Ambiguous);
-            }
             let count = track.frames - track.stored_gap;
-            data = Some(DataTrack {
-                first: stored
-                    .checked_add(track.stored_gap)
-                    .ok_or(MediaError::Limit)?,
-                count,
-                toc: crate::DiscToc::single(count),
-                mode,
+            if let Some(first) = &mut data {
+                if index != first.continuations.len() + 1
+                    || first.mode != mode
+                    || mode == Mode::Cooked
+                    || first.first != 0
+                    || track.timeline_frames != u64::from(count)
+                    || starts[index] != u64::from(first.count)
+                    || starts[index] != timeline
+                {
+                    return Err(MediaError::Ambiguous);
+                }
+                first.continuations.push((first.count, stored));
+                first.count = first.count.checked_add(count).ok_or(MediaError::Limit)?;
+            } else {
+                data_index = index;
+                data = Some(DataTrack {
+                    first: stored
+                        .checked_add(track.stored_gap)
+                        .ok_or(MediaError::Limit)?,
+                    continuations: Vec::new(),
+                    count,
+                    toc: crate::DiscToc::single(count),
+                    mode,
+                    audio: Vec::new(),
+                });
+            }
+        } else {
+            let stored_end = timeline + track.timeline_frames - u64::from(track.postgap);
+            audio.push(crate::cd::AudioExtent {
+                start: timeline,
+                stored_start: stored_end - u64::from(track.frames),
+                stored_end,
+                end: timeline + track.timeline_frames,
+                file: 0,
+                first_frame: u64::from(stored),
             });
         }
         let padded = track
@@ -150,6 +180,8 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
     }
     let mut data = data.ok_or(MediaError::Unsupported)?;
     data.toc = crate::DiscToc::from_timeline(&starts, data_index, timeline)?;
+    data.toc.set_pregaps(&pregaps);
+    data.audio = audio;
     Ok(data)
 }
 
@@ -213,9 +245,11 @@ pub(super) fn read_layout(
     if dvd {
         Ok(DataTrack {
             first: 0,
+            continuations: Vec::new(),
             count: header.geometry.units,
             toc: crate::DiscToc::single(header.geometry.units),
             mode: Mode::Cooked,
+            audio: Vec::new(),
         })
     } else {
         data_track(tracks, header.geometry.units)

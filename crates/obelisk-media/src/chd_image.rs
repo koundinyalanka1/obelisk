@@ -1,4 +1,5 @@
 use super::{MediaError, MediaResult, ReadAt, Sector, SectorReader};
+use crate::{DiscPolicy, Mode};
 use chd::Chd;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -145,15 +146,15 @@ pub(super) struct ChdDisc<F: ReadAt> {
 }
 
 impl<F: ReadAt> ChdDisc<F> {
-    pub(super) fn open(file: F) -> MediaResult<Self> {
+    pub(super) fn open(file: F, policy: DiscPolicy) -> MediaResult<Self> {
         if !cfg!(panic = "unwind") {
             return Err(MediaError::Unsupported);
         }
-        catch_unwind(AssertUnwindSafe(|| Self::open_inner(file)))
+        catch_unwind(AssertUnwindSafe(|| Self::open_inner(file, policy)))
             .unwrap_or(Err(MediaError::Invalid))
     }
 
-    fn open_inner(mut file: F) -> MediaResult<Self> {
+    fn open_inner(mut file: F, policy: DiscPolicy) -> MediaResult<Self> {
         let len = file.byte_len();
         let header = map::Header::read(&mut file, len)?;
         let mut reserved = vec![0..HEADER_SIZE as u64, header.map.clone()];
@@ -176,7 +177,7 @@ impl<F: ReadAt> ChdDisc<F> {
             .try_reserve_exact(scratch_size)
             .map_err(|_| MediaError::Limit)?;
         let decoded = vec![0; header.geometry.hunk as usize];
-        Ok(Self {
+        let mut disc = Self {
             image,
             geometry: header.geometry,
             layout,
@@ -185,7 +186,11 @@ impl<F: ReadAt> ChdDisc<F> {
             compressed,
             cached: None,
             poisoned: false,
-        })
+        };
+        if !disc.layout.continuations.is_empty() {
+            disc.verify_continuations(policy)?;
+        }
+        Ok(disc)
     }
 
     fn load(&mut self, index: u32) -> MediaResult<()> {
@@ -257,18 +262,104 @@ impl<F: ReadAt> ChdDisc<F> {
         lba: u32,
         dst: &mut crate::CdSector,
     ) -> MediaResult<crate::SectorFormat> {
+        if let Some(audio) = self.layout.toc.audio_frame(lba, &self.layout.audio) {
+            match audio {
+                crate::cd::AudioFrame::Silence => dst.fill(0),
+                crate::cd::AudioFrame::Stored { frame, .. } => {
+                    // CHD CD audio stores 16-bit samples most significant byte first.
+                    let sector =
+                        self.stored_frame(u32::try_from(frame).map_err(|_| MediaError::Limit)?)?;
+                    for (sample, input) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(sector.as_chunks::<2>().0)
+                    {
+                        sample.copy_from_slice(&[input[1], input[0]]);
+                    }
+                }
+            }
+            return Ok(crate::SectorFormat::Audio);
+        }
+        let lba = lba
+            .checked_sub(self.layout.toc.data_start())
+            .ok_or(MediaError::Unsupported)?;
         let mode = self.layout.mode;
         crate::cd::copy_cd(mode, self.frame(lba)?, dst)
     }
+    /// A second independent volume or a restarted raw-sector clock makes the
+    /// mapping ambiguous. Only join adjacent portions of one PS1 disc image.
+    fn verify_continuations(&mut self, policy: DiscPolicy) -> MediaResult<()> {
+        if self.layout.count > 450_000 - 150 {
+            return Err(MediaError::Limit);
+        }
+        let mut volume = [0; 2048];
+        self.read_user_sector(16, &mut volume)?;
+        let declared = u32::from_le_bytes(volume[80..84].try_into().unwrap());
+        if &volume[..7] != b"\x01CD001\x01"
+            || volume[84..88] != declared.to_be_bytes()
+            || declared < self.layout.count
+            || (policy == DiscPolicy::Strict && declared > self.disc_span())
+        {
+            return Err(MediaError::Ambiguous);
+        }
+        for i in 0..self.layout.continuations.len() {
+            let split = self.layout.continuations[i].0;
+            let end = self
+                .layout
+                .continuations
+                .get(i + 1)
+                .map_or(self.layout.count, |span| span.0);
+            self.verify_sector_time(split - 1)?;
+            self.verify_sector_time(split)?;
+            if split + 16 < end {
+                let offset = if self.layout.mode == Mode::Mode1 {
+                    16
+                } else {
+                    24
+                };
+                let raw = self.verify_sector_time(split + 16)?;
+                if &raw[offset + 1..offset + 6] == b"CD001" {
+                    return Err(MediaError::Ambiguous);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_sector_time(&mut self, lba: u32) -> MediaResult<&[u8]> {
+        let mode = self.layout.mode;
+        let raw = self.frame(lba)?;
+        mode.cd_format(raw)?;
+        let absolute = lba + 150;
+        let bcd = |v: u32| ((v / 10) * 16 + v % 10) as u8;
+        if raw[12..15]
+            != [
+                bcd(absolute / 4500),
+                bcd(absolute / 75 % 60),
+                bcd(absolute % 75),
+            ]
+        {
+            return Err(MediaError::Ambiguous);
+        }
+        Ok(raw)
+    }
+
     fn frame(&mut self, lba: u32) -> MediaResult<&[u8]> {
         if lba >= self.layout.count {
             return Err(MediaError::Truncated);
         }
-        let frame = self
-            .layout
-            .first
-            .checked_add(lba)
-            .ok_or(MediaError::Invalid)?;
+        let extra = &self.layout.continuations;
+        let n = extra.partition_point(|&(start, _)| start <= lba);
+        let (start, stored) = if n == 0 {
+            (0, self.layout.first)
+        } else {
+            extra[n - 1]
+        };
+        let frame = stored.checked_add(lba - start).ok_or(MediaError::Invalid)?;
+        self.stored_frame(frame)
+    }
+    fn stored_frame(&mut self, frame: u32) -> MediaResult<&[u8]> {
         let per_hunk = self.geometry.hunk / self.geometry.unit;
         self.load(frame / per_hunk)?;
         let offset = ((frame % per_hunk) * self.geometry.unit) as usize;

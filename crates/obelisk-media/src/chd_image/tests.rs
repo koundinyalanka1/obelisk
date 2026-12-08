@@ -78,7 +78,7 @@ fn raw(unit: u32, per_hunk: u32, units: u32, records: &[Record<'_>]) -> (Vec<u8>
 }
 
 fn open(image: Vec<u8>) -> MediaResult<ChdDisc<Memory>> {
-    ChdDisc::open(Memory(image))
+    ChdDisc::open(Memory(image), DiscPolicy::Strict)
 }
 
 fn rejects(image: Vec<u8>, reason: MediaError) {
@@ -178,12 +178,15 @@ fn high_physical_offset_shares_one_cached_hunk() {
     let (mut image, near) = raw(DVD_UNIT, 2, 2, &[DVD]);
     let far = (1u64 << 32) + 8192;
     put(&mut image, HEADER_SIZE, ((far / 4096) as u32).to_be_bytes());
-    let mut disc = ChdDisc::open(Far {
-        inner: Memory(image),
-        near: near as u64,
-        far,
-        reads: 0,
-    })
+    let mut disc = ChdDisc::open(
+        Far {
+            inner: Memory(image),
+            near: near as u64,
+            far,
+            reads: 0,
+        },
+        DiscPolicy::Strict,
+    )
     .unwrap();
     let mut dst = [0; 2048];
     disc.read_user_sector(1, &mut dst).unwrap();
@@ -516,4 +519,96 @@ fn cd_split_sizes_are_checked_before_the_codec() {
         check_cd_stream(CD_UNIT * 32, &[0, 0, 0, 0, 0, 0, 1, 0, 0]),
         Ok(())
     );
+}
+
+#[test]
+fn audio_skips_chd_padding_and_converts_big_endian_stereo() {
+    let tracks: &[Record<'_>] = &[
+        (b"CHTR", b"TRACK:1 TYPE:MODE1 SUBTYPE:NONE FRAMES:1"),
+        (
+            b"CHT2",
+            b"TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:3 PREGAP:1 PGTYPE:AUDIO PGSUB:NONE POSTGAP:1",
+        ),
+    ];
+    let (mut image, start) = raw(CD_UNIT, 2, 8, tracks);
+    let first = start + 4 * CD_UNIT as usize;
+    image[first..first + 4].copy_from_slice(&[0x12, 0x34, 0x98, 0x76]);
+    let mut disc = open(image).unwrap();
+    let mut sector = [0; 2352];
+    assert_eq!(disc.read_cd(2, &mut sector), Ok(crate::SectorFormat::Audio));
+    assert_eq!(&sector[..4], &[0x34, 0x12, 0x76, 0x98]);
+    assert_eq!(disc.read_cd(1, &mut sector), Ok(crate::SectorFormat::Audio));
+    assert_eq!(sector, [0; 2352]);
+    assert_eq!(disc.read_cd(5, &mut sector), Ok(crate::SectorFormat::Audio));
+    assert_eq!(sector, [0; 2352]);
+    assert!(disc.read_cd(6, &mut sector).is_err());
+}
+
+#[test]
+fn incomplete_disc_can_join_an_address_verified_split_without_reading_chd_padding() {
+    let records: [Record; 2] = [
+        (b"CHTR", b"TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:19"),
+        (b"CHTR", b"TRACK:2 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:18"),
+    ];
+    let (mut image, start) = raw(CD_UNIT, 4, 40, &records);
+    let stored = |lba: usize| start + (lba + usize::from(lba >= 19)) * CD_UNIT as usize;
+    for lba in 0..37 {
+        let at = stored(lba);
+        put(&mut image, at, crate::SYNC);
+        let frame = (lba + 150) % 75;
+        put(
+            &mut image,
+            at + 12,
+            [0, 2, ((frame / 10) * 16 + frame % 10) as u8, 1],
+        );
+    }
+    let pvd = stored(16) + 16;
+    put(&mut image, pvd, *b"\x01CD001\x01");
+    put(&mut image, pvd + 80, 120u32.to_le_bytes());
+    put(&mut image, pvd + 84, 120u32.to_be_bytes());
+    rejects(image.clone(), MediaError::Ambiguous);
+    let open_partial = |bytes| ChdDisc::open(Memory(bytes), DiscPolicy::AllowIncompletePs1);
+    let mut disc = open_partial(image.clone()).unwrap();
+    assert_eq!(disc.toc().starts(), &[0, 19]);
+    assert_eq!(disc.sector_count(), 37);
+    assert_eq!(read(&mut disc, 18).unwrap(), [19; 2048]);
+    assert_eq!(read(&mut disc, 19).unwrap(), [21; 2048]);
+    assert_eq!(read(&mut disc, 37), Err(MediaError::Truncated));
+    let mut restarted = image.clone();
+    restarted[stored(19) + 14] = 0;
+    assert_eq!(open_partial(restarted).err(), Some(MediaError::Ambiguous));
+    put(&mut image, stored(35) + 17, *b"CD001");
+    assert_eq!(open_partial(image).err(), Some(MediaError::Ambiguous));
+}
+
+#[test]
+fn complete_split_volume_boot_sectors_span_three_tracks_in_strict_mode() {
+    let records: [Record; 3] = [
+        (b"CHTR", b"TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:15"),
+        (b"CHTR", b"TRACK:2 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:5"),
+        (b"CHTR", b"TRACK:3 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:17"),
+    ];
+    let (mut image, start) = raw(CD_UNIT, 4, 44, &records);
+    let stored = |lba: usize| {
+        start + (lba + usize::from(lba >= 15) + 3 * usize::from(lba >= 20)) * CD_UNIT as usize
+    };
+    for lba in 0..37 {
+        let at = stored(lba);
+        put(&mut image, at, crate::SYNC);
+        put(
+            &mut image,
+            at + 12,
+            [0, 2, ((lba / 10) * 16 + lba % 10) as u8, 2],
+        );
+        put(&mut image, at + 16, [0; 8]);
+    }
+    let pvd = stored(16) + 24;
+    put(&mut image, pvd, *b"\x01CD001\x01");
+    put(&mut image, pvd + 80, 37u32.to_le_bytes());
+    put(&mut image, pvd + 84, 37u32.to_be_bytes());
+    let mut disc = open(image).unwrap();
+    assert_eq!(disc.toc().starts(), &[0, 15, 20]);
+    assert_eq!(disc.toc().leadout(), 37);
+    assert_eq!(read(&mut disc, 19).unwrap(), [21; 2048]);
+    assert_eq!(read(&mut disc, 20).unwrap(), [25; 2048]);
 }

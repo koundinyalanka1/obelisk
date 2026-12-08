@@ -395,6 +395,8 @@ fn mixed_mode_volume_may_cover_later_tracks_but_reads_stay_in_the_data_track() {
     let count = disc.count;
     dual32(disc.block(16), 80, count + 300);
     assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+    let partial = DiscPolicy::AllowIncompletePs1;
+    assert_eq!(partial.identify_boot(&mut disc).unwrap().0, Console::Ps1);
     disc.span = Some(count + 299);
     assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
     disc.span = Some(count + 300);
@@ -407,12 +409,16 @@ fn mixed_mode_volume_may_cover_later_tracks_but_reads_stay_in_the_data_track() {
     assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
     assert!(disc.reads.iter().all(|&lba| lba < count));
 
+    disc.span = Some(count + 299);
+    assert_eq!(partial.identify_boot(&mut disc), Err(MediaError::Truncated));
+
     // A span that cannot hold the declared volume is still a truncated disc.
     let mut disc = flat(Console::Ps2, BOOT2);
     let count = disc.count;
     disc.span = Some(count + 5);
     dual32(disc.block(16), 80, count + 6);
     assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+    assert_eq!(partial.identify_boot(&mut disc), Err(MediaError::Truncated));
 }
 
 #[test]

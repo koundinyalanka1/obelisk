@@ -1,4 +1,4 @@
-mod disks;
+pub(super) mod disks;
 use super::{Callbacks, Phase, Ports, input, runtime};
 use crate::playstation_video::Output;
 use crate::ps1::{
@@ -14,7 +14,7 @@ use obelisk_abi::raw::{
     RetroMemoryDescriptor, RetroMemoryMap, RetroMessage, RetroSystemAvInfo, RetroSystemTiming,
     SetRumbleState,
 };
-use obelisk_media::{Console, Content, Disc, SectorReader, identify_boot, open_content};
+use obelisk_media::{Console, Content, Disc, DiscPolicy, SectorReader};
 use std::io::Write;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
@@ -83,7 +83,7 @@ impl Session {
         analog: bool,
         rumble: Option<SetRumbleState>,
         output: Output,
-        disc: Option<(std::ffi::CString, Disc<File>)>,
+        disks: Option<disks::Disks>,
     ) -> Arc<Self> {
         output.attach(&mut machine);
         let region = if machine.firmware_region() == Some(Region::Europe) {
@@ -96,7 +96,7 @@ impl Session {
             analog,
             rumble,
             guest: Mutex::new(Guest {
-                disks: disc.map(|(path, disc)| disks::Disks::new(path, disc)),
+                disks,
                 reported: machine.picture(),
                 machine,
                 output,
@@ -422,12 +422,16 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
             Ok(analog) => analog,
             Err(reason) => return Some(Candidate::Refused(reason.into())),
         };
+        let policy = match path.map(|_| disks::policy(env)).transpose() {
+            Ok(policy) => policy.unwrap_or(DiscPolicy::Strict),
+            Err(reason) => return Some(Candidate::Refused(reason.into())),
+        };
         let mut mounted = None;
         let machine = match path {
-            Some(path) => match open_content(&vfs?, path).ok()? {
+            Some(path) => match policy.open(&vfs?, path).ok()? {
                 Content::PsxExe(mut file) => Machine::load(&mut file).ok()?,
                 Content::Disc(mut disc) => {
-                    let (console, boot_region) = identify_boot(&mut disc).ok()?;
+                    let (console, boot_region) = policy.identify_boot(&mut disc).ok()?;
                     if console == Console::Ps2 {
                         return Some(Candidate::Ps2);
                     }
@@ -446,7 +450,7 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                     };
                     let mut machine = Machine::boot(firmware).ok()?;
                     machine.bus.io.cdrom.mount(disc.toc().clone(), region);
-                    mounted = Some((path.to_owned(), disc));
+                    mounted = Some(disks::Disks::new(path.to_owned(), disc, policy));
                     machine
                 }
             },

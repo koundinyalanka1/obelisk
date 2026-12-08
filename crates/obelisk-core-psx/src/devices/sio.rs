@@ -7,6 +7,8 @@
 //! leave open is refused, not invented.
 
 mod card;
+mod link;
+pub(super) use link::LinkPort;
 mod pad;
 #[cfg(test)]
 mod tests;

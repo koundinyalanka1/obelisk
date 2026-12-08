@@ -371,3 +371,31 @@ fn chopped_burst_updates_visible_counts_and_releases_cpu_for_its_window() {
     assert_eq!(read(&mut b, GPU + 4), 0x3456_0000);
     assert_eq!(read(&mut b, GPU + 8), 0x0021_0101);
 }
+
+#[test]
+fn cd_dma_finishes_an_oversized_block_with_the_hardware_padding_byte() {
+    use crate::devices::cdrom::ACK_STOPPED;
+    use obelisk_media::{DiscToc, SectorFormat};
+    const CD: u32 = 0x1f80_10b0;
+    for (mode, size, offset, pad) in [(0, 2048, 24, 8), (0x20, 2340, 12, 4)] {
+        let mut b = Ps1Bus::new().unwrap();
+        b.io.cdrom
+            .mount(DiscToc::from_timeline(&[0], 0, 1).unwrap(), None);
+        b.io.cdrom.write(2, mode).unwrap();
+        b.io.cdrom.write(1, 0x0e).unwrap();
+        b.io.advance_cdrom(ACK_STOPPED).unwrap();
+        b.io.cdrom.write(0, 1).unwrap();
+        b.io.cdrom.write(3, 7).unwrap();
+        b.io.cdrom.write(0, 0).unwrap();
+        let raw = std::array::from_fn(|i| i as u8);
+        b.io.cdrom.supply(&raw, Some(SectorFormat::Mode2));
+        b.io.cdrom.write(3, 0x80).unwrap();
+        write(&mut b, DPCR, 0x8000);
+        arm(&mut b, CD, 0, 0x10000 | (size as u32 / 4 + 3), 0x1100_0000);
+        run(&mut b, CD, 700);
+        assert_eq!(&b.ram()[..size], &raw[offset..offset + size]);
+        assert_eq!(&b.ram()[size..size + 12], &[raw[offset + size - pad]; 12]);
+        assert_eq!(b.ram()[size + 12], 0);
+        assert_eq!(b.io.cdrom.available(), 0);
+    }
+}

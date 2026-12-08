@@ -28,6 +28,10 @@ pub(super) fn register_options(env: EnvironmentFn) {
             key: super::input::OPTION.as_ptr(),
             value: c"DualShock mode at power-on (reload); digital|analog".as_ptr(),
         },
+        Variable {
+            key: super::playstation::disks::POLICY_OPTION.as_ptr(),
+            value: c"Allow incomplete PS1 discs (reload); disabled|enabled".as_ptr(),
+        },
         #[cfg(feature = "diagnostic")]
         Variable {
             key: super::hardware::OPTION.as_ptr(),

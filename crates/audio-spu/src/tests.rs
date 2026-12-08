@@ -227,3 +227,28 @@ fn desktop_spu_playback_microbenchmark() {
     assert!(pcm.iter().any(|s| s[0] != 0));
     eprintln!("24 SPU voices, 441000 stereo frames, {:?}", start.elapsed());
 }
+
+#[test]
+fn cd_input_has_signed_volume_and_captures_before_mixing() {
+    let mut spu = retail();
+    for (reg, value) in [
+        (0x180, 0x3fff),
+        (0x182, 0x3fff),
+        (0x1b0, 0x4000),
+        (0x1b2, 0x8000),
+        (0x1aa, 1),
+    ] {
+        spu.write16(reg, value).unwrap();
+    }
+    spu.advance_with_cd(2 * SAMPLE_TICKS, || [2000, -4000]);
+    let mut pcm = [[0; 2]; 2];
+    spu.drain_audio(&mut pcm);
+    assert_eq!(pcm, [[999, 3999]; 2]);
+    assert_eq!(spu.ram[1], 2000);
+    assert_eq!(spu.ram[513] as i16, -4000);
+    spu.write16(0x1aa, 0).unwrap();
+    spu.advance_with_cd(SAMPLE_TICKS, || [123, 456]);
+    spu.drain_audio(&mut pcm[..1]);
+    assert_eq!(pcm[0], [0; 2]);
+    assert_eq!(spu.ram[2], 123);
+}

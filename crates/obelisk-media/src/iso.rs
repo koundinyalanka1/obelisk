@@ -1,4 +1,4 @@
-use crate::{Console, MediaError, MediaResult, Region, Sector, SectorReader};
+use crate::{Console, DiscPolicy, MediaError, MediaResult, Region, Sector, SectorReader};
 
 #[cfg(test)]
 mod tests;
@@ -267,6 +267,7 @@ struct Reader<'a, R> {
     blocks: u32,
     /// Largest volume the disc can hold, counting later (e.g. CD audio) tracks.
     span: u32,
+    policy: DiscPolicy,
     buf: Sector,
     cached: Option<u32>,
 }
@@ -311,7 +312,9 @@ impl<R: SectorReader> Reader<'_, R> {
                     if volume.blocks <= lba {
                         return Err(MediaError::Invalid);
                     }
-                    if volume.blocks > self.span {
+                    if volume.blocks > self.span
+                        && (self.policy == DiscPolicy::Strict || volume.blocks > 450_000 - 150)
+                    {
                         return Err(MediaError::Truncated);
                     }
                     primary = Some(volume);
@@ -493,32 +496,45 @@ pub fn identify(disc: &mut impl SectorReader) -> MediaResult<Console> {
 /// Prefer the release's product code to the optional SDK region string, which
 /// a localized executable can retain from its original Japanese build.
 pub fn identify_boot(disc: &mut impl SectorReader) -> MediaResult<(Console, Option<Region>)> {
-    let mut reader = Reader {
-        blocks: disc.sector_count(),
-        span: disc.disc_span().max(disc.sector_count()),
-        disc,
-        buf: [0; BLOCK],
-        cached: None,
-    };
-    let volume = reader.volume()?;
-    let (console, executable, product_region) =
-        match reader.find(volume, volume.root, b"SYSTEM.CNF")? {
-            Some(entry) => reader.boot(volume, entry.file()?)?,
-            None => {
-                let fallback = reader.find(volume, volume.root, b"PSX.EXE")?;
-                let file = fallback.ok_or(MediaError::Unrecognized)?.file()?;
-                (Console::Ps1, file, None)
+    DiscPolicy::Strict.identify_boot(disc)
+}
+
+impl DiscPolicy {
+    pub fn identify_boot(
+        self,
+        disc: &mut impl SectorReader,
+    ) -> MediaResult<(Console, Option<Region>)> {
+        let mut reader = Reader {
+            policy: self,
+            blocks: disc.sector_count(),
+            span: disc.disc_span().max(disc.sector_count()),
+            disc,
+            buf: [0; BLOCK],
+            cached: None,
+        };
+        let volume = reader.volume()?;
+        let (console, executable, product_region) =
+            match reader.find(volume, volume.root, b"SYSTEM.CNF")? {
+                Some(entry) => reader.boot(volume, entry.file()?)?,
+                None => {
+                    let fallback = reader.find(volume, volume.root, b"PSX.EXE")?;
+                    let file = fallback.ok_or(MediaError::Unrecognized)?.file()?;
+                    (Console::Ps1, file, None)
+                }
+            };
+        let region = match console {
+            Console::Ps1 => {
+                let header_region = reader.psx(executable)?;
+                product_region.or(header_region)
+            }
+            Console::Ps2 => {
+                if volume.blocks > reader.span {
+                    return Err(MediaError::Truncated);
+                }
+                reader.elf(executable)?;
+                None
             }
         };
-    let region = match console {
-        Console::Ps1 => {
-            let header_region = reader.psx(executable)?;
-            product_region.or(header_region)
-        }
-        Console::Ps2 => {
-            reader.elf(executable)?;
-            None
-        }
-    };
-    Ok((console, region))
+        Ok((console, region))
+    }
 }

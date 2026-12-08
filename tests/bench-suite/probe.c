@@ -162,7 +162,7 @@ static struct frontend {
     const char *expected_message;
     unsigned messages, option_sets, bios_queries, dir_queries;
     bool vk_option;
-    const char *system_dir, *bios;
+    const char *system_dir, *bios, *incomplete_disc;
     struct retro_disk_control_callback disks;
     char firmware_message[512];
     bool may_map_ram, achievements_disabled, cancel_xrgb, cancel_map;
@@ -263,11 +263,14 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
         bool bios = false;
         CHECK(frontend.setting_environment && v);
         ++frontend.option_sets;
-        bool analog = false;
+        bool analog = false, incomplete = false;
         for (; v->key; ++v) {
             if (strcmp(v->key, "obelisk_ps1_bios") == 0) {
                 CHECK(!bios && strstr(v->value, "; auto|sony|openbios"));
                 bios = true;
+            } else if (strcmp(v->key, "obelisk_ps1_incomplete_disc") == 0) {
+                CHECK(!incomplete && strstr(v->value, "; disabled|enabled"));
+                incomplete = true;
             } else if (strcmp(v->key, "obelisk_ps1_analog") == 0) {
                 CHECK(!analog && strstr(v->value, "; digital|analog"));
                 analog = true;
@@ -276,7 +279,7 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
                 frontend.vk_option = true;
             }
         }
-        CHECK(bios && analog && !v->value);
+        CHECK(bios && analog && incomplete && !v->value);
         return true;
     }
     case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
@@ -326,6 +329,10 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
         return true;
     case RETRO_ENVIRONMENT_GET_VARIABLE: {
         struct retro_variable *v = data;
+        if (strcmp(v->key, "obelisk_ps1_incomplete_disc") == 0) {
+            v->value = frontend.incomplete_disc;
+            return v->value != NULL;
+        }
         if (strcmp(v->key, "obelisk_ps1_analog") == 0) {
             v->value = frontend.analog;
             return v->value != NULL;

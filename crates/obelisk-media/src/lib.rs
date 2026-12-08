@@ -138,16 +138,29 @@ pub enum Content<F: ReadAt> {
     Disc(Disc<F>),
 }
 
+/// Whether a PS1 disc may boot when its final tracks are absent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiscPolicy {
+    Strict,
+    AllowIncompletePs1,
+}
+
+impl DiscPolicy {
+    pub fn open<S: Source>(self, source: &S, path: &CStr) -> MediaResult<Content<S::File>> {
+        let mut file = source.open(path)?;
+        let mut magic = [0; 8];
+        file.read_exact_at(0, &mut magic)?;
+        let format = match &magic {
+            b"PS-X EXE" => return Ok(Content::PsxExe(file)),
+            b"MComprHD" => Format::Chd(Box::new(chd_image::ChdDisc::open(file, self)?)),
+            _ => Format::Track(tracks::open(source, path, file)?),
+        };
+        Ok(Content::Disc(Disc(format)))
+    }
+}
+
 pub fn open_content<S: Source>(source: &S, path: &CStr) -> MediaResult<Content<S::File>> {
-    let mut file = source.open(path)?;
-    let mut magic = [0; 8];
-    file.read_exact_at(0, &mut magic)?;
-    let format = match &magic {
-        b"PS-X EXE" => return Ok(Content::PsxExe(file)),
-        b"MComprHD" => Format::Chd(Box::new(chd_image::ChdDisc::open(file)?)),
-        _ => Format::Track(tracks::open(source, path, file)?),
-    };
-    Ok(Content::Disc(Disc(format)))
+    DiscPolicy::Strict.open(source, path)
 }
 
 pub fn open_disc<S: Source>(source: &S, path: &CStr) -> MediaResult<Disc<S::File>> {

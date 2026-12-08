@@ -236,7 +236,7 @@ impl Dma {
         match port {
             Port::MdecIn => mdec.dma_in(),
             Port::MdecOut => mdec.dma_out(),
-            Port::Cd => cd.available() >= 4 && (!first || forced || ch.chcr & (1 << 9) != 0),
+            Port::Cd => cd.dma_ready(first) && (!first || forced || ch.chcr & (1 << 9) != 0),
             Port::Spu => spu.dma_ready(ch.reads_ram(), first && !forced),
             Port::Otc => !first || forced,
             Port::Gpu if first => forced || gpu.dma_ready(ch.reads_ram()),

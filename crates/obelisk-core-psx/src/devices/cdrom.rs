@@ -91,6 +91,7 @@ pub(crate) struct Cdrom {
     command: Option<u8>,
     command_ticks: u32,
     second: Option<Scheduled>,
+    play_response: Option<Response>,
     last_command: u8,
     mode: u8,
     /// Shell open, latched until a Getstat after the lid closes.
@@ -121,6 +122,7 @@ impl Cdrom {
             command: None,
             command_ticks: 0,
             second: None,
+            play_response: None,
             last_command: 0,
             mode: 0,
             shell_open: tray == Tray::Open,
@@ -155,6 +157,7 @@ impl Cdrom {
 
     pub(crate) fn eject(&mut self) {
         self.mounted = None;
+        self.play_response = None;
         self.tray = Tray::Open;
         self.shell_open = true;
         self.command = None;
@@ -173,6 +176,7 @@ impl Cdrom {
 
     pub(crate) fn close(&mut self, media: Option<(DiscToc, Option<Region>)>) {
         self.tray = Tray::Empty;
+        self.play_response = None;
         self.mounted = media.map(|(toc, region)| Box::new(Mounted::new(toc, region)));
     }
 
@@ -185,8 +189,10 @@ impl Cdrom {
     /// The physical LBA that is ready for a host read.
     pub(crate) fn sector_request(&self) -> Option<u32> {
         let drive = self.mounted.as_ref()?;
-        (self.flags & 7 == 0 && self.command.is_none() && self.second.is_none() && drive.due())
-            .then(|| drive.next_lba())
+        ((drive.playing()
+            || (self.flags & 7 == 0 && self.command.is_none() && self.second.is_none()))
+            && drive.due())
+        .then(|| drive.next_lba())
     }
 
     pub(crate) fn supply(&mut self, data: &CdSector, kind: Option<SectorFormat>) {
@@ -194,12 +200,45 @@ impl Cdrom {
             .mounted
             .as_mut()
             .expect("mounted drive requested a sector");
-        let response = drive.accept(data, kind, self.mode);
-        self.deliver(response);
+        if drive.playing() {
+            if let Some(response) = drive.accept_audio(data, kind, self.mode) {
+                self.queue_play_response(response);
+            }
+        } else {
+            let response = drive.accept(data, kind, self.mode);
+            self.deliver(response);
+        }
+    }
+
+    fn queue_play_response(&mut self, response: Response) {
+        if self.flags & 7 == 0 {
+            self.deliver(response);
+        } else {
+            self.play_response = Some(response);
+        }
+    }
+
+    pub(crate) fn audio_sample(&mut self) -> [i16; 2] {
+        let Some(drive) = &mut self.mounted else {
+            return [0; 2];
+        };
+        let [l, r] = drive.audio_sample(self.mode & 0x80 != 0).map(i32::from);
+        let [ll, lr, rr, rl] = self.applied_volume.map(i32::from);
+        [l * ll + r * rl, l * lr + r * rr].map(|v| (v >> 7).clamp(-32768, 32767) as i16)
     }
 
     pub(crate) fn available(&self) -> usize {
         self.mounted.as_ref().map_or(0, |d| d.available())
+    }
+
+    /// DREQ starts a block. Once granted, a block reads through its programmed
+    /// word count, including RDDATA padding at the end of a loaded sector.
+    pub(crate) fn dma_ready(&self, first: bool) -> bool {
+        if first {
+            self.available() != 0
+        } else {
+            self.mounted.as_ref().is_some_and(|disc| disc.fifo_loaded())
+        }
     }
 
     fn busy(&self) -> bool {
@@ -209,7 +248,8 @@ impl Cdrom {
     pub(crate) fn idle(&self) -> bool {
         self.command.is_none()
             && self.second.is_none()
-            && !self.mounted.as_ref().is_some_and(|d| d.reading())
+            && self.play_response.is_none()
+            && !self.mounted.as_ref().is_some_and(|d| d.streaming())
     }
 
     fn update_line(&mut self) {
@@ -331,6 +371,9 @@ impl Cdrom {
     pub(crate) fn advance(&mut self, ticks: u32) -> Result<(), Unsupported> {
         if let Some(d) = &mut self.mounted {
             d.advance(ticks);
+            if let Some(response) = d.end_audio(self.mode) {
+                self.queue_play_response(response);
+            }
         }
         if let Some(command) = self.command {
             self.command_ticks = self.command_ticks.saturating_sub(ticks);
@@ -348,6 +391,11 @@ impl Cdrom {
                 self.second = None;
                 self.deliver(response);
             }
+        }
+        if self.flags & 7 == 0
+            && let Some(response) = self.play_response.take()
+        {
+            self.deliver(response);
         }
         Ok(())
     }
@@ -449,6 +497,11 @@ impl Cdrom {
                 _ => return Err(Unsupported),
             }
         };
+        if first.int == INT_ACKNOWLEDGE
+            && matches!(command, 0x03 | 0x06 | 0x08..=0x0a | 0x15 | 0x16 | 0x1b)
+        {
+            self.play_response = None;
+        }
         self.deliver(first);
         self.second = second;
         Ok(())

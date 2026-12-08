@@ -4,7 +4,7 @@ use super::cdrom::{Cdrom, Tray};
 use super::dma::{Dma, GpuPort, Register as DmaRegister};
 use super::mdec::Mdec;
 use super::raster::Video;
-use super::sio::Sio0;
+use super::sio::{LinkPort, Sio0};
 use super::timing::{Register as TimingRegister, Timing};
 use audio_spu::Spu;
 use cpu_r3000a::{BusFault, Width};
@@ -18,6 +18,7 @@ pub(crate) enum Register {
     Spu(usize),
     Cdrom(u32),
     Sio(u32),
+    Link(u32),
     Dma(DmaRegister),
     Timing(TimingRegister),
 }
@@ -34,6 +35,7 @@ impl Register {
             p @ 0x1f80_1c00..=0x1f80_1fff => Some(Self::Spu((p - 0x1f80_1c00) as usize)),
             p @ CDROM..=0x1f80_1803 if len == 1 => Some(Self::Cdrom(p - CDROM)),
             p @ SIO0..=0x1f80_104f => Some(Self::Sio(p - SIO0)),
+            p @ 0x1f80_1050..=0x1f80_105f if len == 2 => Some(Self::Link(p - 0x1f80_1050)),
             p @ 0x1f80_1080..=0x1f80_10ff => DmaRegister::decode(p & !3).map(Self::Dma),
             p if len == 2 || len == 4 => TimingRegister::decode(p).map(Self::Timing),
             _ => None,
@@ -47,6 +49,7 @@ pub struct IopDevices {
     spu: Spu,
     pub(crate) cdrom: Cdrom,
     pub(crate) sio: Sio0,
+    link: LinkPort,
     dma: Dma,
     pub(crate) timing: Timing,
 }
@@ -59,6 +62,7 @@ impl IopDevices {
             spu: Spu::new()?,
             cdrom: Cdrom::new(tray),
             sio: Sio0::new()?,
+            link: LinkPort::default(),
             dma: Dma::new(),
             timing: Timing::new(Video::RESET),
         })
@@ -69,6 +73,7 @@ impl IopDevices {
         self.spu.reset();
         self.cdrom.reset();
         self.sio.reset();
+        self.link = LinkPort::default();
         self.dma = Dma::new();
         self.timing = Timing::new(video);
     }
@@ -92,6 +97,7 @@ impl IopDevices {
                 .read(offset)
                 .map(u32::from)
                 .map_err(|_| BusFault::Unsupported),
+            Register::Link(offset) => self.link.read(offset).map(u32::from),
             Register::Sio(offset) => self
                 .sio
                 .read(offset, len)
@@ -119,6 +125,7 @@ impl IopDevices {
                     }
                 }
             }
+            Register::Link(offset) => self.link.write(offset, value as u16)?,
             Register::Sio(offset) => {
                 let result = self.sio.write(offset, len, value);
                 self.latch_sio_irq();
@@ -150,7 +157,8 @@ impl IopDevices {
     }
 
     pub(crate) fn advance_spu(&mut self, ticks: u32) {
-        self.spu.advance(ticks);
+        self.spu
+            .advance_with_cd(ticks, || self.cdrom.audio_sample());
         if self.spu.take_irq_edge() {
             self.timing.spu_irq();
         }

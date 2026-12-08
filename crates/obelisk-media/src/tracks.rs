@@ -1,3 +1,4 @@
+use crate::cd::{AudioExtent, AudioFrame};
 use std::ffi::CStr;
 
 use super::{
@@ -17,7 +18,9 @@ fn whole_frames(bytes: u64, stride: u64) -> MediaResult<u64> {
 }
 
 pub(super) struct Track<F: ReadAt> {
-    file: F,
+    files: Vec<F>,
+    data_file: usize,
+    audio: Vec<AudioExtent>,
     mode: Mode,
     byte_start: u64,
     count: u32,
@@ -26,15 +29,27 @@ pub(super) struct Track<F: ReadAt> {
 
 impl<F: ReadAt> Track<F> {
     fn window(file: F, mode: Mode, first: u64, end: u64) -> MediaResult<Self> {
+        Self::from_files(vec![file], 0, mode, first, end)
+    }
+
+    fn from_files(
+        files: Vec<F>,
+        data_file: usize,
+        mode: Mode,
+        first: u64,
+        end: u64,
+    ) -> MediaResult<Self> {
         let stride = mode.stride();
         let count = end.checked_sub(first).ok_or(MediaError::Invalid)?;
         let byte_end = end.checked_mul(stride).ok_or(MediaError::Limit)?;
-        if count == 0 || byte_end > file.byte_len() {
+        if count == 0 || byte_end > files[data_file].byte_len() {
             return Err(MediaError::Truncated);
         }
         let count = u32::try_from(count).map_err(|_| MediaError::Limit)?;
         Ok(Self {
-            file,
+            files,
+            data_file,
+            audio: Vec::new(),
             mode,
             byte_start: first.checked_mul(stride).ok_or(MediaError::Limit)?,
             count,
@@ -47,11 +62,23 @@ impl<F: ReadAt> Track<F> {
         lba: u32,
         dst: &mut crate::CdSector,
     ) -> MediaResult<crate::SectorFormat> {
+        if let Some(audio) = self.toc.audio_frame(lba, &self.audio) {
+            match audio {
+                AudioFrame::Stored { file, frame } => {
+                    self.files[file].read_exact_at(frame * RAW_SIZE as u64, dst)?
+                }
+                AudioFrame::Silence => dst.fill(0),
+            }
+            return Ok(crate::SectorFormat::Audio);
+        }
+        let lba = lba
+            .checked_sub(self.toc.data_start())
+            .ok_or(MediaError::Unsupported)?;
         if lba >= self.count {
             return Err(MediaError::Truncated);
         }
         let stride = self.mode.stride();
-        self.file.read_exact_at(
+        self.files[self.data_file].read_exact_at(
             self.byte_start + u64::from(lba) * stride,
             &mut dst[..stride as usize],
         )?;
@@ -77,14 +104,15 @@ impl<F: ReadAt> SectorReader for Track<F> {
             .checked_mul(stride)
             .and_then(|delta| self.byte_start.checked_add(delta))
             .ok_or(MediaError::Limit)?;
-        if pos.checked_add(stride).ok_or(MediaError::Limit)? > self.file.byte_len() {
+        let file = &mut self.files[self.data_file];
+        if pos.checked_add(stride).ok_or(MediaError::Limit)? > file.byte_len() {
             return Err(MediaError::Truncated);
         }
         if self.mode == Mode::Cooked {
-            return self.file.read_exact_at(pos, dst);
+            return file.read_exact_at(pos, dst);
         }
         let mut raw = [0; RAW_SIZE];
-        self.file.read_exact_at(pos, &mut raw)?;
+        file.read_exact_at(pos, &mut raw)?;
         self.mode.copy_payload(&raw, dst)
     }
 }

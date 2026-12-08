@@ -10,6 +10,24 @@ pub enum SectorFormat {
     Cooked,
     Mode1,
     Mode2,
+    /// 588 interleaved signed stereo samples, little-endian.
+    Audio,
+}
+
+/// Audio timeline boundaries before normalization to the first INDEX 01.
+/// Synthetic gaps contain silence. Stored pregap samples come from the source.
+pub(super) struct AudioExtent {
+    pub start: u64,
+    pub stored_start: u64,
+    pub stored_end: u64,
+    pub end: u64,
+    pub file: usize,
+    pub first_frame: u64,
+}
+
+pub(super) enum AudioFrame {
+    Silence,
+    Stored { file: usize, frame: u64 },
 }
 
 impl Mode {
@@ -34,16 +52,20 @@ impl Mode {
 pub struct DiscToc {
     /// INDEX 01 of each track in sectors relative to track 1, INDEX 01.
     starts: Vec<u32>,
+    pregaps: Vec<u32>,
     data_track: usize,
     leadout: u32,
+    origin: u64,
 }
 
 impl DiscToc {
     pub(super) fn single(count: u32) -> Self {
         Self {
             starts: vec![0],
+            pregaps: vec![0],
             data_track: 0,
             leadout: count,
+            origin: 0,
         }
     }
 
@@ -59,14 +81,17 @@ impl DiscToc {
             return Err(MediaError::Invalid);
         }
         let relative = |n: u64| u32::try_from(n - origin).map_err(|_| MediaError::Limit);
+        let starts = starts
+            .iter()
+            .copied()
+            .map(relative)
+            .collect::<MediaResult<Vec<_>>>()?;
         Ok(Self {
-            starts: starts
-                .iter()
-                .copied()
-                .map(relative)
-                .collect::<MediaResult<_>>()?,
+            pregaps: starts.clone(),
+            starts,
             data_track,
             leadout: relative(end)?,
+            origin,
         })
     }
 
@@ -79,6 +104,41 @@ impl DiscToc {
     pub fn data_start(&self) -> u32 {
         self.starts[self.data_track]
     }
+
+    pub(super) fn set_pregaps(&mut self, starts: &[u64]) {
+        for (dst, &start) in self.pregaps.iter_mut().zip(starts) {
+            *dst = start.saturating_sub(self.origin) as u32;
+        }
+    }
+
+    /// Zero-based track, Q index and frames from INDEX 01 (counting down in INDEX 00).
+    pub fn position(&self, lba: u32) -> (usize, u8, u32) {
+        let track = self
+            .pregaps
+            .partition_point(|&start| start <= lba)
+            .saturating_sub(1);
+        let start = self.starts[track];
+        (track, u8::from(lba >= start), lba.abs_diff(start))
+    }
+
+    pub(super) fn audio_frame(&self, lba: u32, extents: &[AudioExtent]) -> Option<AudioFrame> {
+        if lba >= self.leadout {
+            return None;
+        }
+        let absolute = self.origin + u64::from(lba);
+        let i = extents.partition_point(|extent| extent.end <= absolute);
+        let extent = extents.get(i).filter(|extent| absolute >= extent.start)?;
+        Some(
+            if (extent.stored_start..extent.stored_end).contains(&absolute) {
+                AudioFrame::Stored {
+                    file: extent.file,
+                    frame: extent.first_frame + (absolute - extent.stored_start),
+                }
+            } else {
+                AudioFrame::Silence
+            },
+        )
+    }
 }
 
 impl<F: super::ReadAt> super::Disc<F> {
@@ -89,11 +149,7 @@ impl<F: super::ReadAt> super::Disc<F> {
         }
     }
     /// Reads a controller sector at a physical LBA relative to track 1 INDEX 01.
-    /// Only the selected data track has a readable payload.
     pub fn read_cd_sector(&mut self, lba: u32, dst: &mut CdSector) -> MediaResult<SectorFormat> {
-        let lba = lba
-            .checked_sub(self.toc().data_start())
-            .ok_or(MediaError::Unsupported)?;
         match &mut self.0 {
             super::Format::Track(t) => t.read_cd(lba, dst),
             super::Format::Chd(c) => c.read_cd(lba, dst),

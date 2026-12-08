@@ -57,6 +57,12 @@ For a PS1 disc the core reads the license text at data-track LBA 4. If that text
 
 The active reader stays open across reset. Tray operations use the standard Libretro disk control interface. Opening the lid releases the reader, and closing it revalidates the selected image through the frontend VFS. Image replacements must identify as PS1 and match the running Sony firmware’s territory when applicable. The firmware itself stays loaded until unload.
 
+## Incomplete PS1 discs
+
+The `obelisk_ps1_incomplete_disc` option defaults to `disabled`. Set it to `enabled` before loading a PS1 disc to allow an ISO volume that declares missing final tracks. Its directory, boot configuration, executable header and declared payload must still fit in the supplied data. The track table and lead-out describe only the available image. A request for an absent sector returns a CD drive error. This option is fixed across tray changes until the next game load.
+
+A split raw CHD must have matching data formats, adjacent tracks, continuous raw-sector times across the split, and one identified boot volume. The reader skips CHD storage padding. The option leaves PS2 volume and firmware hash checks in force. RetroPal exposes the same setting for local tests with `scripts/probe_obelisk.py --allow-incomplete-disc`. [Tested games](session-handoff.md#retail-ps1-disc-results)
+
 ## Achievements, states and memory
 
 - RetroAchievements identifies a PS1 game by the disc's boot executable, so the choice of firmware does not change the game's identity. The firmware image is not part of the achievement memory map.
