@@ -327,6 +327,23 @@ def _xy(x, y):
     return (x & 0x7FF) | ((y & 0x7FF) << 16)
 
 
+def draw_benchmark():
+    """Draw one 256-pixel red row per VBlank with 256 untextured GP0 commands."""
+    io, dot, position = 16, 17, 18
+    words = [*_li(io, 0x1F801000), *_li(dot, 0x680000FF),
+             *_li(T0, 0x03000000), _sw(T0, 0x814, io),  # enable display
+             *_li(T0, 0xE403BCFF), _sw(T0, 0x810, io)]  # 256x240 drawing area
+    field = len(words)
+    words.extend([_lhu(T0, 0x70, io), 0, _i(12, T0, T0, 1), _i(BEQ, T0, ZERO, -4), 0,
+                  _sh(ZERO, 0x70, io), _addiu(position, ZERO, 0), _addiu(T3, ZERO, 256)])
+    draw = len(words)
+    words.extend([*_gpu_wait(io, GPU_IDLE), _sw(dot, 0x810, io), _sw(position, 0x810, io),
+                  _addiu(position, position, 1)])
+    words.extend([_i(BNE, position, T3, draw - len(words) - 1), 0])
+    words.extend([_i(BEQ, ZERO, ZERO, field - len(words) - 1), 0])
+    return _image(words)
+
+
 def _area(op, x, y):
     return (op << 24) | (y << 10) | x
 

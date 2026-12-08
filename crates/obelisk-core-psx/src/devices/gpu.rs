@@ -236,6 +236,7 @@ struct Registers {
 struct Submission {
     renderer: Option<Box<dyn Rasterizer>>,
     batch: Box<Batch>,
+    untextured: Option<Box<Batch>>,
     failed: bool,
 }
 
@@ -248,10 +249,56 @@ impl Submission {
         Self {
             renderer,
             batch: Batch::new(),
+            untextured: None,
             failed: false,
         }
     }
+
+    fn flush(&mut self, vram: &mut [u16]) {
+        let Some(queued) = self.untextured.as_mut().filter(|b| b.count != 0) else {
+            return;
+        };
+        queued.take_upload_from(&mut self.batch);
+        self.failed |= !self
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.execute(vram, queued));
+        queued.count = 0;
+    }
+
     fn submit(&mut self, vram: &mut [u16]) {
+        let count = self.batch.count as usize;
+        if self.batch.kind == raster::DRAW
+            && self.batch.flags & raster::TEXTURED == 0
+            && let Some(queued) = self.untextured.as_ref()
+        {
+            if count == 0 {
+                return;
+            }
+            // Only blending, destination masks and dithering affect untextured
+            // rows. Color and its gradients are already captured in each span.
+            let flags = self.batch.flags & (raster::SEMI | raster::DITHER);
+            let mode = self.batch.mode & (3 << 5);
+            let mask = self.batch.mask;
+            if queued.count != 0
+                && (queued.mode != mode
+                    || queued.mask != mask
+                    || queued.flags != flags
+                    || queued.count as usize + count > queued.rows.len())
+            {
+                self.flush(vram);
+            }
+            let queued = self.untextured.as_mut().unwrap();
+            if queued.count == 0 {
+                queued.begin(raster::DRAW, mode, mask);
+                queued.flags = flags;
+            }
+            let start = queued.count as usize;
+            queued.rows[start..start + count].copy_from_slice(&self.batch.rows[..count]);
+            queued.count += self.batch.count;
+            return;
+        }
+        self.flush(vram);
         self.failed |= !self
             .renderer
             .as_mut()
@@ -310,10 +357,24 @@ impl Gpu {
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
         self.render.renderer = Some(renderer);
+        self.render.untextured.get_or_insert_with(Batch::new);
+        self.render.batch.upload_all();
+    }
+
+    pub(crate) fn finish_draws(&mut self) -> Result<(), BusFault> {
+        self.render.flush(&mut self.vram);
+        if self.render.failed {
+            Err(BusFault::Unsupported)
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn reset(&mut self, video: Video) {
         self.render.failed = false;
+        if let Some(queued) = self.render.untextured.as_mut() {
+            queued.count = 0;
+        }
         self.render.batch.upload_all();
         self.vram.fill(0);
         self.field = None;
@@ -445,6 +506,7 @@ impl Gpu {
             self.framer = Framer::Command;
         }
         let high = high.unwrap_or((low & !X_MASK) | ((low + 1) & X_MASK));
+        self.finish_draws()?;
         let word = u32::from(self.vram[low]) | (u32::from(self.vram[high]) << 16);
         self.regs.read_latch = ReadLatch::Word(word);
         Ok(word)
@@ -714,6 +776,7 @@ impl Gpu {
     }
 
     fn flush_upload(&mut self) {
+        self.render.flush(&mut self.vram);
         let UploadBuffer {
             row,
             x,

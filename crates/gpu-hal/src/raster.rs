@@ -120,6 +120,20 @@ impl Batch {
         start..end
     }
 
+    /// Use pending CPU uploads for an intervening untextured submission.
+    /// Texture-cache invalidations still belong to the next textured batch.
+    pub fn take_upload_from(&mut self, source: &mut Self) {
+        let changed = source.take_upload();
+        if !changed.is_empty() {
+            self.upload_start = self.upload_start.min(changed.start as u32);
+            self.upload_end = self.upload_end.max(changed.end as u32);
+        }
+        #[cfg(any(test, feature = "reference"))]
+        {
+            self.reference_invalidation = 0;
+        }
+    }
+
     pub fn written(&self) -> Option<core::ops::Range<usize>> {
         let rows = self.rows.get(..self.count as usize)?;
         let mut start = 1024 * 512;

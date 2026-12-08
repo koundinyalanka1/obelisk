@@ -30,6 +30,41 @@ fn frame() -> Box<[u32; PIXELS]> {
 }
 
 #[test]
+fn grouped_draws_preserve_order_at_readback_masked_upload_and_capacity() {
+    let mut gpu = Gpu::new().unwrap();
+    gpu.set_renderer(Box::<raster::Reference>::default());
+    gpu.write_now(0xe400_0000 | (31 << 10) | 31).unwrap();
+    let dot = |gpu: &mut Gpu, pos: u32, color: u32| {
+        gpu.write_now(0x6800_0000 | color).unwrap();
+        gpu.write_now(pos).unwrap();
+    };
+    dot(&mut gpu, 0, 0xff);
+    dot(&mut gpu, 1, 0xff00);
+    assert_eq!(gpu.render.untextured.as_ref().unwrap().count, 2);
+    image(&mut gpu, 0xc000_0000, 0, xy(2, 1));
+    assert_eq!(gpu.read_gp0(), Ok(0x03e0_001f));
+
+    gpu.write_now(0xe600_0001).unwrap();
+    dot(&mut gpu, 1, 0xff0000); // Set the destination mask before the CPU upload.
+    gpu.write_now(0xe600_0002).unwrap();
+    upload_row(&mut gpu, 0, 0, &[0x1111, 0x2222]);
+    assert_eq!(&gpu.vram[..2], &[0x1111, 0xfc00]);
+
+    gpu.write_now(0xe600_0000).unwrap();
+    for i in 0..1025 {
+        dot(&mut gpu, 0, if i == 1024 { 0xff } else { 0xff00 });
+    }
+    assert_eq!(gpu.vram[0], 0x03e0);
+    assert_eq!(gpu.render.untextured.as_ref().unwrap().count, 1);
+    gpu.finish_draws().unwrap();
+    assert_eq!(gpu.vram[0], 0x001f);
+    dot(&mut gpu, 0, 0xff);
+    gpu.reset(Video::RESET);
+    gpu.finish_draws().unwrap();
+    assert_eq!(gpu.vram[0], 0);
+}
+
+#[test]
 fn fill_masks_and_rounds_coordinates_then_wraps_on_each_axis_independently() {
     let mut gpu = Gpu::new().unwrap();
     gpu.vram.fill(0xffff);

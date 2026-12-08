@@ -211,6 +211,10 @@ impl Machine {
     pub(crate) fn run_budget(&mut self, left: &mut u64) -> Option<u32> {
         while *left != 0 && self.halted.is_none() {
             if let Some(request) = self.bus.io.cdrom.sector_request() {
+                // The frontend VFS callback can replace the graphics context.
+                if self.bus.gpu.finish_draws().is_err() {
+                    break;
+                }
                 return Some(request);
             }
 
@@ -219,6 +223,12 @@ impl Machine {
             self.advance_time(elapsed as u32);
             self.overrun = cost - elapsed;
             *left -= elapsed;
+        }
+        if self.bus.gpu.finish_draws().is_err() && self.halted.is_none() {
+            self.halted = Some(Halt::Unsupported {
+                pc: self.cpu.pc(),
+                access: None,
+            });
         }
         None
     }

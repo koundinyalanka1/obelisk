@@ -12,6 +12,19 @@ The core publishes the 2 MiB of main RAM and a separate 1 KiB scratchpad descrip
 
 The core explicitly disables achievements during qualification. RetroPal now honors that declaration before loading a set or evaluating a frame. Its PS1 disc hasher produced 25 distinct identifiers for the 25 current files, including the split volume in Nightmare Creatures II. The earlier US NBA image also produced an identifier. Among the first nine images, six matched the public hash lists for [Castlevania](https://retroachievements.org/game/11240/hashes), [Crash Bandicoot](https://retroachievements.org/game/10434/hashes), [FIFA 98](https://retroachievements.org/game/22016/hashes), [Grand Theft Auto](https://retroachievements.org/game/10437/hashes), [Need for Speed](https://retroachievements.org/game/14732/hashes) and [Tekken 3](https://retroachievements.org/game/11259/hashes). Gameplay timing, real game achievement evaluation and mobile Hardcore qualification remain open.
 
+### Grouped GPU draws on Android and iOS
+
+The core submits consecutive untextured spans together when they share destination masking, dithering and blend mode. It retains guest order, including overlapping pixels. One buffer allocated at renderer attachment holds at most 1,024 spans. Guest drawing time remains charged to each command. GPUREAD, CPU uploads, another raster operation, and handing a field or VFS request to the frontend flush pending GPU writes. Textured draws continue to wait for the GPU's texture-cache and transparent-pixel results. A regression checks overlapping draws, masked CPU uploads, readback, buffer capacity and reset.
+
+To reproduce the synthetic workload, generate an executable with `python3 tests/bench-suite/media_fixtures.py --write-draw-benchmark /tmp/dots.exe`. Give it to RetroPal’s operator probe with `--fields 12 --measure-from 2` on either mobile emulator. The guest polls VBlank and draws 256 individual red dots on the first raster row each field. All 256 red pixels and the black background matched on both implementations. Each range below covers four timed runs of ten fields with frame readback on a shared M4 Pro host.
+
+| Backend | One submission per dot | Grouped draws |
+|---|---:|---:|
+| Android 16 arm64 emulator, Vulkan | 5.125–10.693 s | 0.369–0.516 s |
+| iOS Simulator arm64, native Metal | 0.692–0.810 s | 0.198–0.211 s |
+
+Both emulators passed 406 default and 415 all-feature Rust tests and the two C release probes, including VRAM feedback, blending, reset and context recreation. The portable check, MSRV, benchmark and cross stages passed. Retail workloads with many textured triangles still require performance work.
+
 ### Spider-Man rooftop on mobile emulators
 
 Under SCPH-5501 the default release core reached field 5,749 on Android 16 arm64 Vulkan and iOS Simulator native Metal. Using the same scripted input, the last 300 fields contained 221,141 stereo frames (221,136 nonzero, peak 32,765 on both channels). Both platforms produced the same PCM bytes (SHA-256 `8023f6baf99a59b70a11919ee34b9a21d83f775859b45a646c6a0a44ee7cb8e0`) and the same 512×240 PPM (`0f67357aa59587d01261ba90663e604257cab9a5f5369d18197e4d2b824b9896`). The probe recorded these five seconds of guest audio in 33.64 seconds on Android and 89.36 seconds on iOS Simulator, including frame readback and concurrent host work. This run predates draw grouping. It exercises Libretro PCM delivery. Audio output through RetroPal's installed app still needs qualification. [Input sequence and earlier audio checks](#audio-during-gameplay)

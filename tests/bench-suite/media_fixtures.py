@@ -299,12 +299,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate synthetic optical media for the Obelisk probes.")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write-boot-disc", type=Path, metavar="NEW.iso")
+    mode.add_argument("--write-draw-benchmark", type=Path, metavar="NEW.exe")
     mode.add_argument("--regenerate-chd", type=Path, metavar="/path/to/chdman")
     try:
         args = parser.parse_args()
         if args.write_boot_disc:
             with args.write_boot_disc.open("xb") as output:
                 output.write(make_boot_disc())
+        elif args.write_draw_benchmark:
+            from ps1_fixtures import draw_benchmark
+            with args.write_draw_benchmark.open("xb") as output:
+                output.write(draw_benchmark())
         else:
             _regenerate(args.regenerate_chd)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
