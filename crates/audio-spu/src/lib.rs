@@ -2,7 +2,11 @@
 
 mod adpcm;
 pub use adpcm::AdpcmFilter;
+mod envelope;
+use envelope::EnvelopeClock;
 mod gaussian;
+mod reverb;
+use reverb::Reverb;
 mod voice;
 use voice::Voice;
 
@@ -60,6 +64,9 @@ pub struct Spu {
     irq_edge: bool,
     status_override: Option<u16>,
     voices: [Voice; 24],
+    reverb: Reverb,
+    volume_clocks: [EnvelopeClock; 50],
+    active_volumes: u64,
     key_on: u32,
     key_off: u32,
     noise_timer: i32,
@@ -89,6 +96,9 @@ impl Spu {
             irq_edge: false,
             status_override: None,
             voices: [Voice::default(); 24],
+            reverb: Reverb::default(),
+            volume_clocks: [EnvelopeClock::default(); 50],
+            active_volumes: 0,
             key_on: 0,
             key_off: 0,
             noise_timer: 0,
@@ -114,6 +124,9 @@ impl Spu {
         self.irq_edge = false;
         self.status_override = None;
         self.voices.fill(Voice::default());
+        self.reverb = Reverb::default();
+        self.volume_clocks.fill(EnvelopeClock::default());
+        self.active_volumes = 0;
         self.key_on = 0;
         self.key_off = 0;
         self.noise_timer = 0;
@@ -201,6 +214,7 @@ impl Spu {
         }
         self.regs[reg] = value;
         match offset {
+            0x1a2 => self.reverb.set_base(value),
             0x1a6 => self.cursor = usize::from(value) * 4,
             0x1a8 => self.fifo.push(value),
             0x1aa => {
@@ -215,14 +229,36 @@ impl Spu {
                 self.key_on |= u32::from(value) << ((offset & 2) * 8);
             }
             0x18c | 0x18e => self.key_off |= u32::from(value) << ((offset & 2) * 8),
-            // Direct volumes are signed 15-bit, current volumes signed 16-bit.
-            0x180 | 0x182 if value & 0x8000 == 0 => self.regs[reg + 0x38 / 2] = value << 1,
-            0..0x180 if offset % 16 < 4 && value & 0x8000 == 0 => {
-                self.regs[(0x200 + (offset / 16) * 4 + offset % 16) / 2] = value << 1;
+            0x180 | 0x182 => self.active_volumes |= 1 << (48 + (offset - 0x180) / 2),
+            0..0x180 if offset % 16 < 4 => {
+                self.active_volumes |= 1 << (offset / 16 * 2 + (offset % 16) / 2)
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn clock_volumes(&mut self) {
+        let mut pending = self.active_volumes;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            let bit = 1u64 << index;
+            pending &= !bit;
+            let (control, current) = if index < 48 {
+                (8 * (index / 2) + index % 2, 0x200 / 2 + index)
+            } else {
+                (0x180 / 2 + index - 48, 0x1b8 / 2 + index - 48)
+            };
+            let value = self.regs[control];
+            if value & 0x8000 == 0 {
+                self.regs[current] = value << 1;
+                self.active_volumes &= !bit;
+                self.volume_clocks[index] = EnvelopeClock::default();
+            } else {
+                self.regs[current] =
+                    self.volume_clocks[index].sweep(value, self.regs[current] as i16) as u16;
+            }
+        }
     }
 
     fn apply_control(&mut self) {
@@ -286,7 +322,7 @@ impl Spu {
         out[count..].fill([0; 2]);
     }
 
-    fn mix_voices(&mut self, capture: &mut [u16; 4]) -> [i32; 2] {
+    fn mix_voices(&mut self, capture: &mut [u16; 4], send: &mut [i32; 2]) -> [i32; 2] {
         let control = self.regs[CONTROL];
         // The sample clock consumes KON/KOFF even with the voice engine off.
         let key_on = core::mem::take(&mut self.key_on);
@@ -341,10 +377,15 @@ impl Spu {
             }
             for (channel, acc) in sum.iter_mut().enumerate() {
                 let volume = self.regs[0x200 / 2 + n * 2 + channel] as i16;
-                *acc += (i32::from(sample) * i32::from(volume)) >> 15;
+                let amplitude = (i32::from(sample) * i32::from(volume)) >> 15;
+                *acc += amplitude;
+                if self.regs[0x198 / 2 + half] & bit != 0 {
+                    send[channel] += amplitude;
+                }
             }
         }
         if control & 0x4000 == 0 {
+            *send = [0; 2];
             return [0; 2];
         }
         sum
@@ -355,17 +396,43 @@ impl Spu {
         if self.control_pending {
             self.apply_control();
         }
+        self.clock_volumes();
         let mut capture = [cd[0] as u16, cd[1] as u16, 0, 0];
-        let sum = self.mix_voices(&mut capture);
-        let sample = core::array::from_fn(|i| {
-            let cd_volume = self.regs[0x1b0 / 2 + i] as i16;
-            let disc = if self.applied & 1 != 0 {
-                (i32::from(cd[i]) * i32::from(cd_volume)) >> 15
-            } else {
-                0
-            };
-            let volume = self.regs[0x1b8 / 2 + i] as i16;
-            (((sum[i] + disc).clamp(-32768, 32767) * i32::from(volume)) >> 15) as i16
+        let mut send = [0; 2];
+        let mut sum = self.mix_voices(&mut capture, &mut send);
+        if self.applied & 1 != 0 {
+            for ch in 0..2 {
+                let volume = self.regs[0x1b0 / 2 + ch] as i16;
+                let disc = (i32::from(cd[ch]) * i32::from(volume)) >> 15;
+                sum[ch] += disc;
+                if self.applied & 4 != 0 {
+                    send[ch] += disc;
+                }
+            }
+        }
+        if self.regs[RAM_CONTROL] & 12 != 0 {
+            let control = self.regs[CONTROL];
+            let irq_word = (control & IRQ_ENABLE == IRQ_ENABLE && !self.irq)
+                .then(|| usize::from(self.regs[IRQ_ADDRESS]) * 4);
+            let (wet, irq) = self.reverb.sample(
+                &mut self.ram,
+                &self.regs[0x1c0 / 2..0x200 / 2],
+                send,
+                control & 0x80 != 0,
+                irq_word,
+            );
+            if irq {
+                self.irq = true;
+                self.irq_edge = true;
+            }
+            for ch in 0..2 {
+                let gain = self.regs[0x184 / 2 + ch] as i16;
+                sum[ch] += (i32::from(wet[ch]) * i32::from(gain)) >> 15;
+            }
+        }
+        let sample = core::array::from_fn(|ch| {
+            let volume = self.regs[0x1b8 / 2 + ch] as i16;
+            ((sum[ch].clamp(-32768, 32767) * i32::from(volume)) >> 15) as i16
         });
         let write = (self.read_sample + self.num_samples) % self.samples.len();
         self.samples[write] = sample;

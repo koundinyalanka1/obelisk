@@ -1,5 +1,5 @@
 //! One SPU ADPCM voice. Sample history survives block boundaries and loops.
-use super::{AdpcmFilter, gaussian::GAUSS};
+use super::{AdpcmFilter, envelope::EnvelopeClock, gaussian::GAUSS};
 
 const SAMPLES: usize = 28;
 
@@ -16,7 +16,7 @@ enum Phase {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Voice {
     phase: Phase,
-    envelope_counter: u32,
+    envelope_counter: EnvelopeClock,
     address: usize,
     pitch_counter: usize,
     // Three preceding samples plus the current decoded block.
@@ -44,7 +44,7 @@ impl Voice {
     pub(super) fn key_off(&mut self) {
         if self.phase != Phase::Off {
             self.phase = Phase::Release;
-            self.envelope_counter = 0;
+            self.envelope_counter = EnvelopeClock::default();
         }
     }
 
@@ -69,31 +69,15 @@ impl Voice {
             Phase::Release => (b & 31, 0, true, b & 0x20 != 0),
         };
         let level = i32::from(regs[6] & 0x7fff);
-        let mut step = i32::from(7 - step_code);
-        if down {
-            step = !step;
-        }
-        step <<= 11u16.saturating_sub(shift);
-        let mut increment = 0x8000u32 >> shift.saturating_sub(11);
-        if exponential && down {
-            step = (step * level) >> 15;
-        } else if exponential && level > 0x6000 {
-            if shift <= 10 {
-                step >>= if shift == 10 { 1 } else { 2 };
-            }
-            if shift >= 10 {
-                increment >>= if shift == 10 { 1 } else { 2 };
-            }
-        }
-        if shift < 31 || (step_code < 3 && self.phase != Phase::Release) {
-            increment = increment.max(1);
-        }
-        self.envelope_counter += increment;
-        if self.envelope_counter < 0x8000 {
+        let rate = (shift << 2) | step_code;
+        let frozen = shift == 31 && (step_code == 3 || self.phase == Phase::Release);
+        let Some(next) = self
+            .envelope_counter
+            .step(rate, down, exponential, false, frozen, level)
+        else {
             return;
-        }
-        self.envelope_counter = 0;
-        let level = (level + step).clamp(0, 0x7fff) as u16;
+        };
+        let level = next.clamp(0, 0x7fff) as u16;
         regs[6] = level;
         self.phase = match self.phase {
             Phase::Attack if level == 0x7fff => Phase::Decay,

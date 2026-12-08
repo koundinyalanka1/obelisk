@@ -99,8 +99,11 @@ fn register_banks_capture_half_irq_and_reset() {
             s.write16(off, value).unwrap();
             assert_eq!(s.read16(off), value);
         }
+        s.advance(SAMPLE_TICKS);
         assert_eq!(s.read16(0x200 + voice * 4), s.read16(voice * 16) << 1);
     }
+    s.reset();
+    s.write16(0x1ac, 4).unwrap();
     s.write16(0x19e, 0xff).unwrap();
     s.write16(0x18a, 0x80).unwrap();
     assert_eq!(s.read16(0x19e), 0x7f);
@@ -272,4 +275,118 @@ fn cd_input_has_signed_volume_and_captures_before_mixing() {
     spu.drain_audio(&mut pcm[..1]);
     assert_eq!(pcm[0], [0; 2]);
     assert_eq!(spu.ram[2], 123);
+}
+
+#[test]
+fn volume_sweeps_clock_idle_voices_and_main_channels_independently() {
+    let mut spu = retail();
+    // Direct and sweep writes within one sample leave the original level in use.
+    spu.write16(0x20, 0x1234).unwrap();
+    spu.write16(0x20, 0x807f).unwrap();
+    spu.advance(SAMPLE_TICKS);
+    assert_eq!(spu.read16(0x208), 0);
+    for (reg, direct) in [(0x20, 0x1234), (0x22, 0x6000), (0x180, 0x2000), (0x182, 0)] {
+        spu.write16(reg, direct).unwrap();
+    }
+    spu.advance(SAMPLE_TICKS);
+    assert_eq!(spu.read16(0x208), 0x2468);
+    assert_eq!(spu.read16(0x20a), 0xc000);
+    for (reg, sweep) in [
+        (0x20, 0x8000),
+        (0x22, 0x9000),
+        (0x180, 0xa000),
+        (0x182, 0x8030),
+    ] {
+        spu.write16(reg, sweep).unwrap();
+    }
+    spu.advance(SAMPLE_TICKS);
+    assert_eq!([spu.read16(0x208), spu.read16(0x20a)], [0x5c68, 0x8000]);
+    assert_eq!([spu.read16(0x1b8), spu.read16(0x1ba)], [0, 0]);
+    spu.advance(SAMPLE_TICKS);
+    assert_eq!([spu.read16(0x208), spu.read16(0x1ba)], [0x7fff, 7]);
+    spu.write16(0x20, 0xf07f).unwrap();
+    spu.advance(12 * SAMPLE_TICKS);
+    assert_eq!(spu.read16(0x208), 0x7fff);
+}
+
+#[test]
+fn reverb_uses_the_guest_delay_memory_and_filters_the_wet_only_output() {
+    let mut spu = retail();
+    let base = RAM_WORDS - 128;
+    spu.write16(0x1a2, (base / 4) as u16).unwrap();
+    // With writeback off and both APF coefficients zero the last delay tap
+    // plays existing sound RAM. Feed independent stationary left/right values.
+    spu.write16(0x1c0 + 2 * 28, 4).unwrap();
+    spu.write16(0x1c0 + 2 * 29, 20).unwrap();
+    spu.ram[base + 16..base + 64].fill(0x4000);
+    spu.ram[base + 80..base + 128].fill(0xe000);
+    let before = spu.ram[base..].to_vec();
+    for reg in [0x184, 0x186] {
+        spu.write16(reg, 0x4000).unwrap();
+    }
+    for reg in [0x180, 0x182] {
+        spu.write16(reg, 0x2000).unwrap();
+    }
+    spu.advance(64 * SAMPLE_TICKS);
+    let mut pcm = [[0; 2]; 64];
+    spu.drain_audio(&mut pcm);
+    // Center-only interpolation phase passes the input exactly.
+    assert_eq!(pcm[48], [0x1000, -0x800]);
+    assert_eq!(spu.ram[base..], before);
+    spu.reset();
+    assert_eq!(spu.ram[base + 16], 0);
+    spu.advance(SAMPLE_TICKS);
+    spu.drain_audio(&mut pcm[..1]);
+    assert_eq!(pcm[0], [0; 2]);
+}
+
+#[test]
+fn cd_impulse_reaches_only_the_selected_reverb_channel_and_wraps_at_the_base() {
+    let mut spu = retail();
+    let base = RAM_WORDS - 1024;
+    spu.write16(0x1a2, (base / 4) as u16).unwrap();
+    for reg in [0x180, 0x182] {
+        spu.write16(reg, 0x3fff).unwrap();
+    }
+    for reg in [0x184, 0x186, 0x1b0, 0x1b2] {
+        spu.write16(reg, 0x7fff).unwrap();
+    }
+    for (reg, value) in [
+        (2, 0x7fff),
+        (3, 0x7fff),
+        (8, 0x7fff),
+        (9, 0x7fff),
+        (10, 4),
+        (11, 132),
+        (12, 4),
+        (13, 132),
+        (18, 65),
+        (19, 193),
+        (26, 24),
+        (27, 152),
+        (28, 40),
+        (29, 168),
+        (30, 0x7fff),
+        (31, 0x7fff),
+    ] {
+        spu.write16(0x1c0 + 2 * reg, value).unwrap();
+    }
+    spu.write16(0x1aa, 0xc085).unwrap();
+    let mut impulse = true;
+    spu.advance_with_cd(160 * SAMPLE_TICKS, || {
+        if core::mem::take(&mut impulse) {
+            [0x6000, 0]
+        } else {
+            [0; 2]
+        }
+    });
+    let mut pcm = [[0; 2]; 160];
+    spu.drain_audio(&mut pcm);
+    assert!(pcm[0][0] > 0x5000);
+    assert!(pcm[1..].iter().any(|s| s[0] > 0x1000));
+    assert!(pcm.iter().all(|s| s[1] == 0));
+    assert!(spu.ram[base..].iter().any(|&v| v != 0));
+    spu.ram[base - 1] = 0x1357;
+    spu.advance(2048 * SAMPLE_TICKS);
+    assert_eq!(spu.ram[base - 1], 0x1357);
 }
