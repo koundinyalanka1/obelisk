@@ -323,6 +323,8 @@ fn cached_gti_gtl_gtz_before_command_selected_readbacks() {
         (0x0c, 11, 26, false, outer, &[0xffc; 4]),
         (0x0c, 9, 26, false, outer, &[0xffff_f004; 2]),
         (SF | (3 << 15) | 0x12, 9, 25, false, rotation, &[2, 2, 4]),
+        (SF | (3 << 15) | 0x12, 10, 26, false, rotation, &[4; 3]),
+        (SF | (3 << 15) | 0x12, 11, 27, false, rotation, &[4; 3]),
         (SF | 1, 1, 27, true, rotation, &[4, 4, 4]),
         (0x2d, 17, 7, false, depths, &[0x202; 2]),
         (0x2e, 16, 7, false, depths, &[0x304; 2]),
@@ -383,6 +385,13 @@ fn cached_gta_after_command_selected_readbacks() {
             &[(0, 4), (1, 4), (2, 2)],
         ),
         (SF | 0x10, 6, 25, |_| {}, &[(0, 0x20)]),
+        (
+            SF | (3 << 15) | 0x12,
+            11,
+            27,
+            |g| identity(g, 0),
+            &[(0, 4), (1, 4), (2, 2), (3, 2)],
+        ),
         (SF | 0x3d, 8, 25, |g| g.write_data(9, 4096), &[(0, 2)]),
         (0x28, 11, 27, |_| {}, &[(0, 4)]),
     ];

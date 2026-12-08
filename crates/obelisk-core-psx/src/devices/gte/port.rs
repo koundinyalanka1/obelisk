@@ -98,12 +98,17 @@ fn sample_tick(word: u32, reg: u8) -> u8 {
         (0x30, 4) => 4,        // RTPT: VXY2
         (0x30, 5) => 6,        // RTPT: VZ2
         (0x12, 1 | 3 | 5) if u32::from(reg / 2) == (word >> 15) & 3 => 5, // MVMVA: selected VZ
-        (0x1e, 1) => 4,        // NCS: VZ0
-        (0x20, 5) => 12,       // NCT: VZ2
-        (0x1b, 6) => 12,       // NCCS: RGBC
-        (0x0c, 9 | 11) => 2,   // OP: IR1/IR3 as observed through MAC2
+        // MVMVA with the IR vector reads Y and Z later than X. Cached
+        // captures accept IR2 immediately before issue and IR3 through
+        // one NOP after issue. IR1 retains the issue-time sample.
+        (0x12, 10) if (word >> 15) & 3 == 3 => 2,
+        (0x12, 11) if (word >> 15) & 3 == 3 => 5,
+        (0x1e, 1) => 4,         // NCS: VZ0
+        (0x20, 5) => 12,        // NCT: VZ2
+        (0x1b, 6) => 12,        // NCCS: RGBC
+        (0x0c, 9 | 11) => 2,    // OP: IR1/IR3 as observed through MAC2
         (0x3d | 0x3e, 11) => 2, // GPF lane 3; same multiplier path for GPL
-        (0x2e, 16) => 2,       // AVSZ4: SZ0
+        (0x2e, 16) => 2,        // AVSZ4: SZ0
         _ => 0,
     }
 }
