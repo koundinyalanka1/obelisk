@@ -21,8 +21,16 @@ struct Transfer {
 
 enum Calculation {
     Idle,
-    Command { word: u32, start: u64 },
-    Square { word: u32, lane: usize, input: i64 },
+    Command {
+        word: u32,
+        start: u64,
+        pending_outputs: u64,
+    },
+    Square {
+        word: u32,
+        lane: usize,
+        input: i64,
+    },
 }
 
 pub(crate) struct GtePort {
@@ -173,10 +181,21 @@ impl GtePort {
     }
 
     fn transfer(&mut self, w: Transfer) {
-        if let Calculation::Command { word, start } = self.calc {
+        if let Calculation::Command {
+            word,
+            start,
+            ref mut pending_outputs,
+        } = self.calc
+        {
             let age = w.at - start;
-            let mut save = |reg| {
+            let mut save = |reg: u8| {
                 let bit = 1u64 << reg;
+                // A pipelined DCPL loop loads the next vertex's IR1, IR2 and
+                // IR3 while the previous RGB is still in flight. At ages
+                // 7, 8 and 9 respectively these writes survive completion.
+                if word & 63 == 0x29 && (9..=11).contains(&reg) && age >= 7 + u64::from(reg - 9) {
+                    *pending_outputs &= !bit;
+                }
                 if self.valid & bit == 0 && age > u64::from(sample_tick(word, reg)) {
                     self.saved[usize::from(reg)] = *slot(&mut self.regs, reg);
                     self.valid |= bit;
@@ -209,15 +228,17 @@ impl GtePort {
     fn finish_stage(&mut self, at: u64) {
         self.stage = NEVER;
         match core::mem::replace(&mut self.calc, Calculation::Idle) {
-            Calculation::Command { word, .. } => {
+            Calculation::Command {
+                word,
+                pending_outputs,
+                ..
+            } => {
                 let captured = core::mem::take(&mut self.valid);
                 self.swap_latches(captured);
                 let supported = self.regs.command(word);
                 debug_assert!(supported);
-                // Preserve newer CPU writes to input-only or unrelated slots.
-                // Except for SQR, command outputs publish as a group here;
-                // individual MAC/FIFO output-write collisions are unqualified.
-                self.swap_latches(captured & !outputs(word));
+                // Restore CPU writes to input slots and completed output lanes.
+                self.swap_latches(captured & !pending_outputs);
             }
             Calculation::Square { word, lane, input } => {
                 self.regs.set_mac_ir(
@@ -318,6 +339,7 @@ impl Cop2 for GtePort {
             self.calc = Calculation::Command {
                 word,
                 start: self.now,
+                pending_outputs: outputs(word),
             };
             self.stage = self.ready;
         }

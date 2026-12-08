@@ -154,6 +154,37 @@ fn independent_square_operands_and_overlapping_transfers() {
 }
 
 #[test]
+fn dcpl_keeps_the_next_vertex_color_loaded_during_the_previous_vertex() {
+    let code = [
+        cmd(SF | 0x29),
+        0,
+        0,
+        0,
+        mov(4, 2, 9),
+        mov(4, 3, 10),
+        mov(4, 4, 11),
+        cmd(SF | 0x29),
+        mov(0, 5, 22),
+        0,
+    ];
+    let mut m = machine(&code);
+    m.gte.regs.write_data(6, 0x00a0_a0a0);
+    for (lane, (first, next)) in [(0x200, 0x1000), (0x400, 0x800), (0x600, 0x400)]
+        .into_iter()
+        .enumerate()
+    {
+        m.gte.regs.write_data(9 + lane as u8, first);
+        m.cpu.set_reg(2 + lane as u8, next);
+    }
+    for _ in code {
+        instruction(&mut m);
+    }
+    // Each channel is (160 * IR) >> 12 with a zero depth-cue factor.
+    assert_eq!(m.gte.read_data(21), 0x003c_2814);
+    assert_eq!(m.cpu.reg(5), 0x0028_50a0);
+}
+
+#[test]
 fn cached_cmd_added_wait_rounded_for_every_measured_opcode() {
     // Cached CMD stall in hundredths, published by GTETIMING.txt. These are
     // differential pair timings, NOT exact counter-loop totals.
