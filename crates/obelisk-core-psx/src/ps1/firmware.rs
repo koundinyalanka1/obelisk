@@ -7,14 +7,7 @@ use obelisk_media::{MediaError, ReadAt};
 pub const BIOS_SIZE: usize = 512 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 
-/// The region a Sony BIOS was sold for, which is the region of the discs it
-/// accepts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Region {
-    Japan,
-    NorthAmerica,
-    Europe,
-}
+pub use obelisk_media::Region;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -82,7 +75,12 @@ const RELEASE: [Known; 5] = [
 
 pub fn identify(sha1: &[u8; 20]) -> Option<&'static Known> {
     #[cfg(feature = "firmware-probe")]
-    const FIXTURES: [Known; 2] = [
+    const FIXTURES: [Known; 3] = [
+        Known {
+            name: "Synthetic disc reader",
+            kind: Kind::OpenBios,
+            sha1: hex("561d64626c30f586ad1a3b12ca5ab2cae9dce2ce"),
+        },
         Known {
             name: "Synthetic PAL ROM",
             kind: Kind::Sony(Region::Europe),

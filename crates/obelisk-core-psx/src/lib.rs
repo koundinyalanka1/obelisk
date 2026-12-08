@@ -211,7 +211,7 @@ unsafe extern "C" fn retro_get_system_info(info: *mut RetroSystemInfo) {
             info.write(RetroSystemInfo {
                 library_name: c"Obelisk PSX".as_ptr(),
                 library_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
-                valid_extensions: c"exe".as_ptr(),
+                valid_extensions: c"exe|cue|chd|iso|bin".as_ptr(),
                 need_fullpath: true,
                 block_extract: false,
             });

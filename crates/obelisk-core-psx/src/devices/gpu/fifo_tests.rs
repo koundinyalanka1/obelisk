@@ -133,20 +133,30 @@ fn direction_one_pauses_a_block_on_a_full_fifo_and_resumes_as_the_gpu_drains_it(
     dma_from(&mut ram, &words);
     let mut dma = Dma::new();
     let mut spu = audio_spu::Spu::new().unwrap();
+    let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
     start(&mut dma, 1, 20);
     for _ in 0..fifo::CAPACITY {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(Some(1))
+        );
     }
     // The block pauses on the full FIFO; the CPU runs meanwhile.
     for _ in 0..2 {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(None));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(None)
+        );
     }
     assert_eq!(dma.read(Register::Block(Port::Gpu)), (1 << 16) | 20);
     let left = gpu.busy_ticks();
     gpu.advance(left).unwrap();
     assert!(!gpu.busy());
     for _ in 16..20 {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(Some(1))
+        );
     }
     assert!(!dma.armed());
     assert_eq!(gpu.status() & 0x7ff, 19);
@@ -161,21 +171,34 @@ fn direction_two_starts_each_block_only_with_an_empty_fifo() {
     dma_from(&mut ram, &words);
     let mut dma = Dma::new();
     let mut spu = audio_spu::Spu::new().unwrap();
+    let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
     start(&mut dma, 2, 4);
     for _ in 0..4 {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(Some(1))
+        );
     }
     // 11GDM: a list of 64x64 rectangles finished transferring only as the
     // GPU began the last but one. The next block waits for the FIFO.
     for _ in 0..3 {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(None));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(None)
+        );
     }
     let left = gpu.busy_ticks();
     gpu.advance(left - 1).unwrap();
-    assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(None));
+    assert_eq!(
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+        Ok(None)
+    );
     gpu.advance(1).unwrap();
     for _ in 0..4 {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(Some(1))
+        );
     }
     assert!(!dma.armed());
     assert_eq!(gpu.status() & 0x7ff, 7);
@@ -193,12 +216,16 @@ fn direction_two_refuses_a_block_word_that_would_overflow_the_fifo() {
     dma_from(&mut ram, &words);
     let mut dma = Dma::new();
     let mut spu = audio_spu::Spu::new().unwrap();
+    let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
     start(&mut dma, 1, 17);
     for _ in 0..fifo::CAPACITY {
-        assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+        assert_eq!(
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            Ok(Some(1))
+        );
     }
     assert_eq!(
-        dma.step(&mut ram, &mut gpu, &mut spu, false),
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
         Err(BusFault::Unsupported)
     );
 }

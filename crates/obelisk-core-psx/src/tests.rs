@@ -18,7 +18,10 @@ fn identity_is_available_before_init_and_no_console_is_faked() {
         retro_get_system_info(info.as_mut_ptr());
         let info = info.assume_init();
         assert_eq!(CStr::from_ptr(info.library_name), c"Obelisk PSX");
-        assert_eq!(CStr::from_ptr(info.valid_extensions), c"exe");
+        assert_eq!(
+            CStr::from_ptr(info.valid_extensions),
+            c"exe|cue|chd|iso|bin"
+        );
         assert!(info.need_fullpath);
     }
     let game = RetroGameInfo {
@@ -312,6 +315,7 @@ mod diagnostic_tests {
             false,
             None,
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
         );
         let cb = Callbacks {
             video: Some(scan),
@@ -523,6 +527,7 @@ mod diagnostic_tests {
             false,
             None,
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
         );
         let ntsc = 0x0700_0000 | (256 << 10) | 16;
         let modes = [
@@ -781,6 +786,7 @@ mod diagnostic_tests {
             false,
             None,
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
         );
         let ram = session.ram().cast::<u32>();
         let word = |offset: usize| u32::from_le(unsafe { ram.add(offset / 4).read() });
@@ -993,6 +999,7 @@ mod diagnostic_tests {
             false,
             None,
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
         );
         let ram = session.ram().cast::<u8>();
         let card = session.card().cast::<u8>();
@@ -1163,6 +1170,7 @@ mod diagnostic_tests {
             true,
             Some(rumble),
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
         );
         let ram = session.ram().cast::<u8>();
         let word = |offset: usize| u32::from_le(unsafe { ram.add(offset).cast::<u32>().read() });

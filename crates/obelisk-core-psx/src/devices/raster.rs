@@ -95,6 +95,12 @@ impl Video {
         if self.pal() { PAL_LINE } else { NTSC_LINE }
     }
 
+    /// Displayed VRAM row parity relative to GP1(05h). In 480i this is
+    /// opposite GPUSTAT.13, the pair of bits OpenBIOS polls to flip buffers.
+    pub(crate) fn display_field(self, long: bool) -> Option<bool> {
+        self.double().then_some(!long)
+    }
+
     /// Lines in a field. Interlace alternates a short field (262 or 312
     /// lines, GPUSTAT bit 13 clear) with a long one.
     fn lines(self, long: bool) -> u16 {
@@ -291,11 +297,9 @@ impl Raster {
 
     pub(crate) fn beam(&self) -> Beam {
         let row = (!self.vblank()).then(|| {
-            if self.video.double() {
-                self.long
-            } else {
-                (self.line - self.top) & 1 != 0
-            }
+            self.video
+                .display_field(self.long)
+                .unwrap_or((self.line - self.top) & 1 != 0)
         });
         Beam {
             field: !self.video.interlace() || self.long,

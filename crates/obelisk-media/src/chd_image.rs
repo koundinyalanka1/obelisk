@@ -240,10 +240,27 @@ impl<F: ReadAt> SectorReader for ChdDisc<F> {
     }
 
     fn disc_span(&self) -> u32 {
-        self.layout.span
+        self.layout.toc.leadout() - self.layout.toc.data_start()
     }
 
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
+        let mode = self.layout.mode;
+        mode.copy_payload(self.frame(lba)?, dst)
+    }
+}
+impl<F: ReadAt> ChdDisc<F> {
+    pub(super) fn toc(&self) -> &crate::DiscToc {
+        &self.layout.toc
+    }
+    pub(super) fn read_cd(
+        &mut self,
+        lba: u32,
+        dst: &mut crate::CdSector,
+    ) -> MediaResult<crate::SectorFormat> {
+        let mode = self.layout.mode;
+        crate::cd::copy_cd(mode, self.frame(lba)?, dst)
+    }
+    fn frame(&mut self, lba: u32) -> MediaResult<&[u8]> {
         if lba >= self.layout.count {
             return Err(MediaError::Truncated);
         }
@@ -256,6 +273,6 @@ impl<F: ReadAt> SectorReader for ChdDisc<F> {
         self.load(frame / per_hunk)?;
         let offset = ((frame % per_hunk) * self.geometry.unit) as usize;
         let data = &self.decoded[offset..offset + self.geometry.unit as usize];
-        self.layout.mode.copy_payload(data, dst)
+        Ok(data)
     }
 }

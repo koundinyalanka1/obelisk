@@ -217,10 +217,12 @@ fn refusals() {
         pad.exchange(*last)
     };
     // A digital pad knows only 42h.
+    let mut pad = Pad::new(Controller::Digital);
     assert_eq!(
-        refused(Controller::Digital, &[], &[0x01, 0x43]),
-        Err(Unsupported)
+        transact(&mut pad, &[1, CONFIG, 0]),
+        [Some((0xff, ACK)), Some((0x41, None)), None]
     );
+    assert_eq!(command(&mut pad, READ, &[], 5), [0x41, 0x5a, 0xff, 0xff]);
     // Outside config mode a DualShock knows 42h and 43h.
     assert_eq!(refused(DUALSHOCK, &[], &[0x01, 0x44]), Err(Unsupported));
     assert_eq!(refused(DUALSHOCK, &[], &[0x01, 0x4d]), Err(Unsupported));

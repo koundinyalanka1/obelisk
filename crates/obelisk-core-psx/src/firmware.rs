@@ -64,7 +64,7 @@ fn choice(env: EnvironmentFn) -> Result<Choice, &'static str> {
     }
 }
 
-fn system_directory(env: EnvironmentFn) -> Result<Vec<u8>, &'static str> {
+pub(super) fn system_directory(env: EnvironmentFn) -> Result<Vec<u8>, &'static str> {
     let mut path: *const c_char = ptr::null();
     if !unsafe { env(ENVIRONMENT_GET_SYSTEM_DIRECTORY, (&raw mut path).cast()) } || path.is_null() {
         return Err("PS1 firmware needs a frontend system directory.");
@@ -98,13 +98,21 @@ pub(super) fn lookup(
     env: EnvironmentFn,
     vfs: Option<FrontendVfs>,
     epoch: u64,
+    disc: Option<(&[u8], Option<obelisk_media::Region>)>,
 ) -> Result<Firmware, String> {
     let vfs = vfs.ok_or("PS1 firmware needs the frontend read-only VFS.")?;
     let choice = choice(env)?;
     if !probing(epoch) {
         return Err("Load cancelled.".into());
     }
-    let dir = system_directory(env)?;
+    let owned;
+    let dir = match disc {
+        Some((dir, _)) => dir,
+        None => {
+            owned = system_directory(env)?;
+            &owned
+        }
+    };
     let mut reasons = String::from("PS1 firmware unavailable.");
     let mut fallback = None;
     // An explicit OpenBIOS selection tries its conventional slot first.
@@ -117,10 +125,13 @@ pub(super) fn lookup(
         if !probing(epoch) {
             return Err("Load cancelled.".into());
         }
-        let reason = match read_slot(vfs, &dir, slot) {
+        let reason = match read_slot(vfs, dir, slot) {
             Err(reason) => reason,
             Ok(image) => match (image.known().map(|id| id.kind), &choice) {
                 (None, _) => "unknown SHA-1",
+                (Some(Kind::Sony(region)), _) if disc.is_some_and(|(_, r)| r != Some(region)) => {
+                    "disc region mismatch"
+                }
                 (Some(Kind::Sony(_)), Choice::Auto | Choice::Sony)
                 | (Some(Kind::OpenBios), Choice::OpenBios) => return Ok(image),
                 (Some(Kind::OpenBios), Choice::Auto) => {

@@ -1,0 +1,143 @@
+//! The data track's sector bytes and physical INDEX 01 positions.
+use super::{MediaError, MediaResult, Mode, RAW_SIZE, SECTOR_SIZE, SYNC};
+
+pub type CdSector = [u8; RAW_SIZE];
+
+/// A cooked sector contains only its 2048 user bytes, starting at byte zero.
+/// A raw sector retains all 2352 bytes, including headers and XA Form 2 data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectorFormat {
+    Cooked,
+    Mode1,
+    Mode2,
+}
+
+impl Mode {
+    pub(super) fn cd_format(self, raw: &[u8]) -> MediaResult<SectorFormat> {
+        if raw.len() < self.stride() as usize {
+            return Err(MediaError::Truncated);
+        }
+        match self {
+            Self::Cooked => Ok(SectorFormat::Cooked),
+            Self::Mode1 if raw.starts_with(&SYNC) && raw[15] == 1 => Ok(SectorFormat::Mode1),
+            Self::XaForm1
+                if raw.starts_with(&SYNC) && raw[15] == 2 && raw[16..20] == raw[20..24] =>
+            {
+                Ok(SectorFormat::Mode2)
+            }
+            _ => Err(MediaError::Invalid),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscToc {
+    /// INDEX 01 of each track in sectors relative to track 1, INDEX 01.
+    starts: Vec<u32>,
+    data_track: usize,
+    leadout: u32,
+}
+
+impl DiscToc {
+    pub(super) fn single(count: u32) -> Self {
+        Self {
+            starts: vec![0],
+            data_track: 0,
+            leadout: count,
+        }
+    }
+
+    /// Converts monotonically increasing INDEX 01 positions and the end of
+    /// the final track into physical disc LBAs. The first track starts at zero.
+    pub fn from_timeline(starts: &[u64], data_track: usize, end: u64) -> MediaResult<Self> {
+        let origin = *starts.first().ok_or(MediaError::Invalid)?;
+        if starts.len() > 99
+            || data_track >= starts.len()
+            || starts.windows(2).any(|p| p[0] >= p[1])
+            || *starts.last().unwrap() >= end
+        {
+            return Err(MediaError::Invalid);
+        }
+        let relative = |n: u64| u32::try_from(n - origin).map_err(|_| MediaError::Limit);
+        Ok(Self {
+            starts: starts
+                .iter()
+                .copied()
+                .map(relative)
+                .collect::<MediaResult<_>>()?,
+            data_track,
+            leadout: relative(end)?,
+        })
+    }
+
+    pub fn starts(&self) -> &[u32] {
+        &self.starts
+    }
+    pub fn leadout(&self) -> u32 {
+        self.leadout
+    }
+    pub fn data_start(&self) -> u32 {
+        self.starts[self.data_track]
+    }
+}
+
+impl<F: super::ReadAt> super::Disc<F> {
+    pub fn toc(&self) -> &DiscToc {
+        match &self.0 {
+            super::Format::Track(t) => &t.toc,
+            super::Format::Chd(c) => c.toc(),
+        }
+    }
+    /// Reads a controller sector at a physical LBA relative to track 1 INDEX 01.
+    /// Only the selected data track has a readable payload.
+    pub fn read_cd_sector(&mut self, lba: u32, dst: &mut CdSector) -> MediaResult<SectorFormat> {
+        let lba = lba
+            .checked_sub(self.toc().data_start())
+            .ok_or(MediaError::Unsupported)?;
+        match &mut self.0 {
+            super::Format::Track(t) => t.read_cd(lba, dst),
+            super::Format::Chd(c) => c.read_cd(lba, dst),
+        }
+    }
+}
+
+pub(super) fn copy_cd(mode: Mode, src: &[u8], dst: &mut CdSector) -> MediaResult<SectorFormat> {
+    let format = mode.cd_format(src)?;
+    let len = if format == SectorFormat::Cooked {
+        SECTOR_SIZE
+    } else {
+        RAW_SIZE
+    };
+    dst[..len].copy_from_slice(src.get(..len).ok_or(MediaError::Truncated)?);
+    Ok(format)
+}
+
+/// Territory decoded from the data track's license sector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Region {
+    Japan,
+    NorthAmerica,
+    Europe,
+}
+
+impl Region {
+    pub fn from_license(sector: &super::Sector) -> Option<Self> {
+        let license = sector[..80].split(|&b| b == 0).next()?;
+        let matches = |text: &[u8]| {
+            license
+                .iter()
+                .copied()
+                .filter(|&b| b != b' ')
+                .eq(text.iter().copied())
+        };
+        if matches(b"LicensedbySonyComputerEntertainmentAmerica") {
+            Some(Self::NorthAmerica)
+        } else if matches(b"LicensedbySonyComputerEntertainmentEurope") {
+            Some(Self::Europe)
+        } else if matches(b"LicensedbySonyComputerEntertainmentInc.") {
+            Some(Self::Japan)
+        } else {
+            None
+        }
+    }
+}

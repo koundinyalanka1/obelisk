@@ -178,16 +178,15 @@ fn reset_refusals_and_register_reads() {
     assert_eq!(sio.read(8, 2), Ok(0x0d));
     assert_eq!(sio.read(10, 2), Ok(0x1003));
     assert_eq!(sio.read(14, 2), Ok(0x88));
-    // Refused: an empty FIFO, wide DR reads, TX/RX interrupts, other
+    // Refused: wide DR reads, TX/RX interrupts, other
     // character formats, sending with TX disabled and unknown pad commands.
-    assert_eq!(sio.read(0, 1), Err(Unsupported));
-    assert_eq!(sio.read_discarded(0, 1), Ok(()));
+    assert_eq!(sio.read(0, 1), Ok(0));
     send(&mut sio, 0x01);
     assert_eq!(sio.read(0, 2), Err(Unsupported));
     assert_eq!(sio.write(10, 2, 0x1403), Err(Unsupported));
     assert_eq!(sio.write(10, 2, 0x0803), Err(Unsupported));
     assert_eq!(sio.write(12, 2, 0), Err(Unsupported));
-    sio.write(0, 1, 0x43).unwrap();
+    sio.write(0, 1, 0x50).unwrap();
     assert_eq!(sio.advance(BYTE), Err(Unsupported));
     let mut sio = port(0);
     sio.write(8, 2, 0x1d).unwrap();

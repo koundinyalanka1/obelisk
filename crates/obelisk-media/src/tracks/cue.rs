@@ -54,9 +54,6 @@ struct FileLayout {
     frames: u64,
     /// The data track's mode and `[INDEX 01, end)` frames, if this file holds it.
     data: Option<(Mode, u64, u64)>,
-    /// Synthetic gaps of the tracks after the data track, or of every track
-    /// in a file without one.
-    trailing_gaps: u64,
 }
 
 impl CueFile<'_> {
@@ -65,7 +62,6 @@ impl CueFile<'_> {
         let frames = whole_frames(bytes, first.stride())?;
         let mut end = frames;
         let mut data = None;
-        let mut trailing_gaps = 0u64;
         for track in self.tracks.iter().rev() {
             let start = track.index01.ok_or(MediaError::Invalid)?;
             if start >= frames {
@@ -76,18 +72,10 @@ impl CueFile<'_> {
             }
             if let Some(mode) = track.mode {
                 data = Some((mode, start, end));
-            } else if data.is_none() {
-                trailing_gaps = trailing_gaps
-                    .checked_add(track.synthetic_gap.unwrap_or(0))
-                    .ok_or(MediaError::Limit)?;
             }
             end = track.index00.unwrap_or(start);
         }
-        Ok(FileLayout {
-            frames,
-            data,
-            trailing_gaps,
-        })
+        Ok(FileLayout { frames, data })
     }
 }
 
@@ -385,28 +373,38 @@ pub(super) fn open<S: Source>(
     let sheet = parse(text)?;
     let parent = parent_prefix(path)?;
     let mut selected = None;
-    // Disc frames from the data track's LBA 0 through every later track.
-    let mut span = 0u64;
+    let mut timeline = 0u64;
+    let mut starts = Vec::new();
+    let mut data_track = 0;
     for entry in sheet {
         let child = sibling(parent, entry.name)?;
         let file = fs.open(&child)?;
         let layout = entry.layout(file.byte_len())?;
-        let after = if let Some((mode, first, end)) = layout.data {
+        for track in &entry.tracks {
+            timeline = timeline
+                .checked_add(track.synthetic_gap.unwrap_or(0))
+                .ok_or(MediaError::Limit)?;
+            if track.mode.is_some() {
+                data_track = starts.len();
+            }
+            starts.push(
+                timeline
+                    .checked_add(track.index01.ok_or(MediaError::Invalid)?)
+                    .ok_or(MediaError::Limit)?,
+            );
+        }
+        if let Some((mode, first, end)) = layout.data {
             let mut track = Track::window(file, mode, first, end)?;
             if mode != Mode::Cooked {
                 track.read_user_sector(0, &mut [0; SECTOR_SIZE])?;
             }
             selected = Some(track);
-            layout.frames - first
-        } else if selected.is_some() {
-            layout.frames
-        } else {
-            continue;
-        };
-        span = span
-            .checked_add(after)
-            .and_then(|n| n.checked_add(layout.trailing_gaps))
+        }
+        timeline = timeline
+            .checked_add(layout.frames)
             .ok_or(MediaError::Limit)?;
     }
-    selected.ok_or(MediaError::Unsupported)?.spanning(span)
+    let mut track = selected.ok_or(MediaError::Unsupported)?;
+    track.toc = crate::DiscToc::from_timeline(&starts, data_track, timeline)?;
+    Ok(track)
 }

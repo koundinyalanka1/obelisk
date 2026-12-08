@@ -237,7 +237,27 @@ def _chd_assets(directory, sources):
     return assets
 
 
+def make_boot_disc():
+    """BIOS-loaded PS-X EXE with a solid green field and a RAM signature."""
+    exe = bytearray(_psx_exe())
+    # t0 = GP0/GP1. Set NTSC 256-wide, display origin/ranges and enable it.
+    code = [0x3c081f80, 0x35081810]
+    for reg, word in ((4, 0x08000000), (4, 0x05000000), (4, 0x06c00200),
+                      (4, 0x07040010), (4, 0x03000000), (0, 0xe1000400), (0, 0x0200ff00),
+                      (0, 0), (0, 0x00f00100)):
+        code.extend((0x3c090000 | (word >> 16), 0x35290000 | (word & 0xffff), 0xad090000 | reg))
+    code.extend((0x3c0a8002, 0x3c094344, 0x35294254, 0xad490000, 0x1000ffff, 0))
+    struct.pack_into(f"<{len(code)}I", exe, BLOCK, *code)
+    config = b"BOOT = cdrom:\\BOOT.EXE;1\r\nTCB = 4\r\nEVENT = 16\r\nSTACK = 801fff00\r\n"
+    iso = bytearray(_iso(b"PS1", b"BOOT.EXE;1", config, exe))
+    # Synthetic region marker exercises GetID. All payload and artwork are generated.
+    stamp = b"          Licensed  by          Sony Computer Entertainment Amer  ica"
+    iso[4 * BLOCK:5 * BLOCK] = stamp.ljust(BLOCK, b"\0")
+    return bytes(iso)
+
+
 def make_images(out: Path):
+    (out / "disc-boot.iso").write_bytes(make_boot_disc())
     sources = _sources()
     _write_images(out, {**sources, **_chd_assets(FIXTURES, sources)})
 
@@ -276,9 +296,16 @@ def _regenerate(chdman):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Regenerate the standalone synthetic CD and DVD v5 CHDs.")
-    parser.add_argument("--regenerate-chd", type=Path, required=True, metavar="/path/to/chdman")
+    parser = argparse.ArgumentParser(description="Generate synthetic optical media for the Obelisk probes.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--write-boot-disc", type=Path, metavar="NEW.iso")
+    mode.add_argument("--regenerate-chd", type=Path, metavar="/path/to/chdman")
     try:
-        _regenerate(parser.parse_args().regenerate_chd)
+        args = parser.parse_args()
+        if args.write_boot_disc:
+            with args.write_boot_disc.open("xb") as output:
+                output.write(make_boot_disc())
+        else:
+            _regenerate(args.regenerate_chd)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from None

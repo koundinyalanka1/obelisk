@@ -39,7 +39,7 @@ impl Register {
 /// Shared I/O hardware in PS1 compatibility mode. The board provides RAM and graphics.
 pub struct IopDevices {
     spu: Spu,
-    cdrom: Cdrom,
+    pub(crate) cdrom: Cdrom,
     pub(crate) sio: Sio0,
     dma: Dma,
     pub(crate) timing: Timing,
@@ -126,17 +126,6 @@ impl IopDevices {
         Ok(())
     }
 
-    pub(crate) fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
-        let len = bytes(width);
-        if let Some(Register::Sio(offset)) = Register::decode(addr, len) {
-            self.sio
-                .read_discarded(offset, len)
-                .map_err(|_| BusFault::Unsupported)
-        } else {
-            self.read(addr, width).map(drop)
-        }
-    }
-
     /// Advances peripheral clocks and delivers their IRQ edges. DMA service
     /// also needs the board's RAM and graphics endpoint at arbitration time.
     pub fn advance(&mut self, ticks: u32) -> Result<(), BusFault> {
@@ -180,7 +169,7 @@ impl IopDevices {
         result.map_err(|_| BusFault::Unsupported)
     }
 
-    fn latch_cdrom_irq(&mut self) {
+    pub(crate) fn latch_cdrom_irq(&mut self) {
         if self.cdrom.take_irq_edge() {
             self.timing.cdrom_irq();
         }
@@ -201,7 +190,9 @@ impl IopDevices {
         if !self.dma.armed() {
             return Ok(None);
         }
-        let ticks = self.dma.step(ram, gpu, &mut self.spu, stable_read)?;
+        let ticks = self
+            .dma
+            .step(ram, gpu, &mut self.spu, &mut self.cdrom, stable_read)?;
         self.latch_dma_irq();
         Ok(ticks)
     }

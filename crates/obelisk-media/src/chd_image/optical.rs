@@ -12,7 +12,7 @@ pub(super) struct DataTrack {
     pub(super) first: u32,
     pub(super) count: u32,
     /// Timeline frames from the data track's LBA 0 to the end of the disc.
-    pub(super) span: u32,
+    pub(super) toc: crate::DiscToc,
     pub(super) mode: Mode,
 }
 
@@ -110,12 +110,18 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
     let mut stored = 0u32;
     let mut timeline = 0u64;
     let mut data = None;
-    let mut span = 0u64;
+    let mut starts = Vec::with_capacity(tracks.len());
+    let mut data_index = 0;
     for (index, track) in tracks.into_iter().enumerate() {
         if track.number != index as u32 + 1 {
             return Err(MediaError::Invalid);
         }
+        starts.push(
+            timeline + track.timeline_frames - u64::from(track.frames) - u64::from(track.postgap)
+                + u64::from(track.stored_gap),
+        );
         if let Some(mode) = track.mode {
+            data_index = index;
             if data.is_some() {
                 return Err(MediaError::Ambiguous);
             }
@@ -125,13 +131,9 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
                     .checked_add(track.stored_gap)
                     .ok_or(MediaError::Limit)?,
                 count,
-                span: 0,
+                toc: crate::DiscToc::single(count),
                 mode,
             });
-            // An unstored pregap precedes LBA 0; the postgap follows the data.
-            span = u64::from(count) + u64::from(track.postgap);
-        } else if data.is_some() {
-            span += track.timeline_frames;
         }
         let padded = track
             .frames
@@ -147,7 +149,7 @@ fn data_track(mut tracks: Vec<Track>, units: u32) -> MediaResult<DataTrack> {
         return Err(MediaError::Invalid);
     }
     let mut data = data.ok_or(MediaError::Unsupported)?;
-    data.span = u32::try_from(span).map_err(|_| MediaError::Limit)?;
+    data.toc = crate::DiscToc::from_timeline(&starts, data_index, timeline)?;
     Ok(data)
 }
 
@@ -212,7 +214,7 @@ pub(super) fn read_layout(
         Ok(DataTrack {
             first: 0,
             count: header.geometry.units,
-            span: header.geometry.units,
+            toc: crate::DiscToc::single(header.geometry.units),
             mode: Mode::Cooked,
         })
     } else {

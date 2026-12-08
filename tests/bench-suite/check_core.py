@@ -37,9 +37,9 @@ def check_layout(probe, target, env=None):
         "cargo", "run", "--locked", "--offline", "-q", "-p", "obelisk-abi",
         "--example", "abi_layout", "--target-dir", target,
     ], capture=True)
-    if len(c.splitlines()) != 18 or c != rust:
+    if len(c.splitlines()) != 19 or c != rust:
         delta = difflib.unified_diff(c.splitlines(True), rust.splitlines(True), "C", "Rust")
-        raise SystemExit("Expected fourteen matching ABI layouts and the device, environment and memory constants:\n" + "".join(delta))
+        raise SystemExit("Expected fifteen matching ABI layouts and the device, environment and memory constants:\n" + "".join(delta))
     print("C and Rust layouts match:\n" + c, end="", flush=True)
 
 

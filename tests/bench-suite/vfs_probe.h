@@ -8,7 +8,7 @@
 #define FIXTURE(name) "vfs://fixture/" name
 
 enum vfs_mode { VFS_AVAILABLE, VFS_REFUSED, VFS_MISSING_READ };
-enum vfs_fault { NORMAL_IO, REJECT_SEEK, EARLY_EOF, REJECT_SIZE, CANCEL_ON_READ };
+enum vfs_fault { NORMAL_IO, REJECT_SEEK, EARLY_EOF, REJECT_SIZE, CANCEL_ON_READ, RESET_DURING_STREAM, UNLOAD_DURING_STREAM };
 enum { READ_FRAGMENT = 257, PER_LOAD_BYTE_LIMIT = 128 * 1024 };
 
 static struct {
@@ -129,6 +129,14 @@ static int64_t RETRO_CALLCONV vfs_read(struct retro_vfs_file_handle *file, void 
     CHECK(io.primary != NULL && file != NULL && (buffer != NULL || length == 0));
     if (vfs.fault == CANCEL_ON_READ && io.bytes == 0)
         core.retro_unload_game();
+    if (vfs.fault == RESET_DURING_STREAM || vfs.fault == UNLOAD_DURING_STREAM) {
+        enum vfs_fault fault = vfs.fault;
+        vfs.fault = NORMAL_IO;
+        if (fault == RESET_DURING_STREAM)
+            core.retro_reset();
+        else
+            core.retro_unload_game();
+    }
     if (vfs.fault == EARLY_EOF && io.bytes >= READ_FRAGMENT) {
         ++io.early_eofs;
         return 0;

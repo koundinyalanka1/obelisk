@@ -190,7 +190,7 @@ def check_layout(device, probe, target):
     example = next(Path(m["executable"]) for m in map(json.loads, output.splitlines())
                    if m["reason"] == "compiler-artifact" and m.get("executable"))
     rust = device.run([device.stage(example)], capture=True)
-    if len(c.splitlines()) != 18 or c != rust:
+    if len(c.splitlines()) != 19 or c != rust:
         raise SystemExit(f"C and Rust layouts differ on device:\nC:\n{c}\nRust:\n{rust}")
     print("C and Rust layouts match on device:\n" + c, end="", flush=True)
 

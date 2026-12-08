@@ -97,6 +97,12 @@ static void print_layout(void)
            MEM_OFF(flags), MEM_OFF(ptr), MEM_OFF(offset), MEM_OFF(start), MEM_OFF(select),
            MEM_OFF(disconnect), MEM_OFF(len), MEM_OFF(addrspace));
 #undef MEM_OFF
+#define DISK_OFF(f) OFF(retro_disk_control_callback, f)
+    printf("%s %zu %zu %zu %zu %zu %zu %zu %zu %zu\n", TYPE(retro_disk_control_callback),
+           DISK_OFF(set_eject_state), DISK_OFF(get_eject_state), DISK_OFF(get_image_index),
+           DISK_OFF(set_image_index), DISK_OFF(get_num_images), DISK_OFF(replace_image_index),
+           DISK_OFF(add_image_index));
+#undef DISK_OFF
     printf("%s %zu %zu %zu %zu\n", TYPE(retro_memory_map),
            OFF(retro_memory_map, descriptors), OFF(retro_memory_map, num_descriptors));
     printf("%s %zu %zu %zu %zu\n", TYPE(retro_controller_description),
@@ -144,7 +150,7 @@ static void *load_symbol(void *handle, const char *name)
     return symbol;
 }
 
-static const char ps1_message[] = "PS1 disc identified; PS1 disc boot is not implemented.";
+static const char ps1_message[] = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
 static const char ps2_message[] = "PS2 disc identified; PS2 emulation is not implemented.";
 static const char ps1_break_message[] = "PS1 halted: exception 9 at guest PC 0x80010000.";
 enum { PS1_RAM_SIZE = 2 * 1024 * 1024 };
@@ -156,6 +162,7 @@ static struct frontend {
     unsigned messages, option_sets, bios_queries, dir_queries;
     bool vk_option;
     const char *system_dir, *bios;
+    struct retro_disk_control_callback disks;
     char firmware_message[512];
     bool may_map_ram, achievements_disabled, cancel_xrgb, cancel_map;
     uintptr_t mapped_address;
@@ -239,6 +246,10 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
     case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
         return probe_vk_interface(data);
 #endif
+    case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
+        CHECK(data);
+        frontend.disks = *(struct retro_disk_control_callback *)data;
+        return true;
     case RETRO_ENVIRONMENT_SET_VARIABLES: {
         const struct retro_variable *v = data;
         bool bios = false;
@@ -474,7 +485,7 @@ static void check_identity(void)
     core.retro_get_system_info(&info);
     CHECK(info.library_name && strcmp(info.library_name, "Obelisk PSX") == 0);
     CHECK(info.library_version && info.library_version[0] != '\0');
-    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe") == 0);
+    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|cue|chd|iso|bin") == 0);
     CHECK(info.need_fullpath);
     info = (struct retro_system_info){0};
 }
@@ -672,7 +683,7 @@ static void session(const char *label, bool diagnostic, enum session_mode mode, 
     scenario = label;
     reject_content();
     check_media();
-    CHECK(!frontend.dir_queries && !frontend.bios_queries);
+    CHECK((frontend.dir_queries != 0) == (vfs.mode == VFS_AVAILABLE) && !frontend.bios_queries);
     scenario = label;
     frontend.requested_xrgb = false;
     frontend.input_queried = false;
@@ -741,7 +752,7 @@ int main(int argc, char **argv)
     if (operator_mode) {
         use_operator_vfs = true;
         bool bios = strcmp(argv[1], "operator-bios") == 0;
-        enum operator_result result = check_operator_content(bios ? argv[3] : NULL, bios ? NULL : argv[3]);
+        enum operator_result result = check_operator_content(bios ? argv[3] : getenv("OBELISK_OPERATOR_SYSTEM"), bios ? NULL : argv[3]);
         CHECK(dlclose(handle) == 0);
         return result == OPERATOR_RUNNING || result == OPERATOR_IDENTIFIED ? EXIT_SUCCESS : EXIT_FAILURE;
     }

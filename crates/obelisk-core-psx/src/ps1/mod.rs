@@ -173,6 +173,12 @@ impl Machine {
     }
 
     pub fn run_frame(&mut self) -> Option<Halt> {
+        let mut left = self.begin_field()?;
+        self.run_budget(&mut left);
+        self.halted
+    }
+
+    pub(crate) fn begin_field(&mut self) -> Option<u64> {
         // A mode change takes effect at a field start, so the field about to
         // run fixes this frame's picture and audio.
         let timing::Field {
@@ -181,7 +187,7 @@ impl Machine {
             height,
             long,
         } = self.bus.io.timing.field();
-        self.bus.gpu.set_field(video.double().then_some(long));
+        self.bus.gpu.set_field(video.display_field(long));
         let total = subticks + self.audio_remainder;
         self.audio_frames = (total / AUDIO_FRAME) as usize;
         self.audio_remainder = total % AUDIO_FRAME;
@@ -198,15 +204,22 @@ impl Machine {
         let carried = self.overrun.min(budget);
         self.overrun -= carried;
         self.advance_time(carried as u32);
-        let mut left = budget - carried;
-        while left != 0 && self.halted.is_none() {
+        Some(budget - carried)
+    }
+
+    pub(crate) fn run_budget(&mut self, left: &mut u64) -> Option<u32> {
+        while *left != 0 && self.halted.is_none() {
+            if let Some(request) = self.bus.io.cdrom.sector_request() {
+                return Some(request);
+            }
+
             let cost = self.step_devices();
-            let elapsed = left.min(cost);
+            let elapsed = (*left).min(cost);
             self.advance_time(elapsed as u32);
             self.overrun = cost - elapsed;
-            left -= elapsed;
+            *left -= elapsed;
         }
-        self.halted
+        None
     }
 
     pub fn firmware_region(&self) -> Option<Region> {

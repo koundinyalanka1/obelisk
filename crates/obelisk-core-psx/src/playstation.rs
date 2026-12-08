@@ -1,9 +1,11 @@
+mod disks;
 use super::{Callbacks, Phase, Ports, input, runtime};
 use crate::playstation_video::Output;
 use crate::ps1::{
     AUDIO_HZ, Access, Halt, MAX_AUDIO_FRAMES, MAX_HEIGHT, MAX_WIDTH, Machine, Picture, RAM_SIZE,
     Region, Rumble,
 };
+use crate::vfs::File;
 use core::ffi::{CStr, c_void};
 use core::ptr;
 use obelisk_abi::raw::{
@@ -12,7 +14,7 @@ use obelisk_abi::raw::{
     RetroMemoryDescriptor, RetroMemoryMap, RetroMessage, RetroSystemAvInfo, RetroSystemTiming,
     SetRumbleState,
 };
-use obelisk_media::{Console, Content, identify, open_content};
+use obelisk_media::{Console, Content, Disc, SectorReader, identify, open_content};
 use std::io::Write;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
@@ -23,6 +25,7 @@ static SILENCE: [i16; MAX_AUDIO_FRAMES * 2] = [0; MAX_AUDIO_FRAMES * 2];
 
 struct Guest {
     machine: Machine,
+    disks: Option<disks::Disks>,
     output: Output,
     /// The picture size and rate the frontend last heard of.
     reported: Picture,
@@ -82,6 +85,7 @@ impl Session {
         analog: bool,
         rumble: Option<SetRumbleState>,
         output: Output,
+        disc: Option<(std::ffi::CString, Disc<File>)>,
     ) -> Arc<Self> {
         output.attach(&mut machine);
         let region = if machine.firmware_region() == Some(Region::Europe) {
@@ -94,6 +98,7 @@ impl Session {
             analog,
             rumble,
             guest: Mutex::new(Guest {
+                disks: disc.map(|(path, disc)| disks::Disks::new(path, disc)),
                 reported: machine.picture(),
                 machine,
                 output,
@@ -171,19 +176,47 @@ impl Session {
             if !guest.output.ready() {
                 return;
             }
+            for (port, input) in inputs.into_iter().enumerate() {
+                guest
+                    .machine
+                    .set_controller(port, input.map(|i| i.controller));
+                if let Some(input) = input {
+                    guest.machine.set_input(port, input.buttons, input.sticks);
+                }
+            }
+            let halt = if let Some(mut left) = guest.machine.begin_field() {
+                while let Some(lba) = guest.machine.run_budget(&mut left) {
+                    // VFS may reenter reset/unload. Only the serialized reader
+                    // is borrowed while the host is running its callback.
+                    let reader = guest.disks.as_ref().and_then(disks::Disks::reader);
+                    drop(guest);
+                    let mut sector = [0; 2352];
+                    let kind = reader.as_ref().and_then(|r| {
+                        r.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .read_cd_sector(lba, &mut sector)
+                            .ok()
+                    });
+                    drop(reader);
+                    guest = self.guest();
+                    if self.generation() != token {
+                        return;
+                    }
+                    let io = &mut guest.machine.bus.io;
+                    io.cdrom.supply(&sector, kind);
+                    io.latch_cdrom_irq();
+                }
+                guest.machine.halt()
+            } else {
+                None
+            };
             let Guest {
                 machine,
                 output,
                 reported,
                 rumbled,
+                ..
             } = &mut *guest;
-            for (port, input) in inputs.into_iter().enumerate() {
-                machine.set_controller(port, input.map(|i| i.controller));
-                if let Some(input) = input {
-                    machine.set_input(port, input.buttons, input.sticks);
-                }
-            }
-            let halt = machine.run_frame();
             // Told once, even if the frontend has no rumble.
             let mut rumble = [[None; 2]; 2];
             for (port, (changes, told)) in rumble.iter_mut().zip(rumbled).enumerate() {
@@ -348,7 +381,7 @@ pub(super) fn probing(epoch: u64) -> bool {
 enum Candidate {
     Machine(Arc<Session>),
     Refused(String),
-    Disc(Console),
+    Ps2,
 }
 
 pub(super) fn load(path: Option<&CStr>) -> bool {
@@ -373,23 +406,44 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
             Ok(analog) => analog,
             Err(reason) => return Some(Candidate::Refused(reason.into())),
         };
-        let machine = if let Some(path) = path {
-            match open_content(&vfs?, path).ok()? {
+        let mut mounted = None;
+        let machine = match path {
+            Some(path) => match open_content(&vfs?, path).ok()? {
                 Content::PsxExe(mut file) => Machine::load(&mut file).ok()?,
-                Content::Disc(mut disc) => return Some(Candidate::Disc(identify(&mut disc).ok()?)),
-            }
-        } else {
-            match super::firmware::lookup(env, vfs, epoch) {
+                Content::Disc(mut disc) => {
+                    if identify(&mut disc).ok()? == Console::Ps2 {
+                        return Some(Candidate::Ps2);
+                    }
+                    if !probing(epoch) {
+                        return None;
+                    }
+                    let Ok(dir) = super::firmware::system_directory(env) else {
+                        const MESSAGE: &str = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
+                        return Some(Candidate::Refused(MESSAGE.into()));
+                    };
+                    let region = disks::territory(&mut disc)?;
+                    let firmware = match super::firmware::lookup(env, vfs, epoch, Some((&dir, region))) {
+                        Ok(firmware) if probing(epoch) => firmware,
+                        Ok(_) => return None,
+                        Err(reason) => return Some(Candidate::Refused(reason)),
+                    };
+                    let mut machine = Machine::boot(firmware).ok()?;
+                    machine.bus.io.cdrom.mount(disc.toc().clone(), region);
+                    mounted = Some((path.to_owned(), disc));
+                    machine
+                }
+            },
+            None => match super::firmware::lookup(env, vfs, epoch, None) {
                 Ok(image) if probing(epoch) => Machine::boot(image).ok()?,
                 Ok(_) => return None,
                 Err(reason) => return Some(Candidate::Refused(reason)),
-            }
+            },
         };
         if !probing(epoch) || runtime().callbacks.video.is_none() {
             return None;
         }
         let output = Output::negotiate(env)?;
-        let session = Session::new(machine, analog, rumble, output);
+        let session = Session::new(machine, analog, rumble, output, mounted);
         Some(Candidate::Machine(session))
     })
     .ok()
@@ -407,6 +461,16 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                 rt.ps1 = Some(Arc::clone(&session));
                 rt.phase = Phase::Loaded;
             }
+            if session.guest().disks.is_some() {
+                disks::register(env);
+                if !runtime()
+                    .ps1
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &session))
+                {
+                    return false;
+                }
+            }
             memory_map(env, Some(&session));
             let rt = runtime();
             return rt.phase == Phase::Loaded
@@ -418,13 +482,7 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                 &std::ffi::CString::new(reason).expect("NUL-free firmware message"),
             );
         }
-        Some(Candidate::Disc(console)) => message(
-            env,
-            match console {
-                Console::Ps1 => c"PS1 disc identified; PS1 disc boot is not implemented.",
-                Console::Ps2 => crate::ps2::DISC_STATUS,
-            },
-        ),
+        Some(Candidate::Ps2) => message(env, crate::ps2::DISC_STATUS),
         None => {}
     }
     let mut rt = runtime();

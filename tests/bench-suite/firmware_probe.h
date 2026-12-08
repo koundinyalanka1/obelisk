@@ -64,6 +64,74 @@ static void boot_fixture(const char *dir, const char *option, uint32_t signature
     CHECK(core.retro_get_region() == RETRO_REGION_NTSC);
 }
 
+/* This ROM starts at the reset vector and uses Setloc, ReadN, the response
+ * IRQs and DMA3 to copy the entire primary volume descriptor to guest RAM. */
+static void check_disc_reader(void)
+{
+    uint8_t expected[2048];
+    int fd = openat(vfs.root_fd, "ps1.iso", O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, expected, sizeof(expected), 16 * 2048) == sizeof(expected));
+    CHECK(close(fd) == 0);
+    const char *paths[] = { FIXTURE("ps1.iso"), FIXTURE("ps1.cue"), FIXTURE("ps1.chd") };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        scenario = paths[i];
+        begin_io(paths[i]);
+        frontend.system_dir = FIXTURE("disc-reader");
+        frontend.bios = "auto";
+        frontend.messages = 0;
+        struct retro_game_info game = { .path = paths[i] };
+        CHECK(core.retro_load_game(&game) && io.opens == io.closes + 1);
+        unsigned opens = io.opens;
+        uint8_t *ram = ps1_ram();
+        for (unsigned replay = 0; replay < 2; ++replay) {
+            CHECK(ram_word(ram, 0x100) == 0);
+            for (unsigned field = 0; field < 4 && !ram_word(ram, 0x100); ++field) {
+                frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
+                core.retro_run();
+                frame.active = false;
+                CHECK(frame.videos == 1 && frame.audio_frames > 0 && !frontend.messages);
+            }
+            CHECK(ram_word(ram, 0x100) == 0xcd03);
+            CHECK(!memcmp(ram + 0x1000, expected, sizeof(expected)));
+            core.retro_reset();
+            CHECK(io.opens == opens && ps1_ram() == ram);
+        }
+        if (i == 0) {
+            struct retro_disk_control_callback disk = frontend.disks;
+            CHECK(disk.get_num_images() == 1 && disk.get_image_index() == 0 && !disk.get_eject_state());
+            CHECK(!disk.set_image_index(0) && !disk.replace_image_index(0, NULL));
+            CHECK(disk.set_eject_state(true) && disk.set_eject_state(true) && disk.get_eject_state());
+            CHECK(io.opens == io.closes);
+            CHECK(disk.add_image_index() && disk.get_num_images() == 2 && !disk.set_image_index(1));
+            struct retro_game_info replacement = { .path = FIXTURE("ps2.iso") };
+            CHECK(!disk.replace_image_index(1, &replacement));
+            replacement.path = FIXTURE("ps1.cue");
+            CHECK(disk.replace_image_index(1, &replacement) && disk.set_image_index(1));
+            CHECK(disk.replace_image_index(0, NULL) && disk.get_image_index() == 0);
+            CHECK(disk.set_image_index(5) && disk.get_image_index() >= disk.get_num_images());
+            CHECK(disk.set_eject_state(false) && io.opens == io.closes);
+            CHECK(disk.set_eject_state(true) && disk.set_image_index(0) && disk.set_eject_state(false));
+            CHECK(io.opens == io.closes + 1 && disk.get_image_index() == 0);
+            core.retro_reset();
+            for (int unload = 0; unload < 2; ++unload) {
+                vfs.fault = unload ? UNLOAD_DURING_STREAM : RESET_DURING_STREAM;
+                for (unsigned n = 0; n < 4 && vfs.fault != NORMAL_IO; ++n) {
+                    frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
+                    core.retro_run();
+                    frame.active = false;
+                }
+                CHECK(vfs.fault == NORMAL_IO && !frame.videos && !frame.audio_frames);
+                if (!unload)
+                    CHECK(ps1_ram() == ram && !ram_word(ram, 0x100) && !ram_word(ram, 0x1000));
+            }
+            check_storage(NULL);
+        } else {
+            core.retro_unload_game();
+        }
+        end_io();
+    }
+}
+
 static void check_firmware(bool synthetic)
 {
     scenario = "firmware no-content negotiation";
@@ -100,6 +168,7 @@ static void check_firmware(bool synthetic)
         boot_fixture(FIXTURE("system/"), "sony", 0x5502, true);
         boot_fixture(FIXTURE("system"), "openbios", 0xb105, false);
         boot_fixture(FIXTURE("fallback"), "auto", 0xb105, false);
+        check_disc_reader();
         frontend.allow_xrgb = false;
         CHECK(!load_firmware(FIXTURE("system"), "auto"));
         frontend.allow_xrgb = true;
@@ -221,6 +290,8 @@ static enum operator_result check_operator_content(const char *system_dir, const
         frontend.messages = 0;
         frontend.firmware_message[0] = '\0';
         struct retro_game_info game = { .path = rom };
+        unsigned bios_queries = frontend.bios_queries;
+        frontend.system_dir = system_dir;
         bool loaded = rom ? core.retro_load_game(&game) : load_firmware(system_dir, "auto");
         if (!loaded) {
             const char *message = frontend.firmware_message;
@@ -253,7 +324,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
         for (size_t sector = 0; sector < sizeof(start_card) / 128; ++sector)
             changed += memcmp(card + sector * 128, start_card + sector * 128, 128) != 0;
         printf("%s field %u: %s (%zu stereo frames, %ux%u, %u card sectors changed)\n",
-               rom ? "Executable" : "Firmware", fields - 1, result, audio, operator_frame.width, operator_frame.height, changed);
+               rom ? (frontend.bios_queries != bios_queries ? "Disc" : "Executable") : "Firmware", fields - 1, result, audio, operator_frame.width, operator_frame.height, changed);
         if (frontend.messages)
             outcome = OPERATOR_HALTED;
         uint8_t *ram = ps1_ram();

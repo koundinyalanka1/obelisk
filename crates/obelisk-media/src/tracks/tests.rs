@@ -208,6 +208,8 @@ fn stored_pregaps_and_trailing_audio_bound_the_file_local_data_track() {
     // Data and track 4 to the end of mixed.bin (9 - 3), then outro.bin. The
     // opening audio file precedes the data track and does not count.
     assert_eq!(track.disc_span(), 7);
+    assert_eq!(track.toc.starts(), [0, 100, 103, 107, 109]);
+    assert_eq!(track.toc.data_start(), 103);
     sector_is(&mut track, 2, 50);
     sector_is(&mut track, 0, 30);
     assert_eq!(
@@ -230,6 +232,7 @@ fn synthetic_gaps_do_not_consume_or_subtract_file_bytes() {
     assert_eq!(track.sector_count(), 2);
     // The data track's own synthetic gap precedes LBA 0; track 2's follows it.
     assert_eq!(track.disc_span(), 4 + 75);
+    assert_eq!(track.toc.starts(), [0, 77]);
     sector_is(&mut track, 0, 10);
     sector_is(&mut track, 1, 20);
 }
@@ -514,4 +517,18 @@ fn sparse_lbas_and_track_starts_can_both_exceed_four_gib_in_bytes() {
     assert!(track.byte_start > u64::from(u32::MAX));
     assert_eq!(track.sector_count(), 2);
     sector_is(&mut track, 1, 42);
+}
+
+#[test]
+fn controller_reads_the_full_xa_form2_frame() {
+    let mut raw = raw_sector(2, 0x74);
+    raw[18] |= 0x20;
+    raw[22] |= 0x20;
+    raw[2351] = 0x5a;
+    let image = Image::blank(2 * RAW).at(0, raw_sector(2, 1)).at(RAW, &raw);
+    let mut track = open(&Files::default(), c"disc", image).unwrap();
+    let mut dst = [0; RAW_SIZE];
+    assert_eq!(track.read_cd(1, &mut dst), Ok(crate::SectorFormat::Mode2));
+    assert_eq!(dst.as_slice(), raw);
+    assert_eq!(track.read_cd(2, &mut dst), Err(MediaError::Truncated));
 }

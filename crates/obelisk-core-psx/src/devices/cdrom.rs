@@ -1,13 +1,13 @@
-//! The CD-ROM controller at `0x1f801800`–`0x1f801803`, with an empty tray.
-//!
-//! Register and response rules follow psx-spx
-//! (<https://psx-spx.consoledev.net/cdromdrive/>). Answers the empty tray
-//! does not document are refused rather than invented; 1L-b adds a disc.
+//! Command, response and sector FIFOs for the PS1-compatible optical drive.
+
+mod disc;
+use disc::Mounted;
+use obelisk_media::{CdSector, DiscToc, Region, SectorFormat};
 
 #[cfg(test)]
 mod tests;
 
-/// What the drive holds. 1L-b adds a disc.
+/// Lid state when the board powers on without media.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tray {
     /// The lid is open.
@@ -75,6 +75,7 @@ struct Scheduled {
 pub(crate) struct Unsupported;
 
 pub(crate) struct Cdrom {
+    mounted: Option<Box<Mounted>>,
     tray: Tray,
     index: u8,
     params: [u8; 16],
@@ -86,11 +87,11 @@ pub(crate) struct Cdrom {
     unread: u8,
     enable: u8,
     flags: u8,
-    request: u8,
     /// The command being processed and the clocks until its first response.
     command: Option<u8>,
     command_ticks: u32,
     second: Option<Scheduled>,
+    last_command: u8,
     mode: u8,
     /// Shell open, latched until a Getstat after the lid closes.
     shell_open: bool,
@@ -106,6 +107,7 @@ pub(crate) struct Cdrom {
 impl Cdrom {
     pub(crate) fn new(tray: Tray) -> Self {
         Self {
+            mounted: None,
             tray,
             index: 0,
             params: [0; 16],
@@ -116,10 +118,10 @@ impl Cdrom {
             unread: 0,
             enable: 0,
             flags: 0,
-            request: 0,
             command: None,
             command_ticks: 0,
             second: None,
+            last_command: 0,
             mode: 0,
             shell_open: tray == Tray::Open,
             volume: [0x80, 0, 0x80, 0],
@@ -133,7 +135,12 @@ impl Cdrom {
 
     /// Power-on state with the same tray.
     pub(crate) fn reset(&mut self) {
+        let mut mounted = self.mounted.take();
+        if let Some(drive) = &mut mounted {
+            drive.reset();
+        }
         *self = Self::new(self.tray);
+        self.mounted = mounted;
     }
 
     #[cfg(test)]
@@ -142,7 +149,57 @@ impl Cdrom {
     }
 
     fn stat(&self) -> u8 {
-        if self.shell_open { STAT_SHELL_OPEN } else { 0 }
+        self.mounted.as_ref().map_or(0, |d| d.stat())
+            | if self.shell_open { STAT_SHELL_OPEN } else { 0 }
+    }
+
+    pub(crate) fn eject(&mut self) {
+        self.mounted = None;
+        self.tray = Tray::Open;
+        self.shell_open = true;
+        self.command = None;
+        self.param_len = 0;
+        let lid = self.error(0x08);
+        self.second = None;
+        if self.flags & 7 == 0 {
+            self.deliver(lid)
+        } else {
+            self.second = Some(Scheduled {
+                ticks: 0,
+                response: lid,
+            });
+        }
+    }
+
+    pub(crate) fn close(&mut self, media: Option<(DiscToc, Option<Region>)>) {
+        self.tray = Tray::Empty;
+        self.mounted = media.map(|(toc, region)| Box::new(Mounted::new(toc, region)));
+    }
+
+    pub(crate) fn mount(&mut self, toc: DiscToc, region: Option<Region>) {
+        self.tray = Tray::Empty;
+        self.shell_open = false;
+        self.mounted = Some(Box::new(Mounted::new(toc, region)));
+    }
+
+    /// The physical LBA that is ready for a host read.
+    pub(crate) fn sector_request(&self) -> Option<u32> {
+        let drive = self.mounted.as_ref()?;
+        (self.flags & 7 == 0 && self.command.is_none() && self.second.is_none() && drive.due())
+            .then(|| drive.next_lba())
+    }
+
+    pub(crate) fn supply(&mut self, data: &CdSector, kind: Option<SectorFormat>) {
+        let drive = self
+            .mounted
+            .as_mut()
+            .expect("mounted drive requested a sector");
+        let response = drive.accept(data, kind, self.mode);
+        self.deliver(response);
+    }
+
+    pub(crate) fn available(&self) -> usize {
+        self.mounted.as_ref().map_or(0, |d| d.available())
     }
 
     fn busy(&self) -> bool {
@@ -150,7 +207,9 @@ impl Cdrom {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.command.is_none() && self.second.is_none()
+        self.command.is_none()
+            && self.second.is_none()
+            && !self.mounted.as_ref().is_some_and(|d| d.reading())
     }
 
     fn update_line(&mut self) {
@@ -172,6 +231,7 @@ impl Cdrom {
                     | (u8::from(self.param_len == 0) << 3)
                     | (u8::from(self.param_len < 16) << 4)
                     | (u8::from(self.unread != 0) << 5)
+                    | (u8::from(self.available() != 0) << 6)
                     | (u8::from(self.busy()) << 7)
             }
             1 => {
@@ -187,8 +247,11 @@ impl Cdrom {
                 self.unread = self.unread.saturating_sub(1);
                 byte
             }
-            // No sector data without a disc.
-            2 => return Err(Unsupported),
+            2 => self
+                .mounted
+                .as_mut()
+                .and_then(|d| d.pop())
+                .ok_or(Unsupported)?,
             _ if self.index & 1 == 0 => 0xe0 | self.enable,
             _ => 0xe0 | self.flags,
         })
@@ -200,9 +263,15 @@ impl Cdrom {
             (0, 1) => {
                 // psx-spx: a command sent while busy is lost or hangs the
                 // controller.
-                if self.busy() || self.second.is_some() {
+                // The firmware can issue Init again after INT3. Hardware
+                // drops the duplicate while the original INT2 is pending.
+                if self.second.is_some() && self.last_command == 0x0a && value == 0x0a {
+                    return Ok(());
+                }
+                if self.busy() {
                     return Err(Unsupported);
                 }
+                self.second = None;
                 self.command = Some(value);
                 self.command_ticks = if value == 0x0a { ACK_INIT } else { ACK_STOPPED };
             }
@@ -215,7 +284,11 @@ impl Cdrom {
             }
             // Sector buffer writes need sound-map data the model lacks.
             (0, 3) if value & 0x40 != 0 => return Err(Unsupported),
-            (0, 3) => self.request = value,
+            (0, 3) => {
+                if let Some(d) = &mut self.mounted {
+                    d.request(value & 0x80 != 0);
+                }
+            }
             (1, 1) => return Err(Unsupported),
             (1, 2) => {
                 self.enable = value & 0x1f;
@@ -256,6 +329,9 @@ impl Cdrom {
 
     /// Runs the controller for `ticks` system clocks.
     pub(crate) fn advance(&mut self, ticks: u32) -> Result<(), Unsupported> {
+        if let Some(d) = &mut self.mounted {
+            d.advance(ticks);
+        }
         if let Some(command) = self.command {
             self.command_ticks = self.command_ticks.saturating_sub(ticks);
             // A response waits while an earlier interrupt is unacknowledged.
@@ -292,71 +368,86 @@ impl Cdrom {
     }
 
     fn execute(&mut self, command: u8) -> Result<(), Unsupported> {
+        self.last_command = command;
         let params = self.params;
         let count = usize::from(self.param_len);
         self.param_len = 0;
         let params = &params[..count];
         let stat = self.stat();
-        let (first, second) = match command {
-            0x01 if count == 0 => {
-                // Getstat reports the latch, then clears it if the lid is
-                // closed.
-                self.shell_open = self.tray == Tray::Open;
-                (Response::new(INT_ACKNOWLEDGE, &[stat]), None)
-            }
-            0x0a if count == 0 => {
-                self.mode = 0x20;
-                let done = Scheduled {
-                    ticks: SECOND_INIT,
-                    response: Response::new(INT_COMPLETE, &[stat]),
-                };
-                (Response::new(INT_ACKNOWLEDGE, &[stat]), Some(done))
-            }
-            0x0e if count == 1 => {
-                self.mode = params[0];
-                (Response::new(INT_ACKNOWLEDGE, &[stat]), None)
-            }
-            0x19 if count == 1 && params[0] == 0x20 => {
-                (Response::new(INT_ACKNOWLEDGE, &VERSION), None)
-            }
-            0x19 if count == 1 && params[0] == 0x21 => {
-                let door = u8::from(self.tray == Tray::Open) << 1;
-                (Response::new(INT_ACKNOWLEDGE, &[door]), None)
-            }
-            0x1a if count == 0 => match self.tray {
-                Tray::Open => (self.error(ERROR_NO_DISC), None),
-                Tray::Empty => {
-                    let missing = Scheduled {
-                        ticks: SECOND_GETID,
-                        response: Response::new(
-                            INT_ERROR,
-                            &[STAT_ID_ERROR, 0x40, 0, 0, 0, 0, 0, 0],
-                        ),
-                    };
-                    (Response::new(INT_ACKNOWLEDGE, &[stat]), Some(missing))
+        let mounted = self
+            .mounted
+            .as_mut()
+            .and_then(|d| d.command(command, params, self.mode));
+        let (first, second) = if let Some(result) = mounted {
+            result
+        } else {
+            match command {
+                0x01 if count == 0 => {
+                    // Getstat reports the latch, then clears it if the lid is
+                    // closed.
+                    self.shell_open = self.tray == Tray::Open;
+                    (Response::new(INT_ACKNOWLEDGE, &[stat]), None)
                 }
-            },
-            // Commands that need a disc, with their parameter counts.
-            0x02..=0x09 | 0x0b..=0x0d | 0x10..=0x16 | 0x1b | 0x1d => {
-                let expected = match command {
-                    0x02 => count == 3,
-                    0x03 => count <= 1,
-                    0x0d | 0x1d => count == 2,
-                    0x12 | 0x14 => count == 1,
-                    _ => count == 0,
-                };
-                let code = if expected {
-                    ERROR_NO_DISC
-                } else {
-                    ERROR_PARAMETER_COUNT
-                };
-                (self.error(code), None)
+                0x0a if count == 0 => {
+                    if let Some(d) = &mut self.mounted {
+                        d.reset();
+                    }
+                    self.mode = 0x20;
+                    let done = Scheduled {
+                        ticks: SECOND_INIT,
+                        response: Response::new(INT_COMPLETE, &[stat]),
+                    };
+                    (Response::new(INT_ACKNOWLEDGE, &[stat]), Some(done))
+                }
+                0x0e if count == 1 => {
+                    self.mode = params[0];
+                    (Response::new(INT_ACKNOWLEDGE, &[stat]), None)
+                }
+                0x19 if count == 1 && params[0] == 0x20 => {
+                    (Response::new(INT_ACKNOWLEDGE, &VERSION), None)
+                }
+                0x19 if count == 1 && params[0] == 0x21 => {
+                    let door = u8::from(self.tray == Tray::Open) << 1;
+                    (Response::new(INT_ACKNOWLEDGE, &[door]), None)
+                }
+                0x1a if count == 0 => match self.tray {
+                    Tray::Open => (self.error(ERROR_NO_DISC), None),
+                    Tray::Empty => {
+                        let missing = Scheduled {
+                            ticks: SECOND_GETID,
+                            response: Response::new(
+                                INT_ERROR,
+                                &[STAT_ID_ERROR, 0x40, 0, 0, 0, 0, 0, 0],
+                            ),
+                        };
+                        (Response::new(INT_ACKNOWLEDGE, &[stat]), Some(missing))
+                    }
+                },
+                // Commands that need a disc, with their parameter counts.
+                0x02..=0x09 | 0x0b..=0x0d | 0x10..=0x16 | 0x1b | 0x1d => {
+                    let expected = match command {
+                        0x02 => count == 3,
+                        0x03 => count <= 1,
+                        0x0d | 0x1d => count == 2,
+                        0x12 | 0x14 => count == 1,
+                        _ => count == 0,
+                    };
+                    if expected && self.mounted.is_some() {
+                        return Err(Unsupported);
+                    }
+                    let code = if expected {
+                        ERROR_NO_DISC
+                    } else {
+                        ERROR_PARAMETER_COUNT
+                    };
+                    (self.error(code), None)
+                }
+                0x01 | 0x0a | 0x0e | 0x1a => (self.error(ERROR_PARAMETER_COUNT), None),
+                0x00 | 0x17 | 0x18 | 0x20..=0x4f | 0x60..=0xff => (self.error(ERROR_COMMAND), None),
+                // Getparam, other Test functions, Reset, ReadTOC, the unlock
+                // commands and anything else the empty tray does not document.
+                _ => return Err(Unsupported),
             }
-            0x01 | 0x0a | 0x0e | 0x1a => (self.error(ERROR_PARAMETER_COUNT), None),
-            0x00 | 0x17 | 0x18 | 0x20..=0x4f | 0x60..=0xff => (self.error(ERROR_COMMAND), None),
-            // Getparam, other Test functions, Reset, ReadTOC, the unlock
-            // commands and anything else the empty tray does not document.
-            _ => return Err(Unsupported),
         };
         self.deliver(first);
         self.second = second;

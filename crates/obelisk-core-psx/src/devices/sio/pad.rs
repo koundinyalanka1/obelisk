@@ -139,6 +139,12 @@ impl Pad {
         let reply = match step {
             // Hi-Z while the controller decodes its address.
             0 if tx == 0x01 => 0xff,
+            // The ID is already shifting out as the command arrives.
+            // A digital pad ends the DualShock configuration probe here.
+            1 if self.model == Controller::Digital && tx == CONFIG => {
+                self.step = None;
+                return Ok(Some((0x41, None)));
+            }
             1 => self.start(tx)?,
             2 => 0x5a,
             s if s > 2 && s < self.length => {

@@ -598,11 +598,12 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
     }
     let mut dma = Dma::new();
     let mut spu = audio_spu::Spu::new().unwrap();
+    let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
     dma.write(Register::Priority, 8 << 8, u32::MAX);
     dma.write(Register::Control(Port::Gpu), 0x0100_0401, u32::MAX);
     for ticks in [9, 1, 1, 1] {
         assert_eq!(
-            dma.step(&mut ram, &mut gpu, &mut spu, false),
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
             Ok(Some(ticks))
         );
     }
@@ -610,10 +611,13 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
     // but the FIFO is empty, so direction 2 asks for the next node.
     assert_eq!(gpu.status() & 0x1e00_0000, WRITE_READY | DMA_REQUEST);
     assert_eq!(gpu.read_gp0(), Err(BusFault::Unsupported));
-    assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(None)); // the CPU's turn
+    assert_eq!(
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+        Ok(None)
+    ); // the CPU's turn
     for ticks in [9, 1, 1, 1] {
         assert_eq!(
-            dma.step(&mut ram, &mut gpu, &mut spu, false),
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
             Ok(Some(ticks))
         );
     }
@@ -628,7 +632,10 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
         drawn as usize
     );
     // The fourth color waits behind it, so direction 2 asks for nothing.
-    assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+    assert_eq!(
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+        Ok(Some(1))
+    );
     assert_eq!(gpu.status() & 0x1e00_0000, 0);
     assert!(!dma.armed());
     assert_eq!(dma.read(Register::Address(Port::Gpu)), 0x00ff_ffff);
@@ -1067,7 +1074,7 @@ fn a_480_line_field_skips_the_rows_on_display_unless_e1_allows_them() {
     let odd = [false, true, false, true];
     let even = [true, false, true, false];
     assert_eq!(draw_four(&mut gpu), [[true; 4]; 4]);
-    // The short field shows even rows; drawing fills the odd ones.
+    // The long field shows even rows; drawing fills the odd ones.
     gpu.set_field(Some(false));
     assert_eq!(draw_four(&mut gpu), [odd; 4]);
     gpu.set_field(Some(true));

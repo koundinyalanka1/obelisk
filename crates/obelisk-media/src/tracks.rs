@@ -21,7 +21,7 @@ pub(super) struct Track<F: ReadAt> {
     mode: Mode,
     byte_start: u64,
     count: u32,
-    span: u32,
+    pub(super) toc: crate::DiscToc,
 }
 
 impl<F: ReadAt> Track<F> {
@@ -38,18 +38,24 @@ impl<F: ReadAt> Track<F> {
             mode,
             byte_start: first.checked_mul(stride).ok_or(MediaError::Limit)?,
             count,
-            span: count,
+            toc: crate::DiscToc::single(count),
         })
     }
 
-    /// Extends the disc span past the data track; `frames` counts from its LBA 0.
-    fn spanning(mut self, frames: u64) -> MediaResult<Self> {
-        let span = u32::try_from(frames).map_err(|_| MediaError::Limit)?;
-        if span < self.count {
-            return Err(MediaError::Invalid);
+    pub(super) fn read_cd(
+        &mut self,
+        lba: u32,
+        dst: &mut crate::CdSector,
+    ) -> MediaResult<crate::SectorFormat> {
+        if lba >= self.count {
+            return Err(MediaError::Truncated);
         }
-        self.span = span;
-        Ok(self)
+        let stride = self.mode.stride();
+        self.file.read_exact_at(
+            self.byte_start + u64::from(lba) * stride,
+            &mut dst[..stride as usize],
+        )?;
+        self.mode.cd_format(dst)
     }
 }
 
@@ -59,7 +65,7 @@ impl<F: ReadAt> SectorReader for Track<F> {
     }
 
     fn disc_span(&self) -> u32 {
-        self.span
+        self.toc.leadout() - self.toc.data_start()
     }
 
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {

@@ -49,6 +49,10 @@ pub(super) struct File {
     position: Option<u64>,
 }
 
+// The file exclusively owns its handle. The session serializes seek/read/close,
+// including when the frontend moves its Libretro callbacks between threads.
+unsafe impl Send for File {}
+
 impl Source for FrontendVfs {
     type File = File;
 

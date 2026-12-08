@@ -402,15 +402,11 @@ impl Bus for Ps1Bus {
         self.record(result, Access::Read { addr, bytes })
     }
 
-    /// GPUREAD outside a readback returns a latch whose power-on and
-    /// post-GP1(00h) values were never captured, and an empty SIO0 FIFO a
-    /// byte psx-spx leaves open. A discarded read, such as the GPU detection
-    /// psx-spx lists or the kernel draining the FIFO, needs no value.
+    /// A discarded GPUREAD needs no value for the uninitialized latch.
     fn read_discarded(&mut self, addr: u32, width: Width) -> Result<(), BusFault> {
         let len = bytes(width);
         let result = match self.decode(addr, len) {
             Ok(Target::Gp0) => self.gpu.read_gp0_discarded(),
-            Ok(Target::Device(p)) => self.io.read_discarded(p, width),
             _ => self.load(addr, width).map(drop),
         };
         let bytes = len as u8;

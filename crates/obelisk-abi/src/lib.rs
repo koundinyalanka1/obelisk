@@ -9,6 +9,18 @@ pub mod raw {
     use core::ffi::{c_char, c_double, c_float, c_uint, c_void};
 
     pub const API_VERSION: u32 = 1;
+    pub const ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: u32 = 13;
+    #[repr(C)]
+    pub struct RetroDiskControlCallback {
+        pub set_eject_state: extern "C" fn(bool) -> bool,
+        pub get_eject_state: extern "C" fn() -> bool,
+        pub get_image_index: extern "C" fn() -> c_uint,
+        pub set_image_index: extern "C" fn(c_uint) -> bool,
+        pub get_num_images: extern "C" fn() -> c_uint,
+        pub replace_image_index: unsafe extern "C" fn(c_uint, *const RetroGameInfo) -> bool,
+        pub add_image_index: extern "C" fn() -> bool,
+    }
+
     pub const ENVIRONMENT_SET_MESSAGE: u32 = 6;
     pub const ENVIRONMENT_SET_MEMORY_MAPS: u32 = 36 | 0x10000;
     pub const ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: u32 = 42 | 0x10000;

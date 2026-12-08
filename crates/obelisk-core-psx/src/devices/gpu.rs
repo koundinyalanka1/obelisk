@@ -267,7 +267,7 @@ pub(crate) struct Gpu {
     #[cfg(test)]
     drawn: u32,
     /// Raster state, not a register: in a 480-line interlaced field, whether
-    /// it is the long field, which shows the odd rows.
+    /// the displayed rows have odd parity relative to the display origin.
     field: Option<bool>,
     /// GP1(09h) bit 0. It survived GP1(00h) on the SCPH-5501 (07SRS).
     second_megabyte: bool,
@@ -550,7 +550,7 @@ impl Gpu {
         if self.regs.draw_mode & (1 << 10) != 0 {
             return None;
         }
-        self.field.map(|long| long ^ (self.regs.display_y & 1 != 0))
+        self.field.map(|odd| odd ^ (self.regs.display_y & 1 != 0))
     }
 
     fn execute(&mut self, word: u32) -> Result<u32, BusFault> {

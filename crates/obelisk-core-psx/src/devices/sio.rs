@@ -56,7 +56,6 @@ enum Ack {
 
 pub(crate) struct Sio0 {
     rx: [u8; 8],
-    rx_head: u8,
     rx_len: u8,
     /// The byte being shifted out and the clocks left in it.
     shifting: Option<u8>,
@@ -86,7 +85,6 @@ impl Sio0 {
     fn with(pads: [Option<Pad>; 2], card: Option<Card>) -> Self {
         Self {
             rx: [0; 8],
-            rx_head: 0,
             rx_len: 0,
             shifting: None,
             shift_ticks: 0,
@@ -205,12 +203,10 @@ impl Sio0 {
     pub(crate) fn read(&mut self, offset: u32, bytes: usize) -> Result<u32, Unsupported> {
         let value = match (offset, bytes) {
             (0, 1) => {
-                if self.rx_len == 0 {
-                    return Err(Unsupported);
-                }
-                let byte = self.rx[usize::from(self.rx_head)];
-                self.rx_head = (self.rx_head + 1) % 8;
-                self.rx_len -= 1;
+                let byte = self.rx[0];
+                self.rx.copy_within(1.., 0);
+                self.rx[7] = 0;
+                self.rx_len = self.rx_len.saturating_sub(1);
                 return Ok(u32::from(byte));
             }
             (4..=7, _) => self.status() >> ((offset - 4) * 8),
@@ -220,15 +216,6 @@ impl Sio0 {
             _ => return Err(Unsupported),
         };
         Ok(value & (u32::MAX >> ((4 - bytes) * 8)))
-    }
-
-    /// A read whose value the program discards. The kernel drains the RX
-    /// FIFO with `lbu $zero, DR`; on an empty FIFO there is nothing to pop.
-    pub(crate) fn read_discarded(&mut self, offset: u32, bytes: usize) -> Result<(), Unsupported> {
-        if (offset, bytes, self.rx_len) == (0, 1, 0) {
-            return Ok(());
-        }
-        self.read(offset, bytes).map(drop)
     }
 
     pub(crate) fn write(
@@ -342,11 +329,11 @@ impl Sio0 {
         // With nothing driving it, the data line idles high.
         let (rx, ack) = reply.unwrap_or((0xff, None));
         if selected || self.ctrl & CR_RXEN != 0 {
-            if self.rx_len == 8 {
-                return Err(Unsupported);
-            }
-            self.rx[usize::from((self.rx_head + self.rx_len) % 8)] = rx;
-            self.rx_len += 1;
+            // Incoming bits feed every unused stage. A full FIFO replaces
+            // its last byte. After RXRDY clears, the remaining copies shift
+            // out on subsequent reads (psx-spx, SIO DR Read Notes).
+            self.rx[usize::from(self.rx_len.min(7))..].fill(rx);
+            self.rx_len = (self.rx_len + 1).min(8);
             self.ctrl &= !CR_RXEN;
         }
         if let Some(delay) = ack {

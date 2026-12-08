@@ -1,6 +1,8 @@
 use std::ffi::CStr;
 
+mod cd;
 mod chd_image;
+pub use cd::{CdSector, DiscToc, Region, SectorFormat};
 mod iso;
 mod tracks;
 

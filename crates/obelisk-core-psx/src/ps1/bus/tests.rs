@@ -57,7 +57,7 @@ fn holes_and_absent_firmware_or_devices_never_fall_through_to_ram() {
         assert_eq!(bus.fetch32(addr), Err(Unmapped));
         assert_eq!(bus.write_masked32(addr, u32::MAX, 1), Err(Unmapped));
     }
-    for addr in [0x1f80_1040, 0xbf80_10b0, 0xfffe_0134] {
+    for addr in [0x1f80_1040, 0xbf80_10d0, 0xfffe_0134] {
         assert_eq!(bus.read(addr, Word), Err(Unsupported));
         assert_eq!(bus.write(addr, Word, u32::MAX), Err(Unsupported));
     }
@@ -442,9 +442,12 @@ fn sio0_raises_irq7_when_the_pad_pulls_ack_low() {
     b.write(SIO0 + 10, Half, 0x1013).unwrap();
     assert_eq!(b.read(SIO0 + 4, Word), Ok(0b101));
     assert_eq!(b.read(I_STAT, Half), Ok(0));
-    // Discarded loads drain an empty FIFO; a real read is refused.
+    // The unused FIFO stages hold copies of the last received byte.
     b.read_discarded(SIO0, Byte).unwrap();
-    assert_eq!(b.read(SIO0, Byte), Err(Unsupported));
+    for _ in 0..6 {
+        assert_eq!(b.read(SIO0, Byte), Ok(0xff));
+    }
+    assert_eq!(b.read(SIO0, Byte), Ok(0));
     b.reset();
     assert_eq!(b.read(SIO0 + 10, Half), Ok(0));
 }

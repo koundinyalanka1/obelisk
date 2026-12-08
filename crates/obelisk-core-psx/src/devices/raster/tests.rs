@@ -304,12 +304,12 @@ fn bit_31_parity_counts_rows_from_the_top_line_or_follows_the_480_line_field() {
             rows(&[None, Some(false), Some(true), Some(false), None])
         )
     );
-    // 480 lines: the short field shows even rows throughout.
+    // 480 lines: the short field shows odd rows throughout.
     assert_eq!(
         parity(0x24, super::V_DISPLAY_RANGE, &[15, 16, 17, 255, 256]),
         (
             false,
-            rows(&[None, Some(false), Some(false), Some(false), None])
+            rows(&[None, Some(true), Some(true), Some(true), None])
         )
     );
     // 240-line interlace keeps per-line parity.

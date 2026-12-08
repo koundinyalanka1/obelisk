@@ -183,17 +183,27 @@ fn dma_keeps_the_clut_and_page_across_a_node_boundary_at_every_packet_word() {
             gpu.write_gp1(0x0400_0002).unwrap();
             let mut dma = Dma::new();
             let mut spu = audio_spu::Spu::new().unwrap();
+            let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
             dma.write(Register::Priority, 8 << 8, u32::MAX);
             dma.write(Register::Control(Port::Gpu), 0x0100_0401, u32::MAX);
             gpu.take_drawn();
             for i in 0..words.len() {
-                assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(9))); // header
-                assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(Some(1)));
+                assert_eq!(
+                    dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+                    Ok(Some(9))
+                ); // header
+                assert_eq!(
+                    dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+                    Ok(Some(1))
+                );
                 // Direction 2 starts each node with an empty FIFO, so let
                 // the GPU finish any triangle the word completed.
                 gpu.finish();
                 if i + 1 != words.len() {
-                    assert_eq!(dma.step(&mut ram, &mut gpu, &mut spu, false), Ok(None)); // CPU turn
+                    assert_eq!(
+                        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+                        Ok(None)
+                    ); // CPU turn
                 }
             }
             assert!(!dma.armed());

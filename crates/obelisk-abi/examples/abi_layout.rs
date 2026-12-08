@@ -69,6 +69,17 @@ fn main() {
         addrspace
     );
     layout!(
+        "retro_disk_control_callback",
+        obelisk_abi::raw::RetroDiskControlCallback,
+        set_eject_state,
+        get_eject_state,
+        get_image_index,
+        set_image_index,
+        get_num_images,
+        replace_image_index,
+        add_image_index
+    );
+    layout!(
         "retro_memory_map",
         obelisk_abi::raw::RetroMemoryMap,
         descriptors,

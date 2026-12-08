@@ -293,3 +293,54 @@ fn parameter_clear_refusals_volumes_and_reset() {
     assert!(cd.idle());
     assert_eq!(cd.applied_volume, [0x80, 0, 0x80, 0]);
 }
+
+#[test]
+fn init_issued_again_before_int2_is_dropped() {
+    let mut cd = drive(Tray::Empty);
+    exchange(&mut cd, 0x0a, &[], ACK_INIT);
+    acknowledge(&mut cd, 7);
+    command(&mut cd, 0x0a, &[]);
+    assert!(!cd.busy());
+    cd.advance(SECOND_INIT).unwrap();
+    assert_eq!(flags(&mut cd) & 7, INT_COMPLETE);
+    acknowledge(&mut cd, 7);
+    assert!(cd.idle());
+}
+
+#[test]
+fn raw_sector_fifo_is_stable_across_subsequent_drive_reads() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(
+        DiscToc::from_timeline(&[0, 750], 0, 800).unwrap(),
+        Some(Region::NorthAmerica),
+    );
+    assert_eq!(
+        exchange(&mut cd, 0x14, &[2], ACK_STOPPED),
+        (3, vec![2, 0, 0x12])
+    );
+    acknowledge(&mut cd, 7);
+    assert_eq!(exchange(&mut cd, 0x0e, &[0xa0], ACK_STOPPED), (3, vec![2]));
+    acknowledge(&mut cd, 7);
+    exchange(&mut cd, 0x06, &[], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS / 2).unwrap();
+    assert_eq!(cd.sector_request(), Some(0));
+    let raw = std::array::from_fn(|i| i as u8);
+    cd.supply(&raw, Some(SectorFormat::Mode2));
+    assert_eq!(flags(&mut cd) & 7, 1);
+    acknowledge(&mut cd, 7);
+    select(&mut cd, 0);
+    cd.write(3, 0x80).unwrap();
+    assert_eq!(cd.available(), 2340);
+    assert_eq!(cd.read(2), Ok(12));
+    cd.advance(disc::SECTOR_TICKS / 2).unwrap();
+    assert_eq!(cd.sector_request(), Some(1));
+    cd.supply(&[0xab; 2352], Some(SectorFormat::Mode1));
+    assert_eq!(cd.read(2), Ok(13));
+    cd.write(3, 0).unwrap();
+    cd.write(3, 0x80).unwrap();
+    assert_eq!(cd.read(2), Ok(0xab));
+    cd.reset();
+    assert_eq!(cd.available(), 0);
+    assert_eq!(cd.stat(), 2);
+}

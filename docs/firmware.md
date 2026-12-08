@@ -1,6 +1,6 @@
 # Firmware support: Sony BIOS dumps and OpenBIOS
 
-The default core boots PS1 firmware when the frontend offers no-content loading and calls `retro_load_game(NULL)`. The operator’s SCPH-5501 passes its SPU and drive checks and reaches its shell, which frontend input navigates since 1K-a; since 1K-b it formats and reads memory card 1. RetroPal’s OpenBIOS finds no disc and idles with a black display. The diagnostic build uses its 4×4 scene for no-content loads. Disc boot is scheduled for 1L-b. [Bring-up evidence](session-handoff.md#firmware-through-libretro-on-macos-arm64) · [1K-a receipt](session-handoff.md#phase-1k-a-sio0-and-digital-pads-on-macos-arm64) · [1K-b receipt](session-handoff.md#phase-1k-b-memory-card-1-on-macos-arm64)
+The default core boots PS1 firmware when the frontend offers no-content loading and calls `retro_load_game(NULL)`. The operator’s SCPH-5501 passes its SPU and drive checks and reaches its shell, which frontend input navigates since 1K-a; since 1K-b it formats and reads memory card 1. RetroPal’s OpenBIOS finds no disc and idles with a black display. The diagnostic build uses its 4×4 scene for no-content loads. A verified PS1 disc starts the same firmware with the drive mounted. [Bring-up evidence](session-handoff.md#firmware-through-libretro-on-macos-arm64) · [1K-a receipt](session-handoff.md#phase-1k-a-sio0-and-digital-pads-on-macos-arm64) · [1K-b receipt](session-handoff.md#phase-1k-b-memory-card-1-on-macos-arm64)
 
 ## Rules
 
@@ -53,7 +53,9 @@ The SHA-1 determines the type and region even if an image occupies a different s
 
 A refused search reports each slot tried and its failure through a standard `retro_message`. A frontend that omits the option gets `auto`. An invalid value refuses the load. Reset reuses the ROM and preserves the guest RAM address.
 
-At 1L-b, disc boot will require a Sony BIOS matching the verified license region of the data track. Under `auto`, an unrecognized region or absent matching Sony image selects a verified OpenBIOS if available. Disc identification currently closes the reader before firmware lookup.
+For a PS1 disc the core reads the license sector at data-track LBA 4. A Sony BIOS must match its recognized territory. Under `auto`, the core can use a known OpenBIOS when the territory is unknown or the matching Sony image is unavailable. The drive reports an unrecognized license to the guest, so the selected firmware still decides whether to boot. PS2 discs finish identification before PS1 firmware lookup.
+
+The active reader stays open across reset. Tray operations use the standard Libretro disk control interface. Opening the lid releases the reader, and closing it revalidates the selected image through the frontend VFS. Image replacements must identify as PS1 and match the running Sony firmware’s territory when applicable. The firmware itself stays loaded until unload.
 
 ## Achievements, states and memory
 
