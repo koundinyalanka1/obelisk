@@ -156,6 +156,10 @@ impl IopDevices {
         }
     }
 
+    pub(crate) fn drain_audio(&mut self, out: &mut [[i16; 2]]) {
+        self.spu.drain_audio(out);
+    }
+
     /// Runs SIO0 and latches IRQ7 on an /ACK interrupt edge.
     pub(crate) fn advance_sio(&mut self, ticks: u32) -> Result<(), BusFault> {
         if self.sio.idle() {

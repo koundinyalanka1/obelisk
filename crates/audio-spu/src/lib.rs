@@ -1,5 +1,8 @@
-//! PS1 SPU register and transfer unit. Offsets are bytes from 0x1f801c00.
-//! Sound generation and ADPCM voice fetches belong to the playback stage.
+//! PS1 sound processor. Register offsets are bytes from 0x1f801c00.
+
+mod gaussian;
+mod voice;
+use voice::Voice;
 
 const RAM_WORDS: usize = 256 * 1024;
 const FIFO_SIZE: usize = 32;
@@ -54,6 +57,14 @@ pub struct Spu {
     irq: bool,
     irq_edge: bool,
     status_override: Option<u16>,
+    voices: [Voice; 24],
+    key_on: u32,
+    key_off: u32,
+    noise_timer: i32,
+    noise: u16,
+    samples: [[i16; 2]; 1024],
+    read_sample: usize,
+    num_samples: usize,
 }
 
 impl Spu {
@@ -75,6 +86,14 @@ impl Spu {
             irq: false,
             irq_edge: false,
             status_override: None,
+            voices: [Voice::default(); 24],
+            key_on: 0,
+            key_off: 0,
+            noise_timer: 0,
+            noise: 0,
+            samples: [[0; 2]; 1024],
+            read_sample: 0,
+            num_samples: 0,
         })
     }
 
@@ -92,6 +111,13 @@ impl Spu {
         self.irq = false;
         self.irq_edge = false;
         self.status_override = None;
+        self.voices.fill(Voice::default());
+        self.key_on = 0;
+        self.key_off = 0;
+        self.noise_timer = 0;
+        self.noise = 0;
+        self.read_sample = 0;
+        self.num_samples = 0;
     }
 
     fn mode(&self) -> u16 {
@@ -182,7 +208,11 @@ impl Spu {
                 }
             }
             0x1ae => self.status_override = Some(value),
-            0x188 | 0x18a => self.regs[reg + 10] &= !value, // KON clears ENDX
+            0x188 | 0x18a => {
+                self.regs[reg + 10] &= !value;
+                self.key_on |= u32::from(value) << ((offset & 2) * 8);
+            }
+            0x18c | 0x18e => self.key_off |= u32::from(value) << ((offset & 2) * 8),
             // Direct volumes are signed 15-bit, current volumes signed 16-bit.
             0x180 | 0x182 if value & 0x8000 == 0 => self.regs[reg + 0x38 / 2] = value << 1,
             0..0x180 if offset % 16 < 4 && value & 0x8000 == 0 => {
@@ -242,16 +272,99 @@ impl Spu {
         matches!(self.regs[RAM_CONTROL] & 14, 4 | 8)
     }
 
+    /// Drains interleaved stereo PCM at 44.1 kHz. A stopped guest produces
+    /// silence for any remaining samples in the frontend's field.
+    pub fn drain_audio(&mut self, out: &mut [[i16; 2]]) {
+        let count = out.len().min(self.num_samples);
+        for dst in &mut out[..count] {
+            *dst = self.samples[self.read_sample];
+            self.read_sample = (self.read_sample + 1) % self.samples.len();
+        }
+        self.num_samples -= count;
+        out[count..].fill([0; 2]);
+    }
+
+    fn mix_voices(&mut self, capture: &mut [u16; 4]) -> [i16; 2] {
+        let control = self.regs[CONTROL];
+        if control & 0x8000 == 0 {
+            return [0; 2];
+        }
+        self.noise_timer -= i32::from(4 + ((control >> 8) & 3));
+        if self.noise_timer < 0 {
+            let parity = ((self.noise >> 15)
+                ^ (self.noise >> 12)
+                ^ (self.noise >> 11)
+                ^ (self.noise >> 10)
+                ^ 1)
+                & 1;
+            self.noise = (self.noise << 1) | parity;
+            let period = 0x20000 >> ((control >> 10) & 15);
+            self.noise_timer += period;
+            if self.noise_timer < 0 {
+                self.noise_timer += period;
+            }
+        }
+        let mut sum = [0i32; 2];
+        let mut previous = 0;
+        for n in 0..24 {
+            let half = n / 16;
+            let bit = 1 << (n % 16);
+            let modulation = (n != 0 && self.regs[0x190 / 2 + half] & bit != 0).then_some(previous);
+            let noise = (self.regs[0x194 / 2 + half] & bit != 0).then_some(self.noise as i16);
+            let regs = &mut self.regs[8 * n..8 * n + 8];
+            let voice = &mut self.voices[n];
+            if self.key_off & (1 << n) != 0 {
+                voice.key_off();
+            }
+            if self.key_on & (1 << n) != 0 {
+                voice.key_on(regs);
+            }
+            let (sample, end, fetched) = voice.render(&self.ram, regs, modulation, noise);
+            previous = sample;
+            if end {
+                self.regs[0x19c / 2 + half] |= bit;
+            }
+            if let Some(word) = fetched {
+                self.check_irq(word);
+                self.check_irq(word + 4);
+            }
+            if n == 1 || n == 3 {
+                capture[2 + n / 2] = sample as u16;
+            }
+            for (channel, acc) in sum.iter_mut().enumerate() {
+                let volume = self.regs[0x200 / 2 + n * 2 + channel] as i16;
+                *acc += (i32::from(sample) * i32::from(volume)) >> 15;
+            }
+        }
+        self.key_on = 0;
+        self.key_off = 0;
+        if control & 0x4000 == 0 {
+            return [0; 2];
+        }
+        core::array::from_fn(|i| {
+            let volume = self.regs[0x1b8 / 2 + i] as i16;
+            ((sum[i].clamp(-32768, 32767) * i32::from(volume)) >> 15) as i16
+        })
+    }
+
     fn sample(&mut self) {
         self.status_override = None;
         if self.control_pending {
             self.apply_control();
         }
+        let mut capture = [0; 4];
+        let sample = self.mix_voices(&mut capture);
+        let write = (self.read_sample + self.num_samples) % self.samples.len();
+        self.samples[write] = sample;
+        if self.num_samples == self.samples.len() {
+            self.read_sample = (self.read_sample + 1) % self.samples.len();
+        } else {
+            self.num_samples += 1;
+        }
         if self.capture_enabled() {
-            // Silent CD L/R and voice 1/3 inputs at this milestone.
-            for base in [0, 512, 1024, 1536] {
-                let word = base + self.capture_pos;
-                self.ram[word] = 0;
+            for (i, value) in capture.into_iter().enumerate() {
+                let word = i * 512 + self.capture_pos;
+                self.ram[word] = value;
                 self.check_irq(word);
             }
             self.capture_pos = (self.capture_pos + 1) % 512;

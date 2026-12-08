@@ -190,6 +190,32 @@ static struct {
     unsigned width, height;
 } operator_frame;
 
+static struct {
+    uint64_t hash;
+    size_t nonzero;
+    unsigned peak;
+} operator_pcm;
+
+static void RETRO_CALLCONV operator_sample(int16_t l, int16_t r)
+{
+    CHECK(frame.active && frame.audio_frames < frame.expected_audio_frames);
+    uint32_t pair = (uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+    operator_pcm.hash = (operator_pcm.hash ^ pair) * UINT64_C(1099511628211);
+    operator_pcm.nonzero += pair != 0;
+    unsigned peak = (unsigned)(abs(l) > abs(r) ? abs(l) : abs(r));
+    if (peak > operator_pcm.peak)
+        operator_pcm.peak = peak;
+    ++frame.audio_frames;
+}
+
+static size_t RETRO_CALLCONV operator_batch(const int16_t *pcm, size_t frames)
+{
+    CHECK(pcm && frames && frames <= frame.expected_audio_frames - frame.audio_frames);
+    for (size_t i = 0; i < frames; ++i)
+        operator_sample(pcm[2 * i], pcm[2 * i + 1]);
+    return frames;
+}
+
 static void RETRO_CALLCONV operator_video(const void *data, unsigned width, unsigned height, size_t pitch)
 {
     struct retro_system_av_info av;
@@ -279,6 +305,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
     CHECK(snapshot);
     char first_message[sizeof(frontend.firmware_message)];
     size_t first_audio = 0;
+    uint64_t first_pcm = 0;
     unsigned first_fields = 0;
     frontend.pad_script = true;
     frontend.pad_buttons[1] = 0;
@@ -286,6 +313,11 @@ static enum operator_result check_operator_content(const char *system_dir, const
     frontend.analog = getenv("OBELISK_OPERATOR_ANALOG");
     enum operator_result outcome = OPERATOR_RUNNING;
     for (unsigned replay = 0; replay < 2; ++replay) {
+        core.retro_set_audio_sample(operator_sample);
+        core.retro_set_audio_sample_batch(replay ? NULL : operator_batch);
+        operator_pcm.hash = UINT64_C(14695981039346656037);
+        operator_pcm.nonzero = 0;
+        operator_pcm.peak = 0;
         core.retro_set_controller_port_device(0, device ? (unsigned)strtoul(device, NULL, 10) : RETRO_DEVICE_JOYPAD);
         frontend.messages = 0;
         frontend.firmware_message[0] = '\0';
@@ -341,6 +373,9 @@ static enum operator_result check_operator_content(const char *system_dir, const
             changed += memcmp(card + sector * 128, start_card + sector * 128, 128) != 0;
         printf("%s field %u: %s (%zu stereo frames, %ux%u, %u card sectors changed)\n",
                rom ? (frontend.bios_queries != bios_queries ? "Disc" : "Executable") : "Firmware", fields - 1, result, audio, operator_frame.width, operator_frame.height, changed);
+        printf("PCM %s: %zu nonzero stereo frames, peak %u, hash %016llx\n",
+               replay ? "sample" : "batch", operator_pcm.nonzero, operator_pcm.peak,
+               (unsigned long long)operator_pcm.hash);
         if (frontend.messages)
             outcome = OPERATOR_HALTED;
         uint8_t *ram = ps1_ram();
@@ -352,8 +387,10 @@ static enum operator_result check_operator_content(const char *system_dir, const
             strcpy(first_message, result);
             first_fields = fields;
             first_audio = audio;
+            first_pcm = operator_pcm.hash;
         } else {
             CHECK(fields == first_fields && audio == first_audio && strcmp(result, first_message) == 0);
+            CHECK(operator_pcm.hash == first_pcm);
             CHECK(memcmp(snapshot, ram, PS1_RAM_SIZE) == 0);
             CHECK(memcmp(first_card, card, sizeof(first_card)) == 0);
         }

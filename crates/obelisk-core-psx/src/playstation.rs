@@ -21,8 +21,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-static SILENCE: [i16; MAX_AUDIO_FRAMES * 2] = [0; MAX_AUDIO_FRAMES * 2];
-
 struct Guest {
     machine: Machine,
     disks: Option<disks::Disks>,
@@ -168,6 +166,7 @@ impl Session {
             return;
         }
         let inputs = input::read(cb, ports, self.analog);
+        let mut pcm = [[0i16; 2]; MAX_AUDIO_FRAMES];
         let (frame, picture, change, halt, audio_frames, rumble) = {
             let mut guest = self.guest();
             if self.generation() != token {
@@ -232,7 +231,9 @@ impl Session {
             } else {
                 Change::None
             };
-            (frame, picture, change, halt, machine.audio_frames(), rumble)
+            let frames = machine.audio_frames();
+            machine.bus.io.drain_audio(&mut pcm[..frames]);
+            (frame, picture, change, halt, frames, rumble)
         };
         if let (Some(halt), Some(env)) = (halt, cb.environment)
             && self.generation() == token
@@ -283,15 +284,15 @@ impl Session {
         }
         if let Some(batch) = cb.batch {
             unsafe {
-                batch(SILENCE.as_ptr(), audio_frames);
+                batch(pcm.as_ptr().cast(), audio_frames);
             }
         } else if let Some(sample) = cb.audio {
-            for _ in 0..audio_frames {
+            for &[left, right] in &pcm[..audio_frames] {
                 if self.generation() != token {
                     break;
                 }
                 unsafe {
-                    sample(0, 0);
+                    sample(left, right);
                 }
             }
         }
