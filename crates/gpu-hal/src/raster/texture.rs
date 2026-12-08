@@ -4,7 +4,7 @@ pub(super) struct TextureLoads {
     pub clut_entries: u32,
 }
 
-use super::{VRAM_WIDTH, X_MASK, Y_MASK};
+use super::{Batch, SPRITE, VRAM_WIDTH, X_MASK, Y_MASK};
 
 const LINES: usize = 256;
 const INVALID: u16 = u16::MAX;
@@ -52,6 +52,7 @@ pub(super) struct TextureCache {
     palette: Palette,
     /// Line fills and palette entries since the last [`TextureCache::take_loads`].
     loads: TextureLoads,
+    stale_word: bool,
 }
 
 impl Default for TextureCache {
@@ -65,11 +66,13 @@ impl Default for TextureCache {
                 tail_tag: INVALID,
             },
             loads: TextureLoads::default(),
+            stale_word: false,
         }
     }
 }
 
 impl TextureCache {
+    #[cfg(any(test, feature = "reference"))]
     pub(super) fn state(
         &mut self,
         stream: &mut emu_common::state::Stream<'_>,
@@ -102,12 +105,14 @@ impl TextureCache {
         transfer(&mut self.palette.tail_tag, true)
     }
 
+    #[cfg(any(test, feature = "reference"))]
     pub(super) fn clear(&mut self) {
         self.clear_texels();
         self.palette.prefix_tag = INVALID;
         self.palette.tail_tag = INVALID;
     }
 
+    #[cfg(any(test, feature = "reference"))]
     pub(super) fn clear_texels(&mut self) {
         self.tags.fill(INVALID);
     }
@@ -116,7 +121,12 @@ impl TextureCache {
         core::mem::take(&mut self.loads)
     }
 
-    fn fetch<const FOUR_BIT: bool>(&mut self, vram: &[u16], x: usize, y: usize) -> u16 {
+    fn fetch_word<const FOUR_BIT: bool, const CHECK_VRAM: bool>(
+        &mut self,
+        vram: &[u16],
+        x: usize,
+        y: usize,
+    ) -> u16 {
         let (line, tag) = if FOUR_BIT {
             (
                 ((y & 63) << 2) | ((x & 15) >> 2),
@@ -135,7 +145,16 @@ impl TextureCache {
             self.tags[line] = tag;
             self.loads.lines += 1;
         }
-        self.words[line][x & 3]
+        let word = self.words[line][x & 3];
+        if CHECK_VRAM && word != vram[y * VRAM_WIDTH + x] {
+            self.stale_word = true;
+        }
+        word
+    }
+
+    #[cfg(test)]
+    fn fetch<const FOUR_BIT: bool>(&mut self, vram: &[u16], x: usize, y: usize) -> u16 {
+        self.fetch_word::<FOUR_BIT, false>(vram, x, y)
     }
 }
 
@@ -150,6 +169,16 @@ pub(super) struct TexturePage {
 }
 
 impl TexturePage {
+    pub(super) fn span_u(self, mut u: u8, mode: u32, flags: u32, i: usize) -> u8 {
+        if flags & SPRITE != 0
+            && mode & (1 << 12) == 0
+            && ((flags >> 5) as usize ^ i) & 1 != 0
+            && u & self.last_texel_mask() == 0
+        {
+            u = u.wrapping_sub(1);
+        }
+        u
+    }
     pub(super) fn last_texel_mask(self) -> u8 {
         // Each cache line holds four halfwords.
         match self.depth {
@@ -180,21 +209,101 @@ impl TexturePage {
         cache.loads.clut_entries += cache.palette.select(vram, self.clut, self.depth);
     }
 
+    #[cfg(any(test, feature = "reference"))]
     pub(super) fn sample(self, vram: &[u16], cache: &mut TextureCache, u: u8, v: u8) -> u16 {
+        self.sample_word::<false>(vram, cache, u, v)
+    }
+
+    fn sample_word<const CHECK_VRAM: bool>(
+        self,
+        vram: &[u16],
+        cache: &mut TextureCache,
+        u: u8,
+        v: u8,
+    ) -> u16 {
         let u = usize::from((u & self.keep[0]) | self.replace[0]);
         let y = (self.y + usize::from((v & self.keep[1]) | self.replace[1])) & Y_MASK;
         let index = match self.depth {
             Depth::Four => {
-                let word = cache.fetch::<true>(vram, (self.x + (u >> 2)) & X_MASK, y);
+                let word =
+                    cache.fetch_word::<true, CHECK_VRAM>(vram, (self.x + (u >> 2)) & X_MASK, y);
                 (word >> (4 * (u & 3))) & 15
             }
             Depth::Eight => {
-                let word = cache.fetch::<false>(vram, (self.x + (u >> 1)) & X_MASK, y);
+                let word =
+                    cache.fetch_word::<false, CHECK_VRAM>(vram, (self.x + (u >> 1)) & X_MASK, y);
                 (word >> (8 * (u & 1))) & 255
             }
-            Depth::Direct => return cache.fetch::<false>(vram, (self.x + u) & X_MASK, y),
+            Depth::Direct => {
+                return cache.fetch_word::<false, CHECK_VRAM>(vram, (self.x + u) & X_MASK, y);
+            }
         };
         cache.palette.colors[usize::from(index)]
+    }
+}
+
+/// Counts guest cache fills and transparent texels while native draws are
+/// queued. Only the GPU writes pixels. The cache is reseeded at each group.
+#[derive(Default)]
+pub struct TextureTiming(TextureCache);
+
+impl TextureTiming {
+    pub fn begin(&mut self, batch: &Batch) {
+        let cache = &mut self.0;
+        for (dst, &src) in cache.tags.iter_mut().zip(&batch.tags) {
+            *dst = src as u16;
+        }
+        for (dst, &src) in cache.words.iter_mut().flatten().zip(&batch.texels) {
+            *dst = src as u16;
+        }
+        for (dst, &src) in cache.palette.colors.iter_mut().zip(&batch.palette) {
+            *dst = src as u16;
+        }
+        cache.palette.prefix_tag = batch.prefix as u16;
+        cache.palette.tail_tag = batch.tail as u16;
+        cache.take_loads();
+        cache.stale_word = false;
+    }
+
+    /// Direct GPU fetches can run concurrently only if each sampled word
+    /// matched the guest cache. Even then the shader uses the cached palette.
+    pub fn finish_parallel(&self, batch: &mut Batch) -> bool {
+        if self.0.stale_word {
+            return false;
+        }
+        let cache = &self.0;
+        let tag = |v| if v == INVALID { u32::MAX } else { u32::from(v) };
+        for (dst, &src) in batch.tags.iter_mut().zip(&cache.tags) {
+            *dst = tag(src);
+        }
+        for (dst, &src) in batch.texels.iter_mut().zip(cache.words.iter().flatten()) {
+            *dst = u32::from(src);
+        }
+        for (dst, &src) in batch.palette.iter_mut().zip(&cache.palette.colors) {
+            *dst = u32::from(src);
+        }
+        batch.prefix = tag(cache.palette.prefix_tag);
+        batch.tail = tag(cache.palette.tail_tag);
+        true
+    }
+
+    pub fn measure(&mut self, vram: &[u16], batch: &mut Batch) {
+        let page = TexturePage::new(batch.mode, batch.window, batch.clut as u16);
+        page.select_palette(vram, &mut self.0);
+        for row in &mut batch.rows[..batch.count as usize] {
+            let (mut u, mut v) = (row.base[3], row.base[4]);
+            row.transparent = 0;
+            for i in 0..row.length as usize {
+                let x = page.span_u((u >> 12) as u8, batch.mode, batch.flags, i);
+                let texel = page.sample_word::<true>(vram, &mut self.0, x, (v >> 12) as u8);
+                row.transparent += u32::from(texel == 0);
+                u = u.wrapping_add(row.step[3]);
+                v = v.wrapping_add(row.step[4]);
+            }
+        }
+        let loads = self.0.take_loads();
+        batch.misses = loads.lines;
+        batch.palette_entries = loads.clut_entries;
     }
 }
 

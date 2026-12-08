@@ -1,7 +1,7 @@
 //! Independent host oracle for tests, benchmarks and the firmware bring-up example.
 use super::color::{DITHER as MATRIX, PixelWriter, modulate, quantize};
 use super::texture::{TextureCache, TexturePage};
-use super::{Batch, COPY, DITHER, FILL, RAW, Rasterizer, SEMI, SPRITE, TEXTURED, X_MASK};
+use super::{Batch, COPY, DITHER, FILL, RAW, Rasterizer, SEMI, TEXTURED, X_MASK};
 
 #[derive(Default)]
 pub struct Reference {
@@ -75,14 +75,7 @@ impl Rasterizer for Reference {
                     0
                 };
                 if textured {
-                    let mut u = (attrs[3] >> 12) as u8;
-                    if batch.flags & SPRITE != 0
-                        && batch.mode & (1 << 12) == 0
-                        && ((batch.flags >> 5) as usize ^ i) & 1 != 0
-                        && u & page.last_texel_mask() == 0
-                    {
-                        u = u.wrapping_sub(1);
-                    }
+                    let u = page.span_u((attrs[3] >> 12) as u8, batch.mode, batch.flags, i);
                     let texel = page.sample(vram, &mut self.cache, u, (attrs[4] >> 12) as u8);
                     if texel == 0 {
                         row.transparent += 1;

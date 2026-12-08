@@ -135,6 +135,10 @@ impl Context {
 }
 
 impl Rasterizer for Context {
+    fn uses_batch_cache(&self) -> bool {
+        true
+    }
+
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
         self.active
             .as_mut()

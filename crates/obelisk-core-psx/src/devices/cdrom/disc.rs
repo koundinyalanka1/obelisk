@@ -98,6 +98,13 @@ impl Mounted {
     pub(super) fn streaming(&self) -> bool {
         self.reading || self.playing
     }
+    pub(super) fn ticks_to_sector(&self) -> u32 {
+        if self.streaming() {
+            self.ticks.max(1)
+        } else {
+            u32::MAX
+        }
+    }
     pub(super) fn playing(&self) -> bool {
         self.playing
     }

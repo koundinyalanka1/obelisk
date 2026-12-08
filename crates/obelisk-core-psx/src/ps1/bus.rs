@@ -407,6 +407,35 @@ impl Ps1Bus {
     }
 }
 
+impl cpu_r3000a::PlainMemory for Ps1Bus {
+    #[inline]
+    fn instruction(&self, pc: u32) -> Option<u32> {
+        if !matches!(pc >> 29, 0 | 4 | 5) || pc & 3 != 0 {
+            return None;
+        }
+        let address = pc & 0x1fff_ffff;
+        let (bytes, offset) = if address < self.ram_window {
+            let offset = address as usize & (RAM_SIZE - 1);
+            if self.bios.is_none() && matches!(offset, 0xa0 | 0xb0 | 0xc0) {
+                return None;
+            }
+            (self.ram(), offset)
+        } else if (BIOS_BASE..BIOS_BASE + 512 * 1024).contains(&address) {
+            (self.bios.as_deref()?, (address - BIOS_BASE) as usize)
+        } else {
+            return None;
+        };
+        Some(u32::from_le_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    }
+
+    #[inline]
+    fn is_ram(&self, address: u32) -> bool {
+        matches!(address >> 29, 0 | 4 | 5) && address & 0x1fff_ffff < self.ram_window
+    }
+}
+
 impl Bus for Ps1Bus {
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault> {
         let result = self.fetch(addr);

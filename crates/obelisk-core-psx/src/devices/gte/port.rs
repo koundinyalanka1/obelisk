@@ -303,6 +303,10 @@ impl GtePort {
             0
         }
     }
+
+    pub(crate) fn retry_pending(&self) -> bool {
+        self.retry.is_some()
+    }
 }
 
 impl Cop2 for GtePort {

@@ -23,6 +23,13 @@ pub enum BusFault {
     Unsupported,
 }
 
+/// Ordinary instruction reads and data addresses whose accesses have no device
+/// side effects. Failed RAM writes must leave memory unchanged.
+pub trait PlainMemory: Bus {
+    fn instruction(&self, pc: u32) -> Option<u32>;
+    fn is_ram(&self, address: u32) -> bool;
+}
+
 pub trait Bus {
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault>;
     fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault>;
@@ -178,6 +185,40 @@ impl Cpu {
     /// GTE command first executes the command, as below.
     pub fn step_with_cop2<B: Bus>(&mut self, bus: &mut B, cop2: &mut impl Cop2) -> Step {
         self.step_inner(bus, Some(cop2))
+    }
+
+    /// Retire ordinary integer instructions before the board's next event.
+    /// Fetch each word from live memory, including after a guest store. Leave
+    /// traps, MMIO and coprocessor instructions at their original PC so that
+    /// the normal instruction path services them at the exact boundary.
+    pub fn run_plain(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
+        if self.interrupt_pending() {
+            return 0;
+        }
+        let mut retired = 0;
+        while retired < budget && self.check_address(self.pc, 3, false).is_ok() {
+            let Some(word) = bus.instruction(self.pc) else {
+                break;
+            };
+            let op = word >> 26;
+            if op >= 0x10 {
+                if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {
+                    break;
+                }
+                let base = self.reg(((word >> 21) & 31) as u8);
+                if !bus.is_ram(base.wrapping_add_signed(i32::from(word as i16))) {
+                    break;
+                }
+            }
+            // For integer ops and RAM, a fault occurs before an effect is
+            // committed. The scalar step below the deadline handles the fault.
+            let Ok(effect) = self.execute(bus, word, None) else {
+                break;
+            };
+            self.retire(effect);
+            retired += 1;
+        }
+        retired
     }
 
     fn step_inner<B: Bus>(&mut self, bus: &mut B, cop2: Option<&mut dyn Cop2>) -> Step {

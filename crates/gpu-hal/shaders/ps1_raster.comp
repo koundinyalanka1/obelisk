@@ -1,8 +1,10 @@
 #version 450
 // Commands observe each other's VRAM writes, including overlap within one
 // primitive. The reference compute kernel processes spans in command order.
-#ifdef PARALLEL_FILL
+#if defined(PARALLEL_FILL)
 layout(local_size_x = 64) in;
+#elif defined(PARALLEL_DRAW)
+layout(local_size_x = 32) in;
 #else
 layout(local_size_x = 1) in;
 #endif
@@ -12,10 +14,15 @@ struct Span {
     int base[5], step[5];
     uint transparent;
 };
+struct Style { uint mode, mask, window, flags; };
+struct Material { Style style; uint palette[256]; };
 layout(std430, binding = 1) buffer Batch {
     uint kind, mode, mask, window, clut, flags, color, count, misses, paletteEntries;
     uint tags[256], texels[1024], palette[256], prefix, tail;
-    Span rows[1024];
+    uint heads[512];
+    Span rows[4096];
+    uint materialIndex[4096];
+    Material materials[256];
 } draw;
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
@@ -37,14 +44,17 @@ void writePixel(uint at, uint value) {
 }
 const int ditherGrid[16] = int[16](-4,0,-3,1, 2,-2,3,-1, -3,1,-4,0, 3,-1,2,-2);
 
-uint sampleTexel(uint u, uint v, uint depth) {
-    uint mx = (draw.window & 31u) << 3;
-    uint my = ((draw.window >> 5) & 31u) << 3;
-    u = ((u & ~mx) | ((draw.window >> 7) & mx)) & 255u;
-    v = ((v & ~my) | ((draw.window >> 12) & my)) & 255u;
-    uint x = (((draw.mode & 15u) << 6) + (u >> (2u - min(depth, 2u)))) & 1023u;
-    uint y = (((draw.mode & 16u) << 4) + v) & 511u;
+uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
+    uint mx = (style.window & 31u) << 3;
+    uint my = ((style.window >> 5) & 31u) << 3;
+    u = ((u & ~mx) | ((style.window >> 7) & mx)) & 255u;
+    v = ((v & ~my) | ((style.window >> 12) & my)) & 255u;
+    uint x = (((style.mode & 15u) << 6) + (u >> (2u - min(depth, 2u)))) & 1023u;
+    uint y = (((style.mode & 16u) << 4) + v) & 511u;
     bool four = depth == 0u;
+#ifdef PARALLEL_DRAW
+    uint word = loadPixel(y*1024+x);
+#else
     uint line = four ? ((y & 63u) << 2) | ((x & 15u) >> 2) : ((y & 31u) << 3) | ((x & 31u) >> 2);
     uint tag = four ? ((y >> 6) << 6) | (x >> 4) : ((y >> 5) << 5) | (x >> 5);
     if (draw.tags[line] != tag) {
@@ -53,14 +63,89 @@ uint sampleTexel(uint u, uint v, uint depth) {
         ++draw.misses;
     }
     uint word = draw.texels[line*4 + (x & 3u)];
+#endif
     if (depth >= 2u) return word;
     uint index = four ? ((word >> ((u & 3u)*4)) & 15u) : ((word >> ((u & 1u)*8)) & 255u);
+#ifdef PARALLEL_DRAW
+    return draw.materials[material].palette[index];
+#else
     return draw.palette[index];
+#endif
 }
 
+void storeColor(uint at, uint value, bool blend, Style style) {
+    uint dst = loadPixel(at);
+    if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return;
+    if (blend) {
+        uint mixed = value & 32768u;
+        uint mode = (style.mode >> 5) & 3u;
+        for (uint k=0; k<3; ++k) {
+            uint b = (dst >> (5*k)) & 31u, f = (value >> (5*k)) & 31u;
+            uint c = mode == 0u ? (b+f)/2u : mode == 1u ? min(31u,b+f) :
+                     mode == 2u ? b-min(b,f) : min(31u,b+f/4u);
+            mixed |= c << (5*k);
+        }
+        value = mixed;
+    }
+    writePixel(at,value | ((style.mask & 1u) << 15));
+}
+
+bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material) {
+    bool blend = (style.flags & 4u) != 0u;
+    int attrs[5];
+    for (int k=0; k<5; ++k) attrs[k] = int(uint(draw.rows[r].base[k]) + i*uint(draw.rows[r].step[k])) >> 12;
+    uint texel = 0;
+    if (textured) {
+        uint u = uint(attrs[3]);
+        if ((style.flags & 16u) != 0u && (style.mode & 4096u) == 0u &&
+            (((style.flags >> 5) ^ i) & 1u) != 0u &&
+            (u & (15u >> min(depth,2u))) == 0u) --u;
+        texel = sampleTexel(u, uint(attrs[4]), depth, style, material);
+        if (texel == 0u) return false;
+        blend = blend && (texel & 32768u) != 0u;
+    }
+    uint value = texel & 32768u;
+    if (textured && (style.flags & 2u) != 0u) value = texel;
+    else {
+        int bias = (style.flags & 8u) == 0u ? 0 : ditherGrid[((at >> 8) & 12u) | (at & 3u)];
+        for (uint k=0; k<3; ++k) {
+            int c = attrs[k];
+            if (textured) c = (int((texel >> (k*5)) & 31u)*c) >> 4;
+            value |= uint(clamp(c+bias,0,255) >> 3) << (k*5);
+        }
+    }
+    storeColor(at, value, blend, style);
+    return true;
+}
+
+#ifdef PARALLEL_DRAW
+// Fixed ownership of each packed word retains ordering even when two spans
+// blend different halves of the same word. Spans are clipped to one row.
+void main() {
+    uint link = draw.heads[gl_WorkGroupID.x];
+    while (link != 0u) {
+        uint r = link - 1u;
+        uint material = draw.materialIndex[r];
+        Style style = draw.materials[material].style;
+        uint depth = (style.mode >> 7) & 3u;
+        bool textured = (style.flags & 1u) != 0u;
+        uint start = draw.rows[r].address;
+        uint end = start + draw.rows[r].width;
+        uint first = start >> 1;
+        uint word = first + ((gl_LocalInvocationID.x - first) & (gl_WorkGroupSize.x - 1u));
+        for (; word < ((end+1u) >> 1); word += gl_WorkGroupSize.x) {
+            uint x = 2u * word;
+            if (x >= start) shade(r, x-start, x, depth, textured, style, material);
+            if (x+1u < end) shade(r, x+1u-start, x+1u, depth, textured, style, material);
+        }
+        link = draw.rows[r].transparent;
+    }
+}
+#else
 void main() {
     uint depth = (draw.mode >> 7) & 3u;
     bool textured = (draw.flags & 1u) != 0u;
+    Style style = Style(draw.mode,draw.mask,draw.window,draw.flags);
     if (textured && depth < 2u) {
         uint len = (depth == 1u && draw.tail != draw.clut) ? 256u : (draw.prefix != draw.clut ? 16u : 0u);
         uint base = ((draw.clut >> 6) & 511u)*1024 + (draw.clut & 63u)*16;
@@ -86,45 +171,13 @@ void main() {
                 }
                 value = chunk[i & 127u];
             } else {
-                int attrs[5];
-                for (int k=0; k<5; ++k) attrs[k] = int(uint(draw.rows[r].base[k]) + i*uint(draw.rows[r].step[k])) >> 12;
-                uint texel = 0;
-                if (textured) {
-                    uint u = uint(attrs[3]);
-                    if ((draw.flags & 16u) != 0u && (draw.mode & 4096u) == 0u &&
-                        (((draw.flags >> 5) ^ i) & 1u) != 0u &&
-                        (u & (15u >> min(depth,2u))) == 0u) --u;
-                    texel = sampleTexel(u, uint(attrs[4]), depth);
-                    if (texel == 0u) { ++transparent; continue; }
-                    blend = blend && (texel & 32768u) != 0u;
-                }
-                value = texel & 32768u;
-                if (textured && (draw.flags & 2u) != 0u) value = texel;
-                else {
-                    int bias = (draw.flags & 8u) == 0u ? 0 : ditherGrid[((at >> 8) & 12u) | (at & 3u)];
-                    for (uint k=0; k<3; ++k) {
-                        int c = attrs[k];
-                        if (textured) c = (int((texel >> (k*5)) & 31u)*c) >> 4;
-                        value |= uint(clamp(c+bias,0,255) >> 3) << (k*5);
-                    }
-                }
+                if (!shade(r, i, at, depth, textured, style, 0u)) ++transparent;
+                continue;
             }
-            uint dst = loadPixel(at);
-            if ((draw.mask & 2u) != 0u && (dst & 32768u) != 0u) continue;
-            if (blend) {
-                uint mixed = value & 32768u;
-                uint mode = (draw.mode >> 5) & 3u;
-                for (uint k=0; k<3; ++k) {
-                    uint b = (dst >> (5*k)) & 31u, f = (value >> (5*k)) & 31u;
-                    uint c = mode == 0u ? (b+f)/2u : mode == 1u ? min(31u,b+f) :
-                             mode == 2u ? b-min(b,f) : min(31u,b+f/4u);
-                    mixed |= c << (5*k);
-                }
-                value = mixed;
-            }
-            writePixel(at,value | ((draw.mask & 1u) << 15));
+            storeColor(at, value, blend, style);
         }
         draw.rows[r].transparent = transparent;
     }
 }
+#endif
 #endif

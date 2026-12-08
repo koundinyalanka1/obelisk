@@ -108,6 +108,10 @@ impl Timing {
         self.irq.pending()
     }
 
+    pub(crate) fn ticks_to_event(&self) -> u32 {
+        self.deadline - self.queued
+    }
+
     pub(crate) fn dma_irq(&mut self) {
         self.device_irq(1 << 3);
     }

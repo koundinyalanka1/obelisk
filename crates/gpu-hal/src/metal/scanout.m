@@ -1,9 +1,15 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+static id<MTLComputePipelineState> rasterPipeline(id<MTLDevice> device, const char *source, NSString *name) {
+    id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:NULL];
+    id<MTLFunction> function = [library newFunctionWithName:name];
+    return function ? [device newComputePipelineStateWithFunction:function error:NULL] : nil;
+}
+
 // The retained objects live until the session ends. A single staging buffer
 // suffices because the frame sink waits for the command buffer to finish.
-void *ob_metal_create(const char *source, const char *raster, const char *fill, size_t batchBytes) {
+void *ob_metal_create(const char *source, const char *raster, const char *fill, const char *parallelDraw, size_t batchBytes) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return NULL;
@@ -16,18 +22,13 @@ void *ob_metal_create(const char *source, const char *raster, const char *fill, 
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         id<MTLBuffer> vram = [device newBufferWithLength:1024 * 512 * 2 options:MTLResourceStorageModeShared];
-        id<MTLLibrary> kernels = [device newLibraryWithSource:@(raster) options:nil error:&error];
-        id<MTLFunction> function = [kernels newFunctionWithName:@"ps1_raster"];
-        if (!function) return NULL;
-        id<MTLComputePipelineState> draw = [device newComputePipelineStateWithFunction:function error:&error];
-        id<MTLLibrary> fillLibrary = [device newLibraryWithSource:@(fill) options:nil error:&error];
-        id<MTLFunction> fillFunction = [fillLibrary newFunctionWithName:@"ps1_fill"];
-        if (!fillFunction) return NULL;
-        id<MTLComputePipelineState> fillPipeline = [device newComputePipelineStateWithFunction:fillFunction error:&error];
+        id<MTLComputePipelineState> draw = rasterPipeline(device, raster, @"ps1_raster");
+        id<MTLComputePipelineState> fillPipeline = rasterPipeline(device, fill, @"ps1_fill");
+        id<MTLComputePipelineState> parallel = rasterPipeline(device, parallelDraw, @"ps1_draw");
         id<MTLCommandQueue> queue = [device newCommandQueue];
         id<MTLBuffer> batch = [device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared];
-        if (!pipeline || !vram || !draw || !queue || !batch || !fillPipeline) return NULL;
-        return (__bridge_retained void *)@[pipeline, vram, draw, queue, batch, fillPipeline];
+        if (!pipeline || !vram || !draw || !queue || !batch || !fillPipeline || !parallel) return NULL;
+        return (__bridge_retained void *)@[pipeline, vram, draw, queue, batch, fillPipeline, parallel];
     }
 }
 
@@ -62,7 +63,7 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
     }
 }
 
-bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, const size_t ranges[4], uint32_t fillRows) {
+bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, const size_t ranges[4], uint32_t fillRows, uint32_t drawGroups) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
@@ -73,17 +74,18 @@ bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, con
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
         if (!encoder) return false;
-        [encoder setComputePipelineState:resources[fillRows ? 5 : 2]];
+        uint32_t groups = drawGroups ? drawGroups : fillRows;
+        [encoder setComputePipelineState:resources[drawGroups ? 6 : (fillRows ? 5 : 2)]];
         [encoder setBuffer:pixels offset:0 atIndex:0];
         [encoder setBuffer:spans offset:0 atIndex:1];
-        [encoder dispatchThreadgroups:MTLSizeMake(fillRows ? fillRows : 1,1,1)
-                threadsPerThreadgroup:MTLSizeMake(fillRows ? 64 : 1,1,1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(groups ? groups : 1,1,1)
+                threadsPerThreadgroup:MTLSizeMake(drawGroups ? 32 : (fillRows ? 64 : 1),1,1)];
         [encoder endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
         memcpy((uint8_t *)vram + ranges[2], (uint8_t *)pixels.contents + ranges[2], ranges[3]);
-        if (!fillRows) memcpy(batch, spans.contents, bytes);
+        if (!groups) memcpy(batch, spans.contents, bytes);
         return true;
     }
 }

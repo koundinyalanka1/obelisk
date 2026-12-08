@@ -156,6 +156,18 @@ impl IopDevices {
         serial.and(disc)
     }
 
+    /// Bound uninterrupted CPU execution by all externally observable events.
+    /// Active DMA and serial transfers retain instruction-by-instruction service.
+    pub(crate) fn cpu_budget(&self) -> u32 {
+        if self.dma.armed() || !self.sio.idle() {
+            return 0;
+        }
+        self.timing
+            .ticks_to_event()
+            .min(self.spu.ticks_to_event())
+            .min(self.cdrom.ticks_to_event())
+    }
+
     pub(crate) fn advance_spu(&mut self, ticks: u32) {
         self.spu
             .advance_with_cd(ticks, || self.cdrom.audio_sample());

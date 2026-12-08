@@ -91,6 +91,7 @@ pub struct Renderer {
     set: vk::DescriptorSet,
     draw: vk::Pipeline,
     fill: vk::Pipeline,
+    parallel_draw: vk::Pipeline,
     scanout: vk::Pipeline,
     outputs: [Output; 8],
     needs_vram: bool,
@@ -134,6 +135,7 @@ impl Renderer {
             set: Default::default(),
             draw: Default::default(),
             fill: Default::default(),
+            parallel_draw: Default::default(),
             scanout: Default::default(),
             outputs: Default::default(),
             needs_vram: true,
@@ -242,6 +244,7 @@ impl Renderer {
                 })
             };
             self.draw = pipeline(include_bytes!("../../shaders/ps1_raster.comp.spv"))?;
+            self.parallel_draw = pipeline(include_bytes!("../../shaders/ps1_draw.comp.spv"))?;
             self.fill = pipeline(include_bytes!("../../shaders/ps1_fill.comp.spv"))?;
             self.scanout = pipeline(include_bytes!("../../shaders/ps1_scanout.comp.spv"))?;
         }
@@ -416,6 +419,7 @@ impl Renderer {
             d.destroy_pipeline(self.scanout, None);
             d.destroy_pipeline(self.draw, None);
             d.destroy_pipeline(self.fill, None);
+            d.destroy_pipeline(self.parallel_draw, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
             for slot in self.outputs {
@@ -428,6 +432,10 @@ impl Renderer {
 }
 
 impl Rasterizer for Renderer {
+    fn uses_batch_cache(&self) -> bool {
+        true
+    }
+
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
         let Some(written) = batch.written() else {
             return false;
@@ -453,14 +461,16 @@ impl Rasterizer for Renderer {
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
             ptr::copy_nonoverlapping(data, self.work.mapped, bytes);
-            let rows = batch.parallel_fill_rows();
-            if self
-                .record(if rows == 0 { self.draw } else { self.fill })
-                .is_err()
-            {
+            let (pipeline, groups) = if batch.draw_groups != 0 {
+                (self.parallel_draw, batch.draw_groups)
+            } else {
+                let fills = batch.parallel_fill_rows();
+                (if fills == 0 { self.draw } else { self.fill }, fills)
+            };
+            if self.record(pipeline).is_err() {
                 return false;
             }
-            self.device.cmd_dispatch(self.cmd, rows.max(1), 1, 1);
+            self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
             self.device.cmd_pipeline_barrier(
                 self.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -479,7 +489,7 @@ impl Rasterizer for Renderer {
             if self.finish().is_err() {
                 return false;
             }
-            if rows == 0 {
+            if groups == 0 {
                 ptr::copy_nonoverlapping(self.work.mapped, data, bytes);
             }
             let offset = 2 * written.start;

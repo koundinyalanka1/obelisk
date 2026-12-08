@@ -255,6 +255,23 @@ impl Cdrom {
             && !self.mounted.as_ref().is_some_and(|d| d.streaming())
     }
 
+    pub(crate) fn ticks_to_event(&self) -> u32 {
+        if self.edge || self.play_response.is_some() {
+            return 1;
+        }
+        let mut ticks = self
+            .mounted
+            .as_ref()
+            .map_or(u32::MAX, |d| d.ticks_to_sector());
+        if self.command.is_some() {
+            ticks = ticks.min(self.command_ticks.max(1));
+        }
+        if let Some(second) = &self.second {
+            ticks = ticks.min(second.ticks.max(1));
+        }
+        ticks
+    }
+
     fn update_line(&mut self) {
         let line = self.enable & self.flags & 0x1f != 0;
         if line && !self.line {

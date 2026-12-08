@@ -237,7 +237,9 @@ struct Registers {
 struct Submission {
     renderer: Option<Box<dyn Rasterizer>>,
     batch: Box<Batch>,
-    untextured: Option<Box<Batch>>,
+    queued: Option<Box<Batch>>,
+    texture_timing: Option<Box<raster::TextureTiming>>,
+    pending: Option<raster::DrawList>,
     failed: bool,
 }
 
@@ -250,49 +252,157 @@ impl Submission {
         Self {
             renderer,
             batch: Batch::new(),
-            untextured: None,
+            queued: None,
+            texture_timing: None,
+            pending: None,
             failed: false,
         }
     }
 
-    fn flush(&mut self, vram: &mut [u16]) {
-        let Some(queued) = self.untextured.as_mut().filter(|b| b.count != 0) else {
+    fn drain(&mut self, vram: &mut [u16]) {
+        let Some(list) = self.pending.as_mut().filter(|list| list.batch.count != 0) else {
             return;
         };
+        list.batch.take_upload_from(&mut self.batch);
+        list.batch.group_draw_rows();
+        self.failed |= !self
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.execute(vram, &mut list.batch));
+        list.reset();
+    }
+
+    fn flush(&mut self, vram: &mut [u16]) {
+        self.finish_group(vram);
+        self.drain(vram);
+    }
+
+    fn finish_group(&mut self, vram: &mut [u16]) {
+        let Some(queued) = self.queued.as_mut().filter(|b| b.count != 0) else {
+            return;
+        };
+        let textured = queued.flags & raster::TEXTURED != 0;
+        let parallel = self
+            .texture_timing
+            .as_ref()
+            .is_some_and(|timing| !textured || timing.finish_parallel(queued));
+        if parallel {
+            if !self.pending.as_mut().unwrap().can_append(queued) {
+                self.drain(vram);
+            }
+            let queued = self.queued.as_mut().unwrap();
+            self.pending.as_mut().unwrap().append(queued);
+            if textured {
+                self.batch.copy_cache_from(queued);
+            }
+            queued.count = 0;
+            return;
+        }
+        self.drain(vram);
+        let queued = self.queued.as_mut().unwrap();
         queued.take_upload_from(&mut self.batch);
         self.failed |= !self
             .renderer
             .as_mut()
             .is_some_and(|r| r.execute(vram, queued));
+        if textured {
+            self.batch.copy_cache_from(queued);
+        }
         queued.count = 0;
+    }
+
+    fn finish_textures(&mut self, vram: &mut [u16]) {
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|q| q.flags & raster::TEXTURED != 0)
+        {
+            self.finish_group(vram);
+        }
     }
 
     fn submit(&mut self, vram: &mut [u16]) {
         let count = self.batch.count as usize;
+        let textured = self.batch.flags & raster::TEXTURED != 0;
+        if count == 0 && self.batch.kind == raster::DRAW && self.texture_timing.is_some() {
+            // A clipped indexed draw can load its CLUT, but never fetches texels
+            // or writes VRAM. Account for that guest access without a GPU fence.
+            if textured && self.batch.mode & (1 << 8) == 0 {
+                self.finish_textures(vram);
+                if self.batch.needs_palette() {
+                    if self.pending.as_mut().unwrap().writes_source_of(&self.batch) {
+                        self.drain(vram);
+                    }
+                    let timing = self.texture_timing.as_mut().unwrap();
+                    timing.begin(&self.batch);
+                    timing.measure(vram, &mut self.batch);
+                    timing.finish_parallel(&mut self.batch);
+                }
+            }
+            return;
+        }
         if self.batch.kind == raster::DRAW
-            && self.batch.flags & raster::TEXTURED == 0
-            && let Some(queued) = self.untextured.as_ref()
+            && let Some(queued) = self.queued.as_ref()
+            && (!textured
+                || (count != 0
+                    && self.texture_timing.is_some()
+                    && !self.batch.writes_texture_source()))
         {
             if count == 0 {
                 return;
             }
-            // Only blending, destination masks and dithering affect untextured
-            // rows. Color and its gradients are already captured in each span.
-            let flags = self.batch.flags & (raster::SEMI | raster::DITHER);
-            let mode = self.batch.mode & (3 << 5);
+            let (mode, flags, clut, window) = if textured {
+                (
+                    self.batch.mode,
+                    self.batch.flags,
+                    self.batch.clut,
+                    self.batch.window,
+                )
+            } else {
+                // Untextured colors and gradients are captured in each span.
+                (
+                    self.batch.mode & (3 << 5),
+                    self.batch.flags & (raster::SEMI | raster::DITHER),
+                    0,
+                    0,
+                )
+            };
             let mask = self.batch.mask;
             if queued.count != 0
                 && (queued.mode != mode
                     || queued.mask != mask
                     || queued.flags != flags
+                    || queued.clut != clut
+                    || queued.window != window
                     || queued.count as usize + count > queued.rows.len())
             {
-                self.flush(vram);
+                self.finish_group(vram);
             }
-            let queued = self.untextured.as_mut().unwrap();
+            if textured
+                && self.queued.as_ref().unwrap().count == 0
+                && self
+                    .pending
+                    .as_mut()
+                    .is_some_and(|list| list.writes_source_of(&self.batch))
+            {
+                self.drain(vram);
+            }
+            let queued = self.queued.as_mut().unwrap();
             if queued.count == 0 {
                 queued.begin(raster::DRAW, mode, mask);
                 queued.flags = flags;
+                queued.clut = clut;
+                queued.window = window;
+                if textured {
+                    queued.copy_cache_from(&self.batch);
+                    self.texture_timing.as_mut().unwrap().begin(&self.batch);
+                }
+            }
+            if textured {
+                self.texture_timing
+                    .as_mut()
+                    .unwrap()
+                    .measure(vram, &mut self.batch);
             }
             let start = queued.count as usize;
             queued.rows[start..start + count].copy_from_slice(&self.batch.rows[..count]);
@@ -357,8 +467,11 @@ impl Gpu {
     }
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
+        let hardware = renderer.uses_batch_cache();
+        self.render.texture_timing = hardware.then(Box::default);
+        self.render.pending = hardware.then(raster::DrawList::default);
         self.render.renderer = Some(renderer);
-        self.render.untextured.get_or_insert_with(Batch::new);
+        self.render.queued.get_or_insert_with(Batch::new);
         self.render.batch.upload_all();
     }
 
@@ -373,7 +486,10 @@ impl Gpu {
 
     pub(crate) fn reset(&mut self, video: Video) {
         self.render.failed = false;
-        if let Some(queued) = self.render.untextured.as_mut() {
+        if let Some(list) = &mut self.render.pending {
+            list.reset();
+        }
+        if let Some(queued) = self.render.queued.as_mut() {
             queued.count = 0;
         }
         self.render.batch.upload_all();
@@ -406,6 +522,7 @@ impl Gpu {
         let old = self.regs.draw_mode;
         let four_bit = |mode: u32| mode & (3 << 7) == 0;
         if (old ^ mode) & 0x1f != 0 || four_bit(old) != four_bit(mode) {
+            self.render.finish_textures(&mut self.vram);
             self.render.batch.clear_texels();
         }
         self.regs.draw_mode = mode;
@@ -543,6 +660,10 @@ impl Gpu {
         self.busy != 0
     }
 
+    pub(crate) fn ticks_to_event(&self) -> u32 {
+        if self.busy() { self.busy } else { u32::MAX }
+    }
+
     /// Lets `ticks` system clock ticks of GPU time pass.
     pub(crate) fn advance(&mut self, mut ticks: u32) -> Result<(), BusFault> {
         while self.busy != 0 {
@@ -634,7 +755,10 @@ impl Gpu {
                 // The SCPH-5501 consumed no parameter word and changed no state
                 // for 00h, 04h, 08h, 10h, 1Eh, E0h, E7h, E8h and EFh.
                 0x00 | 0x04..=0x1e | 0xe0 | 0xe7..=0xef => {}
-                0x01 => self.render.batch.clear_cache(),
+                0x01 => {
+                    self.render.finish_textures(&mut self.vram);
+                    self.render.batch.clear_cache();
+                }
                 0x02 => self.regs.packet = Packet::Origin(Rectangle::Fill(rgb555(word))),
                 0x1f => {
                     self.regs.irq_edge |= !self.regs.irq;
@@ -717,6 +841,7 @@ impl Gpu {
             }
             Packet::Size { rectangle, origin } => {
                 if matches!(rectangle, Rectangle::Upload | Rectangle::Readback) {
+                    self.render.finish_textures(&mut self.vram);
                     self.render.batch.clear_texels();
                 }
                 self.regs.packet = match rectangle {
@@ -813,6 +938,7 @@ impl Gpu {
                 self.regs = Registers::default();
                 self.regs.packet = packet;
                 self.regs.read_latch = ReadLatch::AfterReset;
+                self.render.finish_textures(&mut self.vram);
                 self.render.batch.clear_cache();
                 self.command_reset();
             }
@@ -1037,7 +1163,13 @@ impl emu_common::state::State for Gpu {
         self.second_megabyte.state(stream)?;
         stream.words(&mut self.vram)?;
         let render = &mut self.render;
-        if render.failed || render.untextured.as_ref().is_some_and(|b| b.count != 0) {
+        if render.failed
+            || render.queued.as_ref().is_some_and(|b| b.count != 0)
+            || render
+                .pending
+                .as_ref()
+                .is_some_and(|list| list.batch.count != 0)
+        {
             return Err(emu_common::state::InvalidState);
         }
         let renderer = render

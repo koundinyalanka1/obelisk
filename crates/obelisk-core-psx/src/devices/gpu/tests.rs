@@ -40,7 +40,7 @@ fn grouped_draws_preserve_order_at_readback_masked_upload_and_capacity() {
     };
     dot(&mut gpu, 0, 0xff);
     dot(&mut gpu, 1, 0xff00);
-    assert_eq!(gpu.render.untextured.as_ref().unwrap().count, 2);
+    assert_eq!(gpu.render.queued.as_ref().unwrap().count, 2);
     image(&mut gpu, 0xc000_0000, 0, xy(2, 1));
     assert_eq!(gpu.read_gp0(), Ok(0x03e0_001f));
 
@@ -51,11 +51,12 @@ fn grouped_draws_preserve_order_at_readback_masked_upload_and_capacity() {
     assert_eq!(&gpu.vram[..2], &[0x1111, 0xfc00]);
 
     gpu.write_now(0xe600_0000).unwrap();
-    for i in 0..1025 {
-        dot(&mut gpu, 0, if i == 1024 { 0xff } else { 0xff00 });
+    let capacity = gpu.render.queued.as_ref().unwrap().rows.len();
+    for i in 0..=capacity {
+        dot(&mut gpu, 0, if i == capacity { 0xff } else { 0xff00 });
     }
     assert_eq!(gpu.vram[0], 0x03e0);
-    assert_eq!(gpu.render.untextured.as_ref().unwrap().count, 1);
+    assert_eq!(gpu.render.queued.as_ref().unwrap().count, 1);
     gpu.finish_draws().unwrap();
     assert_eq!(gpu.vram[0], 0x001f);
     dot(&mut gpu, 0, 0xff);

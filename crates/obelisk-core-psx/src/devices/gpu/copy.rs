@@ -36,7 +36,16 @@ impl CopyPacket {
         let (dst_x, dst_y) = origin(self.destination);
         // Not qualified by a capture: like an image-transfer header, a copy
         // discards cached texels but keeps the CLUT cache.
+        gpu.render.finish_textures(&mut gpu.vram);
         gpu.render.batch.clear_texels();
+        let check = gpu.regs.mask_bits & 2 != 0;
+        gpu.meter
+            .add(cost::copy_row(width, CHUNK, check) * height as u64);
+        let pixels = (width * height) as u32;
+        // Copying a pixel onto itself can only change it when E6 forces bit 15.
+        if (src_x, src_y) == (dst_x, dst_y) && gpu.regs.mask_bits & 1 == 0 {
+            return pixels;
+        }
         gpu.render
             .batch
             .begin(super::raster::COPY, 0, gpu.regs.mask_bits);
@@ -48,10 +57,7 @@ impl CopyPacket {
             gpu.render.batch.push(span);
         }
         gpu.render.submit(&mut gpu.vram);
-        let check = gpu.regs.mask_bits & 2 != 0;
-        gpu.meter
-            .add(cost::copy_row(width, CHUNK, check) * height as u64);
-        (width * height) as u32
+        pixels
     }
 }
 

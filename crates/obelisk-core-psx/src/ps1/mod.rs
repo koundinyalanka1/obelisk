@@ -227,6 +227,29 @@ impl Machine {
                 return Some(request);
             }
 
+            let budget = self
+                .bus
+                .io
+                .cpu_budget()
+                .min(self.bus.gpu.ticks_to_event())
+                .min(*left as u32);
+            if budget > 1 && !self.gte.retry_pending() {
+                self.cpu.set_external_irq(self.bus.io.timing.irq_level());
+                let ran = self.cpu.run_plain(&mut self.bus, budget);
+                if ran != 0 {
+                    // Advance to the cycle before the first possible device
+                    // event, then deliver coincident events in scalar order.
+                    if ran == budget {
+                        self.advance_time(ran - 1);
+                        self.advance_time(1);
+                    } else {
+                        self.advance_time(ran);
+                    }
+                    self.overrun = 0;
+                    *left -= u64::from(ran);
+                    continue;
+                }
+            }
             let cost = self.step_devices();
             let elapsed = (*left).min(cost);
             self.advance_time(elapsed as u32);

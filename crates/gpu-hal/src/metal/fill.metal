@@ -4,7 +4,7 @@
 
 using namespace metal;
 
-struct _42
+struct _44
 {
     uint _m0;
     uint _m1;
@@ -13,7 +13,21 @@ struct _42
     uint _m4;
 };
 
-struct _44
+struct _48
+{
+    uint _m0;
+    uint _m1;
+    uint _m2;
+    uint _m3;
+};
+
+struct _50
+{
+    _48 _m0;
+    uint _m1[256];
+};
+
+struct _52
 {
     uint _m0;
     uint _m1;
@@ -30,24 +44,27 @@ struct _44
     uint _m12[256];
     uint _m13;
     uint _m14;
-    _42 _m15[1024];
+    uint _m15[512];
+    _44 _m16[4096];
+    uint _m17[4096];
+    _50 _m18[256];
 };
 
-struct _84
+struct _91
 {
     uint _m0[262144];
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-kernel void ps1_fill(device _84& _86 [[buffer(0)]], device _44& _46 [[buffer(1)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void ps1_fill(device _91& _93 [[buffer(0)]], device _52& _54 [[buffer(1)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
-    uint _66 = _46._m6 | (_46._m6 << uint(16));
-    uint _72 = 2u * gl_LocalInvocationID.x;
-    for (uint _110 = _72; _110 < _46._m15[gl_WorkGroupID.x]._m1; )
+    uint _73 = _54._m6 | (_54._m6 << uint(16));
+    uint _79 = 2u * gl_LocalInvocationID.x;
+    for (uint _117 = _79; _117 < _54._m16[gl_WorkGroupID.x]._m1; )
     {
-        _86._m0[((_46._m15[gl_WorkGroupID.x]._m0 & 4294966272u) | ((_46._m15[gl_WorkGroupID.x]._m0 + _110) & 1023u)) >> uint(1)] = _66;
-        _110 += 128u;
+        _93._m0[((_54._m16[gl_WorkGroupID.x]._m0 & 4294966272u) | ((_54._m16[gl_WorkGroupID.x]._m0 + _117) & 1023u)) >> uint(1)] = _73;
+        _117 += 128u;
         continue;
     }
 }

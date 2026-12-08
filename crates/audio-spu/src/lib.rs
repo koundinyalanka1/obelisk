@@ -455,6 +455,18 @@ impl Spu {
         self.advance_with_cd(ticks, || [0; 2]);
     }
 
+    pub fn ticks_to_event(&self) -> u32 {
+        if self.irq_edge {
+            return 1;
+        }
+        let sample = SAMPLE_TICKS - self.sample_ticks;
+        if self.transferring() {
+            sample.min(TRANSFER_TICKS - self.transfer_ticks)
+        } else {
+            sample
+        }
+    }
+
     pub fn advance_with_cd(&mut self, mut ticks: u32, mut cd: impl FnMut() -> [i16; 2]) {
         while ticks != 0 {
             let busy = self.transferring();

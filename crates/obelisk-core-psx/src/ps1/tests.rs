@@ -76,6 +76,49 @@ fn reject_fields(fields: &[(usize, u32)], expected: LoadError) {
 }
 
 #[test]
+fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
+    use emu_common::state::{State, Stream};
+
+    let program = [
+        0x3c09_8001, // lui t1,0x8001 (code base)
+        0x3c0a_2508, // lui t2,0x2508
+        0x354a_0005, // ori t2,t2,5 (addiu t0,t0,5)
+        0xad2a_0020, // patch instruction 8
+        0x3c0b_1f80, // lui t3,0x1f80
+        0x356b_1100, // ori t3,t3,0x1100 (timer 0)
+        0xad60_0000, // reset timer count
+        0x0000_0000,
+        0x0000_000d, // replaced before the first fetch
+        0xac08_0200, // sw t0,0x200(zero)
+        0x8c0c_0200, // lw t4,0x200(zero)
+        0x0188_6821, // addu t5,t4,t0 in load delay slot
+        0x956e_0000, // lhu t6,0(t3)
+        0x1000_fffa, // branch to instruction 8
+        0xac0e_0204, // save sampled timer in branch delay slot
+    ];
+    let mut batched = Machine::load(&mut File::program(&program)).unwrap();
+    let mut scalar = Machine::load(&mut File::program(&program)).unwrap();
+    for cycles in [1, 4, 11, 756, 1, 2048, 37] {
+        let mut budget = cycles;
+        assert_eq!(batched.run_budget(&mut budget), None);
+        assert_eq!(budget, 0);
+        for _ in 0..cycles {
+            assert_eq!(scalar.step_devices(), 1);
+            scalar.advance_time(1);
+        }
+        assert_eq!(batched.halt(), None);
+        let cpu_state = |machine: &mut Machine| {
+            let mut bytes = [0; 256];
+            machine.cpu.state(&mut Stream::Write(&mut bytes)).unwrap();
+            bytes
+        };
+        assert_eq!(cpu_state(&mut batched), cpu_state(&mut scalar));
+        assert_eq!(batched.ram(), scalar.ram());
+    }
+    assert!(batched.cpu.reg(8) > 5);
+}
+
+#[test]
 fn aliases_preserve_virtual_registers_and_accept_the_last_instruction() {
     let segments = [0, 0x8000_0000, 0xa000_0000];
     for (i, load_segment) in segments.into_iter().enumerate() {

@@ -6,6 +6,23 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### PS1 mobile performance · 9 December 2026
+
+Obelisk runs the same R3000A interpreter on both platforms. It now retires ordinary integer instructions up to the next device deadline, fetching from live RAM even after a guest changes its own code. Interrupts, MMIO and coprocessor instructions retain their single-step paths. A regression compares the CPU state, RAM and timer samples with single stepping across a self-modifying guest loop. The release build uses ThinLTO.
+
+On Android the core uses Vulkan, and on iOS it issues native Metal commands. Both renderers fill independent VRAM rows in parallel and group draws with a fixed limit of 4,096 spans and 256 materials per submission. Draws that touch the same destination keep pixel order. A texture or palette read that intersects pending writes forces synchronization. The shared PS1 texture sampler computes guest cache timing and transparency, including clipped palette loads. The GPU produces the pixels and handles stale cache reads and self-texturing. These decisions depend on GPU commands and guest timing and apply to every game.
+
+Two release runs per platform on the same Apple M4 Pro measured the intervals below. Times include synchronous frame readback. Both revisions used SCPH-5501 and the same inputs. The Tekken 3 comparison covers fields 3720–3799 of the Arcade Mode fight. The optimized run restored the previous core's field-3720 state. Dragon Ball Z covers fields 180–359 of a cold boot. The final RGB image and every captured stereo sample matched before and after on both platforms.
+
+| Guest interval | Android 16 arm64 emulator, Vulkan before → after | iOS arm64 Simulator, Metal before → after |
+|---|---:|---:|
+| Tekken 3 fight, 1.335 s | 10.757–11.276 s → 1.150–1.327 s | 24.081–25.523 s → 1.246–1.252 s |
+| Dragon Ball Z boot, 3.003 s | 3.521–3.752 s → 1.129–1.131 s | 6.015–6.884 s → 1.162–1.196 s |
+
+To reproduce from boot with RetroPal’s operator probe, pass the US Tekken 3 CUE, the known BIOS system directory, and `--fields 3800 --buttons 1650:8,1655:0,2200:8,2205:0,2700:1,2706:0,2920:1,2926:0,3100:1,3106:0 --measure-from 3720 --audio-from 3720`. The final PPM SHA-256 was `00343032c0474f52ae29ed7d92d7ede6de9401922fa0f254a2af006e8496eb7d` and the stereo WAV SHA-256 was `2ff291dd7775db778e5ad8cf5e080e6b4962b60e717a3a0fa2a4aa64e8dacf07`. For Dragon Ball Z – The Legend, use the CHD with `--fields 360 --measure-from 180 --audio-from 180`.
+
+RetroPal includes the ahead-of-time compiled core and its shaders in the app. Gameplay requires public graphics APIs and an interpreter for guest instructions. Apple's §§2.5.1–2.5.2 and 4.7 and Google's executable-code distribution policy inform this design. Each store reviews the complete app. Sustained frame pacing, thermals and peak process RSS on named mid-range phones still require physical measurements. [Apple App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) · [Google Play Device and Network Abuse](https://support.google.com/googleplay/android-developer/answer/16559646)
+
 ### RetroPal mobile host checks · 9 December 2026
 
 RetroPal’s Android and iOS PS1 catalogs now select Obelisk at `e153d68`. Android 16 on a 16 KiB-page AVD and the arm64 iOS Simulator both passed the release-core probes. The Tekken 3 save replay produced identical final RGB images and stereo WAVs on both. The PCM hash was `84fbb6d2057361b7`; the peak sample was 30,882.

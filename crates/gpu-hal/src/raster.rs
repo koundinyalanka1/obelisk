@@ -20,6 +20,15 @@ impl Span {
     }
 }
 
+#[repr(C)]
+struct Material {
+    mode: u32,
+    mask: u32,
+    window: u32,
+    flags: u32,
+    palette: [u32; 256],
+}
+
 pub const FILL: u32 = 0;
 pub const COPY: u32 = 1;
 pub const DRAW: u32 = 2;
@@ -46,11 +55,16 @@ pub struct Batch {
     palette: [u32; 256],
     prefix: u32,
     tail: u32,
-    pub rows: [Span; 1024],
+    heads: [u32; 512],
+    pub rows: [Span; 4096],
+    material_index: [u32; 4096],
+    materials: [Material; 256],
     // Host-only, excluded from byte_len(). CPU uploads and resets change VRAM
     // independently of GPU writes. Track their extent across GP0 commands.
     upload_start: u32,
     upload_end: u32,
+    pub(crate) draw_groups: u32,
+    material_count: usize,
     #[cfg(any(test, feature = "reference"))]
     reference_invalidation: u32,
 }
@@ -93,6 +107,8 @@ impl Batch {
         self.misses = 0;
         self.palette_entries = 0;
         self.flags = 0;
+        self.draw_groups = 0;
+        self.material_count = 0;
     }
 
     pub fn push(&mut self, span: Span) {
@@ -120,8 +136,8 @@ impl Batch {
         start..end
     }
 
-    /// Use pending CPU uploads for an intervening untextured submission.
-    /// Texture-cache invalidations still belong to the next textured batch.
+    /// Transfer pending CPU uploads to the next GPU submission. The canonical
+    /// batch retains responsibility for guest cache invalidations.
     pub fn take_upload_from(&mut self, source: &mut Self) {
         let changed = source.take_upload();
         if !changed.is_empty() {
@@ -131,6 +147,82 @@ impl Batch {
         #[cfg(any(test, feature = "reference"))]
         {
             self.reference_invalidation = 0;
+        }
+    }
+
+    pub fn copy_cache_from(&mut self, source: &Self) {
+        self.tags = source.tags;
+        self.texels = source.texels;
+        self.palette = source.palette;
+        self.prefix = source.prefix;
+        self.tail = source.tail;
+    }
+
+    /// Group disjoint physical rows. The shader walks each list in submission
+    /// order. The temporary links reuse the queued copy of the timing results.
+    pub fn group_draw_rows(&mut self) {
+        self.heads.fill(0);
+        for (i, span) in self.rows[..self.count as usize]
+            .iter_mut()
+            .enumerate()
+            .rev()
+        {
+            let head = &mut self.heads[(span.address >> 10) as usize];
+            span.transparent = *head;
+            *head = i as u32 + 1;
+        }
+        let mut groups = 0;
+        for i in 0..self.heads.len() {
+            if self.heads[i] != 0 {
+                self.heads[groups] = self.heads[i];
+                groups += 1;
+            }
+        }
+        self.draw_groups = groups as u32;
+    }
+
+    /// Pixel sources for the shader and the guest texture cache. Packed texture
+    /// pages occupy 64, 128 or 256 halfwords per row and may wrap horizontally.
+    fn sources(&self) -> [(u32, u32, u32, u32); 2] {
+        let depth = (self.mode >> 7) & 3;
+        [
+            (
+                (self.mode & 15) * 64,
+                (self.mode & 16) * 16,
+                if self.count == 0 {
+                    0
+                } else {
+                    64 << depth.min(2)
+                },
+                256,
+            ),
+            (
+                (self.clut & 63) * 16,
+                (self.clut >> 6) & 511,
+                [16, 256, 0, 0][depth as usize],
+                1,
+            ),
+        ]
+    }
+
+    pub fn writes_texture_source(&self) -> bool {
+        self.sources().into_iter().any(|(sx, sy, width, height)| {
+            width != 0
+                && self.rows[..self.count as usize].iter().any(|row| {
+                    let y = row.address >> 10;
+                    let x = row.address & 1023;
+                    y.wrapping_sub(sy) < height
+                        && ((x.wrapping_sub(sx) & 1023) < width
+                            || (sx.wrapping_sub(x) & 1023) < row.length)
+                })
+        })
+    }
+
+    pub fn needs_palette(&self) -> bool {
+        match (self.mode >> 7) & 3 {
+            0 => self.prefix != self.clut,
+            1 => self.prefix != self.clut || self.tail != self.clut,
+            _ => false,
         }
     }
 
@@ -153,7 +245,11 @@ impl Batch {
     }
 
     pub fn byte_len(&self) -> usize {
-        core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
+        if self.material_count != 0 {
+            core::mem::offset_of!(Self, materials) + self.material_count * size_of::<Material>()
+        } else {
+            core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
+        }
     }
 
     /// Each GPU group can fill its row independently when every packed pair
@@ -183,22 +279,29 @@ impl Batch {
 
 #[cfg(any(test, feature = "reference"))]
 mod color;
+mod draw_list;
 #[cfg(any(test, feature = "reference"))]
 mod reference;
-#[cfg(any(test, feature = "reference"))]
 mod texture;
+pub use draw_list::DrawList;
 #[cfg(any(test, feature = "reference"))]
 pub use reference::Reference;
-#[cfg(any(test, feature = "reference"))]
+pub use texture::TextureTiming;
 const VRAM_WIDTH: usize = 1024;
-#[cfg(any(test, feature = "reference"))]
 const X_MASK: usize = 1023;
-#[cfg(any(test, feature = "reference"))]
 const Y_MASK: usize = 511;
 
-emu_common::state_fields!(Batch, tags, texels, palette, prefix, tail);
+emu_common::state_fields!(Batch, tags, texels, palette, prefix, tail ; |b|
+    b.tags.iter().chain([&b.prefix, &b.tail])
+        .all(|&tag| tag == u32::MAX || tag < u32::from(u16::MAX))
+    && b.texels.iter().chain(&b.palette).all(|&word| u16::try_from(word).is_ok()));
 
 pub trait Rasterizer: Send {
+    /// The hardware shader takes the starting guest cache from Batch and
+    /// returns its final contents there. Independent oracles may own their cache.
+    fn uses_batch_cache(&self) -> bool {
+        false
+    }
     /// Save or restore the guest texture and palette caches at a field boundary.
     fn cache_state(
         &mut self,
@@ -213,6 +316,11 @@ pub trait Rasterizer: Send {
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    fn uses_batch_cache(&self) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uses_batch_cache()
+    }
     fn cache_state(
         &mut self,
         batch: &mut Batch,
@@ -246,5 +354,63 @@ mod tests {
         assert_eq!(batch.parallel_fill_rows(), 0);
         batch.rows[1] = Span::new(511 * 1024, 32);
         assert_eq!(batch.parallel_fill_rows(), 0);
+    }
+
+    #[test]
+    fn queued_draws_preserve_wrapped_sources_and_order_overlapping_destinations() {
+        let mut list = DrawList::default();
+        let mut b = Batch::new();
+        b.begin(DRAW, 0, 0);
+        b.push(Span::new(50 * 1024 + 32, 1));
+        list.append(&b);
+        b.begin(DRAW, 15 | 16 | (1 << 7), 0);
+        b.flags = TEXTURED;
+        b.clut = (50 << 6) | 63;
+        b.push(Span::new(64 * 1024, 4));
+        assert!(list.writes_source_of(&b)); // 8-bit palette wraps onto x=32
+        list.reset();
+        list.append(&b);
+        b.begin(DRAW, 0, 0);
+        b.push(Span::new(300 * 1024 + 32, 1));
+        assert!(!list.can_append(&b)); // wrapped texture page
+        b.rows[0] = Span::new(50 * 1024 + 32, 1);
+        assert!(!list.can_append(&b)); // wrapped palette
+        b.rows[0] = Span::new(64 * 1024 + 2, 1);
+        assert!(list.can_append(&b));
+        list.append(&b);
+        list.batch.group_draw_rows();
+        assert_eq!(list.batch.draw_groups, 1);
+        assert_eq!(list.batch.heads[0], 1);
+        assert_eq!(list.batch.rows[0].transparent, 2);
+        assert_eq!(list.batch.rows[1].transparent, 0);
+        assert_eq!(list.batch.material_index[..2], [0, 1]);
+    }
+
+    #[test]
+    fn texture_timing_keeps_clipped_palette_loads_and_detects_stale_texels() {
+        let mut b = Batch::new();
+        let mut timing = TextureTiming::default();
+        let mut vram = vec![0; 1024 * 512];
+        b.begin(DRAW, 1 << 7, 0);
+        b.flags = TEXTURED;
+        assert!(b.needs_palette());
+        timing.begin(&b);
+        timing.measure(&vram, &mut b);
+        assert_eq!((b.palette_entries, b.misses), (256, 0));
+        assert!(timing.finish_parallel(&mut b));
+        assert!(!b.needs_palette());
+        b.begin(DRAW, 2 << 7, 0);
+        b.flags = TEXTURED;
+        b.push(Span::new(300 * 1024, 1));
+        vram[0] = 0x1234;
+        timing.begin(&b);
+        timing.measure(&vram, &mut b);
+        assert_eq!((b.misses, b.rows[0].transparent), (1, 0));
+        assert!(timing.finish_parallel(&mut b));
+        vram[0] = 0;
+        timing.begin(&b);
+        timing.measure(&vram, &mut b);
+        assert_eq!((b.misses, b.rows[0].transparent), (0, 0));
+        assert!(!timing.finish_parallel(&mut b));
     }
 }
