@@ -1,5 +1,7 @@
 //! PS1 sound processor. Register offsets are bytes from 0x1f801c00.
 
+mod adpcm;
+pub use adpcm::AdpcmFilter;
 mod gaussian;
 mod voice;
 use voice::Voice;

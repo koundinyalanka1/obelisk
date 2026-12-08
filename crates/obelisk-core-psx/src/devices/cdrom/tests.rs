@@ -416,3 +416,138 @@ fn missing_sector_raises_a_drive_error_and_cannot_rearm_the_old_sector() {
     assert_eq!(cd.available(), 0);
     assert_eq!(cd.sector_request(), None);
 }
+
+/// Eight 4-bit sound units per group. Even units carry +3, odd units -2.
+fn xa_sector(coding: u8) -> CdSector {
+    let mut sector = [0; 2352];
+    sector[15] = 2;
+    sector[16..24].copy_from_slice(&[1, 3, 0x64, coding, 1, 3, 0x64, coding]);
+    for group in sector[24..24 + 18 * 128].as_chunks_mut::<128>().0 {
+        if coding & 16 == 0 {
+            group[16..].fill(0xe3);
+        } else {
+            for row in group[16..].as_chunks_mut::<4>().0 {
+                row.copy_from_slice(&[0x30, 0xe0, 0x30, 0xe0]);
+            }
+        }
+    }
+    sector
+}
+
+#[test]
+fn xa_coding_modes_produce_the_full_sector_at_the_spu_clock() {
+    for (coding, length) in [
+        (0, 4704),
+        (1, 2352),
+        (4, 9408),
+        (5, 4704),
+        (0x10, 2352),
+        (0x11, 1176),
+        (0x14, 4704),
+        (0x15, 2352),
+    ] {
+        let mut decoder = xa::XaDecoder::new();
+        decoder.decode(&xa_sector(coding));
+        let frames: Vec<_> = (0..length).map(|_| decoder.sample()).collect();
+        assert_ne!(frames[length - 1], [0, 0]);
+        assert_eq!(decoder.sample(), [0, 0]);
+        if coding & 1 == 0 {
+            assert!(frames.iter().all(|s| s[0] == s[1]));
+            assert!(frames.iter().any(|s| s[0] < -7500));
+            assert!(frames.iter().any(|s| s[0] > 11000));
+        } else {
+            // One complete phase cycle for a constant +0x3000/-0x2000 input.
+            let cycle = [
+                [11120, -7426],
+                [11135, -7442],
+                [11117, -7427],
+                [11135, -7442],
+                [11120, -7427],
+                [11130, -7435],
+                [11130, -7435],
+            ];
+            for (i, sample) in frames.iter().enumerate().skip(42) {
+                assert_eq!(*sample, cycle[i % 7], "coding {coding:#04x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn xa_filter_routes_selected_audio_without_asserting_data_ready() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(DiscToc::from_timeline(&[0], 0, 600).unwrap(), None);
+    for (op, params) in [(0x0e, &[0x48][..]), (0x0d, &[1, 3]), (0x06, &[])] {
+        exchange(&mut cd, op, params, ACK_STOPPED);
+        acknowledge(&mut cd, 7);
+    }
+    let mut sector = xa_sector(1);
+    sector[17] = 2;
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    cd.supply(&sector, Some(SectorFormat::Mode2));
+    assert_eq!(flags(&mut cd) & 7, 0);
+    assert!((0..60).all(|_| cd.audio_sample() == [0; 2]));
+
+    sector[17] = 3;
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    assert_eq!(cd.sector_request(), Some(1));
+    cd.supply(&sector, Some(SectorFormat::Mode2));
+    assert_eq!(flags(&mut cd) & 7, 0);
+    assert_eq!(cd.available(), 0);
+    select(&mut cd, 3);
+    cd.write(3, 1).unwrap();
+    assert!((0..40).all(|_| cd.audio_sample() == [0; 2]));
+    cd.write(3, 0).unwrap();
+    let [l, r] = cd.audio_sample();
+    assert_eq!([l, r], [11130, -7435]);
+
+    sector[18] = 0x48; // Interleaved data still reaches DMA.
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    cd.supply(&sector, Some(SectorFormat::Mode2));
+    assert_eq!(flags(&mut cd) & 7, 1);
+    acknowledge(&mut cd, 7);
+    select(&mut cd, 0);
+    cd.write(3, 0x80).unwrap();
+    assert_eq!(cd.available(), 2048);
+    cd.reset();
+    assert_eq!(cd.audio_sample(), [0; 2]);
+}
+
+#[test]
+fn xa_history_crosses_sector_boundaries_until_cleared() {
+    let mut decoder = xa::XaDecoder::new();
+    decoder.decode(&xa_sector(1));
+    for _ in 0..2352 {
+        decoder.sample();
+    }
+    let mut predicted = xa_sector(1);
+    for group in predicted[24..24 + 18 * 128].as_chunks_mut::<128>().0 {
+        group[..16].fill(0x10);
+        group[16..].fill(0);
+    }
+    decoder.decode(&predicted);
+    let frames: Vec<_> = (0..50).map(|_| decoder.sample()).collect();
+    assert!(frames[28][0] > 1000 && frames[28][1] < -1000);
+    decoder.clear();
+    decoder.decode(&predicted);
+    assert!((0..2352).all(|_| decoder.sample() == [0; 2]));
+}
+
+#[test]
+fn realtime_sector_can_be_read_as_data_when_xa_and_filter_are_off() {
+    for (mode, expected_irq) in [(0x20, 1), (0x28, 0)] {
+        let mut cd = drive(Tray::Empty);
+        cd.mount(DiscToc::from_timeline(&[0], 0, 600).unwrap(), None);
+        for (op, params) in [(0x0e, &[mode][..]), (0x0d, &[1, 3]), (0x1b, &[])] {
+            exchange(&mut cd, op, params, ACK_STOPPED);
+            acknowledge(&mut cd, 7);
+        }
+        cd.advance(disc::SECTOR_TICKS).unwrap();
+        cd.supply(&xa_sector(1), Some(SectorFormat::Mode2));
+        assert_eq!(flags(&mut cd) & 7, expected_irq);
+        select(&mut cd, 0);
+        cd.write(3, 0x80).unwrap();
+        assert_eq!(cd.available(), if mode == 0x20 { 2340 } else { 0 });
+        assert!((0..60).all(|_| cd.audio_sample() == [0; 2]));
+    }
+}

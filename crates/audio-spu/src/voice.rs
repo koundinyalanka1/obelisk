@@ -1,8 +1,7 @@
 //! One SPU ADPCM voice. Sample history survives block boundaries and loops.
-use super::gaussian::GAUSS;
+use super::{AdpcmFilter, gaussian::GAUSS};
 
 const SAMPLES: usize = 28;
-const FILTER: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Phase {
@@ -106,14 +105,7 @@ impl Voice {
 
     fn decode(&mut self, ram: &[u16], regs: &mut [u16]) {
         let header = ram[self.address];
-        let shift = match header & 15 {
-            0..=12 => header & 15,
-            _ => 9,
-        };
-        let (a, b) = FILTER
-            .get(usize::from((header >> 4) & 7))
-            .copied()
-            .unwrap_or_default();
+        let filter = AdpcmFilter::new(header as u8);
         self.flags = (header >> 8) as u8;
         if self.flags & 4 != 0 {
             regs[7] = (self.address / 4) as u16;
@@ -122,9 +114,7 @@ impl Voice {
         for i in 0..SAMPLES {
             let packed = ram[self.address + 1 + i / 4];
             let nibble = ((packed >> (4 * (i % 4))) << 12) as i16;
-            let predicted = i32::from(self.samples[i + 2]) * a + i32::from(self.samples[i + 1]) * b;
-            let value = i32::from(nibble >> shift) + ((predicted + 32) >> 6);
-            self.samples[i + 3] = value.clamp(-32768, 32767) as i16;
+            self.samples[i + 3] = filter.decode(nibble, self.samples[i + 2], self.samples[i + 1]);
         }
         self.need_block = false;
     }

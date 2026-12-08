@@ -1,6 +1,8 @@
 //! Command, response and sector FIFOs for the PS1-compatible optical drive.
 
 mod disc;
+mod xa;
+mod xa_coefficients;
 use disc::Mounted;
 use obelisk_media::{CdSector, DiscToc, Region, SectorFormat};
 
@@ -204,8 +206,7 @@ impl Cdrom {
             if let Some(response) = drive.accept_audio(data, kind, self.mode) {
                 self.queue_play_response(response);
             }
-        } else {
-            let response = drive.accept(data, kind, self.mode);
+        } else if let Some(response) = drive.accept(data, kind, self.mode) {
             self.deliver(response);
         }
     }
@@ -222,7 +223,9 @@ impl Cdrom {
         let Some(drive) = &mut self.mounted else {
             return [0; 2];
         };
-        let [l, r] = drive.audio_sample(self.mode & 0x80 != 0).map(i32::from);
+        let [l, r] = drive
+            .audio_sample(self.mode & 0x80 != 0, self.adpctl != 0)
+            .map(i32::from);
         let [ll, lr, rr, rl] = self.applied_volume.map(i32::from);
         [l * ll + r * rl, l * lr + r * rr].map(|v| (v >> 7).clamp(-32768, 32767) as i16)
     }

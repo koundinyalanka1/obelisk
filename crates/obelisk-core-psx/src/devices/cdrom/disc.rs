@@ -1,4 +1,5 @@
 //! Mounted track layout, optical head and the controller's two sector buffers.
+use super::xa::XaDecoder;
 use super::{INT_ACKNOWLEDGE, INT_COMPLETE, INT_ERROR, Response, SECOND_GETID, Scheduled};
 use obelisk_media::{CdSector, DiscToc, Region, SectorFormat};
 
@@ -34,6 +35,7 @@ pub(crate) struct Mounted {
     reading: bool,
     playing: bool,
     muted: bool,
+    xa: XaDecoder,
     audio: CdSector,
     audio_pos: usize,
     ticks: u32,
@@ -58,6 +60,7 @@ impl Mounted {
             reading: false,
             playing: false,
             muted: false,
+            xa: XaDecoder::new(),
             audio: [0; 2352],
             audio_pos: 2352,
             ticks: 0,
@@ -83,6 +86,7 @@ impl Mounted {
         self.audio_pos = 2352;
         self.ticks = 0;
         self.filter = [0; 2];
+        self.xa.clear();
         self.length = 0;
         self.pos = 0;
         self.end = 0;
@@ -107,8 +111,12 @@ impl Mounted {
         self.next
     }
 
-    pub(super) fn audio_sample(&mut self, double: bool) -> [i16; 2] {
-        if !self.playing || self.audio_pos >= self.audio.len() {
+    pub(super) fn audio_sample(&mut self, double: bool, xa_mute: bool) -> [i16; 2] {
+        if !self.playing {
+            let frame = self.xa.sample();
+            return if self.muted || xa_mute { [0; 2] } else { frame };
+        }
+        if self.audio_pos >= self.audio.len() {
             return [0; 2];
         }
         let [a, b, c, d] = self.audio[self.audio_pos..self.audio_pos + 4]
@@ -236,7 +244,15 @@ impl Mounted {
         data: &CdSector,
         kind: Option<SectorFormat>,
         mode: u8,
-    ) -> Response {
+    ) -> Option<Response> {
+        let realtime_audio = kind == Some(SectorFormat::Mode2) && data[18] & 0x44 == 0x44;
+        if realtime_audio && mode & 0x48 != 0 {
+            if mode & 0x40 != 0 && (mode & 8 == 0 || data[16..18] == self.filter) {
+                self.xa.decode(data);
+            }
+            self.advance_sector(data, kind, mode);
+            return None;
+        }
         let range = match (kind, mode & 0x20 != 0) {
             (Some(SectorFormat::Mode1 | SectorFormat::Mode2), true) => 12..2352,
             (Some(SectorFormat::Mode1), false) => 16..2064,
@@ -246,16 +262,20 @@ impl Mounted {
                 self.reading = false;
                 self.header = None;
                 self.length = 0;
-                return Response::new(INT_ERROR, &[self.stat() | 1, 4]);
+                return Some(Response::new(INT_ERROR, &[self.stat() | 1, 4]));
             }
         };
+        self.advance_sector(data, kind, mode);
+        self.length = range.len();
+        self.sector[..self.length].copy_from_slice(&data[range]);
+        Some(Response::new(1, &[self.stat()]))
+    }
+
+    fn advance_sector(&mut self, data: &CdSector, kind: Option<SectorFormat>, mode: u8) {
         self.last = Some(self.next);
         self.update_header(data, kind);
         self.next += 1;
         self.ticks = SECTOR_TICKS >> (mode >> 7);
-        self.length = range.len();
-        self.sector[..self.length].copy_from_slice(&data[range]);
-        Response::new(1, &[self.stat()])
     }
 
     fn update_header(&mut self, data: &CdSector, kind: Option<SectorFormat>) {
@@ -313,6 +333,7 @@ impl Mounted {
                 } else if let Some(target) = self.target.take() {
                     self.next = target;
                 }
+                self.xa.clear();
                 self.motor = true;
                 self.reading = false;
                 self.playing = true;
@@ -323,6 +344,7 @@ impl Mounted {
                 (ack, None)
             }
             (0x06 | 0x1b, []) => {
+                self.xa.clear();
                 if let Some(target) = self.target.take() {
                     self.next = target;
                 }
@@ -335,6 +357,7 @@ impl Mounted {
             }
             (0x07, []) if self.motor => (Response::new(INT_ERROR, &[stat | 1, 0x20]), None),
             (0x07..=0x09, []) => {
+                self.xa.clear();
                 // Completion delays in system clocks (psx-spx PAL PSone
                 // measurements). Software may poll DMA between INT3 and INT2.
                 let double = mode & 0x80 != 0;
@@ -417,6 +440,7 @@ impl Mounted {
                 (Response::new(INT_ACKNOWLEDGE, &[stat, m, s]), None)
             }
             (0x15 | 0x16, []) => {
+                self.xa.clear();
                 if let Some(target) = self.target.take() {
                     self.next = target;
                 }
