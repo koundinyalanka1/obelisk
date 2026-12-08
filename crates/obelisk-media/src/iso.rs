@@ -1,4 +1,4 @@
-use crate::{Console, MediaError, MediaResult, Sector, SectorReader};
+use crate::{Console, MediaError, MediaResult, Region, Sector, SectorReader};
 
 #[cfg(test)]
 mod tests;
@@ -74,7 +74,7 @@ impl Entry {
     }
 }
 
-fn record(data: &[u8], volume_blocks: u32) -> MediaResult<(&[u8], Entry)> {
+fn record_name(data: &[u8]) -> MediaResult<&[u8]> {
     if data.len() < 34 || data.len() != usize::from(data[0]) || !data.len().is_multiple_of(2) {
         return Err(MediaError::Invalid);
     }
@@ -86,6 +86,12 @@ fn record(data: &[u8], volume_blocks: u32) -> MediaResult<(&[u8], Entry)> {
     {
         return Err(MediaError::Invalid);
     }
+    Ok(&data[33..end])
+}
+
+// Only interpret extent metadata for entries on the boot path. Some mastered
+// discs set nonstandard flags on unrelated asset directories.
+fn entry(data: &[u8], name: &[u8], volume_blocks: u32) -> MediaResult<Entry> {
     let flags = data[25];
     if flags & 0x60 != 0 || flags & 6 == 6 {
         return Err(MediaError::Invalid);
@@ -102,14 +108,13 @@ fn record(data: &[u8], volume_blocks: u32) -> MediaResult<(&[u8], Entry)> {
             .ok_or(MediaError::Invalid)?,
         bytes: both32(data, 10)?,
     };
-    let name = &data[33..end];
     if !extent.within(volume_blocks)
         || (directory && extent.bytes == 0)
         || (!directory && matches!(name, [0] | [1]))
     {
         return Err(MediaError::Invalid);
     }
-    Ok((name, Entry { extent, directory }))
+    Ok(Entry { extent, directory })
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +148,9 @@ impl Volume {
                 return Err(MediaError::Invalid);
             }
         }
-        let (name, root) = record(&data[156..190], blocks)?;
+        let root_record = &data[156..190];
+        let name = record_name(root_record)?;
+        let root = entry(root_record, name, blocks)?;
         if !matches!(name, [0]) || !root.directory {
             return Err(MediaError::Invalid);
         }
@@ -336,12 +343,14 @@ impl<R: SectorReader> Reader<'_, R> {
                     break;
                 }
                 let (this, rest) = records.split_at_checked(len).ok_or(MediaError::Invalid)?;
-                let (id, entry) = record(this, volume.blocks)?;
-                if !matches!(id, [0] | [1]) && wanted.matches(Name::parse(id)?) {
+                let id = record_name(this)?;
+                if matches!(id, [0] | [1]) {
+                    entry(this, id, volume.blocks)?;
+                } else if wanted.matches(Name::parse(id)?) {
                     if found.is_some() {
                         return Err(MediaError::Ambiguous);
                     }
-                    found = Some(entry);
+                    found = Some(entry(this, id, volume.blocks)?);
                 }
                 records = rest;
             }
@@ -382,19 +391,20 @@ impl<R: SectorReader> Reader<'_, R> {
         Ok(())
     }
 
-    fn psx(&mut self, file: Extent) -> MediaResult<()> {
+    fn psx(&mut self, file: Extent) -> MediaResult<Option<Region>> {
         file.check_range(0, BLOCK as u32)?;
         let header = self.sector(file.lba)?;
         if !header.starts_with(b"PS-X EXE") {
             return Err(MediaError::Invalid);
         }
         let payload = le32(header, 0x1c);
+        let region = Region::from_exe_header(header);
         if payload == 0 {
             return Err(MediaError::Invalid);
         }
         file.check_range(BLOCK as u32, payload)?;
         self.sector(file.lba + 1 + (payload - 1) / BLOCK as u32)?;
-        Ok(())
+        Ok(region)
     }
 
     fn elf(&mut self, file: Extent) -> MediaResult<()> {
@@ -454,7 +464,11 @@ impl<R: SectorReader> Reader<'_, R> {
         Ok(())
     }
 
-    fn boot(&mut self, volume: Volume, config: Extent) -> MediaResult<(Console, Extent)> {
+    fn boot(
+        &mut self,
+        volume: Volume,
+        config: Extent,
+    ) -> MediaResult<(Console, Extent, Option<Region>)> {
         if config.bytes > MAX_CONFIG as u32 {
             return Err(MediaError::Limit);
         }
@@ -462,11 +476,23 @@ impl<R: SectorReader> Reader<'_, R> {
         let text = &mut buf[..config.bytes as usize];
         self.read_at(config, 0, text)?;
         let (console, path) = boot_record(text)?;
-        Ok((console, self.resolve(volume, path)?))
+        let basename = path
+            .rsplit(|&c| separator(c))
+            .next()
+            .ok_or(MediaError::Invalid)?;
+        let product_region = Region::from_boot_name(Name::parse(basename)?.base);
+        Ok((console, self.resolve(volume, path)?, product_region))
     }
 }
 
 pub fn identify(disc: &mut impl SectorReader) -> MediaResult<Console> {
+    Ok(identify_boot(disc)?.0)
+}
+
+/// Verified console and, for PS1, a territory hint from the boot executable.
+/// Prefer the release's product code to the optional SDK region string, which
+/// a localized executable can retain from its original Japanese build.
+pub fn identify_boot(disc: &mut impl SectorReader) -> MediaResult<(Console, Option<Region>)> {
     let mut reader = Reader {
         blocks: disc.sector_count(),
         span: disc.disc_span().max(disc.sector_count()),
@@ -475,17 +501,24 @@ pub fn identify(disc: &mut impl SectorReader) -> MediaResult<Console> {
         cached: None,
     };
     let volume = reader.volume()?;
-    let (console, executable) = match reader.find(volume, volume.root, b"SYSTEM.CNF")? {
-        Some(entry) => reader.boot(volume, entry.file()?)?,
-        None => {
-            let fallback = reader.find(volume, volume.root, b"PSX.EXE")?;
-            let file = fallback.ok_or(MediaError::Unrecognized)?.file()?;
-            (Console::Ps1, file)
+    let (console, executable, product_region) =
+        match reader.find(volume, volume.root, b"SYSTEM.CNF")? {
+            Some(entry) => reader.boot(volume, entry.file()?)?,
+            None => {
+                let fallback = reader.find(volume, volume.root, b"PSX.EXE")?;
+                let file = fallback.ok_or(MediaError::Unrecognized)?.file()?;
+                (Console::Ps1, file, None)
+            }
+        };
+    let region = match console {
+        Console::Ps1 => {
+            let header_region = reader.psx(executable)?;
+            product_region.or(header_region)
+        }
+        Console::Ps2 => {
+            reader.elf(executable)?;
+            None
         }
     };
-    match console {
-        Console::Ps1 => reader.psx(executable)?,
-        Console::Ps2 => reader.elf(executable)?,
-    }
-    Ok(console)
+    Ok((console, region))
 }

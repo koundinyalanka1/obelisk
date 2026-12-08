@@ -12,6 +12,10 @@ The core publishes the 2 MiB of main RAM and a separate 1 KiB scratchpad descrip
 
 The core explicitly disables achievements during qualification. RetroPal now honors that declaration before loading a set or evaluating a frame. Its PS1 disc hasher produced identifiers for all nine supplied CUE/CHD images. Six matched the public hash lists for [Castlevania](https://retroachievements.org/game/11240/hashes), [Crash Bandicoot](https://retroachievements.org/game/10434/hashes), [FIFA 98](https://retroachievements.org/game/22016/hashes), [Grand Theft Auto](https://retroachievements.org/game/10437/hashes), [Need for Speed](https://retroachievements.org/game/14732/hashes) and [Tekken 3](https://retroachievements.org/game/11259/hashes). Gameplay timing, real game achievement evaluation and mobile Hardcore qualification remain open.
 
+### First voice playback increment
+
+The shared SPU will clock 24 voices at one stereo sample per 768 system clocks. Each voice needs its ADPCM predictor history, one decoded block, a fractional pitch counter, a repeat address and envelope state. The existing register file supplies key, pitch, volume and ADSR controls. The session will drain a bounded stereo buffer into both Libretro audio callbacks after releasing the machine lock. Tests will cover signed ADPCM, block boundaries, key-on and release, stereo output, reset replay and callback counts. A release benchmark will run all 24 voices at normal pitch. CD audio and reverb follow on the same mixer. [SPU register and signal formats](https://psx-spx.consoledev.net/soundprocessingunitspu/)
+
 ## PS1 disc boot
 
 On 8 December 2026 the macOS arm64 release library booted the two supplied North American CUE sets from the SCPH-5501 reset vector. RetroPal’s read-only VFS adapter supplied all content. Each run replayed twice with identical guest RAM, memory-card contents, audio-frame count and halt.
@@ -57,6 +61,23 @@ The European NBA Fastbreak ’98 CUE set has one data track and four audio track
 Castlevania – Symphony of the Night (USA) boots `SLUS_000.67` under SCPH-5501. The original halt at field 929 came from GP1(10h) index 3 reading the drawing area after a GPU reset. The shared GPU now retains the known upper bits for this query. This matches the SCPH-5501 reset measurements and still preserves high bits supplied by a previous VRAM read. The game reaches its New Game and memory-card screen at field 2,999. After starting a file, field 4,699 shows Richter Belmont standing at the foot of the castle stairs. Holding Left for fields 4,550–4,679 moved Richter up the staircase and scrolled the background in the capture at the same field. The data-track SHA-1 is `f967119e006695a59a6442237f9fc7c7811cf7bf`. [GPU state capture, 01S10 and 07SRS](https://psx.wiki/tests/gpu-state/)
 
 Crash Bandicoot passed raw and overall CHD verification (overall SHA-1 `11666bd8d561f5fedbbd49d9d21d32a3c0848fe6`). Its ISO and track lengths agree at 112,311 sectors, and the named `SCUS_949.00` extent contains a PS-X EXE header. Four root directories, `S0` through `S3`, set both the directory and associated-file bits (07h). The default core rejected the malformed directory records before boot. [ECMA-119 §10.1.7](https://ecma-international.org/wp-content/uploads/ECMA-119_5th_edition_december_2024.pdf#page=49)
+
+### Booting the supplied remastered CHDs and three additional games
+
+The boot reader now validates directory record framing and names throughout the search, and follows only the extents of entries on the boot path. A root, parent or selected directory with unusable metadata still fails. When sector 4 has been replaced, the emulated drive can identify territory from the verified boot program. The original CHDs and their sectors remain read-only. In particular, One Piece names the European release `SLES_038.07` but carries a Japanese SDK string. The product code identifies that disc as European.
+
+The macOS arm64 release core ran each accepted disc twice through RetroPal's VFS and desktop Vulkan with scripted RetroPad input. Crash and FIFA selected SCPH-5501. One Piece and Dragon Ball Z selected OpenBIOS.
+
+| Supplied image | Last confirmed screen or media limit |
+|---|---|
+| Crash Bandicoot | N. Sanity Beach loading screen at field 2,999. Field 3,949 showed Crash, crates, beach scenery and the pause overlay after a Start press. |
+| FIFA 98 | USA/Mexico team selection at field 2,999, then controller selection for the friendly at field 3,949. |
+| One Piece – Grand Battle | The game's title screen at field 2,999. |
+| Dragon Ball Z – The Legend | Mode selection at field 2,499 and the Episode 1 introduction at field 4,049. |
+| Contra – Legacy of War | The image stores 31,623 sectors. The ISO declares 199,325, with the first referenced music file at LBA 31,773. The core refused the incomplete disc. |
+| Doom | The CHD contains two Mode 2 data tracks of 822 and 34,967 sectors. The second continues the on-disc addresses of the first. The ISO declares 123,626 sectors, and its later tracks are absent. The current reader refuses multiple data tracks. |
+
+The three new CHDs passed both checks in `chdman verify`. RetroPal's PS1 hashes were `4873f397b1af672ecd5ef1b4d9ca6d56` (Contra), `e48bc1ffd56f43adddf7be719d68d288` (Doom) and `c49cb36229ef7d8e0c5905f54d1eb182` (Dragon Ball Z). Doom matches the supported USA Rev 1 executable despite its missing tracks. [Doom supported hash](https://retroachievements.org/game/11256/hashes)
 
 The reset change passed `scripts/build.sh check msrv bench cross`. Android 16 arm64 with 16 KiB pages and iOS Simulator each passed 381 default-feature tests and 390 all-feature tests. The C release probes checked 302 default and 303 diagnostic frames on each platform using Vulkan and native Metal respectively. All Apple and Android packages rebuilt.
 

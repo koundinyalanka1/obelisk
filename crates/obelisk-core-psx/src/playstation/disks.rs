@@ -29,14 +29,17 @@ impl Disks {
     }
 }
 
-pub(super) fn territory(disc: &mut Disc<File>) -> Option<Option<Region>> {
+pub(super) fn territory(
+    disc: &mut Disc<File>,
+    boot_region: Option<Region>,
+) -> Option<Option<Region>> {
     // Two BCD digits for minutes, including the 150-sector lead-in.
     if disc.toc().leadout() >= 100 * 60 * 75 - 150 {
         return None;
     }
     let mut license = [0; 2048];
     disc.read_user_sector(4, &mut license).ok()?;
-    Some(Region::from_license(&license))
+    Some(Region::from_license(&license).or(boot_region))
 }
 
 fn verify(
@@ -47,10 +50,11 @@ fn verify(
     let Content::Disc(mut disc) = open_content(&vfs, path).ok()? else {
         return None;
     };
-    if identify(&mut disc).ok()? != Console::Ps1 {
+    let (console, boot_region) = identify_boot(&mut disc).ok()?;
+    if console != Console::Ps1 {
         return None;
     }
-    let region = territory(&mut disc)?;
+    let region = territory(&mut disc, boot_region)?;
     if bios.is_some() && bios != region {
         return None;
     }

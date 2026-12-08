@@ -121,6 +121,36 @@ pub enum Region {
 }
 
 impl Region {
+    /// Sony's product code in a boot path (e.g. SLES_038.07). Callers verify
+    /// that SYSTEM.CNF actually names a readable PS-X EXE before using it.
+    pub(super) fn from_boot_name(name: &[u8]) -> Option<Self> {
+        let name: &[u8; 11] = name.try_into().ok()?;
+        if name[4] != b'_'
+            || name[8] != b'.'
+            || !name[5..8].iter().chain(&name[9..]).all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let mut code: [u8; 4] = name[..4].try_into().ok()?;
+        code.make_ascii_uppercase();
+        match &code {
+            b"SCUS" | b"SLUS" => Some(Self::NorthAmerica),
+            b"SCES" | b"SLES" => Some(Self::Europe),
+            b"SCPS" | b"SLPS" | b"SLPM" => Some(Self::Japan),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_exe_header(header: &super::Sector) -> Option<Self> {
+        let title = header[0x4c..].split(|&c| c == 0).next()?;
+        match title.strip_prefix(b"Sony Computer Entertainment Inc. for ")? {
+            b"North America area" => Some(Self::NorthAmerica),
+            b"Europe area" => Some(Self::Europe),
+            b"Japan area" => Some(Self::Japan),
+            _ => None,
+        }
+    }
+
     pub fn from_license(sector: &super::Sector) -> Option<Self> {
         let license = sector[..80].split(|&b| b == 0).next()?;
         let matches = |text: &[u8]| {

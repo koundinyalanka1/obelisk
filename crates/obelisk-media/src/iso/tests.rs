@@ -199,6 +199,34 @@ fn flat(console: Console, config: &[u8]) -> Sparse {
 }
 
 #[test]
+fn territory_hints_require_a_verified_boot_program() {
+    let title = b"Sony Computer Entertainment Inc. for Japan area";
+    for (name, expected) in [
+        ("sles_038.07", Region::Europe),
+        ("SCUS_949.00", Region::NorthAmerica),
+        ("SLPS_000.01", Region::Japan),
+        ("SLUS_bad.00", Region::Japan), // only the header identifies this one
+    ] {
+        let config = format!("BOOT = cdrom:\\{name};1\r\n");
+        let mut disc = flat(Console::Ps1, config.as_bytes());
+        let record = dir_record(name.as_bytes(), EXE, 4096, 0);
+        append(disc.block(ROOT), &record);
+        disc.block(EXE)[0x4c..0x4c + title.len()].copy_from_slice(title);
+        assert_eq!(identify_boot(&mut disc), Ok((Console::Ps1, Some(expected))));
+        disc.block(EXE)[0] = 0;
+        assert_eq!(identify_boot(&mut disc), Err(MediaError::Invalid));
+    }
+    assert_eq!(
+        identify_boot(&mut flat(Console::Ps1, BOOT)),
+        Ok((Console::Ps1, None))
+    );
+    assert_eq!(
+        identify_boot(&mut flat(Console::Ps2, BOOT2)),
+        Ok((Console::Ps2, None))
+    );
+}
+
+#[test]
 fn ps1_configuration_spans_sectors_and_names_ignore_case() {
     let mut config = vec![b'#'; BLOCK - 4];
     config.extend_from_slice(b"\r\nbOoT\t = CDroM:gAmE.bIn\r\nVIDEO=NTSC\0\0");
@@ -417,6 +445,20 @@ fn directory_record_lengths_flags_and_sector_padding_are_checked() {
     let mut disc = flat(Console::Ps1, BOOT);
     dual32(disc.block(16), 156 + 10, 99);
     assert_eq!(identify(&mut disc), Err(MediaError::Invalid));
+}
+
+#[test]
+fn unused_asset_directory_flags_do_not_prevent_boot_file_lookup() {
+    let mut disc = flat(Console::Ps1, BOOT);
+    append(disc.block(ROOT), &dir_record(b"S0", ROOT + 1, 2048, 7));
+    assert_eq!(identify(&mut disc), Ok(Console::Ps1));
+    assert!(!disc.reads.contains(&(ROOT + 1)));
+
+    // The same directory must have usable metadata if the boot path enters it.
+    let mut disc = flat(Console::Ps1, b"BOOT = cdrom:\\S0\\GAME.EXE;1");
+    append(disc.block(ROOT), &dir_record(b"S0", ROOT + 1, 2048, 7));
+    assert_eq!(identify(&mut disc), Err(MediaError::Invalid));
+    assert!(!disc.reads.contains(&(ROOT + 1)));
 }
 
 #[test]

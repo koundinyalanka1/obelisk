@@ -14,7 +14,7 @@ use obelisk_abi::raw::{
     RetroMemoryDescriptor, RetroMemoryMap, RetroMessage, RetroSystemAvInfo, RetroSystemTiming,
     SetRumbleState,
 };
-use obelisk_media::{Console, Content, Disc, SectorReader, identify, open_content};
+use obelisk_media::{Console, Content, Disc, SectorReader, identify_boot, open_content};
 use std::io::Write;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
@@ -426,7 +426,8 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
             Some(path) => match open_content(&vfs?, path).ok()? {
                 Content::PsxExe(mut file) => Machine::load(&mut file).ok()?,
                 Content::Disc(mut disc) => {
-                    if identify(&mut disc).ok()? == Console::Ps2 {
+                    let (console, boot_region) = identify_boot(&mut disc).ok()?;
+                    if console == Console::Ps2 {
                         return Some(Candidate::Ps2);
                     }
                     if !probing(epoch) {
@@ -436,7 +437,7 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                         const MESSAGE: &str = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
                         return Some(Candidate::Refused(MESSAGE.into()));
                     };
-                    let region = disks::territory(&mut disc)?;
+                    let region = disks::territory(&mut disc, boot_region)?;
                     let firmware = match super::firmware::lookup(env, vfs, epoch, Some((&dir, region))) {
                         Ok(firmware) if probing(epoch) => firmware,
                         Ok(_) => return None,
