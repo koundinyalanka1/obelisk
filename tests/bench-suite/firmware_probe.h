@@ -222,12 +222,19 @@ static struct {
     uint64_t hash;
     size_t nonzero;
     unsigned peak;
+    FILE *capture;
+    uint8_t field[1024 * 4];
 } operator_pcm;
 
 static void RETRO_CALLCONV operator_sample(int16_t l, int16_t r)
 {
     CHECK(frame.active && frame.audio_frames < frame.expected_audio_frames);
     uint32_t pair = (uint16_t)l | ((uint32_t)(uint16_t)r << 16);
+    if (operator_pcm.capture) {
+        uint8_t *out = operator_pcm.field + frame.audio_frames * 4;
+        for (unsigned i = 0; i < 4; ++i)
+            out[i] = (uint8_t)(pair >> (8 * i));
+    }
     operator_pcm.hash = (operator_pcm.hash ^ pair) * UINT64_C(1099511628211);
     operator_pcm.nonzero += pair != 0;
     unsigned peak = (unsigned)(abs(l) > abs(r) ? abs(l) : abs(r));
@@ -373,6 +380,9 @@ static enum operator_result check_operator_content(const char *system_dir, const
         unsigned fields = 0;
         const char *measure = getenv("OBELISK_OPERATOR_MEASURE_FROM");
         unsigned first = measure ? (unsigned)strtoul(measure, NULL, 10) : max_fields;
+        const char *pcm_path = replay ? NULL : getenv("OBELISK_OPERATOR_PCM");
+        const char *pcm_from = getenv("OBELISK_OPERATOR_PCM_FROM");
+        unsigned capture_from = pcm_from ? (unsigned)strtoul(pcm_from, NULL, 10) : 0;
         size_t start_audio = 0;
         struct timespec start;
         while (fields < max_fields && !frontend.messages) {
@@ -381,12 +391,22 @@ static enum operator_result check_operator_content(const char *system_dir, const
                 start_audio = audio;
             }
             frontend.pad_buttons[0] = operator_buttons(fields);
+            if (pcm_path && fields == capture_from) {
+                operator_pcm.capture = fopen(pcm_path, "wb");
+                CHECK(operator_pcm.capture);
+            }
             frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
             core.retro_run();
             frame.active = false;
             CHECK(frame.videos == 1 && frame.audio_frames > 0 && frame.polls == 1);
+            if (operator_pcm.capture)
+                CHECK(fwrite(operator_pcm.field, 4, frame.audio_frames, operator_pcm.capture) == frame.audio_frames);
             audio += frame.audio_frames;
             ++fields;
+        }
+        if (operator_pcm.capture) {
+            CHECK(fclose(operator_pcm.capture) == 0);
+            operator_pcm.capture = NULL;
         }
         if (fields > first) {
             struct timespec end;

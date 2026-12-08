@@ -160,6 +160,13 @@ class Android:
         run([*self.adb, "shell", f"rm -rf {self.remote}"])
 
 
+def probe_flags(device):
+    if isinstance(device, IosSimulator):
+        return ["-DOBELISK_METAL_PROBE", "-fobjc-arc", SUITE / "metal_probe.m",
+                "-framework", "Foundation", "-framework", "Metal", "-framework", "CoreVideo"]
+    return ["-DOBELISK_VULKAN_PROBE", "-I", SUITE / "upstream", SUITE / "ps1_vulkan_probe.c", "-lvulkan", "-ldl"]
+
+
 def test_executables(device, target, features):
     output = run(["cargo", "test", "--workspace", "--locked", "--offline", "--no-run", "--target", device.triple,
                   "--target-dir", target, "--message-format=json-render-diagnostics", *features],
@@ -214,11 +221,8 @@ def main():
             run_rust_tests(device, build / "tests", [], "default features")
             run_rust_tests(device, build / "tests", ["--all-features"], "all features")
             probe = build / "probe"
-            libs = ["-DOBELISK_VULKAN_PROBE", "-I", SUITE / "upstream", SUITE / "ps1_vulkan_probe.c", "-lvulkan", "-ldl"]
-            if args.platform == "ios-simulator":
-                libs = ["-DOBELISK_METAL_PROBE", "-fobjc-arc", SUITE / "metal_probe.m",
-                        "-framework", "Foundation", "-framework", "Metal", "-framework", "CoreVideo"]
-            run([*device.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", SUITE / "probe.c", "-o", probe, *libs])
+            run([*device.cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", SUITE / "probe.c", "-o", probe,
+                 *probe_flags(device)])
             probe = device.stage(probe)
             check_layout(device, probe, build / "layout")
             work = build / "fixtures"
