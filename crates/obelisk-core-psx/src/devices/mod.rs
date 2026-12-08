@@ -6,6 +6,7 @@ pub(crate) mod gpu;
 pub(crate) mod gte;
 pub(crate) mod iop;
 pub(crate) mod irq;
+pub(crate) mod mdec;
 pub(crate) mod raster;
 pub(crate) mod sio;
 pub(crate) mod timers;

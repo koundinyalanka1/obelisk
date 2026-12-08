@@ -598,12 +598,13 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
     }
     let mut dma = Dma::new();
     let mut spu = audio_spu::Spu::new().unwrap();
+    let mut mdec = crate::devices::mdec::Mdec::new();
     let mut cd = crate::devices::cdrom::Cdrom::new(crate::devices::cdrom::Tray::Open);
     dma.write(Register::Priority, 8 << 8, u32::MAX);
     dma.write(Register::Control(Port::Gpu), 0x0100_0401, u32::MAX);
     for ticks in [9, 1, 1, 1] {
         assert_eq!(
-            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, &mut mdec, false),
             Ok(Some(ticks))
         );
     }
@@ -612,12 +613,12 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
     assert_eq!(gpu.status() & 0x1e00_0000, WRITE_READY | DMA_REQUEST);
     assert_eq!(gpu.read_gp0(), Err(BusFault::Unsupported));
     assert_eq!(
-        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, &mut mdec, false),
         Ok(None)
     ); // the CPU's turn
     for ticks in [9, 1, 1, 1] {
         assert_eq!(
-            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+            dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, &mut mdec, false),
             Ok(Some(ticks))
         );
     }
@@ -633,7 +634,7 @@ fn a_polygon_split_across_list_nodes_continues_in_direction_two_and_finishes_on_
     );
     // The fourth color waits behind it, so direction 2 asks for nothing.
     assert_eq!(
-        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, false),
+        dma.step(&mut ram, &mut gpu, &mut spu, &mut cd, &mut mdec, false),
         Ok(Some(1))
     );
     assert_eq!(gpu.status() & 0x1e00_0000, 0);

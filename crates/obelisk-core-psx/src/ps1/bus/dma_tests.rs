@@ -303,3 +303,71 @@ fn unsupported_gpu_modes_and_commands_do_not_report_success() {
         assert_eq!(b.step_dma(), Ok(None));
     }
 }
+
+#[test]
+fn mdec_dma_receives_tables_and_writes_four_tiles_into_interleaved_rows() {
+    const MDEC: u32 = 0x1f80_1820;
+    const INPUT: u32 = 0x1f80_1080;
+    const OUTPUT: u32 = INPUT + 0x10;
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 0x88);
+    write(&mut b, DICR, 0x0083_0000);
+    write(&mut b, MDEC + 4, 0x6000_0000);
+    for i in 0..32 {
+        write(&mut b, 0x1000 + 4 * i, 0x1010_1010);
+    }
+    write(&mut b, MDEC, 0x4000_0001);
+    arm(&mut b, INPUT, 0x1000, 0x0001_0020, 0x0100_0201);
+    run(&mut b, INPUT, 40);
+    assert_eq!(read(&mut b, MDEC + 4), 0x8004_ffff);
+    write(&mut b, MDEC, 0x6000_0000);
+    for i in 0..32 {
+        write(&mut b, MDEC, if i < 4 { 0x4000_4000 } else { 0 });
+    }
+    b.ram_mut()[0x2ffc..0x3204].fill(0xa5);
+    arm(&mut b, OUTPUT, 0x3000, 0x0004_0020, 0x0100_0200);
+    assert_eq!(b.step_dma(), Ok(None));
+    for (i, value) in [0i16, 0, -64, -32, 0, 32].into_iter().enumerate() {
+        write(
+            &mut b,
+            0x1000 + 4 * i as u32,
+            0xfe00_0400 | (u32::from(value as u16) & 1023),
+        );
+    }
+    write(&mut b, MDEC, 0x3800_0006);
+    arm(&mut b, INPUT, 0x1000, 0x0001_0006, 0x0100_0201);
+    run(&mut b, OUTPUT, 160);
+    for y in 0..16 {
+        for x in 0..16 {
+            let gray = 8 + (2 * (y / 8) + x / 8) * 4;
+            let expected = gray * 0x421;
+            assert_eq!(b.read(0x3000 + 2 * (16 * y + x), Width::Half), Ok(expected));
+        }
+    }
+    assert_eq!(read(&mut b, 0x2ffc), 0xa5a5_a5a5);
+    assert_eq!(read(&mut b, 0x3200), 0xa5a5_a5a5);
+    assert_eq!(read(&mut b, OUTPUT), 0x3200);
+    assert_eq!(read(&mut b, DICR), 0x8383_0000);
+}
+
+#[test]
+fn chopped_burst_updates_visible_counts_and_releases_cpu_for_its_window() {
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 0x800);
+    write(&mut b, GP1, 0x0400_0002);
+    arm(&mut b, GPU, 0x2000, 0x3456_0003, 0x1121_0101);
+    for word in 1..=2 {
+        assert_eq!(b.step_dma(), Ok(Some(1)));
+        b.io.advance(1).unwrap();
+        assert_eq!(read(&mut b, GPU), 0x2000 + 4 * word);
+        assert_eq!(read(&mut b, GPU + 4), 0x3456_0003 - word);
+    }
+    for _ in 0..4 {
+        assert_eq!(b.step_dma(), Ok(None));
+        b.io.advance(1).unwrap();
+    }
+    assert_eq!(b.step_dma(), Ok(Some(1)));
+    assert_eq!(read(&mut b, GPU), 0x200c);
+    assert_eq!(read(&mut b, GPU + 4), 0x3456_0000);
+    assert_eq!(read(&mut b, GPU + 8), 0x0021_0101);
+}

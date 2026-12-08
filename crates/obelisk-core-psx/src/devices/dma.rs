@@ -1,4 +1,5 @@
 use super::cdrom::Cdrom;
+use super::mdec::Mdec;
 use audio_spu::Spu;
 use cpu_r3000a::BusFault;
 
@@ -21,6 +22,8 @@ const LIST_HEADER_TICKS: u32 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Port {
+    MdecIn,
+    MdecOut,
     Gpu,
     Cd,
     Spu,
@@ -30,6 +33,8 @@ pub(crate) enum Port {
 impl Port {
     fn number(self) -> u32 {
         match self {
+            Self::MdecIn => 0,
+            Self::MdecOut => 1,
             Self::Gpu => 2,
             Self::Cd => 3,
             Self::Spu => 4,
@@ -50,6 +55,8 @@ pub(crate) enum Register {
 impl Register {
     pub(crate) fn decode(addr: u32) -> Option<Self> {
         let port = match addr & !15 {
+            0x1f80_1080 => Port::MdecIn,
+            0x1f80_1090 => Port::MdecOut,
             0x1f80_10a0 => Port::Gpu,
             0x1f80_10b0 => Port::Cd,
             0x1f80_10c0 => Port::Spu,
@@ -86,6 +93,8 @@ struct Channel {
     addr: u32,
     remaining: u32,
     next_node: u32,
+    window_words: u32,
+    resume_at: u64,
 }
 
 impl Channel {
@@ -94,7 +103,7 @@ impl Channel {
     }
 
     fn mode(&self) -> Result<Mode, BusFault> {
-        if self.chcr & ((1 << 29) | (1 << 8)) != 0 {
+        if self.chcr & (1 << 29) != 0 || (self.chcr & (1 << 8) != 0 && self.chcr & 0x600 != 0) {
             return Err(BusFault::Unsupported);
         }
         match (self.chcr >> 9) & 3 {
@@ -107,11 +116,12 @@ impl Channel {
 }
 
 pub(crate) struct Dma {
-    channels: [Channel; 4],
+    channels: [Channel; 6],
     dpcr: u32,
     dicr: u32,
     armed: bool,
     cpu_turn: bool,
+    clock: u64,
     irq_edge: bool,
 }
 
@@ -119,6 +129,8 @@ impl Dma {
     pub(crate) fn new() -> Self {
         Self {
             channels: [
+                Channel::default(),
+                Channel::default(),
                 Channel::default(),
                 Channel::default(),
                 Channel::default(),
@@ -131,6 +143,7 @@ impl Dma {
             dicr: 0,
             armed: false,
             cpu_turn: false,
+            clock: 0,
             irq_edge: false,
         }
     }
@@ -153,11 +166,15 @@ impl Dma {
             Register::Control(p) => {
                 let ch = &mut self.channels[p as usize];
                 ch.chcr = match p {
-                    Port::Gpu | Port::Cd | Port::Spu => merged & 0x7177_0703,
+                    Port::MdecIn | Port::MdecOut | Port::Gpu | Port::Cd | Port::Spu => {
+                        merged & 0x7177_0703
+                    }
                     Port::Otc => (merged & 0x5100_0000) | 2,
                 };
                 if ch.chcr & BUSY == 0 {
                     ch.remaining = 0;
+                    ch.window_words = 0;
+                    ch.resume_at = 0;
                 }
                 self.update_armed();
             }
@@ -187,7 +204,9 @@ impl Dma {
     }
 
     fn update_armed(&mut self) {
-        self.armed = self.enabled(Port::Gpu)
+        self.armed = self.enabled(Port::MdecIn)
+            || self.enabled(Port::MdecOut)
+            || self.enabled(Port::Gpu)
             || self.enabled(Port::Cd)
             || self.enabled(Port::Spu)
             || self.enabled(Port::Otc);
@@ -196,18 +215,27 @@ impl Dma {
         }
     }
 
+    pub(crate) fn advance(&mut self, ticks: u32) {
+        self.clock += u64::from(ticks);
+    }
+
     pub(crate) fn armed(&self) -> bool {
         self.armed
     }
 
-    fn eligible(&self, port: Port, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom) -> bool {
+    fn eligible(&self, port: Port, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> bool {
         if !self.enabled(port) {
             return false;
         }
         let ch = &self.channels[port as usize];
+        if self.clock < ch.resume_at {
+            return false;
+        }
         let first = ch.remaining == 0;
         let forced = ch.chcr & FORCE_START != 0;
         match port {
+            Port::MdecIn => mdec.dma_in(),
+            Port::MdecOut => mdec.dma_out(),
             Port::Cd => cd.available() >= 4 && (!first || forced || ch.chcr & (1 << 9) != 0),
             Port::Spu => spu.dma_ready(ch.reads_ram(), first && !forced),
             Port::Otc => !first || forced,
@@ -216,17 +244,26 @@ impl Dma {
         }
     }
 
-    fn select(&self, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom) -> Option<Port> {
+    fn select(&self, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> Option<Port> {
         // Equal priority goes to the higher-numbered channel.
-        [Port::Otc, Port::Spu, Port::Cd, Port::Gpu]
-            .into_iter()
-            .filter(|&port| self.eligible(port, gpu, spu, cd))
-            .min_by_key(|port| (self.dpcr >> (port.number() * 4)) & 7)
+        [
+            Port::Otc,
+            Port::Spu,
+            Port::Cd,
+            Port::Gpu,
+            Port::MdecOut,
+            Port::MdecIn,
+        ]
+        .into_iter()
+        .filter(|&port| self.eligible(port, gpu, spu, cd, mdec))
+        .min_by_key(|port| (self.dpcr >> (port.number() * 4)) & 7)
     }
 
     fn stop(&mut self, port: Port) {
         let ch = &mut self.channels[port as usize];
         ch.chcr &= !(BUSY | FORCE_START);
+        ch.resume_at = 0;
+        ch.window_words = 0;
         ch.remaining = 0;
         self.update_armed();
     }
@@ -267,16 +304,22 @@ impl Dma {
         gpu: &mut impl GpuPort,
         spu: &mut Spu,
         cd: &mut Cdrom,
+        mdec: &mut Mdec,
         stable_spu_read: bool,
     ) -> Result<Option<u32>, BusFault> {
         if core::mem::take(&mut self.cpu_turn) {
             return Ok(None);
         }
-        let Some(port) = self.select(gpu, spu, cd) else {
+        let Some(port) = self.select(gpu, spu, cd, mdec) else {
             return Ok(None);
         };
         let ch = &mut self.channels[port as usize];
         let mode = ch.mode()?;
+        if matches!(port, Port::MdecIn | Port::MdecOut)
+            && (mode == Mode::List || ch.reads_ram() != (port == Port::MdecIn))
+        {
+            return Err(BusFault::Unsupported);
+        }
         if port == Port::Cd && (ch.reads_ram() || mode == Mode::List) {
             return Err(BusFault::Unsupported);
         }
@@ -303,7 +346,15 @@ impl Dma {
             ch.remaining = u32::from((ch.bcr as u16).wrapping_sub(1)) + 1;
         }
 
-        let Some(word) = ram_word(ram, ch.addr) else {
+        let addr = if port == Port::MdecOut {
+            let offset = mdec.dma_offset();
+            ch.addr
+                .wrapping_add_signed(if ch.chcr & 2 != 0 { -offset } else { offset })
+                & ADDRESS_MASK
+        } else {
+            ch.addr
+        };
+        let Some(word) = ram_word(ram, addr) else {
             self.bus_error(port);
             return Ok(Some(1));
         };
@@ -313,6 +364,8 @@ impl Dma {
             ch.addr + 4
         }) & ADDRESS_MASK;
         match port {
+            Port::MdecIn => mdec.write(u32::from_le_bytes(*word))?,
+            Port::MdecOut => *word = mdec.read()?.to_le_bytes(),
             Port::Cd => {
                 for byte in word {
                     *byte = cd.read(2).map_err(|_| BusFault::Unsupported)?;
@@ -340,6 +393,16 @@ impl Dma {
         }
         ch.addr = next;
         ch.remaining -= 1;
+        if ch.chcr & (1 << 8) != 0 {
+            ch.madr = next;
+            ch.bcr = (ch.bcr & 0xffff_0000) | ch.remaining;
+            ch.window_words += 1;
+            if ch.window_words == 1 << ((ch.chcr >> 16) & 7) {
+                ch.window_words = 0;
+                // The current transfer consumes one tick before the CPU window opens.
+                ch.resume_at = self.clock + 1 + (1 << ((ch.chcr >> 20) & 7));
+            }
+        }
         if ch.remaining == 0 {
             self.end_unit(port, mode);
         }

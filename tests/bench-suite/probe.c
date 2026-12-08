@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define ENTRY_POINTS(X) \
     X(retro_api_version) X(retro_get_system_info) X(retro_get_system_av_info) \

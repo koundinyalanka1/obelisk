@@ -310,7 +310,15 @@ static enum operator_result check_operator_content(const char *system_dir, const
         memcpy(card, start_card, sizeof(start_card));
         size_t audio = 0;
         unsigned fields = 0;
+        const char *measure = getenv("OBELISK_OPERATOR_MEASURE_FROM");
+        unsigned first = measure ? (unsigned)strtoul(measure, NULL, 10) : max_fields;
+        size_t start_audio = 0;
+        struct timespec start;
         while (fields < max_fields && !frontend.messages) {
+            if (fields == first) {
+                CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+                start_audio = audio;
+            }
             frontend.pad_buttons[0] = operator_buttons(fields);
             frame = (struct frame){ .active = true, .expected_audio_frames = 1024 };
             core.retro_run();
@@ -318,6 +326,14 @@ static enum operator_result check_operator_content(const char *system_dir, const
             CHECK(frame.videos == 1 && frame.audio_frames > 0 && frame.polls == 1);
             audio += frame.audio_frames;
             ++fields;
+        }
+        if (fields > first) {
+            struct timespec end;
+            CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+            double elapsed = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) * 1e-9;
+            double guest = (double)(audio - start_audio) / 44100.0;
+            printf("Fields %u..%u including GPU readback: %.3f s host, %.3f s guest, %.2fx real time\n",
+                   first, fields - 1, elapsed, guest, guest / elapsed);
         }
         const char *result = frontend.messages ? frontend.firmware_message : "running";
         unsigned changed = 0;

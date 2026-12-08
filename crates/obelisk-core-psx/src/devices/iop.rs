@@ -2,6 +2,7 @@
 //! Console boards supply address translation, memory, and the DMA graphics endpoint.
 use super::cdrom::{Cdrom, Tray};
 use super::dma::{Dma, GpuPort, Register as DmaRegister};
+use super::mdec::Mdec;
 use super::raster::Video;
 use super::sio::Sio0;
 use super::timing::{Register as TimingRegister, Timing};
@@ -12,6 +13,8 @@ const CDROM: u32 = 0x1f80_1800;
 const SIO0: u32 = 0x1f80_1040;
 
 pub(crate) enum Register {
+    MdecData,
+    MdecControl,
     Spu(usize),
     Cdrom(u32),
     Sio(u32),
@@ -26,6 +29,8 @@ impl Register {
             return None;
         }
         match addr {
+            0x1f80_1820 if len == 4 => Some(Self::MdecData),
+            0x1f80_1824 if len == 4 => Some(Self::MdecControl),
             p @ 0x1f80_1c00..=0x1f80_1fff => Some(Self::Spu((p - 0x1f80_1c00) as usize)),
             p @ CDROM..=0x1f80_1803 if len == 1 => Some(Self::Cdrom(p - CDROM)),
             p @ SIO0..=0x1f80_104f => Some(Self::Sio(p - SIO0)),
@@ -38,6 +43,7 @@ impl Register {
 
 /// Shared I/O hardware in PS1 compatibility mode. The board provides RAM and graphics.
 pub struct IopDevices {
+    mdec: Mdec,
     spu: Spu,
     pub(crate) cdrom: Cdrom,
     pub(crate) sio: Sio0,
@@ -49,6 +55,7 @@ impl IopDevices {
     /// Powers on the compatible peripheral bank with the supplied drive state.
     pub fn power_on(tray: Tray) -> Option<Self> {
         Some(Self {
+            mdec: Mdec::new(),
             spu: Spu::new()?,
             cdrom: Cdrom::new(tray),
             sio: Sio0::new()?,
@@ -58,6 +65,7 @@ impl IopDevices {
     }
 
     pub(crate) fn reset(&mut self, video: Video) {
+        self.mdec = Mdec::new();
         self.spu.reset();
         self.cdrom.reset();
         self.sio.reset();
@@ -69,6 +77,8 @@ impl IopDevices {
     pub fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
         let len = bytes(width);
         match Register::decode(addr, len).ok_or(BusFault::Unsupported)? {
+            Register::MdecData => self.mdec.read(),
+            Register::MdecControl => Ok(self.mdec.status()),
             Register::Spu(off) => {
                 let low = u32::from(self.spu.read16(off & !1));
                 Ok(match len {
@@ -95,6 +105,8 @@ impl IopDevices {
     pub fn write(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault> {
         let len = bytes(width);
         match Register::decode(addr, len).ok_or(BusFault::Unsupported)? {
+            Register::MdecData => self.mdec.write(value)?,
+            Register::MdecControl => self.mdec.control(value),
             Register::Spu(off) => {
                 if off & 1 == 0 {
                     self.spu
@@ -130,6 +142,7 @@ impl IopDevices {
     /// also needs the board's RAM and graphics endpoint at arbitration time.
     pub fn advance(&mut self, ticks: u32) -> Result<(), BusFault> {
         self.timing.advance(ticks);
+        self.dma.advance(ticks);
         self.advance_spu(ticks);
         let serial = self.advance_sio(ticks);
         let disc = self.advance_cdrom(ticks);
@@ -190,9 +203,14 @@ impl IopDevices {
         if !self.dma.armed() {
             return Ok(None);
         }
-        let ticks = self
-            .dma
-            .step(ram, gpu, &mut self.spu, &mut self.cdrom, stable_read)?;
+        let ticks = self.dma.step(
+            ram,
+            gpu,
+            &mut self.spu,
+            &mut self.cdrom,
+            &mut self.mdec,
+            stable_read,
+        )?;
         self.latch_dma_irq();
         Ok(ticks)
     }
