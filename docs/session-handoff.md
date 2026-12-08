@@ -10,7 +10,7 @@ Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENT
 
 The core publishes the 2 MiB of main RAM and a separate 1 KiB scratchpad descriptor at guest address `0x1f800000`. RetroPal's PlayStation achievement reader maps the scratchpad to linear addresses `0x200000–0x2003ff`. A macOS arm64 test loaded the default release library, ran two guest programs, and read their signatures in main RAM and at both ends of the scratchpad through RetroPal's production map builder and reader. Reset zeroed the scratchpad at the same address. Unload withdrew both descriptors. The Libretro system RAM size remains 2 MiB. [Core map](../crates/obelisk-core-psx/src/playstation.rs) · [Guest regression](../tests/bench-suite/ps1_probe.h)
 
-The core explicitly disables achievements during qualification. RetroPal now honors that declaration before loading a set or evaluating a frame. Its PS1 disc hasher produced identifiers for the 18 distinct CUE/CHD images tested over the session, including the split volume in Nightmare Creatures II. Among the first nine images, six matched the public hash lists for [Castlevania](https://retroachievements.org/game/11240/hashes), [Crash Bandicoot](https://retroachievements.org/game/10434/hashes), [FIFA 98](https://retroachievements.org/game/22016/hashes), [Grand Theft Auto](https://retroachievements.org/game/10437/hashes), [Need for Speed](https://retroachievements.org/game/14732/hashes) and [Tekken 3](https://retroachievements.org/game/11259/hashes). Gameplay timing, real game achievement evaluation and mobile Hardcore qualification remain open.
+The core explicitly disables achievements during qualification. RetroPal now honors that declaration before loading a set or evaluating a frame. Its PS1 disc hasher produced 25 distinct identifiers for the 25 current files, including the split volume in Nightmare Creatures II. The earlier US NBA image also produced an identifier. Among the first nine images, six matched the public hash lists for [Castlevania](https://retroachievements.org/game/11240/hashes), [Crash Bandicoot](https://retroachievements.org/game/10434/hashes), [FIFA 98](https://retroachievements.org/game/22016/hashes), [Grand Theft Auto](https://retroachievements.org/game/10437/hashes), [Need for Speed](https://retroachievements.org/game/14732/hashes) and [Tekken 3](https://retroachievements.org/game/11259/hashes). Gameplay timing, real game achievement evaluation and mobile Hardcore qualification remain open.
 
 ### First voice playback increment
 
@@ -68,6 +68,56 @@ Crash Bandicoot passed raw and overall CHD verification (overall SHA-1 `11666bd8
 
 ### Retail PS1 disc results
 
+**Owner decision, 8 December 2026.** PS1 compatibility work targets the full library. The 25 local games supply representative workloads and reproductions. Implement fixes from the hardware or format rules and exercise them with synthetic regressions. Record title identifiers and release-specific addresses in test evidence. Read retail assets in place and check in only redistributable test inputs. The engineering contract applies this rule to future changes. [Engineering contract](../AGENTS.md#engineering-contract)
+
+#### Current 25-game set
+
+The folder contains 14 CUE/BIN sets and 11 CHDs. One CUE and its sibling tracks count as one disc. The European NBA CUE is present. The previously tested US NBA CHD is outside this snapshot. On the release build, 23 discs booted under strict media checks. Contra and Doom were refused before executing a field under strict checks, then booted with the explicit incomplete-disc option. The 17 returning discs ran for 1,200 fields on each of two fresh boots. The eight new US CUEs ran with SCPH-5501. For the first 4,800 fields, each used the Spider-Man input sequence given below. Seven completed two 4,800-field boots each. Gran Turismo 2 completed two 8,800-field boots. Each pair reproduced guest RAM, memory card and the entire PCM stream. Additional runs changed button timing or controller type to reach the scenes in the table. The table records the furthest scene seen across those runs and earlier tests. A boot, menu or cinematic is evidence only for that part of the game.
+
+| PS1 disc | Furthest verified observation |
+|---|---|
+| Bust-A-Groove | Stage 1 with Heat versus Gas-O and a Retry/Quit menu. |
+| Castlevania – Symphony of the Night | Richter moved on the castle stairs. |
+| Contra – Legacy of War | Player and enemies on the Urban Warfare street with incomplete-disc loading enabled. |
+| Crash Bandicoot | Crash and the crates on N. Sanity Beach. Start paused the game. |
+| Digimon World | Jijimon asks whether the player has a Digivice. |
+| Disney’s Hercules | The “Your Basic D.I.D.” forest level with Hercules and the HUD. |
+| Disney’s Tarzan | Tarzan and the HUD in the “Welcome to the Jungle” level on both digital pad and DualShock. A shorter digital input script left a black screen. |
+| Doom | First-person room and pistol with incomplete-disc loading enabled. |
+| Dragon Ball Z – The Legend | Episode 1 battle. |
+| FIFA 98 – Road to World Cup | USA/Mexico team and controller selection. |
+| Gran Turismo 2 – Arcade Mode (Rev 1) | Holding the accelerator from field 4,800 drove the Corvette to 77 mph and second place by field 5,699. |
+| Grand Theft Auto | Advanced through the CD Play command. The field 3,769 capture was black. |
+| Harry Potter and the Sorcerer’s Stone | Language selection. Beetle advanced to the memory card prompt. |
+| Marvel vs. Capcom – Clash of Super Heroes | Ryu versus Strider Hiryu, with health bars and the first attack. |
+| Metal Gear Solid – VR Missions | VR Training and an in-mission pause. |
+| Metal Slug X | Parachute landing and the player on the mission stage. |
+| Mortal Kombat – Special Forces | Jax moved to the fence in the prison yard. |
+| NBA Fastbreak ’98 (Europe) | Advanced through CD Play. A playable match is unverified. |
+| Need for Speed – Porsche Unleashed | Race on the French Riviera with the Porsche, road and speedometer. |
+| Nightmare Creatures II | Street, protagonist and pause menu. |
+| One Piece – Grand Battle | Title screen. |
+| Resident Evil 2 – Dual Shock Ver. (Disc 1) | Selecting Original Game started the opening cinematic and showed the Raccoon City streets. Player control remains unverified. |
+| Spider-Man | Red-and-blue suit on the New York rooftop. Walking moved the character to the edge. |
+| Tekken 3 | Xiaoyu and Nina in Arcade Mode. Some polygons stretch across the foreground. |
+| Tony Hawk’s Pro Skater 2 | Skater on the ramp with the session clock counting down. |
+
+#### Audio during gameplay
+
+The desktop release core supplied 16-bit, 44.1 kHz stereo through the Libretro audio callback during each of these scenes. The capture starts at the first field listed and excludes startup and menu audio. The peak is the greatest absolute value of either channel, on a scale of 0–32,768.
+
+| Game and action | Guest fields | Stereo frames with sound / total | Peak |
+|---|---:|---:|---:|
+| Spider-Man walks across the tutorial rooftop | 4,650–4,949 | 221,138 / 221,141 | 4,391 |
+| Metal Slug X on the first mission stage | 3,280–3,639 | 265,369 / 265,369 | 31,885 |
+| Gran Turismo 2 accelerates on lap one | 5,370–5,729 | 265,369 / 265,369 | 32,766 |
+
+These checks measure the core’s output. The shared SPU handles voice samples and CD-DA. XA-ADPCM, reverb and volume sweeps remain incomplete. Hardware mix fidelity, sustained frame pacing and sound through a physical phone still need verification.
+
+#### Detailed retail results
+
+The US Gran Turismo 2 Arcade disc initially stopped at field 705 on a halfword read from physical address `0x1f801130`. The game mixed that value with other counters. The PS1 board now decodes all documented unused lanes in the timer bank through `0x1f80113f`. Writes have no effect. With the code cache enabled, reads use the observed low address byte at a 16-byte boundary and zero in the other lanes. These values model a typical undriven bus. The exact value can vary on hardware. Reads of the adjacent locked range generate the guest bus exception. Reads of padding with the code cache disabled can sample the instruction stream and remain unqualified. The regression checks the three segment aliases, byte/halfword/word access, ignored writes, the boundary and the neighboring real timer. [Documented I/O behavior](https://psx-spx.consoledev.net/unpredictablethings/#garbage-locations-in-io-area)
+
 The boot reader now validates directory record framing and names throughout the search, and follows only the extents of entries on the boot path. A root, parent or selected directory with unusable metadata still fails. When sector 4 has been replaced, the emulated drive can identify territory from the verified boot program. The original CHDs and their sectors remain read-only. In particular, One Piece names the European release `SLES_038.07` but carries a Japanese SDK string. The product code identifies that disc as European.
 
 The macOS arm64 release probe ran each accepted disc twice through RetroPal’s VFS and desktop Vulkan with scripted RetroPad input. It checked final guest RAM, card data and the entire PCM stream across boots. Crash and FIFA selected SCPH-5501. One Piece and Dragon Ball Z selected OpenBIOS.
@@ -111,7 +161,7 @@ The supplied Marvel vs. Capcom (USA) CUE/BIN boots `SLUS_010.59` with strict med
 
 The first incorrect matrix result in the Mortal Kombat level trace occurred at guest PC `0x800878ec`. Mortal Kombat wrote zero to the three IR coordinates and used MVMVA with the IR vector. The core had sampled IR3 too early, which produced `0xe6663334` for the X accumulator of a zero vector. Published SCPH-5501 measurements show that this command samples IR2 and IR3 later than IR1. The scheduler now reproduces the register values for writes just before the command, and the measured IR3 cutoff for writes just after it. It retains the ordinary CPU load delay and the GTE command wait. Guest programs in the test suite exercise each side of those timing boundaries. In Tekken 3, field 3,799 now showed Xiaoyu and Nina. Some fighter polygons stretched across the foreground. [MVMVA IR2 captures](https://psx.wiki/tests/gte-control-inputs/) · [MVMVA IR3 captures](https://psx.wiki/tests/store-load-sequences/)
 
-The optical and geometry changes passed `scripts/build.sh check msrv bench cross`. With both the DCPL and sound initialization corrections, Android 16 arm64 with 16 KiB pages and iOS Simulator each passed 396 default-feature tests and 405 all-feature tests, with ten ignored benchmarks per configuration. The release probes checked 302 default and 303 diagnostic frames per platform through Android Vulkan and native iOS Metal. RetroPal passed all 15 native host tests. Physical mobile gameplay and pacing remain unverified.
+The optical and geometry changes passed `scripts/build.sh check msrv bench cross`. With the GTE, SPU and timer bus corrections, Android 16 arm64 with 16 KiB pages and iOS Simulator each passed 397 default-feature tests and 406 all-feature tests, with ten ignored benchmarks per configuration. The release probes checked 302 default and 303 diagnostic frames per platform through Android Vulkan and native iOS Metal. RetroPal passed all 15 native host tests. Physical mobile gameplay and pacing remain unverified.
 
 ## What was inspected and completed
 
@@ -705,7 +755,7 @@ The following are proposed Phase 2 subdivisions, not active work. Specify interf
 - **4 — VU/GS offload:** reference-equivalent VIF/VU translation, swizzling and versioned shader cache; retain software fallbacks. Negotiate standard Vulkan capabilities and correct barriers, including Mali buffer-range policy. Measure cold/warm cache and actual tile residency separately; subpasses alone prove neither residency nor performance.
 - **0D return — physical frontends/devices:** still deferred by explicit sequencing decision, required before mobile claims. Record named A12–A14 iPhone and mid-tier Adreno/Mali models, OS, frontend/core versions, supported rendering tiers, workload identifiers, capture duration, 60 Hz diagnostic presentation distribution, validation and peak process RSS. Agree measurable pacing thresholds before the run. Unsupported local read is a recorded limitation, not a positive test. No private Metal path is required.
 - **5 — mobile tuning:** only reference-qualified IPU acceleration/HLE and deterministic idle skipping; thermal-duration runs on named devices and upper-mid-tier titles. Measure 30–60 FPS targets per title and <250 MB total process RSS on named 4–6 GB devices, separating core, driver and frontend where measurable. Do not label timing-changing profiles Hardcore-safe.
-- **6 — release:** validated core options, disk control, portable states and compatibility profiles; ABI/dependency/licensing/notice audit and artifact checksums; long repeated-load and device stress sessions in independently maintained frontends. The project is licensed under Apache-2.0 (see `LICENSE`); vendored crates, the pinned Libretro headers and the GTE corpus keep their own licenses and notices, which the release audit must carry. Never ship firmware or commercial media. Publish supported formats/devices, known failures, state compatibility and reproducible evidence alongside binaries. Store submission and frontend features remain out of scope.
+- **6 — release:** validated core options, disk control, portable states and published compatibility results; ABI/dependency/licensing/notice audit and artifact checksums; long repeated-load and device stress sessions in independently maintained frontends. The project is licensed under Apache-2.0 (see `LICENSE`); vendored crates, the pinned Libretro headers and the GTE corpus keep their own licenses and notices, which the release audit must carry. Never ship firmware or commercial media. Publish supported formats/devices, known failures, state compatibility and reproducible evidence alongside binaries. Store submission and frontend features remain out of scope.
 
 ## Next session checklist
 
