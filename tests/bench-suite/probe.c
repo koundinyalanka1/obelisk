@@ -167,6 +167,7 @@ static struct frontend {
     char firmware_message[512];
     bool may_map_ram, achievements_disabled, cancel_xrgb, cancel_map;
     uintptr_t mapped_address;
+    uint8_t *mapped_scratch;
     /* AV announcements the next frame must make before its video. */
     unsigned expect_av_infos, expect_geometries;
     /* Scripted RetroPad buttons, one bit per joypad ID, and the queries
@@ -203,13 +204,19 @@ static void set_memory_map(const struct retro_memory_map *map)
     size_t size = core.retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
     if (map->num_descriptors == 0) {
         CHECK(ram == NULL && size == 0);
+        frontend.mapped_scratch = NULL;
     } else {
-        CHECK(frontend.may_map_ram && map->num_descriptors == 1 && map->descriptors != NULL);
+        CHECK(frontend.may_map_ram && map->num_descriptors == 2 && map->descriptors != NULL);
         const struct retro_memory_descriptor *d = map->descriptors;
         CHECK(d->flags == RETRO_MEMDESC_SYSTEM_RAM);
         CHECK(ram != NULL && (uintptr_t)ram % 4096 == 0 && d->ptr == ram);
         CHECK(d->offset == 0 && d->start == 0 && d->select == 0 && d->disconnect == 0);
         CHECK(size == PS1_RAM_SIZE && d->len == size);
+        const struct retro_memory_descriptor *scratch = &map->descriptors[1];
+        CHECK(scratch->ptr && scratch->ptr != ram && scratch->flags == RETRO_MEMDESC_SYSTEM_RAM);
+        CHECK(scratch->start == 0x1f800000 && scratch->len == 1024);
+        CHECK(!scratch->offset && !scratch->select && !scratch->disconnect && !scratch->addrspace);
+        frontend.mapped_scratch = scratch->ptr;
     }
     frontend.mapped_address = (uintptr_t)ram;
     if (ram && frontend.cancel_map) {

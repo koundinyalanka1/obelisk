@@ -479,10 +479,13 @@ static void load_ps1(const struct ps1_exe *exe)
 static void play_ps1(const struct ps1_exe *exe, uint32_t position, bool replay)
 {
     load_ps1(exe);
+    uint8_t *scratch = frontend.mapped_scratch;
     guest.position = position;
     if (position != 0)
         write_ram(ps1_ram(), PS1_BSS, position);
     run_ps1_field();
+    expect_ram(scratch, 0, exe->signature);
+    expect_ram(scratch, 1020, position);
     if (replay) {
         uintptr_t address = (uintptr_t)ps1_ram();
         const struct retro_game_info other = { .path = ps1_b.uri };
@@ -495,6 +498,9 @@ static void play_ps1(const struct ps1_exe *exe, uint32_t position, bool replay)
         CHECK((uintptr_t)ps1_ram() == address);
         write_ram(ps1_ram(), PS1_TEXT + exe->text_size - 4, 0x02000000);
         reset_ps1();
+        CHECK(frontend.mapped_scratch == scratch);
+        expect_ram(scratch, 0, 0);
+        expect_ram(scratch, 1020, 0);
         guest.position = next;
         guest.idle_ack = 0;
         write_ram(ps1_ram(), PS1_BSS, next);
@@ -505,6 +511,7 @@ static void play_ps1(const struct ps1_exe *exe, uint32_t position, bool replay)
     } else {
         unload_ps1();
     }
+    CHECK(frontend.mapped_scratch == NULL);
     run_idle();
 }
 

@@ -16,6 +16,7 @@ mod tests;
 pub use crate::devices::cdrom::Tray;
 pub use crate::devices::sio::{CARD_SIZE, Controller, Rumble, STICKS_CENTERED};
 pub use bus::Access;
+pub(crate) use bus::{SCRATCH_BASE, SCRATCH_SIZE};
 pub use exe::LoadError;
 pub use firmware::{BIOS_SIZE, Firmware, FirmwareError, Kind, Known, Region, identify};
 #[cfg(test)]

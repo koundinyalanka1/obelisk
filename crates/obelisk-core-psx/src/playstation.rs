@@ -347,19 +347,29 @@ fn report_halt(env: EnvironmentFn, halt: Halt) {
 }
 
 fn memory_map(env: EnvironmentFn, session: Option<&Session>) {
-    let descriptor = session.map(|s| RetroMemoryDescriptor {
-        flags: MEMDESC_SYSTEM_RAM,
-        ptr: s.ram(),
-        offset: 0,
-        start: 0,
-        select: 0,
-        disconnect: 0,
-        len: RAM_SIZE,
-        addrspace: ptr::null(),
+    let descriptors = session.map(|s| {
+        let mut guest = s.guest();
+        let main = RetroMemoryDescriptor {
+            flags: MEMDESC_SYSTEM_RAM,
+            ptr: guest.machine.ram_ptr().cast(),
+            offset: 0,
+            start: 0,
+            select: 0,
+            disconnect: 0,
+            len: RAM_SIZE,
+            addrspace: ptr::null(),
+        };
+        let scratch = RetroMemoryDescriptor {
+            ptr: guest.machine.bus.scratch_ptr().cast(),
+            start: crate::ps1::SCRATCH_BASE as usize,
+            len: crate::ps1::SCRATCH_SIZE,
+            ..main
+        };
+        [main, scratch]
     });
     let mut map = RetroMemoryMap {
-        descriptors: descriptor.as_ref().map_or(ptr::null(), ptr::from_ref),
-        num_descriptors: u32::from(descriptor.is_some()),
+        descriptors: descriptors.as_ref().map_or(ptr::null(), |d| d.as_ptr()),
+        num_descriptors: descriptors.as_ref().map_or(0, |d| d.len() as u32),
     };
     unsafe {
         env(ENVIRONMENT_SET_MEMORY_MAPS, (&raw mut map).cast());

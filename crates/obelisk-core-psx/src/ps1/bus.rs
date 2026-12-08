@@ -14,8 +14,8 @@ mod dma_tests;
 #[cfg(test)]
 mod tests;
 
-const SCRATCH_BASE: u32 = 0x1f80_0000;
-const SCRATCH_SIZE: usize = 1024;
+pub(crate) const SCRATCH_BASE: u32 = 0x1f80_0000;
+pub(crate) const SCRATCH_SIZE: usize = 1024;
 const GP0: u32 = 0x1f80_1810;
 const GP1: u32 = 0x1f80_1814;
 const BIOS_BASE: u32 = 0x1fc0_0000;
@@ -89,7 +89,7 @@ fn read_le(data: &[u8], offset: usize, len: usize) -> Result<u32, BusFault> {
 
 pub(crate) struct Ps1Bus {
     ram: PageRam,
-    scratch: [u8; SCRATCH_SIZE],
+    scratch: Box<[u8; SCRATCH_SIZE]>,
     /// The firmware ROM of a firmware boot; a direct boot has none.
     bios: Option<Box<[u8]>>,
     reset_video: Video,
@@ -109,7 +109,7 @@ impl Ps1Bus {
     pub(crate) fn new() -> Option<Self> {
         Some(Self {
             ram: PageRam::new(RAM_SIZE)?,
-            scratch: [0; SCRATCH_SIZE],
+            scratch: Box::new([0; SCRATCH_SIZE]),
             bios: None,
             reset_video: Video::RESET,
             control: CONTROL_RESET,
@@ -224,6 +224,9 @@ impl Ps1Bus {
     pub(crate) fn ram_mut(&mut self) -> &mut [u8] {
         self.ram.as_mut_slice()
     }
+    pub(crate) fn scratch_ptr(&mut self) -> *mut u8 {
+        self.scratch.as_mut_ptr()
+    }
     pub(crate) fn ram_ptr(&mut self) -> *mut u8 {
         self.ram.as_mut_ptr()
     }
@@ -307,7 +310,7 @@ impl Ps1Bus {
         let len = bytes(width);
         match self.decode(addr, len)? {
             Target::Ram(offset) => read_le(self.ram(), offset, len),
-            Target::Scratch(offset) => read_le(&self.scratch, offset, len),
+            Target::Scratch(offset) => read_le(self.scratch.as_slice(), offset, len),
             Target::Bios(offset) => read_le(self.bios.as_deref().unwrap_or(&[]), offset, len),
             // No expansion is attached: the bus reads all ones.
             Target::Dev0 | Target::Dev8 => Ok(width_mask(len)),

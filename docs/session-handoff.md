@@ -6,6 +6,12 @@ The unified core boots PS1 discs through frontend VFS v1 and Libretro disk contr
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### PS1 achievement memory
+
+The core publishes the 2 MiB of main RAM and a separate 1 KiB scratchpad descriptor at guest address `0x1f800000`. RetroPal's PlayStation achievement reader maps the scratchpad to linear addresses `0x200000–0x2003ff`. A macOS arm64 test loaded the default release library, ran two guest programs, and read their signatures in main RAM and at both ends of the scratchpad through RetroPal's production map builder and reader. Reset zeroed the scratchpad at the same address. Unload withdrew both descriptors. The Libretro system RAM size remains 2 MiB. [Core map](../crates/obelisk-core-psx/src/playstation.rs) · [Guest regression](../tests/bench-suite/ps1_probe.h)
+
+The core explicitly disables achievements during qualification. RetroPal now honors that declaration before loading a set or evaluating a frame. Its PS1 disc hasher produced identifiers for all nine supplied CUE/CHD images. Six matched the public hash lists for [Castlevania](https://retroachievements.org/game/11240/hashes), [Crash Bandicoot](https://retroachievements.org/game/10434/hashes), [FIFA 98](https://retroachievements.org/game/22016/hashes), [Grand Theft Auto](https://retroachievements.org/game/10437/hashes), [Need for Speed](https://retroachievements.org/game/14732/hashes) and [Tekken 3](https://retroachievements.org/game/11259/hashes). Gameplay timing, real game achievement evaluation and mobile Hardcore qualification remain open.
+
 ## PS1 disc boot
 
 On 8 December 2026 the macOS arm64 release library booted the two supplied North American CUE sets from the SCPH-5501 reset vector. RetroPal’s read-only VFS adapter supplied all content. Each run replayed twice with identical guest RAM, memory-card contents, audio-frame count and halt.
