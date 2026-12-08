@@ -1,10 +1,16 @@
-# Repository audit and delivery handoff · 8 December 2026
+# Repository audit and delivery handoff · 9 December 2026
 
 ## Resume here
 
 Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reaches N. Sanity Beach, Castlevania responds to directional input, Dragon Ball Z reaches its first battle, Metal Gear Solid – VR Missions reaches a training mission, and Nightmare Creatures II displays a street level. Spider-Man renders the red-and-blue suit on the New York rooftop, and Need for Speed shows the Porsche and road in a race. Tekken 3 renders both fighters in an Arcade Mode bout. The shared SPU produces voice audio and mixes CD-DA and XA audio from the drive. Achievement qualification, PS2 execution and physical-device performance remain open. [Current retail tests](#retail-ps1-disc-results)
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
+
+### RetroPal mobile host checks · 9 December 2026
+
+RetroPal’s Android and iOS PS1 catalogs now select Obelisk at `e153d68`. Android 16 on a 16 KiB-page AVD and the arm64 iOS Simulator both passed the release-core probes. The Tekken 3 save replay produced identical final RGB images and stereo WAVs on both. The PCM hash was `84fbb6d2057361b7`; the peak sample was 30,882.
+
+In the Android Flutter app, Crash Bandicoot imported from Downloads as a CHD. The Vulkan presenter displayed the game’s opening credits, and OpenSL ES opened a 44.1 kHz stereo stream. On the iPhone Simulator, the packaged Runner host loaded Dragon Ball Z with SCPH-5501. It displayed changing Metal frames, produced varying stereo PCM, registered Start, restored a 4 MiB state and rewound three steps. The iOS speed assertion failed at 12.94 fields/s over 1,200 fields against 59.83 requested. Android’s SwiftShader AVD also ran below cadence. Both tests used this development Mac. Renderer synchronization and real-time delivery remain open. The [RetroPal test instructions](https://github.com/koundinyalanka1/yage/blob/main/docs/ARCHITECTURE.md#testing-obelisk-with-local-bios-and-disc-images) cover local media and test setup.
 
 ### PS1 save states and disc sets
 
