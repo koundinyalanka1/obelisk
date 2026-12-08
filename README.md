@@ -4,7 +4,7 @@ Obelisk is a JIT-less Libretro core written in Rust. One library, `obelisk_psx_l
 
 ## Status
 
-Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-X EXE`). That includes the R3000A CPU, interrupts, timers, DMA, GPU rendering of textured and blended polygons, rectangles, sprites, lines and VRAM copies, and the GTE for guest-projected, lit 3D geometry. It boots verified PS1 discs (ISO, BIN/CUE, CHD) from the BIOS reset vector. Tekken 3 plays its opening movie and reaches its Arcade Mode title menu. Grand Theft Auto reaches its publisher animation. PS2 discs currently reach identification only. With no content, the default core can start a known Sony BIOS or OpenBIOS through the frontend’s system directory and read-only VFS. The tested Sony BIOS reaches its menu screen. The frontend can select a digital pad or DualShock in either port, including analog sticks and rumble. It persists memory card 1 as save RAM. The tested OpenBIOS finds no disc and waits. [Firmware setup](docs/firmware.md). A second memory card, sound synthesis, full streaming qualification, save states and PS2 execution are still to come. See the [roadmap](AGENTS.md#roadmap-and-exit-gates).
+Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-X EXE`). That includes the R3000A CPU, interrupts, timers, DMA, GPU rendering of textured and blended polygons, rectangles, sprites, lines and VRAM copies, and the GTE for guest-projected, lit 3D geometry. It boots verified PS1 discs (ISO, BIN/CUE, CHD) from the BIOS reset vector. Castlevania: Symphony of the Night reaches the opening scene with Richter Belmont. Tekken 3 reaches its first Arcade Mode fight and Need for Speed reaches a race, both with missing 3D geometry. Grand Theft Auto and European NBA Fastbreak ’98 stop on CD-audio playback. PS2 discs currently reach identification only. With no content, the default core can start a known Sony BIOS or OpenBIOS through the frontend’s system directory and read-only VFS. The tested Sony BIOS reaches its menu screen. The frontend can select a digital pad or DualShock in either port, including analog sticks and rumble. It persists memory card 1 as save RAM. The tested OpenBIOS finds no disc and waits. [Firmware setup](docs/firmware.md). A second memory card, sound synthesis, full streaming qualification, save states and PS2 execution are still to come. See the [roadmap](AGENTS.md#roadmap-and-exit-gates).
 
 ## Platforms
 
@@ -18,7 +18,7 @@ Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-
 
 Production PS1 rendering uses Vulkan on the frontend’s device and queue, or native Metal on iOS. On iOS, RetroPal lends Obelisk a command buffer and a texture for the completed field. Both backends use shaders built from the same drawing and scanout sources. [Rendering evidence](docs/session-handoff.md#production-ps1-rendering)
 
-The test suite and conformance probes run on macOS, Linux, the iOS Simulator and Android. Mobile performance has not yet been measured on physical devices.
+The test suite and conformance probes run on macOS, Linux, the iOS Simulator and Android. Mobile performance has not yet been measured on physical devices. [Retail disc results and timing](docs/session-handoff.md#ps1-disc-boot)
 
 ## Workspace
 

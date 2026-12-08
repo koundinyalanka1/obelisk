@@ -2,7 +2,7 @@
 
 ## Resume here
 
-The unified core now boots PS1 discs through frontend VFS v1 and Libretro disk control. The shared motion decoder runs the Tekken 3 opening movie and the game reaches its Arcade Mode title menu. Grand Theft Auto runs past its chopped CD transfer and displays its publisher animation. PS2 execution, audio synthesis, save states and physical-device performance remain open. The [disc boot results](#ps1-disc-boot) describe the first executable proof, retail checkpoints and outstanding qualification.
+The unified core boots PS1 discs through frontend VFS v1 and Libretro disk control. Tekken 3 reaches its first Arcade Mode fight, and Need for Speed reaches a French Riviera race. Both have missing 3D geometry. Grand Theft Auto reaches its loading screen and stops on a CD-DA Play command. PS2 execution, audio synthesis, save states and physical-device performance remain open. [Disc boot results](#ps1-disc-boot) · [Four additional PS1 CHDs](#additional-ps1-chds) · [Castlevania, Crash and European NBA](#additional-cue-sets-and-crash-bandicoot)
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
@@ -29,6 +29,8 @@ Tekken 3 produced its 256×240 opening movie at field 2,399. Pressing Start at f
 
 The same generated homebrew disc booted twice through RetroPal’s read-only VFS on iOS Simulator with native Metal and on Android 16 arm64 with Vulkan. Each returned the desktop PPM hash above and matched the expected value of every pixel. These runs used the test frontend and packaged libraries. The Tekken 3 title menu on iOS Simulator Metal matched desktop Vulkan byte-for-byte (PPM SHA-256 `bf3b4074ced89aed07be0eccf82984ce617035f36b18e924b69c149287b66ead`). In desktop Arcade Mode the stage and clock advanced at field 3,799 but neither fighter was visible in the capture. Fighter rendering, audio and real-time gameplay remain open.
 
+On an Apple M4 Pro, 50 Tekken 3 fields at the start of Stage 1 (3,450–3,499) represented 0.834 guest seconds. Two desktop Vulkan runs on the Android SDK's SwiftShader driver took 2.074 and 2.113 host seconds (0.40× and 0.39× real time). Native Metal on iOS Simulator took 10.976 and 11.032 host seconds (0.08× both times). The core currently waits for each submitted raster job and copies the affected VRAM back to the CPU. The operator probe also reads back each completed frame. Other work on the host was not isolated. Physical phone frame pacing and peak RSS remain unmeasured. [Metal submission](../crates/gpu-hal/src/metal/scanout.m) · [Vulkan submission](../crates/gpu-hal/src/vulkan/ps1.rs)
+
 ### Additional PS1 CHDs
 
 The four operator-supplied v5 CHDs passed both the raw and overall SHA-1 checks in `chdman verify`. The default release core opened them through RetroPal’s VFS on macOS arm64. Each accepted image ran on two fresh loads with matching guest RAM and card contents. No retail image was added to either repository.
@@ -37,10 +39,20 @@ The four operator-supplied v5 CHDs passed both the raw and overall SHA-1 checks 
 |---|---|---|---|
 | FIFA 98 – Road to World Cup | `SLUS_005.20` | `cbe75cd6d00988e0fdb7aaa6e3468961786cd1be` | Boot records have ISO flags 05h (hidden, associated). Obelisk now verifies their ordinary contiguous extents. The territory string was replaced. OpenBIOS displayed its own cube through field 2,599. |
 | NBA Fastbreak ’98 | `SLUS_004.92` named by SYSTEM.CNF | `364399dc10648ef0579ad160a95179e7248d8f75` | The volume declares 120,813 sectors. The track contains 120,663. The final referenced audio extent also runs past the track. Refused before executing a field. |
-| Need for Speed – Porsche Unleashed | `SLUS_011.04` | `c4e47add5e328e603dc7f207f23813850d5283bb` | SCPH-5501. Cross progressed from the image’s intro prompt to Quick Races at field 2,599. At field 4,299 the game displayed the French Riviera three-lap race loading screen with four 911 Turbos. |
+| Need for Speed – Porsche Unleashed | `SLUS_011.04` | `c4e47add5e328e603dc7f207f23813850d5283bb` | SCPH-5501. Cross advanced the intro to Quick Races at field 2,599. The French Riviera event loaded four 911 Turbos at field 4,299. At field 5,199 the race HUD showed fourth place on lap one. The road and cars were missing and the speed read 429,590 mph. |
 | One Piece – Grand Battle | `SLES_038.07` | `7c5e33d1f89cffc10b107ecf388661f52d70faae` | The territory string was replaced. OpenBIOS continued past a word write to an unattached expansion port, then displayed the same shell image as FIFA at field 2,599. |
 
 The ISO reader continues to reject duplicate matches, multi-extent files and extents it cannot read. The PS1 board now discards unattached expansion-port writes of all three widths and returns all ones on reads at either configured bus width. The window and POST register keep their separate address checks. [ECMA-119 directory flags](https://ecma-international.org/wp-content/uploads/ECMA-119_5th_edition_december_2024.pdf#page=49) · [SCPH-5501 expansion accesses](https://psx.wiki/tests/exp2-width/)
+
+### Additional CUE sets and Crash Bandicoot
+
+The European NBA Fastbreak ’98 CUE set has one data track and four audio tracks. Its 125,858-sector volume fits the disc exactly. The core verified `SLES_010.03` and booted it with OpenBIOS. Two runs displayed the 320×256 Midway licensing screen at field 2,499. Both stopped at field 3,105 with the save-options dialog on screen and guest PC `0x800739dc`. A trace identified the same CD-DA Play command (03h) used by GTA. The data-track SHA-1 is `75c342a5233b02b135be53ab572b3a91be5a7802`. The earlier single-track North American CHD is a different release.
+
+Castlevania – Symphony of the Night (USA) boots `SLUS_000.67` under SCPH-5501. The original halt at field 929 came from GP1(10h) index 3 reading the drawing area after a GPU reset. The shared GPU now retains the known upper bits for this query. This matches the SCPH-5501 reset measurements and still preserves high bits supplied by a previous VRAM read. The game reaches its New Game and memory-card screen at field 2,999. After starting a file, field 4,699 shows Richter Belmont standing at the foot of the castle stairs. Holding Left for fields 4,550–4,679 moved Richter up the staircase and scrolled the background in the capture at the same field. The data-track SHA-1 is `f967119e006695a59a6442237f9fc7c7811cf7bf`. [GPU state capture, 01S10 and 07SRS](https://psx.wiki/tests/gpu-state/)
+
+Crash Bandicoot passed raw and overall CHD verification (overall SHA-1 `11666bd8d561f5fedbbd49d9d21d32a3c0848fe6`). Its ISO and track lengths agree at 112,311 sectors, and the named `SCUS_949.00` extent contains a PS-X EXE header. Four root directories, `S0` through `S3`, set both the directory and associated-file bits (07h). The default core rejected the malformed directory records before boot. [ECMA-119 §10.1.7](https://ecma-international.org/wp-content/uploads/ECMA-119_5th_edition_december_2024.pdf#page=49)
+
+The reset change passed `scripts/build.sh check msrv bench cross`. Android 16 arm64 with 16 KiB pages and iOS Simulator each passed 381 default-feature tests and 390 all-feature tests. The C release probes checked 302 default and 303 diagnostic frames on each platform using Vulkan and native Metal respectively. All Apple and Android packages rebuilt.
 
 ## What was inspected and completed
 
