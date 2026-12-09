@@ -10,6 +10,7 @@ unsafe extern "C" {
         source: *const c_char,
         raster: *const c_char,
         fill: *const c_char,
+        copy: *const c_char,
         parallel_draw: *const c_char,
         batch_bytes: usize,
     ) -> *mut c_void;
@@ -20,7 +21,8 @@ unsafe extern "C" {
         batch: *const crate::raster::Batch,
         bytes: usize,
         ranges: *const usize,
-        fill_rows: u32,
+        transfer_rows: u32,
+        copy: bool,
         draw_groups: u32,
     ) -> *mut c_void;
     fn ob_metal_resolve(
@@ -64,12 +66,14 @@ impl Scanout {
         let raster = CString::new(include_str!("metal/raster.metal")).ok()?;
         let parallel_draw = CString::new(include_str!("metal/draw.metal")).ok()?;
         let fill = CString::new(include_str!("metal/fill.metal")).ok()?;
+        let copy = CString::new(include_str!("metal/copy.metal")).ok()?;
         Some(Self {
             objects: NonNull::new(unsafe {
                 ob_metal_create(
                     shader.as_ptr(),
                     raster.as_ptr(),
                     fill.as_ptr(),
+                    copy.as_ptr(),
                     parallel_draw.as_ptr(),
                     size_of::<crate::raster::Batch>(),
                 )
@@ -146,7 +150,7 @@ impl crate::raster::Rasterizer for Scanout {
         let Some(written) = self.enqueue(vram, batch) else {
             return false;
         };
-        let bytes = if batch.draw_groups == 0 && batch.parallel_fill_rows() == 0 {
+        let bytes = if batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0 {
             batch.byte_len()
         } else {
             0
@@ -172,7 +176,8 @@ impl crate::raster::Rasterizer for Scanout {
                 batch,
                 batch.byte_len(),
                 ranges.as_ptr(),
-                batch.parallel_fill_rows(),
+                batch.parallel_transfer_rows(),
+                batch.kind == crate::raster::COPY,
                 batch.draw_groups,
             )
         });

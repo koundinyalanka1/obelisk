@@ -291,12 +291,16 @@ static void write_operator_frame(void)
     FILE *out = fopen(path, "wb");
     CHECK(out);
     fprintf(out, "P6\n%u %u\n255\n", operator_frame.width, operator_frame.height);
+    size_t lit = 0;
     for (size_t i = 0; i < (size_t)operator_frame.width * operator_frame.height; ++i) {
         uint32_t p = operator_frame.pixels[i];
         const uint8_t rgb[3] = { (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
+        lit += (p & 0xffffffu) != 0;
         CHECK(fwrite(rgb, 1, 3, out) == 3);
     }
     CHECK(fclose(out) == 0);
+    printf("Final capture: %zu nonblack pixels of %zu\n", lit,
+           (size_t)operator_frame.width * operator_frame.height);
 }
 
 /* The first RetroPad's buttons at `field` under OBELISK_OPERATOR_SCRIPT:

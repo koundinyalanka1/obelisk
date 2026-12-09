@@ -91,6 +91,7 @@ pub struct Renderer {
     set: vk::DescriptorSet,
     draw: vk::Pipeline,
     fill: vk::Pipeline,
+    copy: vk::Pipeline,
     parallel_draw: vk::Pipeline,
     scanout: vk::Pipeline,
     outputs: [Output; 8],
@@ -136,6 +137,7 @@ impl Renderer {
             set: Default::default(),
             draw: Default::default(),
             fill: Default::default(),
+            copy: Default::default(),
             parallel_draw: Default::default(),
             scanout: Default::default(),
             outputs: Default::default(),
@@ -248,6 +250,7 @@ impl Renderer {
             self.draw = pipeline(include_bytes!("../../shaders/ps1_raster.comp.spv"))?;
             self.parallel_draw = pipeline(include_bytes!("../../shaders/ps1_draw.comp.spv"))?;
             self.fill = pipeline(include_bytes!("../../shaders/ps1_fill.comp.spv"))?;
+            self.copy = pipeline(include_bytes!("../../shaders/ps1_copy.comp.spv"))?;
             self.scanout = pipeline(include_bytes!("../../shaders/ps1_scanout.comp.spv"))?;
         }
         Ok(())
@@ -427,6 +430,7 @@ impl Renderer {
             d.destroy_pipeline(self.scanout, None);
             d.destroy_pipeline(self.draw, None);
             d.destroy_pipeline(self.fill, None);
+            d.destroy_pipeline(self.copy, None);
             d.destroy_pipeline(self.parallel_draw, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
@@ -451,7 +455,7 @@ impl Rasterizer for Renderer {
         if !self.resolve(vram, written) {
             return false;
         }
-        if batch.draw_groups == 0 && batch.parallel_fill_rows() == 0 {
+        if batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0 {
             unsafe {
                 ptr::copy_nonoverlapping(
                     self.work.mapped,
@@ -489,8 +493,15 @@ impl Rasterizer for Renderer {
             let (pipeline, groups) = if batch.draw_groups != 0 {
                 (self.parallel_draw, batch.draw_groups)
             } else {
-                let fills = batch.parallel_fill_rows();
-                (if fills == 0 { self.draw } else { self.fill }, fills)
+                let rows = batch.parallel_transfer_rows();
+                let pipeline = if rows == 0 {
+                    self.draw
+                } else if batch.kind == crate::raster::COPY {
+                    self.copy
+                } else {
+                    self.fill
+                };
+                (pipeline, rows)
             };
             if self.record(pipeline).is_err() {
                 return None;

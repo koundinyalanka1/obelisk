@@ -1,7 +1,7 @@
 #version 450
 // Commands observe each other's VRAM writes, including overlap within one
 // primitive. The reference compute kernel processes spans in command order.
-#if defined(PARALLEL_FILL)
+#if defined(PARALLEL_FILL) || defined(PARALLEL_COPY)
 layout(local_size_x = 64) in;
 #elif defined(PARALLEL_DRAW)
 layout(local_size_x = 32) in;
@@ -35,6 +35,26 @@ void main() {
     uint pair = draw.color | (draw.color << 16);
     for (uint x = 2u * gl_LocalInvocationID.x; x < width; x += 2u * gl_WorkGroupSize.x)
         words[lane(start, x) >> 1] = pair;
+}
+#elif defined(PARALLEL_COPY)
+// One group owns each destination row. The host proves that copy sources
+// and destinations are disjoint and each invocation owns both packed pixels.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint start = draw.rows[row].address;
+    uint width = draw.rows[row].width;
+    uint source = uint(draw.rows[row].base[0]);
+    for (uint x = 2u * gl_LocalInvocationID.x; x < width; x += 2u * gl_WorkGroupSize.x) {
+        uint dst = lane(start, x) >> 1;
+        uint pair = words[lane(source, x) >> 1];
+        if ((draw.mask & 1u) != 0u) pair |= 0x80008000u;
+        if ((draw.mask & 2u) != 0u) {
+            uint old = words[dst];
+            if ((old & 0x8000u) != 0u) pair = (pair & 0xffff0000u) | (old & 0xffffu);
+            if ((old & 0x80000000u) != 0u) pair = (pair & 0xffffu) | (old & 0xffff0000u);
+        }
+        words[dst] = pair;
+    }
 }
 #else
 uint loadPixel(uint at) { return (words[at >> 1] >> ((at & 1u) * 16u)) & 65535u; }

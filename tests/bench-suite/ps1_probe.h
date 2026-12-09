@@ -130,13 +130,16 @@ static uint16_t copy_pixel(unsigned x, unsigned y)
 {
     static const uint16_t row[5] = { 0x001f, 0x001f, 0x03e0, 0x7c00, 0x7fff };
     static const uint16_t masked[4] = { 0x001f, 0x801f, 0x801f, 0x7c00 };
+    static const uint16_t wrapped[4] = { 0x8234, 0x8022, 0x8033, 0x9234 };
+    if (y == 35 && x >= 48 && x < 52)
+        return wrapped[x - 48];
     if (y >= 32 && y <= 34 && x >= 32 && x <= 36)
         return row[x - 32];
     return y == 32 && x >= 39 && x <= 42 ? masked[x - 39] : 0;
 }
 static const struct ps1_scene copy_scene = {
     copy_pixel, "PS1 VRAM copy: buffered row overlap, downward repeat, set/check masks and a DMA-split packet",
-    0x43505244, 18u << 24, 8u << 24, 0, 0,
+    0x43505244, 18u << 24, 24u << 24, 0, 0,
 };
 static const struct ps1_exe ps1_copy = {
     .uri = FIXTURE("phase1i-copy.exe"), .text_size = PS1_BLOCK,

@@ -252,11 +252,17 @@ impl Batch {
         }
     }
 
-    /// Each GPU group can fill its row independently when every packed pair
-    /// belongs to one invocation. Unaligned or overlapping spans use guest order.
+    /// Return one group per independent destination row. The serial shader
+    /// preserves guest order for overlapping copies and unpacked edges.
     #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
-    pub(crate) fn parallel_fill_rows(&self) -> u32 {
-        if self.kind != FILL || self.count > 512 || self.color > u32::from(u16::MAX) {
+    pub(crate) fn parallel_transfer_rows(&self) -> u32 {
+        if self.count == 0 || self.count > 512 {
+            return 0;
+        }
+        if self.kind == COPY {
+            return self.parallel_copy_rows();
+        }
+        if self.kind != FILL || self.color > u32::from(u16::MAX) {
             return 0;
         }
         let mut seen = [0u64; 8];
@@ -272,6 +278,36 @@ impl Batch {
                 return 0;
             }
             seen[y / 64] |= bit;
+        }
+        self.count
+    }
+
+    #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+    fn parallel_copy_rows(&self) -> u32 {
+        const VRAM_MASK: u32 = 1024 * 512 - 1;
+        let first = &self.rows[0];
+        let src = first.base[0] as u32;
+        let dst = first.address;
+        let width = first.length;
+        if src > VRAM_MASK || dst > VRAM_MASK || width > 1024 || (src | dst | width) & 1 != 0 {
+            return 0;
+        }
+        // On either circular axis, both starts must lie outside the other's extent.
+        let disjoint = |a: u32, b: u32, len: u32, mask: u32| {
+            (a.wrapping_sub(b) & mask) >= len && (b.wrapping_sub(a) & mask) >= len
+        };
+        if !disjoint(src, dst, width, 1023) && !disjoint(src >> 10, dst >> 10, self.count, 511) {
+            return 0;
+        }
+        for (i, row) in self.rows[..self.count as usize].iter().enumerate() {
+            let step = i as u32 * 1024;
+            if row.length != width
+                || row.address != (dst + step) & VRAM_MASK
+                || row.base[0] as u32 != (src + step) & VRAM_MASK
+                || row.transparent != 0
+            {
+                return 0;
+            }
         }
         self.count
     }
@@ -368,13 +404,40 @@ mod tests {
         batch.begin(FILL, 0, 0);
         batch.push(Span::new(511 * 1024 + 1008, 32));
         batch.push(Span::new(1008, 32));
-        assert_eq!(batch.parallel_fill_rows(), 2);
+        assert_eq!(batch.parallel_transfer_rows(), 2);
         batch.rows[1].length = 31;
-        assert_eq!(batch.parallel_fill_rows(), 0);
+        assert_eq!(batch.parallel_transfer_rows(), 0);
         batch.rows[1] = Span::new(1009, 32);
-        assert_eq!(batch.parallel_fill_rows(), 0);
+        assert_eq!(batch.parallel_transfer_rows(), 0);
         batch.rows[1] = Span::new(511 * 1024, 32);
-        assert_eq!(batch.parallel_fill_rows(), 0);
+        assert_eq!(batch.parallel_transfer_rows(), 0);
+    }
+
+    #[test]
+    fn parallel_copies_require_disjoint_wrapped_rectangles() {
+        let mut batch = Batch::new();
+        let mut rows = |src: u32, dst: u32, width: usize, height: u32| {
+            batch.begin(COPY, 0, 3);
+            for y in 0..height {
+                let mut span = Span::new(((dst + y * 1024) % (1024 * 512)) as usize, width);
+                span.base[0] = ((src + y * 1024) % (1024 * 512)) as i32;
+                batch.push(span);
+            }
+            batch.parallel_transfer_rows()
+        };
+        let last = 511 * 1024;
+        assert_eq!(rows(last + 1022, 2, 4, 2), 2);
+        assert_eq!(rows(last + 1022, 0, 4, 2), 0);
+        assert_eq!(rows(last, 1024, 1024, 2), 2);
+        assert_eq!(rows(last, 0, 1024, 2), 0);
+        assert_eq!(rows(2, 0, 2, 512), 512);
+        assert_eq!(rows(0, 0, 2, 1), 0);
+        assert_eq!(rows(3, 16, 4, 1), 0);
+        assert_eq!(rows(2, 17, 4, 1), 0);
+        assert_eq!(rows(2, 16, 3, 1), 0);
+        assert_eq!(rows(0, 16, 4, 2), 2);
+        batch.rows[1].base[0] = 16;
+        assert_eq!(batch.parallel_transfer_rows(), 0);
     }
 
     #[test]
