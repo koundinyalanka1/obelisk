@@ -27,6 +27,26 @@ For each scene the final 4 MiB state, last RGB frame and complete stereo recordi
 
 The macOS arm64 `check`, Rust 1.88 `msrv`, 16-target `cross` and serial `bench` stages passed. Android 16 arm64 with 16 KiB pages and the arm64 iPhone Duo simulator each passed 423 default and 432 all-feature Rust tests. Each platform's release C probes checked 302 default and 303 diagnostic PS1 frames.
 
+### R3000A block measurements before a cache
+
+An instrumented copy of `f996378` counted every retirement in the same saved scenes. The observer runs in the probe process and stays out of the release core. Both replays on Android Vulkan and iOS Metal produced identical counters for every field and matched the baseline final state, RGB frame and stereo recording. [Per-field CSV and instrumentation patch](measurements/r3000a-blocks-f996378.zip)
+
+| Scene | Instructions per dynamic block | Instructions per board scheduling iteration | Distinct block entry PCs per field, median | Distinct entry PCs per complete five-second window | Instructions per candidate block | Candidate PC hits, 1,024 slots |
+|---|---:|---:|---:|---|---:|---:|
+| Crash, 600 fields | 8.17 | 8.28 | 1,417.5 | 3,986 / 3,385 | 4.55 | 97.05% |
+| Tekken, 600 fields | 7.65 | 5.95 | 2,925 | 3,769 / 4,341 | 5.01 | 93.09% |
+| Spider-Man, 300 fields | 6.14 | 6.59 | 1,709 | 4,411 | 4.20 | 95.59% |
+
+A dynamic block starts at replay entry, after an executed branch delay slot (including fall-through), or on exception entry. Blocks span field boundaries. Each scheduling iteration can batch ordinary instructions, single-step or service DMA. Nonempty ordinary batches averaged 25.10, 19.85 and 19.26 instructions respectively. The five-second windows use 220,500 stereo frames and close at the first field boundary that reaches the threshold. The CSV also includes the final partial window.
+
+The conservative candidate splits each successful batch after any store, executed delay slot or 4 KiB page boundary. MMIO, coprocessors and traps already leave the ordinary path. Full five-second windows touched 10,686–18,409 distinct candidate entry PCs. A direct-mapped table indexed by `(pc >> 2) & mask` counted tag hits on the actual entry stream. It held no decoded instructions and charged no validation or invalidation cost. Blocks of eight or more instructions covered 22% of batched instructions in Crash, 56% in Tekken and 14% in Spider-Man. BIOS ROM supplied under 0.1% of batched instructions in each scene.
+
+**Decision.** Keep the shipping interpreter. Reuse justifies a small experiment comparing decode cost with lookup and live RAM validation on these short blocks. A production cache needs a whole-replay improvement on both platforms and matching CPU state, audio and video. Three short iOS Simulator samples placed 26–30% of main-thread samples in the ordinary CPU path, including execution. They do not isolate decode cost. Physical CPU/GPU profiling remains deferred by owner decision.
+
+For a later prototype, retain pending loads and branch provenance across exits, including a load in a delay slot. Compare faults, interrupts, EPC and BD against single stepping at each prefix. End before a device or COP0 operation that can change the deadline. BIOS ROM can use immutable entries. Validate live RAM across aliases, CPU stores, DMA and frontend writes through the published RAM pointer. A 64-byte dirty-page bitmap alone cannot observe frontend writes or distinguish two generations after a dirty bit is cleared. Preserve cache-isolated writes and recheck cache-mode changes. Keep decoded storage bounded and preallocated, exclude it from save states, and discard it on load or reset.
+
+To repeat the count, unpack the linked archive, apply `counters.patch` in a disposable source export of `f996378`, and point RetroPal's `scripts/probe_obelisk.py --obelisk` at that tree. Resume with the same checkpoint, input script and absolute field numbers. Capture the `block-count,` lines from stderr. `fields.csv` gives the column order after the game and absolute field columns. Use the unmodified release for wall-clock comparisons.
+
 ### R3000A instruction pairs and no-op retirement
 
 The shared R3000A interpreter recognizes the all-zero encoding of `sll r0,r0,0` immediately after fetching it from live memory. It charges one guest tick and uses the usual retirement code to advance the PC and complete any pending load or branch delay. The scalar executor supplies the reference. The optimization adds no persistent state, allocation or game identifier.
