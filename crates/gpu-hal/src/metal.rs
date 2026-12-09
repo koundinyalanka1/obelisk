@@ -16,12 +16,21 @@ unsafe extern "C" {
     fn ob_metal_destroy(objects: *mut c_void);
     fn ob_metal_draw(
         objects: *mut c_void,
-        vram: *mut u16,
-        batch: *mut crate::raster::Batch,
+        vram: *const u16,
+        batch: *const crate::raster::Batch,
         bytes: usize,
         ranges: *const usize,
         fill_rows: u32,
         draw_groups: u32,
+    ) -> *mut c_void;
+    fn ob_metal_resolve(
+        objects: *mut c_void,
+        command: *mut c_void,
+        vram: *mut u16,
+        start: usize,
+        length: usize,
+        batch: *mut crate::raster::Batch,
+        bytes: usize,
     ) -> bool;
     fn ob_metal_stage(objects: *mut c_void, vram: *const u16);
     fn ob_metal_encode(
@@ -35,10 +44,11 @@ unsafe extern "C" {
 pub struct Scanout {
     objects: NonNull<c_void>,
     render: Render,
+    pending: Option<NonNull<c_void>>,
 }
 
 // Metal objects can move between threads. Staging and submission both require
-// exclusive access to the renderer, and submission completes synchronously.
+// exclusive access to the renderer. In-flight commands own their Metal buffers.
 unsafe impl Send for Scanout {}
 
 impl Scanout {
@@ -65,15 +75,22 @@ impl Scanout {
                 )
             })?,
             render,
+            pending: None,
         })
     }
 
     pub fn stage(&mut self, vram: &[u16]) {
+        if self.pending.is_some() {
+            return;
+        }
         assert_eq!(vram.len(), 1024 * 512);
         unsafe { ob_metal_stage(self.objects.as_ptr(), vram.as_ptr()) }
     }
 
     pub fn present(&mut self, width: u32, height: u32, display: [u32; 4]) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
         struct Frame {
             objects: NonNull<c_void>,
             display: [u32; 4],
@@ -103,6 +120,19 @@ impl Scanout {
 
 impl Drop for Scanout {
     fn drop(&mut self) {
+        if let Some(cb) = self.pending.take() {
+            unsafe {
+                ob_metal_resolve(
+                    self.objects.as_ptr(),
+                    cb.as_ptr(),
+                    core::ptr::null_mut(),
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                );
+            }
+        }
         unsafe { ob_metal_destroy(self.objects.as_ptr()) }
     }
 }
@@ -113,28 +143,70 @@ impl crate::raster::Rasterizer for Scanout {
     }
 
     fn execute(&mut self, vram: &mut [u16], batch: &mut crate::raster::Batch) -> bool {
-        let Some(written) = batch.written() else {
+        let Some(written) = self.enqueue(vram, batch) else {
             return false;
         };
-        let upload = batch.take_upload();
-        let ranges = [
-            upload.start * 2,
-            upload.len() * 2,
-            written.start * 2,
-            written.len() * 2,
-        ];
-        if vram.len() != 1024 * 512 {
-            return false;
+        let bytes = if batch.draw_groups == 0 && batch.parallel_fill_rows() == 0 {
+            batch.byte_len()
+        } else {
+            0
+        };
+        self.complete(vram, written, batch, bytes)
+    }
+
+    fn enqueue(
+        &mut self,
+        vram: &mut [u16],
+        batch: &mut crate::raster::Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        let written = batch.written()?;
+        if self.pending.is_some() || vram.len() != 1024 * 512 {
+            return None;
         }
-        unsafe {
+        let upload = batch.take_upload();
+        let ranges = [upload.start * 2, upload.len() * 2];
+        self.pending = NonNull::new(unsafe {
             ob_metal_draw(
                 self.objects.as_ptr(),
-                vram.as_mut_ptr(),
+                vram.as_ptr(),
                 batch,
                 batch.byte_len(),
                 ranges.as_ptr(),
                 batch.parallel_fill_rows(),
                 batch.draw_groups,
+            )
+        });
+        self.pending.map(|_| written)
+    }
+
+    fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
+        self.complete(vram, written, core::ptr::null_mut(), 0)
+    }
+}
+
+impl Scanout {
+    fn complete(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: *mut crate::raster::Batch,
+        bytes: usize,
+    ) -> bool {
+        if vram.len() != 1024 * 512 || written.end > vram.len() {
+            return false;
+        }
+        let Some(cb) = self.pending.take() else {
+            return false;
+        };
+        unsafe {
+            ob_metal_resolve(
+                self.objects.as_ptr(),
+                cb.as_ptr(),
+                vram.as_mut_ptr(),
+                written.start * 2,
+                written.len() * 2,
+                batch,
+                bytes,
             )
         }
     }

@@ -240,6 +240,7 @@ struct Submission {
     queued: Option<Box<Batch>>,
     texture_timing: Option<Box<raster::TextureTiming>>,
     pending: Option<raster::DrawList>,
+    in_flight: Option<(raster::VramTiles, core::ops::Range<usize>)>,
     failed: bool,
 }
 
@@ -255,26 +256,65 @@ impl Submission {
             queued: None,
             texture_timing: None,
             pending: None,
+            in_flight: None,
             failed: false,
         }
     }
 
     fn drain(&mut self, vram: &mut [u16]) {
-        let Some(list) = self.pending.as_mut().filter(|list| list.batch.count != 0) else {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|list| list.batch.count == 0)
+        {
             return;
-        };
+        }
+        self.resolve(vram);
+        let list = self.pending.as_mut().unwrap();
         list.batch.take_upload_from(&mut self.batch);
         list.batch.group_draw_rows();
-        self.failed |= !self
+        if let Some(written) = self
             .renderer
             .as_mut()
-            .is_some_and(|r| r.execute(vram, &mut list.batch));
+            .and_then(|r| r.enqueue(vram, &mut list.batch))
+        {
+            self.in_flight = Some((list.take_written_tiles(), written));
+        } else {
+            self.failed = true;
+        }
         list.reset();
+    }
+
+    fn resolve(&mut self, vram: &mut [u16]) {
+        if let Some((_, written)) = self.in_flight.take() {
+            self.failed |= !self
+                .renderer
+                .as_mut()
+                .is_some_and(|r| r.resolve(vram, written));
+        }
+    }
+
+    fn prepare_sources(&mut self, vram: &mut [u16]) {
+        if self
+            .pending
+            .as_mut()
+            .is_some_and(|list| list.writes_source_of(&self.batch))
+        {
+            self.drain(vram);
+        }
+        if self
+            .in_flight
+            .as_mut()
+            .is_some_and(|(tiles, _)| tiles.overlaps_source(&self.batch))
+        {
+            self.resolve(vram);
+        }
     }
 
     fn flush(&mut self, vram: &mut [u16]) {
         self.finish_group(vram);
         self.drain(vram);
+        self.resolve(vram);
     }
 
     fn finish_group(&mut self, vram: &mut [u16]) {
@@ -296,9 +336,16 @@ impl Submission {
                 self.batch.copy_cache_from(queued);
             }
             queued.count = 0;
+            // Start the first sizable list while the CPU builds the next one.
+            // With one submission in flight, the second list can use the full buffer.
+            let list = self.pending.as_ref().unwrap();
+            if self.in_flight.is_none() && list.batch.count as usize >= list.batch.rows.len() / 4 {
+                self.drain(vram);
+            }
             return;
         }
         self.drain(vram);
+        self.resolve(vram);
         let queued = self.queued.as_mut().unwrap();
         queued.take_upload_from(&mut self.batch);
         self.failed |= !self
@@ -330,9 +377,7 @@ impl Submission {
             if textured && self.batch.mode & (1 << 8) == 0 {
                 self.finish_textures(vram);
                 if self.batch.needs_palette() {
-                    if self.pending.as_mut().unwrap().writes_source_of(&self.batch) {
-                        self.drain(vram);
-                    }
+                    self.prepare_sources(vram);
                     let timing = self.texture_timing.as_mut().unwrap();
                     timing.begin(&self.batch);
                     timing.measure(vram, &mut self.batch);
@@ -378,14 +423,8 @@ impl Submission {
             {
                 self.finish_group(vram);
             }
-            if textured
-                && self.queued.as_ref().unwrap().count == 0
-                && self
-                    .pending
-                    .as_mut()
-                    .is_some_and(|list| list.writes_source_of(&self.batch))
-            {
-                self.drain(vram);
+            if textured && self.queued.as_ref().unwrap().count == 0 {
+                self.prepare_sources(vram);
             }
             let queued = self.queued.as_mut().unwrap();
             if queued.count == 0 {
@@ -467,6 +506,7 @@ impl Gpu {
     }
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
+        self.render.flush(&mut self.vram);
         let hardware = renderer.uses_batch_cache();
         self.render.texture_timing = hardware.then(Box::default);
         self.render.pending = hardware.then(raster::DrawList::default);
@@ -485,6 +525,7 @@ impl Gpu {
     }
 
     pub(crate) fn reset(&mut self, video: Video) {
+        self.render.resolve(&mut self.vram);
         self.render.failed = false;
         if let Some(list) = &mut self.render.pending {
             list.reset();
@@ -1164,6 +1205,7 @@ impl emu_common::state::State for Gpu {
         stream.words(&mut self.vram)?;
         let render = &mut self.render;
         if render.failed
+            || render.in_flight.is_some()
             || render.queued.as_ref().is_some_and(|b| b.count != 0)
             || render
                 .pending

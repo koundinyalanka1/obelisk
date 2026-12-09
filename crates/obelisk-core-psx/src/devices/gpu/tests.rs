@@ -30,6 +30,49 @@ fn frame() -> Box<[u32; PIXELS]> {
 }
 
 #[test]
+fn a_clipped_palette_read_waits_only_for_intersecting_in_flight_tiles() {
+    const PIXEL: usize = 300 * 1024;
+    struct DelayedDraw(bool);
+    impl Rasterizer for DelayedDraw {
+        fn uses_batch_cache(&self) -> bool {
+            true
+        }
+        fn execute(&mut self, _: &mut [u16], _: &mut Batch) -> bool {
+            panic!("expected a grouped draw")
+        }
+        fn enqueue(&mut self, _: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+            assert!(!self.0);
+            self.0 = true;
+            batch.written()
+        }
+        fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
+            assert!(self.0 && written.contains(&PIXEL));
+            vram[PIXEL] = 0x1234;
+            self.0 = false;
+            true
+        }
+    }
+    let mut gpu = Gpu::new().unwrap();
+    gpu.set_renderer(Box::new(DelayedDraw(false)));
+    let render = &mut gpu.render;
+    render.batch.begin(raster::DRAW, 0, 0);
+    render.batch.push(raster::Span::new(PIXEL, 1));
+    render.submit(&mut gpu.vram);
+    render.finish_group(&mut gpu.vram);
+    render.drain(&mut gpu.vram);
+    for row in [50, 300] {
+        render.batch.begin(raster::DRAW, 1 << 7, 0);
+        render.batch.flags = raster::TEXTURED;
+        render.batch.clut = row << 6;
+        render.submit(&mut gpu.vram);
+        assert_eq!(render.in_flight.is_some(), row == 50);
+        assert_eq!(gpu.vram[PIXEL], if row == 50 { 0 } else { 0x1234 });
+    }
+    assert_eq!(render.batch.palette_entries, 256);
+    assert!(!render.batch.needs_palette());
+}
+
+#[test]
 fn grouped_draws_preserve_order_at_readback_masked_upload_and_capacity() {
     let mut gpu = Gpu::new().unwrap();
     gpu.set_renderer(Box::<raster::Reference>::default());

@@ -95,6 +95,7 @@ pub struct Renderer {
     scanout: vk::Pipeline,
     outputs: [Output; 8],
     needs_vram: bool,
+    draw_pending: bool,
 }
 
 // The owner serializes device calls and mapped memory access. Only submission
@@ -139,6 +140,7 @@ impl Renderer {
             scanout: Default::default(),
             outputs: Default::default(),
             needs_vram: true,
+            draw_pending: false,
         };
         if let Err(error) = unsafe { renderer.initialize() } {
             unsafe { renderer.destroy() };
@@ -274,7 +276,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn finish(&self) -> VkResult<()> {
+    fn submit(&self) -> VkResult<()> {
         unsafe {
             let d = &self.device;
             d.end_command_buffer(self.cmd)?;
@@ -284,12 +286,14 @@ impl Renderer {
             self.api.lock_queue.unwrap()(self.api.handle);
             let result = d.queue_submit(self.api.queue, &submits, self.fence);
             self.api.unlock_queue.unwrap()(self.api.handle);
-            result?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)
+            result
         }
     }
 
     pub fn stage(&mut self, vram: &[u16]) {
+        if self.draw_pending {
+            return;
+        }
         assert_eq!(size_of_val(vram), VRAM_BYTES);
         unsafe {
             ptr::copy_nonoverlapping(vram.as_ptr().cast(), self.vram.mapped, VRAM_BYTES);
@@ -303,6 +307,9 @@ impl Renderer {
         size: [u32; 2],
         display: [u32; 4],
     ) -> VkResult<VulkanImage> {
+        if self.draw_pending {
+            return Err(vk::Result::NOT_READY);
+        }
         let slot = slot_index(index, mask).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
         let out = &mut self.outputs[slot];
         let [width, height] = size;
@@ -393,7 +400,8 @@ impl Renderer {
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)],
             );
-            self.finish()?;
+            self.submit()?;
+            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
             Ok(image)
         }
     }
@@ -437,11 +445,28 @@ impl Rasterizer for Renderer {
     }
 
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
-        let Some(written) = batch.written() else {
+        let Some(written) = self.enqueue(vram, batch) else {
             return false;
         };
-        if size_of_val(vram) != VRAM_BYTES {
+        if !self.resolve(vram, written) {
             return false;
+        }
+        if batch.draw_groups == 0 && batch.parallel_fill_rows() == 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.work.mapped,
+                    ptr::from_mut(batch).cast(),
+                    batch.byte_len(),
+                );
+            }
+        }
+        true
+    }
+
+    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+        let written = batch.written()?;
+        if self.draw_pending || size_of_val(vram) != VRAM_BYTES {
+            return None;
         }
         if self.needs_vram {
             batch.upload_all();
@@ -468,7 +493,7 @@ impl Rasterizer for Renderer {
                 (if fills == 0 { self.draw } else { self.fill }, fills)
             };
             if self.record(pipeline).is_err() {
-                return false;
+                return None;
             }
             self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
             self.device.cmd_pipeline_barrier(
@@ -486,12 +511,26 @@ impl Rasterizer for Renderer {
                 &[],
                 &[],
             );
-            if self.finish().is_err() {
+            if self.submit().is_err() {
+                return None;
+            }
+        }
+        self.draw_pending = true;
+        Some(written)
+    }
+    fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
+        if !self.draw_pending || written.end > vram.len() || size_of_val(vram) != VRAM_BYTES {
+            return false;
+        }
+        unsafe {
+            if self
+                .device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .is_err()
+            {
                 return false;
             }
-            if groups == 0 {
-                ptr::copy_nonoverlapping(self.work.mapped, data, bytes);
-            }
+            self.draw_pending = false;
             let offset = 2 * written.start;
             let dst = &mut vram[written];
             ptr::copy_nonoverlapping(

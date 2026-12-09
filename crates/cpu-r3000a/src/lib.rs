@@ -272,6 +272,7 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
     fn retire(&mut self, effect: Effect) {
         let branch_pc = self.pc;
         self.pc = self.next_pc;

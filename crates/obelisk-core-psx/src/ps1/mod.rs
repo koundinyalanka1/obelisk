@@ -230,7 +230,7 @@ impl Machine {
             let budget = self
                 .bus
                 .io
-                .cpu_budget()
+                .cpu_budget(&self.bus.gpu)
                 .min(self.bus.gpu.ticks_to_event())
                 .min(*left as u32);
             if budget > 1 && !self.gte.retry_pending() {

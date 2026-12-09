@@ -123,6 +123,7 @@ fn slices_release_the_cpu_can_be_stopped_and_latch_flags_without_master() {
     write(&mut b, DPCR, 0x800);
     write(&mut b, DICR, 0x0004_0000);
     arm(&mut b, GPU, 0x1f_fffe, 0x0003_0001, 0x0100_0201);
+    assert!(b.io.cpu_budget(&b.gpu) > 1);
     assert_eq!(b.step_dma(), Ok(None));
     write(&mut b, GP1, 0x0400_0002);
     assert_eq!(b.step_dma(), Ok(Some(1)));
@@ -356,13 +357,15 @@ fn chopped_burst_updates_visible_counts_and_releases_cpu_for_its_window() {
     write(&mut b, DPCR, 0x800);
     write(&mut b, GP1, 0x0400_0002);
     arm(&mut b, GPU, 0x2000, 0x3456_0003, 0x1121_0101);
+    assert_eq!(b.io.cpu_budget(&b.gpu), 0);
     for word in 1..=2 {
         assert_eq!(b.step_dma(), Ok(Some(1)));
         b.io.advance(1).unwrap();
         assert_eq!(read(&mut b, GPU), 0x2000 + 4 * word);
         assert_eq!(read(&mut b, GPU + 4), 0x3456_0003 - word);
     }
-    for _ in 0..4 {
+    for left in (1..=4).rev() {
+        assert_eq!(b.io.cpu_budget(&b.gpu), left);
         assert_eq!(b.step_dma(), Ok(None));
         b.io.advance(1).unwrap();
     }

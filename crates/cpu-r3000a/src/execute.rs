@@ -1,6 +1,7 @@
 use crate::{Bus, Cop2, Cpu, Effect, Fault};
 
 impl Cpu {
+    #[inline(always)]
     pub(super) fn execute<B: Bus>(
         &mut self,
         bus: &mut B,
@@ -70,6 +71,7 @@ impl Cpu {
         }
     }
 
+    #[inline]
     fn special(&mut self, word: u32, rd: u8, s: u32, t: u32) -> Result<Effect, Fault> {
         let shift = (word >> 6) & 31;
         let value = match word & 0x3f {

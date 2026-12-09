@@ -82,10 +82,12 @@ fn ram_window(dram: u32) -> Option<u32> {
 }
 
 fn read_le(data: &[u8], offset: usize, len: usize) -> Result<u32, BusFault> {
-    let src = data.get(offset..offset + len).ok_or(BusFault::Unmapped)?;
-    let mut word = [0; 4];
-    word[..len].copy_from_slice(src);
-    Ok(u32::from_le_bytes(word))
+    match data.get(offset..offset + len) {
+        Some([a, b, c, d]) => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
+        Some([a, b]) => Ok(u32::from(u16::from_le_bytes([*a, *b]))),
+        Some([a]) => Ok(u32::from(*a)),
+        _ => Err(BusFault::Unmapped),
+    }
 }
 
 pub(crate) struct Ps1Bus {
@@ -302,19 +304,6 @@ impl Ps1Bus {
 }
 
 impl Ps1Bus {
-    fn fetch(&mut self, addr: u32) -> Result<u32, BusFault> {
-        match self.decode(addr, 4)? {
-            // Without firmware there is no kernel behind the A0h, B0h and C0h
-            // call vectors.
-            Target::Ram(0xa0 | 0xb0 | 0xc0) if self.bios.is_none() => Err(BusFault::Unsupported),
-            Target::Ram(offset) => read_le(self.ram(), offset, 4),
-            Target::Bios(offset) => read_le(self.bios.as_deref().unwrap_or(&[]), offset, 4),
-            // The scratchpad is not executable (psx-spx).
-            Target::Scratch(_) => Err(BusFault::Unmapped),
-            _ => Err(BusFault::Unsupported),
-        }
-    }
-
     fn load(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
         let len = bytes(width);
         match self.decode(addr, len)? {
@@ -416,6 +405,7 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
         let address = pc & 0x1fff_ffff;
         let (bytes, offset) = if address < self.ram_window {
             let offset = address as usize & (RAM_SIZE - 1);
+            // A direct boot has no BIOS handler behind the three call vectors.
             if self.bios.is_none() && matches!(offset, 0xa0 | 0xb0 | 0xc0) {
                 return None;
             }
@@ -438,7 +428,15 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
 
 impl Bus for Ps1Bus {
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault> {
-        let result = self.fetch(addr);
+        if let Some(word) = cpu_r3000a::PlainMemory::instruction(self, addr) {
+            return Ok(word);
+        }
+        // Live RAM and ROM were checked above. Use the bus decoder to report
+        // the exact fault on the cold path, including the non-executable scratchpad.
+        let result = self.decode(addr, 4).and_then(|target| match target {
+            Target::Scratch(_) => Err(BusFault::Unmapped),
+            _ => Err(BusFault::Unsupported),
+        });
         self.record(result, Access::Fetch(addr))
     }
 

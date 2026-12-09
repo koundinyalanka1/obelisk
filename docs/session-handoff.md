@@ -6,6 +6,23 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### PS1 field deadlines and CPU/GPU overlap · 9 December 2026
+
+The interpreter can run while an armed DMA channel waits for a peripheral. It stops at the earliest possible transfer, chopping deadline, controller byte or acknowledge edge, timer, interrupt, or MMIO instruction. The ordinary and single-step paths fetch from the same live RAM or ROM. Vulkan and Metal can now run one independent draw list while the CPU interprets guest instructions and prepares the next list. Both renderers own their submission buffers. A 16×16-pixel VRAM map identifies guest texture or palette reads that need the result immediately. CPU uploads, framebuffer reads and field completion also synchronize. Guest timing, audio, and the save format are preserved. This uses public graphics queues and the bundled interpreter.
+
+Each timing below covers two replays of 1,800 fields with the known SCPH-5501 BIOS on an Apple M4 Pro. The operator restored a state created by the previously packaged core and measured each call to `retro_run`, including GPU readback. The deadline was 16.68 ms in Tekken and 16.72 ms in Crash. The counts give late fields separately for each run.
+
+| Game and scene | Mobile emulator | Host seconds for 30 guest seconds | 95th percentile before → after | Fields over deadline |
+|---|---|---:|---:|---:|
+| Tekken 3, Arcade fight | Android 16 arm64, Vulkan/SwiftShader | 19.07–19.30 | 15.46–15.54 → 11.08–11.19 ms | 3 / 0 |
+| Tekken 3, Arcade fight | iOS arm64, native Metal | 18.43–18.46 | 18.43–19.68 → 11.25–11.34 ms | 1 / 1 |
+| Crash Bandicoot, N. Sanity Beach | Android 16 arm64, Vulkan/SwiftShader | 14.52–14.74 | 9.84–9.94 ms after | 3 / 1 |
+| Crash Bandicoot, N. Sanity Beach | iOS arm64, native Metal | 14.88–15.17 | 17.36–17.53 → 10.06–10.45 ms | 3 / 3 |
+
+Both final images and all recorded stereo samples matched byte for byte across platforms and against the previous core. The first measured Android field reached 150 ms in Tekken and 154 ms in Crash. These are core-call measurements. The full RetroPal app adds presentation, audio output and OS scheduling. Physical phone pacing and thermals remain unmeasured.
+
+To reproduce, use the Tekken buttons in the earlier section with `--fields 5520 --measure-from 3720 --audio-from 3720`. For the US Crash Bandicoot CHD use `--fields 5400 --measure-from 3600 --audio-from 3600 --buttons 1050:8,1056:0,1550:8,1556:0,2050:8,2056:0,2450:1,2456:0,2800:1,2806:0,3050:1,3056:0,3200:1,3206:0,3650:10,3800:0,3900:1,3906:0`. The two games produced 1,324,324 and 1,326,846 stereo frames respectively. Use the same disc revision, firmware, and starting card.
+
 ### PS1 mobile performance · 9 December 2026
 
 Obelisk runs the same R3000A interpreter on both platforms. It now retires ordinary integer instructions up to the next device deadline, fetching from live RAM even after a guest changes its own code. Interrupts, MMIO and coprocessor instructions retain their single-step paths. A regression compares the CPU state, RAM and timer samples with single stepping across a self-modifying guest loop. The release build uses ThinLTO.

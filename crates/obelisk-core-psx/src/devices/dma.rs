@@ -223,6 +223,23 @@ impl Dma {
         self.armed
     }
 
+    /// CPU time available while every channel is paused or lacks a request.
+    /// The caller also stops at each device event that can raise a request.
+    pub(crate) fn cpu_budget(&self, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> u32 {
+        if !self.armed {
+            return u32::MAX;
+        }
+        if self.cpu_turn || self.select(gpu, spu, cd, mdec).is_some() {
+            return 0;
+        }
+        self.channels
+            .iter()
+            .filter_map(|ch| ch.resume_at.checked_sub(self.clock).filter(|&n| n != 0))
+            .min()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(u32::MAX)
+    }
+
     fn eligible(&self, port: Port, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> bool {
         if !self.enabled(port) {
             return false;

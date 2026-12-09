@@ -63,17 +63,17 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
     }
 }
 
-bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, const size_t ranges[4], uint32_t fillRows, uint32_t drawGroups) {
+void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size_t bytes, const size_t ranges[2], uint32_t fillRows, uint32_t drawGroups) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
         id<MTLCommandQueue> queue = resources[3];
-        if (bytes > spans.length) return false;
+        if (bytes > spans.length) return NULL;
         memcpy((uint8_t *)pixels.contents + ranges[0], (uint8_t *)vram + ranges[0], ranges[1]);
         memcpy(spans.contents, batch, bytes);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
-        if (!encoder) return false;
+        if (!encoder) return NULL;
         uint32_t groups = drawGroups ? drawGroups : fillRows;
         [encoder setComputePipelineState:resources[drawGroups ? 6 : (fillRows ? 5 : 2)]];
         [encoder setBuffer:pixels offset:0 atIndex:0];
@@ -82,10 +82,19 @@ bool ob_metal_draw(void *objects, uint16_t *vram, void *batch, size_t bytes, con
                 threadsPerThreadgroup:MTLSizeMake(drawGroups ? 32 : (fillRows ? 64 : 1),1,1)];
         [encoder endEncoding];
         [cb commit];
+        return (__bridge_retained void *)cb;
+    }
+}
+
+bool ob_metal_resolve(void *objects, void *command, uint16_t *vram, size_t start, size_t length, void *batch, size_t bytes) {
+    @autoreleasepool {
+        NSArray *resources = (__bridge NSArray *)objects;
+        id<MTLCommandBuffer> cb = CFBridgingRelease(command);
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
-        memcpy((uint8_t *)vram + ranges[2], (uint8_t *)pixels.contents + ranges[2], ranges[3]);
-        if (!groups) memcpy(batch, spans.contents, bytes);
+        id<MTLBuffer> pixels = resources[1], spans = resources[4];
+        if (length) memcpy((uint8_t *)vram + start, (uint8_t *)pixels.contents + start, length);
+        if (bytes) memcpy(batch, spans.contents, bytes);
         return true;
     }
 }

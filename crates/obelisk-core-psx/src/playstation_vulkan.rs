@@ -144,6 +144,16 @@ impl Rasterizer for Context {
             .as_mut()
             .is_some_and(|a| a.renderer.execute(vram, batch))
     }
+    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+        self.active
+            .as_mut()
+            .and_then(|a| a.renderer.enqueue(vram, batch))
+    }
+    fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| a.renderer.resolve(vram, written))
+    }
 }
 
 pub(super) fn present(

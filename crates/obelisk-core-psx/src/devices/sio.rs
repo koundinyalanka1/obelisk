@@ -281,17 +281,22 @@ impl Sio0 {
         Ok(())
     }
 
+    pub(crate) fn ticks_to_event(&self) -> u32 {
+        let shift = if self.shifting.is_some() {
+            self.shift_ticks
+        } else {
+            u32::MAX
+        };
+        match self.ack {
+            Ack::Pending(left) | Ack::Low(left) => shift.min(left),
+            Ack::High => shift,
+        }
+    }
+
     /// Runs the port for `ticks` clocks.
     pub(crate) fn advance(&mut self, mut ticks: u32) -> Result<(), Unsupported> {
         while ticks != 0 && !self.idle() {
-            let mut step = ticks;
-            if self.shifting.is_some() {
-                step = step.min(self.shift_ticks);
-            }
-            match self.ack {
-                Ack::Pending(left) | Ack::Low(left) => step = step.min(left),
-                Ack::High => {}
-            }
+            let step = ticks.min(self.ticks_to_event());
             ticks -= step;
             self.ack = match self.ack {
                 Ack::Pending(left) if left == step => Ack::Low(ACK_LOW),

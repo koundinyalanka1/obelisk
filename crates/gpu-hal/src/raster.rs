@@ -283,7 +283,7 @@ mod draw_list;
 #[cfg(any(test, feature = "reference"))]
 mod reference;
 mod texture;
-pub use draw_list::DrawList;
+pub use draw_list::{DrawList, VramTiles};
 #[cfg(any(test, feature = "reference"))]
 pub use reference::Reference;
 pub use texture::TextureTiming;
@@ -313,6 +313,17 @@ pub trait Rasterizer: Send {
 
     /// Submit in guest order and return after VRAM and counters are visible.
     fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool;
+
+    /// The GPU may keep working on an independent draw list after this returns.
+    /// Implementations must own all in-flight storage and retain no Rust borrows.
+    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+        let written = batch.written()?;
+        self.execute(vram, batch).then_some(written)
+    }
+    /// Complete the single outstanding list and make the indicated pixels visible.
+    fn resolve(&mut self, _vram: &mut [u16], _written: core::ops::Range<usize>) -> bool {
+        true
+    }
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
@@ -334,6 +345,16 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute(vram, batch)
+    }
+    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue(vram, batch)
+    }
+    fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve(vram, written)
     }
 }
 

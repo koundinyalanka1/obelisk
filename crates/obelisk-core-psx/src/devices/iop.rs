@@ -157,13 +157,13 @@ impl IopDevices {
     }
 
     /// Bound uninterrupted CPU execution by all externally observable events.
-    /// Active DMA and serial transfers retain instruction-by-instruction service.
-    pub(crate) fn cpu_budget(&self) -> u32 {
-        if self.dma.armed() || !self.sio.idle() {
-            return 0;
-        }
+    /// A stalled DMA channel can resume at its chopping deadline or when a
+    /// device raises its request. MMIO accesses still end an interpreter burst.
+    pub(crate) fn cpu_budget(&self, gpu: &impl GpuPort) -> u32 {
         self.timing
             .ticks_to_event()
+            .min(self.dma.cpu_budget(gpu, &self.spu, &self.cdrom, &self.mdec))
+            .min(self.sio.ticks_to_event())
             .min(self.spu.ticks_to_event())
             .min(self.cdrom.ticks_to_event())
     }

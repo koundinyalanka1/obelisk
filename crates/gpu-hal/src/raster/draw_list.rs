@@ -3,9 +3,13 @@
 use super::{Batch, DRAW, Material, TEXTURED};
 
 #[derive(Default)]
-struct Tiles([u64; 32]);
+pub struct VramTiles([u64; 32]);
 
-impl Tiles {
+impl VramTiles {
+    pub fn overlaps_source(&mut self, next: &Batch) -> bool {
+        self.sources(next, |tiles, mask| *tiles & mask != 0)
+    }
+
     fn columns(x: u32, width: u32) -> u64 {
         if width == 0 {
             return 0;
@@ -38,16 +42,16 @@ impl Tiles {
 
 pub struct DrawList {
     pub batch: Box<Batch>,
-    reads: Tiles,
-    writes: Tiles,
+    reads: VramTiles,
+    writes: VramTiles,
 }
 
 impl Default for DrawList {
     fn default() -> Self {
         let mut list = Self {
             batch: Batch::new(),
-            reads: Tiles::default(),
-            writes: Tiles::default(),
+            reads: VramTiles::default(),
+            writes: VramTiles::default(),
         };
         list.reset();
         list
@@ -55,6 +59,10 @@ impl Default for DrawList {
 }
 
 impl DrawList {
+    pub fn take_written_tiles(&mut self) -> VramTiles {
+        core::mem::take(&mut self.writes)
+    }
+
     pub fn reset(&mut self) {
         self.batch.begin(DRAW, 0, 0);
         self.reads.0.fill(0);
@@ -63,7 +71,7 @@ impl DrawList {
 
     /// The CPU must see earlier writes before calculating guest texture timing.
     pub fn writes_source_of(&mut self, next: &Batch) -> bool {
-        self.batch.count != 0 && self.writes.sources(next, |tiles, mask| *tiles & mask != 0)
+        self.batch.count != 0 && self.writes.overlaps_source(next)
     }
 
     pub fn can_append(&mut self, next: &Batch) -> bool {

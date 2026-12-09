@@ -57,6 +57,20 @@ fn poll(sio: &mut Sio0) -> (Vec<u8>, Vec<bool>) {
 }
 
 #[test]
+fn cpu_deadlines_include_the_byte_and_both_ack_edges() {
+    let mut sio = port(0);
+    assert_eq!(sio.ticks_to_event(), u32::MAX);
+    sio.write(0, 1, 0x01).unwrap();
+    for interval in [BYTE, ACK_DELAY, ACK_LOW] {
+        assert_eq!(sio.ticks_to_event(), interval);
+        sio.advance(interval - 1).unwrap();
+        assert_eq!(sio.ticks_to_event(), 1);
+        sio.advance(1).unwrap();
+    }
+    assert_eq!(sio.ticks_to_event(), u32::MAX);
+}
+
+#[test]
 fn a_digital_pad_answers_42h_with_its_id_and_active_low_switches() {
     let mut sio = port(0);
     sio.set_pad(0, Some(CROSS | START | L3));
