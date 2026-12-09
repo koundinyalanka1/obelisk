@@ -135,9 +135,9 @@ impl Context {
     pub(super) fn ready(&self) -> bool {
         self.active.is_some()
     }
-    pub(super) fn stage(&mut self, vram: &[u16]) -> u64 {
+    pub(super) fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> u64 {
         if let Some(active) = &mut self.active {
-            active.renderer.stage(vram);
+            active.renderer.stage(vram, uploads);
         }
         self.generation
     }

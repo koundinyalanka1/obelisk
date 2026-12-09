@@ -4,6 +4,21 @@ On 9 December 2026, all 25 local discs completed the selected 180-field replay t
 
 The field-by-field video checksum, final RGB image, entire stereo stream and serialized state matched across both platforms and all three core builds. Several checkpoints show menus, and Bust-A-Groove has an open gameplay failure. Mean and P95 time each call to `retro_run`, including the test frontend's GPU readback. Comparisons alternate build order. These measurements cover unpaced emulator runs. [Input timelines, checkpoint hashes, per-field timings, P95s, copy counts and test observer](ps1-25-game-replays.zip)
 
+## PS1 VRAM transfers on Vulkan and Metal
+
+The Nothing Phone (2) catch-up capture of Tekken 3 and Spider-Man pointed to the cost of waiting for draws and copying their results into guest VRAM. The previous renderer copied all 1,024 pixels on every row between the batch’s first and last destination rows. Vulkan now marks 32-pixel regions while validating spans, merges adjacent marked regions, and copies them after the same completion fence. The fixed map occupies 2 KiB per Vulkan renderer. Metal uses a contiguous copy from shared memory. In Mac tests with tracing off, the sparse-copy prototype took longer in several scenes on two passes with reversed build order. For example, Tekken took 8.61 vs. 8.46 ms per field on the first pass and 8.68 vs. 8.44 ms on the second.
+
+The 25 archived 180-field scenes replayed twice per backend on the Mac, using desktop SwiftShader Vulkan and the iOS Metal implementation compiled for the Mac GPU. Each matched the archived video sequence checksum, final image, stereo stream and save state. Two scenes issued no readbacks in their reported trace windows. The following totals cover completed trace windows over both replays.
+
+| Backend | Previous full-row extent | Actual copy | Reduction |
+|---|---:|---:|---:|
+| Desktop Vulkan | 7,435,493,376 bytes | 1,692,771,008 bytes | 77.23% |
+| Native Metal on Mac | 7,525,326,848 bytes | 7,525,326,848 bytes | 0% |
+
+Scanout also consumes outstanding CPU writes from the same tracker as draw submission. Reset, state restore and the first use of a new Vulkan context require a complete upload. Across the reported windows this changed display staging from 6,265,241,600 to 127,662,080 bytes on Vulkan and from 6,343,884,800 to 125,591,552 bytes on Metal. Nineteen scenes on each backend needed no scanout upload in those windows.
+
+On Vulkan the old core at `ff3a683` reported the same full-row byte count as the new comparator for each of the 25 scenes. Tekken’s sampled readback fell 92.55%, Spider-Man’s 66.23% and Need for Speed’s 82.69%. The hardware backend can report a different number of completed commands at a window boundary. Compare bytes within a backend. Phone FPS and audio-starvation changes require another handset capture. [Trace counters](../building.md#ps1-playtest-trace)
+
 ## Physical Android graphics qualification
 
 The Nothing Phone (2) (AIN065, Adreno 730, Android 16) displayed flat gray menu lettering, cars and scenery in Need for Speed: Porsche Unleashed with the shipped renderer at `2cfabd6`. The Android emulator and iOS Simulator displayed the textures. With identical starting VRAM and command bytes, the first 1,037-span native draw produced 2,503 different pixels on the handset. A shader readback located the first material-index lookup at byte 24,624 instead of 221,232, exactly the original offset modulo 65,536.

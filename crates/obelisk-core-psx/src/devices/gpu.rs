@@ -1075,6 +1075,12 @@ impl Gpu {
         )
     }
 
+    /// Drawing and scanout share a native VRAM buffer. Whichever needs it
+    /// first consumes the rows changed by the CPU since the last upload.
+    pub(crate) fn scanout_staging(&mut self) -> (&[u16], &mut Batch) {
+        (&self.vram, &mut self.render.batch)
+    }
+
     /// Packs `out.len() / width` rows of `width` pixels from the display
     /// start. A 24-bit pixel takes three bytes, red first; the display start
     /// X counts halfwords, so each pair of pixels takes three halfwords.

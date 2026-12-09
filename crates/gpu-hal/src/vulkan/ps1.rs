@@ -1,7 +1,7 @@
 //! PS1 drawing and scanout on a frontend-owned Vulkan queue.
 use super::image::OwnedImage;
 use super::pipeline::{one_pipeline, stage, with_shader};
-use crate::raster::{Batch, DrawStats, Rasterizer};
+use crate::raster::{Batch, DrawStats, Rasterizer, Readback, copy_vram};
 use crate::vulkan::{borrow_dispatch, slot_index};
 use ash::{Device, prelude::VkResult, vk};
 use core::ptr;
@@ -97,6 +97,7 @@ pub struct Renderer {
     outputs: [Output; 8],
     needs_vram: bool,
     draw_pending: bool,
+    readback: Readback,
     stats: Option<DrawStats>,
     queries: vk::QueryPool,
     timestamp_bits: u32,
@@ -148,6 +149,7 @@ impl Renderer {
             outputs: Default::default(),
             needs_vram: true,
             draw_pending: false,
+            readback: Readback::new(),
             stats: profile.then(DrawStats::default),
             queries: vk::QueryPool::null(),
             timestamp_bits: queues[api.queue_index as usize].timestamp_valid_bits,
@@ -374,16 +376,30 @@ impl Renderer {
         }
     }
 
-    pub fn stage(&mut self, vram: &[u16]) {
+    pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) {
         if self.draw_pending {
             return;
         }
         assert_eq!(size_of_val(vram), VRAM_BYTES);
+        if self.needs_vram {
+            uploads.upload_all();
+            self.needs_vram = false;
+        }
+        let upload = uploads.take_upload();
+        if upload.is_empty() {
+            return;
+        }
+        let offset = upload.start * size_of::<u16>();
+        let changed = &vram[upload];
         if let Some(stats) = &mut self.stats {
-            stats.stage_bytes += VRAM_BYTES as u64;
+            stats.stage_bytes += size_of_val(changed) as u64;
         }
         unsafe {
-            ptr::copy_nonoverlapping(vram.as_ptr().cast(), self.vram.mapped, VRAM_BYTES);
+            ptr::copy_nonoverlapping(
+                changed.as_ptr().cast(),
+                self.vram.mapped.add(offset),
+                size_of_val(changed),
+            );
         }
     }
 
@@ -554,15 +570,15 @@ impl Rasterizer for Renderer {
     }
 
     fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
-        let written = batch.written()?;
         if self.draw_pending || size_of_val(vram) != VRAM_BYTES {
             return None;
         }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
+        let written = self.readback.prepare(batch)?;
         if self.needs_vram {
             batch.upload_all();
             self.needs_vram = false;
         }
-        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         let upload = batch.take_upload();
         let bytes_to_upload = &vram[upload.clone()];
         unsafe {
@@ -615,7 +631,7 @@ impl Rasterizer for Renderer {
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
-            stats.submitted(batch, size_of_val(bytes_to_upload), written.len() * 2);
+            stats.submitted(batch, size_of_val(bytes_to_upload));
         }
         self.draw_pending = true;
         Some(written)
@@ -633,14 +649,18 @@ impl Rasterizer for Renderer {
             {
                 return false;
             }
+            if let (Some(start), Some(stats)) = (start, &mut self.stats) {
+                stats.wait_host_ns += start.elapsed().as_nanos() as u64;
+            }
             self.record_duration(false);
             self.draw_pending = false;
-            let offset = 2 * written.start;
-            let dst = &mut vram[written];
-            ptr::copy_nonoverlapping(
-                self.vram.mapped.add(offset),
-                dst.as_mut_ptr().cast(),
-                size_of_val(dst),
+            let pixels = core::slice::from_raw_parts(self.vram.mapped.cast(), vram.len());
+            copy_vram(
+                pixels,
+                vram,
+                written,
+                Some(&self.readback),
+                self.stats.as_mut(),
             );
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {

@@ -412,6 +412,12 @@ impl Machine {
         self.bus.gpu.scanout_source(self.field, self.blank)
     }
 
+    pub(crate) fn scanout_staging(&mut self) -> (&[u16], [u32; 4], &mut gpu_hal::raster::Batch) {
+        let (_, display) = self.scanout_source();
+        let (vram, uploads) = self.bus.gpu.scanout_staging();
+        (vram, display, uploads)
+    }
+
     pub fn picture(&self) -> Picture {
         Picture {
             width: self.size.0,

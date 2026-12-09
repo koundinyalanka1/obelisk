@@ -180,7 +180,7 @@ impl Window {
                 display[3]
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={}",
+                "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={} wait_host_ns={} vram_copy_host_ns={} enclosing_bytes={}",
                 sum.cpu.plain.calls,
                 sum.cpu.plain.timed,
                 sum.cpu.plain.ns,
@@ -189,7 +189,10 @@ impl Window {
                 sum.cpu.scalar.ns,
                 sum.triangle_setup_ns,
                 gpu.enqueue_host_ns,
-                gpu.resolve_host_ns
+                gpu.resolve_host_ns,
+                gpu.wait_host_ns,
+                gpu.vram_copy_host_ns,
+                gpu.enclosing_bytes
             )),
             Line::new(format_args!(
                 "field={field} gen={generation} n={n} kind=av width={} height={} target_hz={:.4} reads={} read_errors={} read_us={} last_lba={} stereo_frames={} nonzero_frames={} peak={} revision={revision} firmware=\"{firmware}\"",

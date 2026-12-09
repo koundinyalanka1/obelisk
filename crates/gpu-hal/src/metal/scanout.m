@@ -35,10 +35,10 @@ void *ob_metal_create(const char *source, const char *raster, const char *fill, 
 
 void ob_metal_destroy(void *objects) { (void)CFBridgingRelease(objects); }
 
-void ob_metal_stage(void *objects, const uint16_t *vram) {
+void ob_metal_stage(void *objects, const uint16_t *changed, size_t offset, size_t bytes) {
     NSArray *resources = (__bridge NSArray *)objects;
     id<MTLBuffer> buffer = resources[1];
-    memcpy(buffer.contents, vram, buffer.length);
+    memcpy((uint8_t *)buffer.contents + offset, changed, bytes);
 }
 
 bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, void *target, void **timingCommand) {
@@ -96,16 +96,21 @@ void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size
     }
 }
 
-bool ob_metal_resolve(void *objects, void *command, uint16_t *vram, size_t start, size_t length, void *batch, size_t bytes, double *gpuSeconds) {
+bool ob_metal_wait(void *command, double *gpuSeconds) {
     @autoreleasepool {
-        NSArray *resources = (__bridge NSArray *)objects;
         id<MTLCommandBuffer> cb = CFBridgingRelease(command);
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
         if (gpuSeconds && cb.GPUStartTime > 0) *gpuSeconds = cb.GPUEndTime - cb.GPUStartTime;
-        id<MTLBuffer> pixels = resources[1], spans = resources[4];
-        if (length) memcpy((uint8_t *)vram + start, (uint8_t *)pixels.contents + start, length);
-        if (bytes) memcpy(batch, spans.contents, bytes);
         return true;
+    }
+}
+
+const uint16_t *ob_metal_readback(void *objects, void *batch, size_t bytes) {
+    @autoreleasepool {
+        NSArray *resources = (__bridge NSArray *)objects;
+        id<MTLBuffer> pixels = resources[1], spans = resources[4];
+        if (bytes) memcpy(batch, spans.contents, bytes);
+        return pixels.contents;
     }
 }

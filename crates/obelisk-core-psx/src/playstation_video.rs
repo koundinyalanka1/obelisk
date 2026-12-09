@@ -96,7 +96,7 @@ impl Output {
         }
     }
 
-    pub(super) fn prepare(&mut self, machine: &Machine) -> (Frame, Picture) {
+    pub(super) fn prepare(&mut self, machine: &mut Machine) -> (Frame, Picture) {
         match self {
             #[cfg(test)]
             Self::Pixels(pixels) => {
@@ -105,11 +105,11 @@ impl Output {
             }
             #[cfg(not(target_os = "ios"))]
             Self::Vulkan(vk) => {
-                let (vram, display) = machine.scanout_source();
+                let (vram, display, uploads) = machine.scanout_staging();
                 let generation = vk
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .stage(vram);
+                    .stage(vram, uploads);
                 (
                     Frame::Vulkan(Arc::clone(vk), generation, display),
                     machine.picture(),
@@ -117,11 +117,11 @@ impl Output {
             }
             #[cfg(target_os = "ios")]
             Self::Metal(metal) => {
-                let (vram, display) = machine.scanout_source();
+                let (vram, display, uploads) = machine.scanout_staging();
                 metal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .stage(vram);
+                    .stage(vram, uploads);
                 (Frame::Metal(Arc::clone(metal), display), machine.picture())
             }
         }

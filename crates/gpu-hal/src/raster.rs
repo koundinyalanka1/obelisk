@@ -236,6 +236,10 @@ impl Batch {
     }
 
     pub fn written(&self) -> Option<core::ops::Range<usize>> {
+        self.written_with(|_| {})
+    }
+
+    fn written_with(&self, mut visit: impl FnMut(&Span)) -> Option<core::ops::Range<usize>> {
         let rows = self.rows.get(..self.count as usize)?;
         let mut start = 1024 * 512;
         let mut end = 0;
@@ -249,6 +253,7 @@ impl Batch {
             let base = (row.address as usize) & !1023;
             start = start.min(base);
             end = end.max(base + 1024);
+            visit(row);
         }
         Some(start.min(end)..end)
     }
@@ -327,6 +332,12 @@ impl Batch {
 #[cfg(any(test, feature = "reference"))]
 mod color;
 mod draw_list;
+#[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+mod readback;
+#[cfg(feature = "vulkan")]
+pub(crate) use readback::Readback;
+#[cfg(any(feature = "vulkan", target_os = "ios"))]
+pub(crate) use readback::copy_vram;
 #[cfg(any(test, feature = "reference"))]
 mod reference;
 mod texture;
@@ -359,6 +370,9 @@ pub struct DrawStats {
     pub timed_draws: u64,
     pub enqueue_host_ns: u64,
     pub resolve_host_ns: u64,
+    pub wait_host_ns: u64,
+    pub vram_copy_host_ns: u64,
+    pub enclosing_bytes: u64,
     pub stage_bytes: u64,
     pub scanout_ns: u64,
     pub timed_scanouts: u64,
@@ -366,7 +380,7 @@ pub struct DrawStats {
 
 impl DrawStats {
     #[cfg(any(feature = "vulkan", target_os = "ios"))]
-    pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize, download: usize) {
+    pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize) {
         match batch.kind {
             FILL => self.fills += 1,
             COPY => self.copies += 1,
@@ -379,7 +393,6 @@ impl DrawStats {
             .sum::<u64>();
         self.batch_bytes += batch.byte_len() as u64;
         self.upload_bytes += upload as u64;
-        self.download_bytes += download as u64;
     }
 }
 
