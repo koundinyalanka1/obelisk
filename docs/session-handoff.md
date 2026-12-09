@@ -6,6 +6,27 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### R3000A instruction pairs and no-op retirement
+
+The shared R3000A interpreter recognizes the all-zero encoding of `sll r0,r0,0` immediately after fetching it from live memory. It charges one guest tick and uses the usual retirement code to advance the PC and complete any pending load or branch delay. The scalar executor supplies the reference. The optimization adds no persistent state, allocation or game identifier.
+
+Two experiments used a restored N. Sanity Beach state with SCPH-5501. A prototype that combined `lui` and a dependent `addiu` covered about 0.13% of batched instructions, counting both instructions in each pair. Its field times overlapped the packaged baseline on both emulators. In the same scene, 6,387 of 34,748 sampled batched instructions were no-ops. That led to the single-instruction path above. An additional lookahead for a load followed by a no-op reduced mean time by a further 0.8% on Android and 1.1% on iOS in a separate pair of replays. The release uses the single-instruction version.
+
+The regression test compares serialized CPU state and RAM with single stepping at every instruction boundary, then takes an external interrupt and compares the resulting CPU state again. It exercises register-zero writes, load cancellation, signed low immediates, taken and untaken branches, and a constant built across a branch target. Run `cargo test --locked --offline -p cpu-r3000a --test instruction_pairs` for the comparison. The release version of the same test target with `-- --ignored --nocapture` measures both instruction patterns over 8,224,768 instructions each.
+
+Two serial 600-field replays per release build used the same saved state and scripted input on an Apple M4 Pro. Both cores used the same compiler, build flags, GPU readback and VFS. The control was Obelisk `90a1fc8`. Crash covered fields 3600–4199 on N. Sanity Beach and Tekken 3 covered 3720–4319 in an Arcade fight. The candidate ran second for Crash and first for Tekken.
+
+| Game and backend | Baseline seconds, two runs | No-op path seconds, two runs | Reduction in mean time | No-op path p95 per field |
+|---|---:|---:|---:|---:|
+| Crash · Android 16 arm64, host-backed Vulkan | 4.724 / 4.691 | 4.503 / 4.513 | 4.2% | 10.32 / 10.41 ms |
+| Crash · iOS Simulator arm64, native Metal | 4.725 / 4.766 | 4.586 / 4.559 | 3.6% | 10.68 / 10.57 ms |
+| Tekken 3 · Android 16 arm64, host-backed Vulkan | 6.012 / 5.938 | 5.948 / 5.896 | 0.9% | 10.62 / 10.36 ms |
+| Tekken 3 · iOS Simulator arm64, native Metal | 6.272 / 6.221 | 6.160 / 6.124 | 1.7% | 11.16 / 11.20 ms |
+
+For each scene the final 4 MiB serialized state, final image and captured stereo WAV matched byte for byte between builds and across platforms. The mean improved in all four comparisons. Individual p95 values varied in both directions. These runs measure core execution on emulators. Sustained physical-phone pacing, memory and thermals remain open.
+
+Both mobile targets passed 417 default and 426 all-feature Rust tests. The release probes checked 302 default and 303 diagnostic frames on each backend. A next candidate for the shared interpreter is `lui + lw`. In 1,710 of the 34,748 samples, the current word was `lui` and the following word in memory was `lw`. Before specializing this case, count the pairs that actually execute with a register dependency and a RAM address. Compare faults on the load, MMIO side effects and the delayed register result with single stepping.
+
 ### Shared R3000A RAM access · 9 December 2026
 
 Instruction fetches, ordinary data accesses and the batched interpreter use one direct-address check. The R3000A helper checks the guest segment and the board's RAM window before applying the backing-memory mask. The PS1 board still checks alignment, BIOS vectors, MMIO and cache isolation. The future PS2 IOP can supply its own window to the same helper. EE translation remains a board-specific operation.

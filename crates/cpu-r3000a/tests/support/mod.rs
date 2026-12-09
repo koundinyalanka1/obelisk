@@ -1,4 +1,4 @@
-use cpu_r3000a::{Bus, BusFault, Width};
+use cpu_r3000a::{Bus, BusFault, PlainMemory, Width};
 
 pub(crate) struct Ram {
     pub(crate) bytes: [u8; 512],
@@ -38,6 +38,16 @@ impl Ram {
             .get_mut(Self::offset(addr)..)
             .and_then(|tail| tail.first_chunk_mut())
             .ok_or(BusFault::Unmapped)
+    }
+}
+
+impl PlainMemory for Ram {
+    fn instruction(&self, pc: u32) -> Option<u32> {
+        Some(u32::from_le_bytes(self.load(pc).ok()?))
+    }
+
+    fn is_ram(&self, address: u32) -> bool {
+        Self::offset(address) < self.bytes.len()
     }
 }
 

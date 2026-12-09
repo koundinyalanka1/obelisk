@@ -36,6 +36,8 @@ The target is native guest cadence, about 60 fields/s for NTSC PS1. Report game-
 
 **Shared foundations in use.** The PS1 board uses the R3000A interpreter and checked RAM mirrors that the PS2 IOP can reuse. DMA and serial deadlines let the CPU continue until the next observable device event. Independent PS1 draws overlap CPU execution on Vulkan and native Metal. PS1 loading and PS2 disc identification use the existing VFS v1 adapter and `obelisk-media` for bounded BIN/CUE, ISO and CHD reads. RetroPal handles SAF and security-scoped URLs. Reuse the frontend's Vulkan device through `RETRO_ENVIRONMENT_SET_HW_RENDER` and the Libretro Vulkan interface. Share its `MTLDevice` and textures through the versioned RetroPal handoff. Test direct presentation separately from the readbacks a guest requests. [Shared RAM measurements](docs/session-handoff.md#shared-r3000a-ram-access--9-december-2026) · [GPU and scheduling measurements](docs/session-handoff.md#ps1-field-deadlines-and-cpugpu-overlap--9-december-2026)
 
+The first shared R3000A dispatch experiment measured the frequency of `lui + addiu` and no-ops during PS1 gameplay. The instruction-pair benchmark in `scripts/build.sh bench` and the single-step interrupt comparisons can be reused for future candidates. [Experiment and mobile replays](docs/session-handoff.md#r3000a-instruction-pairs-and-no-op-retirement)
+
 #### Phase 2 and 3 — EE interpreter and memory
 
 | Candidate | Experiment and acceptance evidence |

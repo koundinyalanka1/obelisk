@@ -210,6 +210,12 @@ impl Cpu {
             let Some(word) = bus.instruction(self.pc) else {
                 break;
             };
+            // SLL r0,r0,0 still consumes a tick and retires a load or branch delay.
+            if word == 0 {
+                self.retire(Effect::Next);
+                retired += 1;
+                continue;
+            }
             let op = word >> 26;
             if op >= 0x10 {
                 if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {

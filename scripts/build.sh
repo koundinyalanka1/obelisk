@@ -185,6 +185,7 @@ stage_android() {
 
 stage_bench() {
     say "Serial release microbenchmarks (host time only; not game or mobile speed)"
+    cargo test --release --locked --offline -p cpu-r3000a --test instruction_pairs -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --offline -p obelisk-core-psx --lib -- --ignored --nocapture --test-threads=1
     cargo test --release --locked --offline -p audio-spu --lib -- --ignored --nocapture --test-threads=1
 }
