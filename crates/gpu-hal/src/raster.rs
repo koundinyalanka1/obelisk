@@ -343,6 +343,44 @@ emu_common::state_fields!(Batch, tags, texels, palette, prefix, tail ; |b|
         .all(|&tag| tag == u32::MAX || tag < u32::from(u16::MAX))
     && b.texels.iter().chain(&b.palette).all(|&word| u16::try_from(word).is_ok()));
 
+/// Completed work in an opt-in playtest window. GPU durations sum command
+/// intervals on the core queue. Counts distinguish unavailable timestamps.
+#[derive(Default, Debug)]
+pub struct DrawStats {
+    pub draws: u64,
+    pub fills: u64,
+    pub copies: u64,
+    pub spans: u64,
+    pub span_pixels: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub batch_bytes: u64,
+    pub draw_ns: u64,
+    pub timed_draws: u64,
+    pub stage_bytes: u64,
+    pub scanout_ns: u64,
+    pub timed_scanouts: u64,
+}
+
+impl DrawStats {
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize, download: usize) {
+        match batch.kind {
+            FILL => self.fills += 1,
+            COPY => self.copies += 1,
+            _ => self.draws += 1,
+        }
+        self.spans += u64::from(batch.count);
+        self.span_pixels += batch.rows[..batch.count as usize]
+            .iter()
+            .map(|span| u64::from(span.length))
+            .sum::<u64>();
+        self.batch_bytes += batch.byte_len() as u64;
+        self.upload_bytes += upload as u64;
+        self.download_bytes += download as u64;
+    }
+}
+
 pub trait Rasterizer: Send {
     /// The hardware shader takes the starting guest cache from Batch and
     /// returns its final contents there. Independent oracles may own their cache.

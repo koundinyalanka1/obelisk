@@ -21,6 +21,14 @@ pub mod raw {
         pub add_image_index: extern "C" fn() -> bool,
     }
 
+    pub const ENVIRONMENT_GET_LOG_INTERFACE: u32 = 27;
+    pub const LOG_INFO: core::ffi::c_int = 1;
+    pub type LogPrintf = unsafe extern "C" fn(core::ffi::c_int, *const c_char, ...);
+    #[repr(C)]
+    pub struct RetroLogCallback {
+        pub log: Option<LogPrintf>,
+    }
+
     pub const ENVIRONMENT_SET_MESSAGE: u32 = 6;
     pub const ENVIRONMENT_SET_MEMORY_MAPS: u32 = 36 | 0x10000;
     pub const ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: u32 = 42 | 0x10000;

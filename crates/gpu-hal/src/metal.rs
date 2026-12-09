@@ -1,3 +1,4 @@
+use crate::raster::DrawStats;
 use core::{
     ffi::{c_char, c_void},
     ptr::NonNull,
@@ -34,6 +35,7 @@ unsafe extern "C" {
         length: usize,
         batch: *mut crate::raster::Batch,
         bytes: usize,
+        gpu_seconds: *mut f64,
     ) -> bool;
     fn ob_metal_stage(objects: *mut c_void, vram: *const u16);
     fn ob_metal_encode(
@@ -41,10 +43,13 @@ unsafe extern "C" {
         display: *const u32,
         command: *mut c_void,
         target: *mut c_void,
+        timing_command: *mut *mut c_void,
     ) -> bool;
+    fn ob_metal_finished_duration(command: *mut c_void) -> f64;
 }
 
 pub struct Scanout {
+    stats: Option<DrawStats>,
     objects: NonNull<c_void>,
     render: Render,
     pending: Option<NonNull<c_void>>,
@@ -57,7 +62,7 @@ unsafe impl Send for Scanout {}
 impl Scanout {
     /// # Safety
     /// The frontend must implement the synchronous RetroPal Metal v1 contract.
-    pub unsafe fn new(render: Render) -> Option<Self> {
+    pub unsafe fn new(render: Render, profile: bool) -> Option<Self> {
         let shader = CString::new(concat!(
             include_str!("metal/fullscreen.metal"),
             "\n",
@@ -80,8 +85,13 @@ impl Scanout {
                 )
             })?,
             render,
+            stats: profile.then(DrawStats::default),
             pending: None,
         })
+    }
+
+    pub fn take_stats(&mut self) -> DrawStats {
+        self.stats.as_mut().map(core::mem::take).unwrap_or_default()
     }
 
     pub fn stage(&mut self, vram: &[u16]) {
@@ -89,6 +99,9 @@ impl Scanout {
             return;
         }
         assert_eq!(vram.len(), 1024 * 512);
+        if let Some(stats) = &mut self.stats {
+            stats.stage_bytes += size_of_val(vram) as u64;
+        }
         unsafe { ob_metal_stage(self.objects.as_ptr(), vram.as_ptr()) }
     }
 
@@ -99,6 +112,7 @@ impl Scanout {
         struct Frame {
             objects: NonNull<c_void>,
             display: [u32; 4],
+            timing_command: *mut *mut c_void,
         }
         unsafe extern "C" fn encode(
             context: *mut c_void,
@@ -112,14 +126,31 @@ impl Scanout {
                     frame.display.as_ptr(),
                     command,
                     target,
+                    frame.timing_command,
                 )
             }
         }
+        let mut command = core::ptr::null_mut();
         let mut frame = Frame {
             objects: self.objects,
             display,
+            timing_command: if self.stats.is_some() {
+                &raw mut command
+            } else {
+                core::ptr::null_mut()
+            },
         };
-        unsafe { (self.render)(width, height, encode, (&raw mut frame).cast()) }
+        let ok = unsafe { (self.render)(width, height, encode, (&raw mut frame).cast()) };
+        if !command.is_null() {
+            let seconds = unsafe { ob_metal_finished_duration(command) };
+            if let Some(stats) = &mut self.stats
+                && seconds > 0.0
+            {
+                stats.timed_scanouts += 1;
+                stats.scanout_ns += (seconds * 1e9) as u64;
+            }
+        }
+        ok
     }
 }
 
@@ -135,6 +166,7 @@ impl Drop for Scanout {
                     0,
                     core::ptr::null_mut(),
                     0,
+                    core::ptr::null_mut(),
                 );
             }
         }
@@ -183,6 +215,11 @@ impl crate::raster::Rasterizer for Scanout {
                 crate::raster::Batch::MATERIAL_OFFSET,
             )
         });
+        if self.pending.is_some()
+            && let Some(stats) = &mut self.stats
+        {
+            stats.submitted(batch, ranges[1], written.len() * 2);
+        }
         self.pending.map(|_| written)
     }
 
@@ -205,7 +242,13 @@ impl Scanout {
         let Some(cb) = self.pending.take() else {
             return false;
         };
-        unsafe {
+        let mut seconds = 0.0;
+        let out = if self.stats.is_some() {
+            &raw mut seconds
+        } else {
+            core::ptr::null_mut()
+        };
+        let ok = unsafe {
             ob_metal_resolve(
                 self.objects.as_ptr(),
                 cb.as_ptr(),
@@ -214,7 +257,16 @@ impl Scanout {
                 written.len() * 2,
                 batch,
                 bytes,
+                out,
             )
+        };
+        if ok
+            && seconds > 0.0
+            && let Some(stats) = &mut self.stats
+        {
+            stats.draw_ns += (seconds * 1e9) as u64;
+            stats.timed_draws += 1;
         }
+        ok
     }
 }

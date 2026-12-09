@@ -1,5 +1,6 @@
 pub(super) mod disks;
 pub(super) mod state;
+pub(super) mod trace;
 use super::{Callbacks, Phase, Ports, input, runtime};
 use crate::playstation_video::Output;
 use crate::ps1::{
@@ -23,6 +24,7 @@ use std::sync::{
 };
 
 struct Guest {
+    trace: Option<Box<trace::Window>>,
     machine: Machine,
     disks: Option<disks::Disks>,
     output: Output,
@@ -30,6 +32,15 @@ struct Guest {
     reported: Picture,
     /// The motors the frontend last heard of, per port.
     rumbled: [Rumble; 2],
+}
+
+impl Guest {
+    fn restart_trace(&mut self) {
+        if let Some(trace) = &mut self.trace {
+            trace.restart();
+            self.output.take_stats();
+        }
+    }
 }
 
 fn av_info(picture: Picture) -> RetroSystemAvInfo {
@@ -62,6 +73,7 @@ enum Change {
 }
 
 pub(super) struct Session {
+    logger: Option<obelisk_abi::raw::LogPrintf>,
     guest: Mutex<Guest>,
     pub(super) region: u32,
     /// A DualShock starts in analog mode.
@@ -85,6 +97,7 @@ impl Session {
         rumble: Option<SetRumbleState>,
         output: Output,
         disks: Option<disks::Disks>,
+        logger: Option<obelisk_abi::raw::LogPrintf>,
     ) -> Arc<Self> {
         output.attach(&mut machine);
         let region = if machine.firmware_region() == Some(Region::Europe) {
@@ -93,10 +106,12 @@ impl Session {
             obelisk_abi::raw::REGION_NTSC
         };
         Arc::new(Self {
+            logger,
             region,
             analog,
             rumble,
             guest: Mutex::new(Guest {
+                trace: logger.map(|_| Box::default()),
                 disks,
                 reported: machine.picture(),
                 machine,
@@ -130,6 +145,7 @@ impl Session {
         let mut guest = self.guest();
         self.cancel_frame();
         guest.machine.reset();
+        guest.restart_trace();
     }
 
     /// Stops any motor the frontend last heard running, on unload.
@@ -166,6 +182,8 @@ impl Session {
         if self.generation() != token {
             return;
         }
+        let start = self.logger.map(|_| std::time::Instant::now());
+        let mut work = trace::FieldWork::default();
         let inputs = input::read(cb, ports, self.analog);
         let mut pcm = [[0i16; 2]; MAX_AUDIO_FRAMES];
         let (frame, picture, change, halt, audio_frames, rumble) = {
@@ -185,11 +203,16 @@ impl Session {
                 }
             }
             let halt = if let Some(mut left) = guest.machine.begin_field() {
-                while let Some(lba) = guest.machine.run_budget(&mut left) {
+                while let Some(lba) = if start.is_some() {
+                    guest.machine.run_counted::<true>(&mut left, &mut work.cpu)
+                } else {
+                    guest.machine.run_budget(&mut left)
+                } {
                     // VFS may reenter reset/unload. Only the serialized reader
                     // is borrowed while the host is running its callback.
                     let reader = guest.disks.as_ref().and_then(disks::Disks::reader);
                     drop(guest);
+                    let read_start = start.map(|_| std::time::Instant::now());
                     let mut sector = [0; 2352];
                     let kind = reader.as_ref().and_then(|r| {
                         r.lock()
@@ -197,6 +220,12 @@ impl Session {
                             .read_cd_sector(lba, &mut sector)
                             .ok()
                     });
+                    if let Some(t) = read_start {
+                        work.read_us += t.elapsed().as_micros() as u64;
+                        work.reads += 1;
+                        work.read_errors += u32::from(kind.is_none());
+                        work.last_lba = Some(lba);
+                    }
                     drop(reader);
                     guest = self.guest();
                     if self.generation() != token {
@@ -223,6 +252,9 @@ impl Session {
                 let now = machine.rumble(port);
                 *changes = input::rumble_changes(*told, now);
                 *told = now;
+            }
+            if let Some(t) = start {
+                work.board_us = t.elapsed().as_micros() as u64;
             }
             let (frame, picture) = output.prepare(machine);
             let change = if picture.field_rate != reported.field_rate {
@@ -279,7 +311,11 @@ impl Session {
         if self.generation() != token {
             return;
         }
+        let present_start = start.map(|_| std::time::Instant::now());
         frame.present(picture, cb.video);
+        if let Some(t) = present_start {
+            work.present_us = t.elapsed().as_micros() as u64;
+        }
         if self.generation() != token {
             return;
         }
@@ -294,6 +330,38 @@ impl Session {
                 }
                 unsafe {
                     sample(left, right);
+                }
+            }
+        }
+        if let (Some(log), Some(t)) = (self.logger, start) {
+            let lines = {
+                let mut guest = self.guest();
+                if self.generation() != token {
+                    return;
+                }
+                let Guest {
+                    machine,
+                    output,
+                    trace,
+                    ..
+                } = &mut *guest;
+                trace.as_mut().and_then(|window| {
+                    window.field(
+                        token,
+                        t.elapsed(),
+                        work,
+                        &pcm[..audio_frames],
+                        machine,
+                        output,
+                    )
+                })
+            };
+            if let Some(lines) = lines {
+                for line in lines {
+                    if self.generation() != token {
+                        break;
+                    }
+                    line.emit(log);
                 }
             }
         }
@@ -476,8 +544,12 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
         if !probing(epoch) || runtime().callbacks.video.is_none() {
             return None;
         }
-        let output = Output::negotiate(env)?;
-        let session = Session::new(machine, analog, rumble, output, mounted);
+        let logger = trace::logger(env);
+        if !probing(epoch) {
+            return None;
+        }
+        let output = Output::negotiate(env, logger.is_some())?;
+        let session = Session::new(machine, analog, rumble, output, mounted, logger);
         Some(Candidate::Machine(session))
     })
     .ok()

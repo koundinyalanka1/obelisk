@@ -41,7 +41,7 @@ void ob_metal_stage(void *objects, const uint16_t *vram) {
     memcpy(buffer.contents, vram, buffer.length);
 }
 
-bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, void *target) {
+bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, void *target, void **timingCommand) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLRenderPipelineState> pipeline = resources[0];
@@ -60,8 +60,16 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
         [encoder setFragmentBytes:display length:4 * sizeof(uint32_t) atIndex:1];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
+        if (timingCommand) *timingCommand = (__bridge_retained void *)cb;
         return true;
     }
+}
+
+// The frontend owns submission. Sample its command only if it already completed.
+double ob_metal_finished_duration(void *command) {
+    id<MTLCommandBuffer> cb = CFBridgingRelease(command);
+    return cb.status == MTLCommandBufferStatusCompleted && cb.GPUStartTime > 0
+        ? cb.GPUEndTime - cb.GPUStartTime : 0;
 }
 
 void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size_t bytes, const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset) {
@@ -88,12 +96,13 @@ void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size
     }
 }
 
-bool ob_metal_resolve(void *objects, void *command, uint16_t *vram, size_t start, size_t length, void *batch, size_t bytes) {
+bool ob_metal_resolve(void *objects, void *command, uint16_t *vram, size_t start, size_t length, void *batch, size_t bytes, double *gpuSeconds) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLCommandBuffer> cb = CFBridgingRelease(command);
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        if (gpuSeconds && cb.GPUStartTime > 0) *gpuSeconds = cb.GPUEndTime - cb.GPUStartTime;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
         if (length) memcpy((uint8_t *)vram + start, (uint8_t *)pixels.contents + start, length);
         if (bytes) memcpy(batch, spans.contents, bytes);

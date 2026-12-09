@@ -28,6 +28,7 @@ unsafe impl Send for Active {}
 
 pub(super) struct Context {
     env: EnvironmentFn,
+    profile: bool,
     generation: u64,
     active: Option<Active>,
 }
@@ -42,10 +43,11 @@ impl Drop for Context {
     }
 }
 
-pub(super) fn request(env: EnvironmentFn) -> Option<Shared> {
+pub(super) fn request(env: EnvironmentFn, profile: bool) -> Option<Shared> {
     let epoch = crate::runtime().epoch;
     let session = Arc::new(Mutex::new(Context {
         env,
+        profile,
         generation: 0,
         active: None,
     }));
@@ -94,7 +96,7 @@ unsafe extern "C" fn reset() {
     }
     if provided
         && let Some(api) = unsafe { VulkanInterface::from_header(base) }
-        && let Ok(renderer) = unsafe { Renderer::new(api) }
+        && let Ok(renderer) = unsafe { Renderer::new(api, ctx.profile) }
     {
         ctx.active = Some(Active { api, renderer });
         return;
@@ -123,6 +125,13 @@ unsafe extern "C" fn destroy() {
 }
 
 impl Context {
+    pub(super) fn take_stats(&mut self) -> gpu_hal::raster::DrawStats {
+        self.active
+            .as_mut()
+            .map(|a| a.renderer.take_stats())
+            .unwrap_or_default()
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.active.is_some()
     }

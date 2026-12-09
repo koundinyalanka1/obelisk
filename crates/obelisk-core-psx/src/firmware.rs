@@ -32,6 +32,10 @@ pub(super) fn register_options(env: EnvironmentFn) {
             key: super::playstation::disks::POLICY_OPTION.as_ptr(),
             value: c"Allow incomplete PS1 discs (reload); disabled|enabled".as_ptr(),
         },
+        Variable {
+            key: super::playstation::trace::OPTION.as_ptr(),
+            value: c"PS1 playtest diagnostics (reload); disabled|enabled".as_ptr(),
+        },
         #[cfg(feature = "diagnostic")]
         Variable {
             key: super::hardware::OPTION.as_ptr(),

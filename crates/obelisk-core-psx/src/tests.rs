@@ -316,6 +316,7 @@ mod diagnostic_tests {
             None,
             crate::playstation_video::Output::pixels().unwrap(),
             None,
+            None,
         );
         let cb = Callbacks {
             video: Some(scan),
@@ -527,6 +528,7 @@ mod diagnostic_tests {
             false,
             None,
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
             None,
         );
         let ntsc = 0x0700_0000 | (256 << 10) | 16;
@@ -787,6 +789,7 @@ mod diagnostic_tests {
             None,
             crate::playstation_video::Output::pixels().unwrap(),
             None,
+            None,
         );
         let ram = session.ram().cast::<u32>();
         let word = |offset: usize| u32::from_le(unsafe { ram.add(offset / 4).read() });
@@ -1000,6 +1003,7 @@ mod diagnostic_tests {
             None,
             crate::playstation_video::Output::pixels().unwrap(),
             None,
+            None,
         );
         let ram = session.ram().cast::<u8>();
         let card = session.card().cast::<u8>();
@@ -1170,6 +1174,7 @@ mod diagnostic_tests {
             true,
             Some(rumble),
             crate::playstation_video::Output::pixels().unwrap(),
+            None,
             None,
         );
         let ram = session.ram().cast::<u8>();

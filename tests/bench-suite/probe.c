@@ -6,10 +6,20 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static void RETRO_CALLCONV trace_log(enum retro_log_level level, const char *fmt, ...) {
+    (void)level;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
 
 #define ENTRY_POINTS(X) \
     X(retro_api_version) X(retro_get_system_info) X(retro_get_system_av_info) \
@@ -263,7 +273,7 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
         bool bios = false;
         CHECK(frontend.setting_environment && v);
         ++frontend.option_sets;
-        bool analog = false, incomplete = false;
+        bool analog = false, incomplete = false, trace = false;
         for (; v->key; ++v) {
             if (strcmp(v->key, "obelisk_ps1_bios") == 0) {
                 CHECK(!bios && strstr(v->value, "; auto|sony|openbios"));
@@ -271,6 +281,9 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
             } else if (strcmp(v->key, "obelisk_ps1_incomplete_disc") == 0) {
                 CHECK(!incomplete && strstr(v->value, "; disabled|enabled"));
                 incomplete = true;
+            } else if (strcmp(v->key, "obelisk_ps1_trace") == 0) {
+                CHECK(!trace && strstr(v->value, "; disabled|enabled"));
+                trace = true;
             } else if (strcmp(v->key, "obelisk_ps1_analog") == 0) {
                 CHECK(!analog && strstr(v->value, "; digital|analog"));
                 analog = true;
@@ -279,7 +292,7 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
                 frontend.vk_option = true;
             }
         }
-        CHECK(bios && analog && incomplete && !v->value);
+        CHECK(bios && analog && incomplete && trace && !v->value);
         return true;
     }
     case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
@@ -323,12 +336,20 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
             return false;
         ((struct retro_rumble_interface *)data)->set_rumble_state = set_rumble;
         return true;
+    case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+        ((struct retro_log_callback *)data)->log = trace_log;
+        return true;
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
         ++frontend.dir_queries;
         *(const char **)data = frontend.system_dir;
         return true;
     case RETRO_ENVIRONMENT_GET_VARIABLE: {
         struct retro_variable *v = data;
+        if (strcmp(v->key, "obelisk_ps1_trace") == 0) {
+            const char *trace = getenv("OBELISK_PROBE_TRACE");
+            v->value = trace && strcmp(trace, "1") == 0 ? "enabled" : "disabled";
+            return true;
+        }
         if (strcmp(v->key, "obelisk_ps1_incomplete_disc") == 0) {
             v->value = frontend.incomplete_disc;
             return v->value != NULL;

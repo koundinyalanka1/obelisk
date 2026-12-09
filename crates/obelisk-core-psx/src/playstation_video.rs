@@ -39,12 +39,12 @@ impl Output {
     }
 
     #[cfg(not(target_os = "ios"))]
-    pub(super) fn negotiate(env: EnvironmentFn) -> Option<Self> {
-        super::playstation_vulkan::request(env).map(Self::Vulkan)
+    pub(super) fn negotiate(env: EnvironmentFn, profile: bool) -> Option<Self> {
+        super::playstation_vulkan::request(env, profile).map(Self::Vulkan)
     }
 
     #[cfg(target_os = "ios")]
-    pub(super) fn negotiate(env: EnvironmentFn) -> Option<Self> {
+    pub(super) fn negotiate(env: EnvironmentFn, profile: bool) -> Option<Self> {
         use obelisk_abi::retropal_metal::{GET_METAL_V1, Interface};
         let mut iface = Interface {
             version: 1,
@@ -53,8 +53,25 @@ impl Output {
         if !unsafe { env(GET_METAL_V1, (&raw mut iface).cast()) } || iface.version != 1 {
             return None;
         }
-        let scanout = unsafe { gpu_hal::metal::Scanout::new(iface.render?) }?;
+        let scanout = unsafe { gpu_hal::metal::Scanout::new(iface.render?, profile) }?;
         Some(Self::Metal(Arc::new(Mutex::new(scanout))))
+    }
+
+    pub(super) fn take_stats(&mut self) -> gpu_hal::raster::DrawStats {
+        match self {
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => vk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_stats(),
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal) => metal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_stats(),
+            #[cfg(test)]
+            Self::Pixels(_) => Default::default(),
+        }
     }
 
     pub(super) fn attach(&self, _machine: &mut Machine) {

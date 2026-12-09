@@ -1355,7 +1355,7 @@ fn save_state_rejection_restores_live_memory_and_processor_state() {
     };
     fn session(word: u32) -> std::sync::Arc<Session> {
         let machine = Machine::load(&mut File::program(&[word, 0x0800_4000, 0])).unwrap();
-        Session::new(machine, false, None, Output::pixels().unwrap(), None)
+        Session::new(machine, false, None, Output::pixels().unwrap(), None, None)
     }
     let first = session(0x2442_0001);
     let ports = Ports::default();

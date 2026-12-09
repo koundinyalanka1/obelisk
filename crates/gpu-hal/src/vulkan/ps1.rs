@@ -1,7 +1,7 @@
 //! PS1 drawing and scanout on a frontend-owned Vulkan queue.
 use super::image::OwnedImage;
 use super::pipeline::{one_pipeline, stage, with_shader};
-use crate::raster::{Batch, Rasterizer};
+use crate::raster::{Batch, DrawStats, Rasterizer};
 use crate::vulkan::{borrow_dispatch, slot_index};
 use ash::{Device, prelude::VkResult, vk};
 use core::ptr;
@@ -97,6 +97,10 @@ pub struct Renderer {
     outputs: [Output; 8],
     needs_vram: bool,
     draw_pending: bool,
+    stats: Option<DrawStats>,
+    queries: vk::QueryPool,
+    timestamp_bits: u32,
+    timestamp_period: f32,
 }
 
 // The owner serializes device calls and mapped memory access. Only submission
@@ -108,9 +112,10 @@ impl Renderer {
     /// Vulkan handles, dispatch and queue callbacks must describe a live frontend
     /// context. Call retire before a normal context destroy. On an unannounced
     /// context replacement, drop this object without calling the retired driver.
-    pub unsafe fn new(api: VulkanInterface) -> VkResult<Self> {
+    pub unsafe fn new(api: VulkanInterface, profile: bool) -> VkResult<Self> {
         let (instance, device, _) = unsafe { borrow_dispatch(&api)? };
-        let version = unsafe { instance.get_physical_device_properties(api.gpu) }.api_version;
+        let properties = unsafe { instance.get_physical_device_properties(api.gpu) };
+        let version = properties.api_version;
         if vk::api_version_variant(version) != 0 || version < vk::API_VERSION_1_1 {
             return Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER);
         }
@@ -143,6 +148,10 @@ impl Renderer {
             outputs: Default::default(),
             needs_vram: true,
             draw_pending: false,
+            stats: profile.then(DrawStats::default),
+            queries: vk::QueryPool::null(),
+            timestamp_bits: queues[api.queue_index as usize].timestamp_valid_bits,
+            timestamp_period: properties.limits.timestamp_period,
         };
         if let Err(error) = unsafe { renderer.initialize() } {
             unsafe { renderer.destroy() };
@@ -156,6 +165,17 @@ impl Renderer {
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
         let compute = vk::ShaderStageFlags::COMPUTE;
         unsafe {
+            if self.stats.is_some() && self.timestamp_bits > 0 && self.timestamp_period > 0.0 {
+                // Failure to obtain optional timing must not prevent rendering.
+                self.queries = d
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2),
+                        None,
+                    )
+                    .unwrap_or_default();
+            }
             self.vram.allocate(d, types, VRAM_BYTES)?;
             self.work.allocate(d, types, size_of::<Batch>())?;
             self.commands = d.create_command_pool(
@@ -272,6 +292,16 @@ impl Renderer {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            if self.queries != vk::QueryPool::null() {
+                self.device
+                    .cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
+                self.device.cmd_write_timestamp(
+                    self.cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    self.queries,
+                    0,
+                );
+            }
             self.device
                 .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -289,6 +319,14 @@ impl Renderer {
     fn submit(&self) -> VkResult<()> {
         unsafe {
             let d = &self.device;
+            if self.queries != vk::QueryPool::null() {
+                d.cmd_write_timestamp(
+                    self.cmd,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    self.queries,
+                    1,
+                );
+            }
             d.end_command_buffer(self.cmd)?;
             d.reset_fences(&[self.fence])?;
             let commands = [self.cmd];
@@ -300,11 +338,50 @@ impl Renderer {
         }
     }
 
+    pub fn take_stats(&mut self) -> DrawStats {
+        self.stats.as_mut().map(core::mem::take).unwrap_or_default()
+    }
+
+    // The existing draw/scanout fence has completed. Never wait for profiling.
+    fn record_duration(&mut self, scanout: bool) {
+        if self.queries == vk::QueryPool::null() {
+            return;
+        }
+        let mut ticks = [0u64; 2];
+        if unsafe {
+            self.device.get_query_pool_results(
+                self.queries,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let mask = u64::MAX >> (64 - self.timestamp_bits);
+        let ns = ((ticks[1].wrapping_sub(ticks[0]) & mask) as f64
+            * f64::from(self.timestamp_period)) as u64;
+        if let Some(stats) = &mut self.stats {
+            if scanout {
+                stats.scanout_ns += ns;
+                stats.timed_scanouts += 1;
+            } else {
+                stats.draw_ns += ns;
+                stats.timed_draws += 1;
+            }
+        }
+    }
+
     pub fn stage(&mut self, vram: &[u16]) {
         if self.draw_pending {
             return;
         }
         assert_eq!(size_of_val(vram), VRAM_BYTES);
+        if let Some(stats) = &mut self.stats {
+            stats.stage_bytes += VRAM_BYTES as u64;
+        }
         unsafe {
             ptr::copy_nonoverlapping(vram.as_ptr().cast(), self.vram.mapped, VRAM_BYTES);
         }
@@ -412,6 +489,7 @@ impl Renderer {
             );
             self.submit()?;
             self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            self.record_duration(true);
             Ok(image)
         }
     }
@@ -432,6 +510,7 @@ impl Renderer {
         let d = &self.device;
         unsafe {
             d.destroy_command_pool(self.commands, None);
+            d.destroy_query_pool(self.queries, None);
             d.destroy_fence(self.fence, None);
             d.destroy_descriptor_pool(self.descriptors, None);
             d.destroy_pipeline(self.scanout, None);
@@ -533,6 +612,9 @@ impl Rasterizer for Renderer {
                 return None;
             }
         }
+        if let Some(stats) = &mut self.stats {
+            stats.submitted(batch, size_of_val(bytes_to_upload), written.len() * 2);
+        }
         self.draw_pending = true;
         Some(written)
     }
@@ -548,6 +630,7 @@ impl Rasterizer for Renderer {
             {
                 return false;
             }
+            self.record_duration(false);
             self.draw_pending = false;
             let offset = 2 * written.start;
             let dst = &mut vram[written];

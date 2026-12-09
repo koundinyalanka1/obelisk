@@ -35,6 +35,18 @@ A stage stops with a pointer to this page if a prerequisite is missing. It never
 
 These are host checks. They do not satisfy the 0D physical-device gate, and host microbenchmarks are not game or mobile speed (see [AGENTS.md](../AGENTS.md)).
 
+## PS1 playtest trace
+
+Set `obelisk_ps1_trace=enabled` before loading content and provide the standard Libretro log callback. Each `PS1Trace` window has three INFO records keyed by `gen`, `field` and the number of sampled fields `n`. The first field, each subsequent 120-field window and a new halt flush the counters. Successful reset and state restore start a fresh window. The trace uses bounded storage and the ordinary execution path with counters enabled. Trace data is excluded from save states.
+
+| Record | Measurements |
+|---|---|
+| `cpu` | Ordinary and scalar retired instructions, exceptions, DMA steps, GTE wait ticks, PC, halt flag and core field wall-time percentiles. Board and present wall times are window totals in microseconds. |
+| `gpu` | Submitted draw/fill/copy batches, spans and covered pixels, submitted batch bytes, VRAM transfer bytes and scanout staging bytes. GPU command durations use Vulkan query timestamps or Metal command-buffer start and end times. Each sum in nanoseconds has a matching timed-command count. A zero count means timing is unavailable for that sample. The sparse VRAM signature, display origin and GPU status can be compared at equivalent emulated fields. |
+| `av` | Video dimensions, nominal field rate, stereo frames generated, nonzero stereo frames, peak sample magnitude, sector reads/errors, read wall time, last requested LBA and matched firmware. Packagers can embed the source revision via `OBELISK_REVISION` at compile time. |
+
+The C release probe accepts `OBELISK_PROBE_TRACE=1` to exercise the same option. RetroPal adds device identity, observed run and publication rates, process and thread CPU time, memory and thermal readings to the same console capture. [RetroPal phone capture instructions](https://github.com/koundinyalanka1/yage/blob/main/docs/ARCHITECTURE.md#ps1-phone-playtests)
+
 ## Platform packages
 
 Libretro frontends load the core as a shared library with a platform-specific file name. `scripts/package.sh PLATFORM...` builds those files into `target/dist/<platform>/`, writes `target/dist/SHA256SUMS`, and rejects any artifact that does not:

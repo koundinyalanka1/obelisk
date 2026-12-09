@@ -97,6 +97,7 @@ impl Session {
             return false;
         }
         self.cancel_frame();
+        guest.restart_trace();
         true
     }
 }

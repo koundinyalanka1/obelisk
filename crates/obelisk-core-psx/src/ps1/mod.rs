@@ -55,6 +55,15 @@ enum Boot {
     Firmware(Option<Region>),
 }
 
+#[derive(Default)]
+pub(crate) struct CpuWork {
+    pub ordinary: u64,
+    pub scalar_retired: u64,
+    pub exceptions: u64,
+    pub dma_steps: u64,
+    pub gte_wait_ticks: u64,
+}
+
 pub struct Machine {
     pub(crate) cpu: Cpu,
     pub(crate) gte: gte::GtePort,
@@ -146,7 +155,12 @@ impl Machine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn step_devices(&mut self) -> u64 {
+        self.step_counted::<false>(&mut CpuWork::default())
+    }
+
+    fn step_counted<const COUNT: bool>(&mut self, work: &mut CpuWork) -> u64 {
         let pc = self.cpu.pc();
         // A blocked read/command has not retired or touched its destination.
         // Resume it before arbitrating DMA or sampling a *new* IRQ boundary.
@@ -154,7 +168,12 @@ impl Machine {
             step
         } else {
             match self.bus.step_dma() {
-                Ok(Some(ticks)) => return u64::from(ticks),
+                Ok(Some(ticks)) => {
+                    if COUNT {
+                        work.dma_steps += 1;
+                    }
+                    return u64::from(ticks);
+                }
                 Err(_) => {
                     self.halted = Some(Halt::Unsupported { pc, access: None });
                     return 1;
@@ -164,6 +183,10 @@ impl Machine {
             self.cpu.set_external_irq(self.bus.io.timing.irq_level());
             self.cpu.step_with_cop2(&mut self.bus, &mut self.gte)
         };
+        if COUNT {
+            work.scalar_retired += u64::from(matches!(step, Step::Retired));
+            work.exceptions += u64::from(matches!(step, Step::Exception(_)));
+        }
         match step {
             Step::Retired | Step::Exception(0) => {}
             Step::Exception(_) if self.bus.has_bios() => {}
@@ -173,6 +196,9 @@ impl Machine {
                 if wait != 0 {
                     // This is only the hold. Charge the ordinary instruction
                     // tick once, when the CPU actually performs the access.
+                    if COUNT {
+                        work.gte_wait_ticks += u64::from(wait);
+                    }
                     return u64::from(wait);
                 }
                 let access = self.bus.take_refused();
@@ -218,6 +244,14 @@ impl Machine {
     }
 
     pub(crate) fn run_budget(&mut self, left: &mut u64) -> Option<u32> {
+        self.run_counted::<false>(left, &mut CpuWork::default())
+    }
+
+    pub(crate) fn run_counted<const COUNT: bool>(
+        &mut self,
+        left: &mut u64,
+        work: &mut CpuWork,
+    ) -> Option<u32> {
         while *left != 0 && self.halted.is_none() {
             if let Some(request) = self.bus.io.cdrom.sector_request() {
                 // The frontend VFS callback can replace the graphics context.
@@ -236,6 +270,9 @@ impl Machine {
             if budget > 1 && !self.gte.retry_pending() {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
                 let ran = self.cpu.run_plain(&mut self.bus, budget);
+                if COUNT {
+                    work.ordinary += u64::from(ran);
+                }
                 *left -= u64::from(ran);
                 if ran == budget {
                     // Deliver coincident events in scalar order at the deadline.
@@ -252,7 +289,7 @@ impl Machine {
                     }
                 }
             }
-            let cost = self.step_devices();
+            let cost = self.step_counted::<COUNT>(work);
             let elapsed = (*left).min(cost);
             self.advance_time(elapsed as u32);
             self.overrun = cost - elapsed;
@@ -308,6 +345,10 @@ impl Machine {
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn gpu_hal::raster::Rasterizer>) {
         self.bus.gpu.set_renderer(renderer);
+    }
+
+    pub(crate) fn gpu_status(&self) -> u32 {
+        self.bus.gpu.status()
     }
 
     pub(crate) fn scanout_source(&self) -> (&[u16], [u32; 4]) {
