@@ -119,6 +119,48 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
 }
 
 #[test]
+fn sector_deadline_stops_the_cpu_before_at_or_after_a_scalar_timer_read() {
+    use obelisk_media::{DiscToc, SectorFormat};
+
+    let program = [
+        0x3c08_1f80, // lui t0,0x1f80
+        0,           // nop
+        0x9509_1100, // lhu t1,0x1100(t0) (timer 0)
+        0,           // nop
+        0x0000_000d, // break
+    ];
+    for due in [2, 3, 4] {
+        let mut machine = Machine::load(&mut File::program(&program)).unwrap();
+        let cd = &mut machine.bus.io.cdrom;
+        cd.mount(DiscToc::from_timeline(&[0], 0, 10).unwrap(), None);
+        cd.write(1, 0x06).unwrap(); // ReadN
+        cd.advance(cd.ticks_to_event()).unwrap();
+        cd.write(0, 1).unwrap();
+        cd.write(3, 7).unwrap(); // acknowledge the command
+        cd.advance(cd.ticks_to_event() - due).unwrap();
+
+        let mut left = 10;
+        assert_eq!(machine.run_budget(&mut left), Some(0));
+        assert_eq!(machine.pc(), ENTRY + due * 4);
+        assert_eq!(left, 10 - u64::from(due));
+        machine
+            .bus
+            .io
+            .cdrom
+            .supply(&[0; 2352], Some(SectorFormat::Mode2));
+        assert_eq!(machine.run_budget(&mut left), None);
+        assert_eq!(
+            machine.halt(),
+            Some(Halt::Exception {
+                pc: ENTRY + 16,
+                code: 9
+            })
+        );
+        assert_eq!(left, 5);
+    }
+}
+
+#[test]
 fn aliases_preserve_virtual_registers_and_accept_the_last_instruction() {
     let segments = [0, 0x8000_0000, 0xa000_0000];
     for (i, load_segment) in segments.into_iter().enumerate() {

@@ -8,6 +8,31 @@ The field-by-field video checksum, final RGB image, entire stereo stream and ser
 
 Comparing `3524165` with `f996378`, mean field time improved in 25 of 25 iOS scenes and 24 of 25 Android scenes. The median reductions were 10.48% and 10.94% respectively. Nightmare Creatures II on Android took 1.6% longer on the first pass. Reversing the build order gave a shorter runtime for the RAM change. The archive preserves both passes.
 
+## CPU scheduling after an ordinary instruction batch
+
+The preceding R3000A census found that 60% of batch attempts in Crash, 67% in Tekken and 63% in Spider-Man retired zero instructions. One source of these attempts was a partial batch ending at a device access or coprocessor instruction. The PS1 board now advances the peripheral clocks for the instructions already retired and proceeds directly to its usual single step. That step arbitrates DMA, samples interrupts and handles coprocessor stalls. A batch that reaches a device or field deadline still returns to the scheduler before executing another instruction. [Instruction counts](r3000a-blocks-f996378.zip)
+
+The control used the shipped native VRAM copy revision `a430f69`. Each build replayed the same 180 fields twice per scene. The rolling video CRC, final RGB, complete stereo recording and final save state matched the archived checkpoint outputs for all 25 discs across both platforms. Contra and Doom used the existing incomplete-disc option after strict refusal. The table gives the median per-scene reduction in host time. P95 uses the mean of the two replay P95s for each build and scene. [Timing for each build, replay and order](ps1-scheduler-replays.csv)
+
+| Platform | Scenes with shorter mean | Median reduction in mean | Median reduction in P95 |
+|---|---:|---:|---:|
+| Android Vulkan emulator | 24/25 | 3.19% | 2.93% |
+| iOS Metal simulator | 23/25 | 4.62% | 4.79% |
+
+The seven-scene repeat reversed the order of the two builds and measured shorter means for every scene on both platforms. The median reductions were 4.10% on Android and 4.26% on iOS.
+
+On Android, Dragon Ball Z took 1.78% longer in the full pass and 0.44% less time in the opposite order. On iOS, Metal Gear Solid – VR Missions and NBA Fastbreak took 0.01% and 0.53% longer respectively. Their reversed runs took 8.09% and 0.89% less time.
+
+The regression test schedules a CD sector around a timer read and checks the guest PC and remaining cycle budget at the VFS boundary and after resuming. Run `cargo test --locked --offline -p obelisk-core-psx --lib sector_deadline`. The existing differential test compares single stepping with batched execution across timer reads, load delays and self-modifying code.
+
+The portable check, Rust 1.88, 16-target cross-check and serial release benchmarks passed. Android and iOS each passed 425 default-feature and 434 all-feature Rust tests, the C ABI layout check and both C release probes.
+
+### Where narrower RAM accesses matter
+
+An untimed build counted successful ordinary RAM instructions in the same 25 iOS scenes. The two replays agreed on every field, and all scenes matched the release video, PCM and final state. Crash, Spider-Man and Tekken also reproduced each field's counts on Android. Across scenes, byte and halfword loads and stores accounted for a median 1.38% of batched instructions and 6.88% of batched RAM transfers. The share of batched instructions ranged from 0.05% in NBA Fastbreak to 5.72% in Need for Speed. Only Need for Speed and Nightmare Creatures II exceeded 5%. Scalar MMIO, cache-isolated stores and failed attempts are excluded.
+
+These counts give a byte/halfword fast path relatively little work to accelerate in most scenes. Profile ordinary instruction fetch next, which is common to every batch. To repeat the census, apply the observer patch to the scheduler revision and replay the archived checkpoints. The counters are absent from release builds. [Counts by game and opcode, with observer patch](ps1-ram-widths.zip)
+
 ## Native VRAM copies
 
 In a two-second iOS sample of NBA Fastbreak, 1,136 of 1,638 main-thread samples were inside a Metal wait below the guest VRAM copy command. The ordered GPU kernel copied a full display buffer one pixel at a time. The parallel kernel assigns a workgroup to each destination row and a lane to each packed pixel pair. The shared Rust check verifies that the source and destination rectangles are disjoint after both axes wrap. Unaligned or overlapping copies retain the ordered 128-pixel buffering. Each half of a packed word keeps its own mask protection. Guest cycles and cache invalidations follow the same command path on both backends.

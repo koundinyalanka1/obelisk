@@ -1,0 +1,173 @@
+comparison,platform,disc,replay,first_build,baseline_mean_ms,candidate_mean_ms,baseline_p95_ms,candidate_p95_ms
+scheduler-25,ios,Bust-A-Groove,1,baseline,6.724756,6.538389,8.051000,8.145000
+scheduler-25,ios,Bust-A-Groove,2,baseline,7.009100,6.561444,8.605000,8.188000
+scheduler-25,ios,Castlevania - Symphony of the Night (USA),1,candidate,6.759072,6.438661,7.186000,6.868000
+scheduler-25,ios,Castlevania - Symphony of the Night (USA),2,candidate,6.764383,6.220294,7.164000,6.789000
+scheduler-25,ios,Contra - Legacy Of War,1,baseline,6.464506,6.075517,6.814000,6.400000
+scheduler-25,ios,Contra - Legacy Of War,2,baseline,6.565211,6.167983,6.820000,6.487000
+scheduler-25,ios,Crash Bandicoot 1,1,candidate,7.394817,7.025772,10.345000,9.446000
+scheduler-25,ios,Crash Bandicoot 1,2,candidate,7.241117,7.067383,9.178000,10.211000
+scheduler-25,ios,Digimon World (USA),1,baseline,4.596206,4.540489,4.902000,5.008000
+scheduler-25,ios,Digimon World (USA),2,baseline,4.800878,4.510083,5.788000,4.937000
+scheduler-25,ios,Disney's Hercules Action Game (USA) (Rerelease),1,candidate,9.023772,8.232578,11.384000,10.477000
+scheduler-25,ios,Disney's Hercules Action Game (USA) (Rerelease),2,candidate,9.093950,8.069883,11.171000,10.204000
+scheduler-25,ios,Disney's Tarzan (USA),1,baseline,7.368683,6.803667,10.134000,9.012000
+scheduler-25,ios,Disney's Tarzan (USA),2,baseline,7.252328,6.860950,9.661000,9.231000
+scheduler-25,ios,Doom,1,candidate,5.481972,5.231367,7.022000,6.302000
+scheduler-25,ios,Doom,2,candidate,5.596089,5.177672,6.953000,6.210000
+scheduler-25,ios,Dragon Ball Z - The Legend,1,baseline,4.129294,4.016306,4.297000,4.182000
+scheduler-25,ios,Dragon Ball Z - The Legend,2,baseline,4.127544,4.023294,4.294000,4.150000
+scheduler-25,ios,FIFA 98 - Road to World Cup,1,candidate,5.544117,5.201033,6.788000,6.376000
+scheduler-25,ios,FIFA 98 - Road to World Cup,2,candidate,5.521661,5.348494,6.708000,6.734000
+scheduler-25,ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),1,baseline,10.666350,10.160200,13.470000,12.702000
+scheduler-25,ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),2,baseline,10.797639,10.099528,13.283000,12.575000
+scheduler-25,ios,Grand Theft Auto (USA),1,candidate,4.377139,4.224383,5.017000,4.764000
+scheduler-25,ios,Grand Theft Auto (USA),2,candidate,4.395828,4.235183,5.053000,4.824000
+scheduler-25,ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",1,baseline,6.257967,6.001239,7.875000,7.939000
+scheduler-25,ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",2,baseline,6.109444,5.811322,7.937000,7.460000
+scheduler-25,ios,Marvel vs. Capcom - Clash of Super Heroes (USA),1,candidate,5.507317,5.302656,6.409000,6.036000
+scheduler-25,ios,Marvel vs. Capcom - Clash of Super Heroes (USA),2,candidate,5.537833,5.283861,6.239000,6.116000
+scheduler-25,ios,Metal Gear Solid - VR Missions,1,baseline,4.880422,4.922567,6.039000,6.251000
+scheduler-25,ios,Metal Gear Solid - VR Missions,2,baseline,4.786456,4.745467,5.979000,6.086000
+scheduler-25,ios,Metal Slug X (USA),1,candidate,4.689294,4.617656,5.125000,5.009000
+scheduler-25,ios,Metal Slug X (USA),2,candidate,4.727789,4.582567,5.122000,5.032000
+scheduler-25,ios,Mortal Kombat - Special Forces,1,baseline,6.188539,6.081578,7.141000,7.092000
+scheduler-25,ios,Mortal Kombat - Special Forces,2,baseline,6.178022,5.955978,7.188000,6.962000
+scheduler-25,ios,NBA Fastbreak '98 (Europe),1,candidate,3.709972,3.803850,3.958000,4.293000
+scheduler-25,ios,NBA Fastbreak '98 (Europe),2,candidate,3.822350,3.768756,4.314000,4.054000
+scheduler-25,ios,Need For Speed 5 - Porsche Unleashed,1,baseline,12.186872,11.230283,14.049000,12.626000
+scheduler-25,ios,Need For Speed 5 - Porsche Unleashed,2,baseline,12.045172,11.579467,13.727000,12.878000
+scheduler-25,ios,Nightmare Creatures 2,1,candidate,11.701872,10.881261,13.097000,12.094000
+scheduler-25,ios,Nightmare Creatures 2,2,candidate,11.716589,10.797950,13.150000,12.004000
+scheduler-25,ios,One Piece - Grand Battle 1,1,baseline,5.428578,5.096494,6.369000,5.945000
+scheduler-25,ios,One Piece - Grand Battle 1,2,baseline,5.415822,5.149161,6.250000,5.921000
+scheduler-25,ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),1,candidate,4.980717,4.964722,6.212000,6.593000
+scheduler-25,ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),2,candidate,5.005711,4.974928,6.455000,6.187000
+scheduler-25,ios,Spider-Man (USA),1,baseline,7.959033,7.492767,12.499000,11.324000
+scheduler-25,ios,Spider-Man (USA),2,baseline,7.980500,7.443794,12.426000,11.312000
+scheduler-25,ios,Tekken 3 (USA),1,candidate,9.561689,9.132161,10.304000,9.940000
+scheduler-25,ios,Tekken 3 (USA),2,candidate,9.702161,9.181700,10.577000,9.875000
+scheduler-25,ios,Tony Hawk's Pro Skater 2 (USA),1,baseline,7.787978,7.629061,14.333000,13.922000
+scheduler-25,ios,Tony Hawk's Pro Skater 2 (USA),2,baseline,7.822956,7.797572,14.023000,14.008000
+scheduler-25,android,Bust-A-Groove,1,candidate,6.097352,6.097022,7.632542,7.678916
+scheduler-25,android,Bust-A-Groove,2,candidate,6.079547,5.824413,7.532833,7.244625
+scheduler-25,android,Castlevania - Symphony of the Night (USA),1,baseline,6.049880,5.863468,6.390083,6.320459
+scheduler-25,android,Castlevania - Symphony of the Night (USA),2,baseline,5.779809,5.594796,6.021625,5.882583
+scheduler-25,android,Contra - Legacy Of War,1,candidate,5.812295,5.652913,6.069750,5.839750
+scheduler-25,android,Contra - Legacy Of War,2,candidate,5.740700,5.612696,5.950583,5.838708
+scheduler-25,android,Crash Bandicoot 1,1,baseline,6.915413,6.656490,9.581208,9.420792
+scheduler-25,android,Crash Bandicoot 1,2,baseline,6.934061,6.570426,9.166417,8.776917
+scheduler-25,android,Digimon World (USA),1,candidate,4.187214,4.202144,4.496417,4.412958
+scheduler-25,android,Digimon World (USA),2,candidate,4.121001,4.058841,4.449166,4.284167
+scheduler-25,android,Disney's Hercules Action Game (USA) (Rerelease),1,baseline,8.798944,7.915533,11.368917,10.362208
+scheduler-25,android,Disney's Hercules Action Game (USA) (Rerelease),2,baseline,8.617856,7.780330,10.997208,10.063958
+scheduler-25,android,Disney's Tarzan (USA),1,candidate,7.374435,6.707705,10.128458,8.964667
+scheduler-25,android,Disney's Tarzan (USA),2,candidate,7.213846,6.702494,9.992875,9.094166
+scheduler-25,android,Doom,1,baseline,5.122596,4.920122,6.733083,6.282250
+scheduler-25,android,Doom,2,baseline,4.998213,4.842335,6.517542,6.208875
+scheduler-25,android,Dragon Ball Z - The Legend,1,candidate,3.571081,3.668223,3.659500,3.821292
+scheduler-25,android,Dragon Ball Z - The Legend,2,candidate,3.529977,3.559226,3.733583,3.673208
+scheduler-25,android,FIFA 98 - Road to World Cup,1,baseline,4.976986,4.868960,6.259709,5.888375
+scheduler-25,android,FIFA 98 - Road to World Cup,2,baseline,4.999288,4.729403,6.379208,5.843833
+scheduler-25,android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),1,candidate,10.359320,10.164620,13.013917,12.505208
+scheduler-25,android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),2,candidate,10.339840,9.739990,12.849417,12.173750
+scheduler-25,android,Grand Theft Auto (USA),1,baseline,3.995738,3.876348,4.465875,4.435542
+scheduler-25,android,Grand Theft Auto (USA),2,baseline,3.917996,3.784906,4.597667,4.331042
+scheduler-25,android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",1,candidate,5.634098,5.423102,7.397792,7.168417
+scheduler-25,android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",2,candidate,5.548764,5.351445,7.106459,6.562083
+scheduler-25,android,Marvel vs. Capcom - Clash of Super Heroes (USA),1,baseline,5.182678,5.052495,5.702792,5.709750
+scheduler-25,android,Marvel vs. Capcom - Clash of Super Heroes (USA),2,baseline,5.109697,5.014489,5.764083,5.629625
+scheduler-25,android,Metal Gear Solid - VR Missions,1,candidate,4.677888,4.640503,6.007916,6.010625
+scheduler-25,android,Metal Gear Solid - VR Missions,2,candidate,4.552728,4.500573,5.961000,5.715750
+scheduler-25,android,Metal Slug X (USA),1,baseline,4.435539,4.331762,4.730250,4.693250
+scheduler-25,android,Metal Slug X (USA),2,baseline,4.320296,4.234932,4.680209,4.625209
+scheduler-25,android,Mortal Kombat - Special Forces,1,candidate,5.990280,5.887526,6.603375,6.647541
+scheduler-25,android,Mortal Kombat - Special Forces,2,candidate,5.854827,5.756894,6.643209,6.452583
+scheduler-25,android,NBA Fastbreak '98 (Europe),1,baseline,3.459585,3.391717,3.730292,3.644584
+scheduler-25,android,NBA Fastbreak '98 (Europe),2,baseline,3.345752,3.298509,3.562917,3.526916
+scheduler-25,android,Need For Speed 5 - Porsche Unleashed,1,candidate,11.871412,11.025843,13.182792,12.467667
+scheduler-25,android,Need For Speed 5 - Porsche Unleashed,2,candidate,11.675454,10.886122,13.139708,12.128375
+scheduler-25,android,Nightmare Creatures 2,1,baseline,11.243332,10.543182,12.423666,11.780000
+scheduler-25,android,Nightmare Creatures 2,2,baseline,10.927084,10.360864,12.072416,11.447958
+scheduler-25,android,One Piece - Grand Battle 1,1,candidate,5.146706,5.098261,5.932708,5.888917
+scheduler-25,android,One Piece - Grand Battle 1,2,candidate,5.075615,4.883928,5.913250,5.660584
+scheduler-25,android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),1,baseline,4.803351,4.722597,6.095709,6.045208
+scheduler-25,android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),2,baseline,4.689475,4.705153,6.021291,6.267042
+scheduler-25,android,Spider-Man (USA),1,candidate,7.700721,7.275508,11.855709,10.936584
+scheduler-25,android,Spider-Man (USA),2,candidate,7.581442,7.200224,11.511125,10.986667
+scheduler-25,android,Tekken 3 (USA),1,baseline,9.346639,8.969991,9.798750,9.324917
+scheduler-25,android,Tekken 3 (USA),2,baseline,9.147725,8.908420,9.725250,9.348792
+scheduler-25,android,Tony Hawk's Pro Skater 2 (USA),1,candidate,7.516590,7.068443,13.598833,12.899750
+scheduler-25,android,Tony Hawk's Pro Skater 2 (USA),2,candidate,7.429980,7.031067,13.484625,12.900875
+scheduler-screen,ios,Castlevania - Symphony of the Night (USA),1,candidate,7.768444,8.136733,10.339000,11.528000
+scheduler-screen,ios,Castlevania - Symphony of the Night (USA),2,candidate,8.346944,8.281206,12.847000,14.359000
+scheduler-screen,ios,Crash Bandicoot 1,1,candidate,7.931306,8.287061,11.639000,13.257000
+scheduler-screen,ios,Crash Bandicoot 1,2,candidate,7.925594,8.215778,12.267000,11.882000
+scheduler-screen,ios,Digimon World (USA),1,baseline,5.223100,5.009694,7.283000,6.766000
+scheduler-screen,ios,Digimon World (USA),2,baseline,4.831811,5.099394,6.381000,7.689000
+scheduler-screen,ios,Metal Slug X (USA),1,candidate,5.637367,5.099272,8.481000,7.276000
+scheduler-screen,ios,Metal Slug X (USA),2,candidate,5.195822,4.943328,6.608000,6.139000
+scheduler-screen,ios,Need For Speed 5 - Porsche Unleashed,1,baseline,13.187233,12.422294,15.586000,14.643000
+scheduler-screen,ios,Need For Speed 5 - Porsche Unleashed,2,baseline,13.166672,12.439778,15.322000,14.367000
+scheduler-screen,ios,Spider-Man (USA),1,baseline,8.656622,8.019161,13.224000,12.654000
+scheduler-screen,ios,Spider-Man (USA),2,baseline,8.709839,7.777894,15.169000,12.117000
+scheduler-screen,ios,Tekken 3 (USA),1,candidate,9.970756,9.578494,10.901000,10.212000
+scheduler-screen,ios,Tekken 3 (USA),2,candidate,9.973372,9.450894,10.618000,10.326000
+scheduler-screen,android,Castlevania - Symphony of the Night (USA),1,baseline,6.148167,5.764239,6.588541,6.065917
+scheduler-screen,android,Castlevania - Symphony of the Night (USA),2,baseline,5.924745,5.680092,6.234125,6.000709
+scheduler-screen,android,Crash Bandicoot 1,1,baseline,7.168132,6.815002,9.941625,9.474042
+scheduler-screen,android,Crash Bandicoot 1,2,baseline,7.006664,6.688983,9.160750,8.734375
+scheduler-screen,android,Digimon World (USA),1,candidate,4.239548,4.141753,4.534959,4.400750
+scheduler-screen,android,Digimon World (USA),2,candidate,4.112356,4.072309,4.423375,4.393833
+scheduler-screen,android,Metal Slug X (USA),1,baseline,4.470907,4.342766,4.737125,4.654292
+scheduler-screen,android,Metal Slug X (USA),2,baseline,4.319580,4.265662,4.679333,4.655083
+scheduler-screen,android,Need For Speed 5 - Porsche Unleashed,1,candidate,11.977730,11.164335,13.430042,12.493042
+scheduler-screen,android,Need For Speed 5 - Porsche Unleashed,2,candidate,11.910672,11.209651,13.541083,12.571000
+scheduler-screen,android,Spider-Man (USA),1,candidate,7.920408,7.444196,11.907459,11.387334
+scheduler-screen,android,Spider-Man (USA),2,candidate,7.950854,7.247605,12.061291,10.966959
+scheduler-screen,android,Tekken 3 (USA),1,baseline,9.296375,9.020596,9.761125,9.362583
+scheduler-screen,android,Tekken 3 (USA),2,baseline,9.267052,8.920521,9.648750,9.418583
+scheduler-reverse,ios,Castlevania - Symphony of the Night (USA),1,baseline,6.932444,6.253567,7.474000,6.626000
+scheduler-reverse,ios,Castlevania - Symphony of the Night (USA),2,baseline,6.853050,6.390794,7.269000,6.801000
+scheduler-reverse,ios,Crash Bandicoot 1,1,baseline,7.308683,7.219689,9.536000,10.103000
+scheduler-reverse,ios,Crash Bandicoot 1,2,baseline,7.387294,6.964317,10.080000,9.047000
+scheduler-reverse,ios,Digimon World (USA),1,candidate,4.694783,4.509417,5.035000,4.824000
+scheduler-reverse,ios,Digimon World (USA),2,candidate,4.655089,4.525539,4.924000,4.807000
+scheduler-reverse,ios,Metal Slug X (USA),1,baseline,4.740206,4.750994,5.218000,5.187000
+scheduler-reverse,ios,Metal Slug X (USA),2,baseline,4.790306,4.672400,5.242000,5.112000
+scheduler-reverse,ios,Need For Speed 5 - Porsche Unleashed,1,candidate,12.337794,11.291683,14.208000,12.784000
+scheduler-reverse,ios,Need For Speed 5 - Porsche Unleashed,2,candidate,12.221544,11.294350,13.733000,12.633000
+scheduler-reverse,ios,Spider-Man (USA),1,candidate,7.966300,7.557511,12.487000,11.789000
+scheduler-reverse,ios,Spider-Man (USA),2,candidate,8.007150,7.571133,12.390000,11.658000
+scheduler-reverse,ios,Tekken 3 (USA),1,baseline,9.691083,9.429044,10.397000,10.287000
+scheduler-reverse,ios,Tekken 3 (USA),2,baseline,9.867450,9.296506,10.550000,10.169000
+scheduler-reverse,android,Castlevania - Symphony of the Night (USA),1,candidate,5.906092,5.814002,6.138083,6.144292
+scheduler-reverse,android,Castlevania - Symphony of the Night (USA),2,candidate,5.878831,5.647720,6.117917,5.914291
+scheduler-reverse,android,Crash Bandicoot 1,1,candidate,7.055140,6.849725,9.994417,9.756625
+scheduler-reverse,android,Crash Bandicoot 1,2,candidate,6.945376,6.576126,9.246625,8.516625
+scheduler-reverse,android,Digimon World (USA),1,baseline,4.253093,4.183010,4.610791,4.494583
+scheduler-reverse,android,Digimon World (USA),2,baseline,4.185995,4.065358,4.561333,4.381416
+scheduler-reverse,android,Metal Slug X (USA),1,candidate,4.372304,4.349534,4.700708,4.699167
+scheduler-reverse,android,Metal Slug X (USA),2,candidate,4.260454,4.276946,4.611541,4.637125
+scheduler-reverse,android,Need For Speed 5 - Porsche Unleashed,1,baseline,11.822089,10.968140,13.233458,12.243375
+scheduler-reverse,android,Need For Speed 5 - Porsche Unleashed,2,baseline,11.875463,10.964444,13.330667,12.360000
+scheduler-reverse,android,Spider-Man (USA),1,baseline,7.832381,7.223008,11.888000,10.854834
+scheduler-reverse,android,Spider-Man (USA),2,baseline,7.801391,7.171894,11.825333,10.779750
+scheduler-reverse,android,Tekken 3 (USA),1,candidate,9.507444,8.910914,9.963125,9.229792
+scheduler-reverse,android,Tekken 3 (USA),2,candidate,9.350882,9.029721,9.827292,9.502958
+scheduler-outliers,ios,Bust-A-Groove,1,candidate,7.159494,6.597422,8.738000,8.093000
+scheduler-outliers,ios,Bust-A-Groove,2,candidate,7.009094,6.545128,8.880000,8.003000
+scheduler-outliers,ios,Dragon Ball Z - The Legend,1,candidate,4.124494,3.994889,4.317000,4.311000
+scheduler-outliers,ios,Dragon Ball Z - The Legend,2,candidate,4.064183,4.019067,4.237000,4.147000
+scheduler-outliers,ios,Metal Gear Solid - VR Missions,1,candidate,4.898711,4.625256,6.046000,5.764000
+scheduler-outliers,ios,Metal Gear Solid - VR Missions,2,candidate,5.085722,4.551406,6.365000,5.582000
+scheduler-outliers,ios,NBA Fastbreak '98 (Europe),1,baseline,3.747456,3.741117,4.006000,4.005000
+scheduler-outliers,ios,NBA Fastbreak '98 (Europe),2,baseline,3.781617,3.720994,4.048000,3.958000
+scheduler-outliers,android,Bust-A-Groove,1,baseline,6.152818,5.902952,7.647667,7.482334
+scheduler-outliers,android,Bust-A-Groove,2,baseline,6.020560,5.901800,7.513834,7.354292
+scheduler-outliers,android,Dragon Ball Z - The Legend,1,baseline,3.635789,3.569533,3.780000,3.641041
+scheduler-outliers,android,Dragon Ball Z - The Legend,2,baseline,3.531688,3.566283,3.698542,3.666666
+scheduler-outliers,android,Metal Gear Solid - VR Missions,1,baseline,4.819929,4.537287,6.327041,5.744125
+scheduler-outliers,android,Metal Gear Solid - VR Missions,2,baseline,4.614281,4.463099,6.028208,5.721375
+scheduler-outliers,android,NBA Fastbreak '98 (Europe),1,candidate,3.466308,3.409149,3.656708,3.580083
+scheduler-outliers,android,NBA Fastbreak '98 (Europe),2,candidate,3.361465,3.337253,3.622167,3.631000

@@ -6,6 +6,10 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### PS1 CPU scheduler
+
+A partial ordinary-instruction batch now advances the clocks and goes straight to the existing single step before the next device deadline. On the 25-disc library, the median reduction in mean field time was 3.19% on Android Vulkan and 4.62% on iOS Metal. All 25 video sequences, stereo streams and final states matched the prior core on both emulators. [Per-game timings, exceptions and regression test](measurements/ps1-25-game-replays.md#cpu-scheduling-after-an-ordinary-instruction-batch)
+
 ### Full retail replay and native GPU copies
 
 The shared RAM change preserved output on all 25 discs on Android Vulkan and iOS Metal. The following GPU change parallelizes aligned, nonoverlapping VRAM copies. It cut the NBA Fastbreak licensing scene from 33–35 ms to under 4 ms per field on both platforms. Bust-A-Groove recovers from the reported black frame, displays its matchup, then shows incorrect dancer geometry and an early Retry/Quit menu. [All 25 scenes, timings and Bust-A-Groove reproduction](measurements/ps1-25-game-replays.md)

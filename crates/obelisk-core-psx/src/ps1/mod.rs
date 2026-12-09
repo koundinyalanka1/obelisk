@@ -236,18 +236,20 @@ impl Machine {
             if budget > 1 && !self.gte.retry_pending() {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
                 let ran = self.cpu.run_plain(&mut self.bus, budget);
-                if ran != 0 {
-                    // Advance to the cycle before the first possible device
-                    // event, then deliver coincident events in scalar order.
-                    if ran == budget {
-                        self.advance_time(ran - 1);
-                        self.advance_time(1);
-                    } else {
-                        self.advance_time(ran);
-                    }
-                    self.overrun = 0;
-                    *left -= u64::from(ran);
+                *left -= u64::from(ran);
+                if ran == budget {
+                    // Deliver coincident events in scalar order at the deadline.
+                    self.advance_time(ran - 1);
+                    self.advance_time(1);
                     continue;
+                }
+                if ran != 0 {
+                    // The next instruction needs a scalar step, and we stopped
+                    // strictly before the earliest device or field deadline.
+                    self.advance_time(ran);
+                    if self.halted.is_some() {
+                        break;
+                    }
                 }
             }
             let cost = self.step_devices();
