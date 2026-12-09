@@ -6,6 +6,10 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### Full retail replay and native GPU copies
+
+The shared RAM change preserved output on all 25 discs on Android Vulkan and iOS Metal. The following GPU change parallelizes aligned, nonoverlapping VRAM copies. It cut the NBA Fastbreak licensing scene from 33–35 ms to under 4 ms per field on both platforms. Bust-A-Groove recovers from the reported black frame, displays its matchup, then shows incorrect dancer geometry and an early Retry/Quit menu. [All 25 scenes, timings and Bust-A-Groove reproduction](measurements/ps1-25-game-replays.md)
+
 ### Shared R3000A word loads and stores
 
 The event-bounded interpreter can now borrow four bytes of ordinary RAM for an aligned `lw` or `sw`. The board translates the address once and lends the bytes for that instruction only. The CPU checks privilege, alignment and cache mode, retains load delays and charges each retirement its usual guest tick. Devices, isolated stores and boards that need a memory callback keep their existing bus path. The change adds no allocation, host pointer to a save state, or game-dependent behavior.
@@ -226,7 +230,7 @@ The folder contains 14 CUE/BIN sets and 11 CHDs. One CUE and its sibling tracks 
 
 | PS1 disc | Furthest verified observation |
 |---|---|
-| Bust-A-Groove | Stage 1 with Heat versus Gas-O and a Retry/Quit menu. |
+| Bust-A-Groove | Stage 1 intro renders. Dancer geometry is distorted and the replay reaches Retry/Quit early. [Replay](measurements/ps1-25-game-replays.md#bust-a-groove) |
 | Castlevania – Symphony of the Night | Richter moved on the castle stairs. |
 | Contra – Legacy of War | Player and enemies on the Urban Warfare street with incomplete-disc loading enabled. |
 | Crash Bandicoot | Crash and the crates on N. Sanity Beach. Start paused the game. |

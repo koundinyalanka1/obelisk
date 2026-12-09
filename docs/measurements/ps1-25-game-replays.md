@@ -1,0 +1,55 @@
+# PS1 retail replays on Android Vulkan and iOS Metal
+
+On 9 December 2026, all 25 local discs completed the selected 180-field replay twice per build and platform. Twenty-three discs loaded with strict checks. Contra and Doom each refused at field zero in strict mode and loaded with the incomplete-disc option. The games ran on an Android 16 arm64 emulator with host-backed Vulkan and an arm64 iPhone Duo simulator with native Metal, both on the same Apple M4 Pro.
+
+The field-by-field video checksum, final RGB image, entire stereo stream and serialized state matched across both platforms and all three core builds. Several checkpoints show menus, and Bust-A-Groove has an open gameplay failure. Mean and P95 time each call to `retro_run`, including the test frontend's GPU readback. Comparisons alternate build order. These measurements cover unpaced emulator runs. [Input timelines, checkpoint hashes, per-field timings, P95s, copy counts and test observer](ps1-25-game-replays.zip)
+
+## Shared RAM word access
+
+Comparing `3524165` with `f996378`, mean field time improved in 25 of 25 iOS scenes and 24 of 25 Android scenes. The median reductions were 10.48% and 10.94% respectively. Nightmare Creatures II on Android took 1.6% longer on the first pass. Reversing the build order gave a shorter runtime for the RAM change. The archive preserves both passes.
+
+## Native VRAM copies
+
+In a two-second iOS sample of NBA Fastbreak, 1,136 of 1,638 main-thread samples were inside a Metal wait below the guest VRAM copy command. The ordered GPU kernel copied a full display buffer one pixel at a time. The parallel kernel assigns a workgroup to each destination row and a lane to each packed pixel pair. The shared Rust check verifies that the source and destination rectangles are disjoint after both axes wrap. Unaligned or overlapping copies retain the ordered 128-pixel buffering. Each half of a packed word keeps its own mask protection. Guest cycles and cache invalidations follow the same command path on both backends.
+
+In a separate untimed count over the same 180 fields, NBA Fastbreak issued 180 eligible copies totaling 14,745,600 pixels. Need for Speed issued 244 totaling 32,944 pixels, and Tekken issued four totaling 4,096 pixels. The other 22 scenes issued none. The dedicated copy shader (`a430f69`) took NBA's licensing-screen replay from 35.26 to 3.46 ms on Android and 32.29 to 3.83 ms on iOS. The reversed comparison measured 90.4% and 88.4% shorter means respectively. Need for Speed's race went from 12.09 to 11.82 ms on Android and 12.37 to 12.01 ms on iOS. Its reversed runs measured 4.3% and 3.1% shorter means. Four copies in Tekken were insufficient to establish a game-speed gain.
+
+An initial prototype shared a shader between fills and copies. Four further paired iOS comparisons showed GTA taking longer despite issuing no copy commands. The final build keeps the existing fill shader byte-identical and uses a dedicated copy kernel. Across all 25 scenes the median change in mean field time was +0.83% on Android and -0.36% on iOS (positive means shorter). Menu timings and the GPU readback cost are included. A second run reversed build order for 7 scenes including the active copy workloads and first-pass outliers. Metal Slug X, which issued no VRAM copies in its checkpoint, measured 4.1% longer on iOS in the full pass and 1.9% longer on the reversed pass. Contra also took 0.21 ms longer on its iOS repeat (6.49 to 6.70 ms). The timing archive labels the prototype `transfer` and the shipped implementation `copy`.
+
+| Disc | End of measured scene | First field | Android mean ms, RAM → GPU change | iOS mean ms, RAM → GPU change |
+|---|---|---:|---:|---:|
+| Bust-A-Groove | Character selection fades to black | 3950 | 6.02 → 6.17 | 7.40 → 6.65 |
+| Castlevania - Symphony of the Night (USA) | Richter on the castle stairs | 4450 | 5.92 → 5.94 | 7.16 → 6.60 |
+| Contra - Legacy Of War | Top-down combat | 4800 | 5.79 → 5.72 | 6.46 → 7.12 |
+| Crash Bandicoot 1 | N. Sanity Beach | 3600 | 6.90 → 6.93 | 7.48 → 7.43 |
+| Digimon World (USA) | Jijimon dialogue | 4600 | 4.23 → 4.13 | 4.61 → 4.77 |
+| Disney's Hercules Action Game (USA) (Rerelease) | Pause menu over level | 7200 | 8.75 → 8.81 | 9.22 → 9.43 |
+| Disney's Tarzan (USA) | Pause menu over level | 7200 | 7.15 → 7.08 | 7.37 → 7.35 |
+| Doom | Paused first-person level | 3200 | 5.16 → 5.04 | 5.32 → 5.40 |
+| Dragon Ball Z - The Legend | Episode story text | 4770 | 3.66 → 3.61 | 4.23 → 3.86 |
+| FIFA 98 - Road to World Cup | Controller/team menu | 3600 | 5.06 → 4.91 | 5.60 → 5.45 |
+| Gran Turismo 2 (USA) (Arcade Mode) (Rev 1) | Corvette on track | 5370 | 10.40 → 10.34 | 10.63 → 10.77 |
+| Grand Theft Auto (USA) | Car on city street | 3600 | 4.00 → 3.93 | 4.34 → 4.30 |
+| Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es) | Language selection | 7100 | 5.59 → 5.59 | 6.18 → 6.22 |
+| Marvel vs. Capcom - Clash of Super Heroes (USA) | Intro graphic | 4660 | 5.22 → 5.18 | 5.43 → 5.58 |
+| Metal Gear Solid - VR Missions | Paused VR mission | 4730 | 4.64 → 4.64 | 4.87 → 4.89 |
+| Metal Slug X (USA) | Mission on foot | 3280 | 4.45 → 4.34 | 4.61 → 4.80 |
+| Mortal Kombat - Special Forces | Prison yard | 3650 | 5.91 → 5.95 | 6.25 → 6.32 |
+| NBA Fastbreak '98 (Europe) | Midway licensing splash | 3490 | 35.26 → 3.46 | 32.29 → 3.83 |
+| Need For Speed 5 - Porsche Unleashed | Porsche on track | 4950 | 12.09 → 11.82 | 12.37 → 12.01 |
+| Nightmare Creatures 2 | Street level | 3770 | 11.01 → 11.03 | 11.74 → 11.64 |
+| One Piece - Grand Battle 1 | Character selection | 3000 | 5.17 → 5.10 | 5.29 → 5.36 |
+| Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1) | Raccoon City street | 7100 | 4.88 → 4.80 | 5.08 → 5.12 |
+| Spider-Man (USA) | Rooftop | 5450 | 7.66 → 7.65 | 7.98 → 7.89 |
+| Tekken 3 (USA) | Arcade fight | 3720 | 9.25 → 9.21 | 9.52 → 9.68 |
+| Tony Hawk's Pro Skater 2 (USA) | Skater on ramp | 4600 | 7.50 → 7.48 | 7.83 → 7.84 |
+
+## Bust-A-Groove
+
+The original screenshot at field 4,129 was completely black. In fresh boots on both platforms, every field from 4,092 through 4,211 had zero nonblack pixels. The game then displayed the Stage 1 matchup. Field 4,249 had 77,339 nonblack pixels out of 131,072 and the PPM SHA-256 was `157bcf209dba23ee8c544b590fa91f9fe860d2f81551cd008b91f58775efda8e`. Checksums of all 5,100 presented fields and the stereo stream matched between platforms. The operator probe now prints the nonblack pixel count when saving a screenshot.
+
+A separate replay with no button presses after field 4,205 showed stretched dancer geometry, then reached Retry/Quit after Ready. Beetle PSX reached a dance with recognizable characters on the same CHD and input timeline. Two iOS replays from the menu state confirmed that input still works. At field 5,549 the idle run remained at Retry/Quit. Down at field 5,100 and Cross at 5,190 returned to the title screen. A scalar-only R3000A replay from field 3,950 reproduced the same cumulative video CRC (`fdaefdd0` through field 4,999), final framebuffer and stereo bytes. The drive trace shows a double-speed XA read with file 1, channel 0, followed by guest-issued Mute and Pause commands after the menu appears. The root cause, playable rhythm timing and correct dancer geometry remain open. To reproduce the transition, use the digital-pad timeline for Bust-A-Groove from the archive, capture field 4,129 with `--fields 4130`, then capture the matchup with `--fields 4250`. For the uninterrupted stage intro, omit the input events at 4,450 and later.
+
+## Verification
+
+The host portable, Rust 1.88, 16-target cross-check and release benchmark stages passed. Both mobile test environments passed 424 default and 433 all-feature Rust tests, the C ABI layout check and both release C probes. The copy probe checks packed mask preservation for a source that wraps horizontally and the existing overlapping-copy cases. The generated Metal and Vulkan assets match their GLSL source, and the transfer SPIR-V passed validation for Vulkan 1.1. The strict Linux Vulkan runtime gate and physical phone timing were outside this run.
