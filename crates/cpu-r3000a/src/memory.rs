@@ -1,6 +1,40 @@
-use crate::{Bus, Cpu, Effect, Fault, Width};
+use crate::{Bus, Cpu, Effect, Fault, PlainMemory, Width};
 
 impl Cpu {
+    #[inline]
+    pub(super) fn plain_memory(
+        &self,
+        bus: &mut impl PlainMemory,
+        word: u32,
+        op: u32,
+    ) -> Result<Effect, Fault> {
+        if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {
+            return Err(Fault::Unsupported);
+        }
+        let base = self.reg(((word >> 21) & 31) as u8);
+        let address = base.wrapping_add_signed(i32::from(word as i16));
+        let rt = ((word >> 16) & 31) as u8;
+        if matches!(op, 0x23 | 0x2b) && !self.isolated() {
+            self.check_data_address(address, 3, op == 0x2b)?;
+            if let Some(bytes) = bus.ram_word_mut(address) {
+                if op == 0x2b {
+                    *bytes = self.reg(rt).to_le_bytes();
+                    return Ok(Effect::Next);
+                }
+                let value = if rt == 0 {
+                    0
+                } else {
+                    u32::from_le_bytes(*bytes)
+                };
+                return Ok(Effect::Load(rt, value));
+            }
+        }
+        if !bus.is_ram(address) {
+            return Err(Fault::Unsupported);
+        }
+        self.access_memory(bus, op, address, rt, self.reg(rt))
+    }
+
     pub(super) fn check_data_address(
         &self,
         addr: u32,

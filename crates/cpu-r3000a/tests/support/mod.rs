@@ -46,6 +46,10 @@ impl PlainMemory for Ram {
         Some(u32::from_le_bytes(self.load(pc).ok()?))
     }
 
+    fn ram_word_mut(&mut self, address: u32) -> Option<&mut [u8; 4]> {
+        self.dest(address).ok()
+    }
+
     fn is_ram(&self, address: u32) -> bool {
         Self::offset(address) < self.bytes.len()
     }

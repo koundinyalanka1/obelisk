@@ -2,6 +2,7 @@ use super::*;
 use crate::devices::raster::PIXELS;
 use BusFault::{Unmapped, Unsupported};
 use Width::{Byte, Half, Word};
+use cpu_r3000a::PlainMemory;
 
 #[test]
 fn all_twelve_ram_windows_share_little_endian_storage_and_code() {
@@ -11,6 +12,10 @@ fn all_twelve_ram_windows_share_little_endian_storage_and_code() {
     for segment in [0, 0x8000_0000, 0xa000_0000] {
         for mirror in 0..4 {
             let addr = segment + mirror * 0x0020_0000 + 0x001f_fffc;
+            assert_eq!(
+                bus.ram_word_mut(addr).copied(),
+                Some(0x89ab_cdefu32.to_le_bytes())
+            );
             assert_eq!(bus.fetch32(addr), Ok(0x89ab_cdef));
             assert_eq!(bus.read(addr, Word), Ok(0x89ab_cdef));
             assert_eq!(bus.read(addr + 2, Half), Ok(0x89ab));
@@ -243,6 +248,41 @@ fn interrupt_and_timer_ports_are_16_bit_and_segment_aliased() {
     bus.reset();
     assert_eq!(bus.read(0x1f80_1074, Half), Ok(0));
     assert_eq!(bus.read(0x1f80_1120, Word), Ok(0));
+}
+
+#[test]
+fn batched_load_stops_before_a_read_clear_timer_register() {
+    use cpu_r3000a::{Cpu, Step};
+
+    let mut bus = Ps1Bus::new().unwrap();
+    let mut cpu = Cpu::new(0);
+    bus.write(0, Word, 0x3c02_1f80).unwrap(); // lui r2,0x1f80
+    bus.write(4, Word, 0x8c43_1104).unwrap(); // lw r3,0x1104(r2)
+    bus.write(0x1f80_1108, Word, 2).unwrap(); // timer 0 target
+    bus.io.advance(3).unwrap();
+
+    assert_eq!(cpu.run_plain(&mut bus, 3), 1);
+    assert_eq!(cpu.pc(), 4);
+    assert_eq!(cpu.step(&mut bus), Step::Retired);
+    assert_eq!(cpu.reg(3), 0);
+    assert_eq!(cpu.step(&mut bus), Step::Retired);
+    assert_ne!(cpu.reg(3) & (1 << 11), 0);
+    assert_eq!(bus.read(0x1f80_1104, Word).unwrap() & (1 << 11), 0);
+}
+
+#[test]
+fn batched_store_with_isolated_cache_leaves_the_ram_word_intact() {
+    use cpu_r3000a::{Cpu, Step};
+
+    let mut bus = Ps1Bus::new().unwrap();
+    let mut cpu = Cpu::new(0);
+    bus.write(0, Word, 0x4081_6000).unwrap(); // mtc0 r1,Status
+    bus.write(4, Word, 0xac00_0100).unwrap(); // sw zero,0x100(zero)
+    bus.write(0x100, Word, 0xdead_beef).unwrap();
+    cpu.set_reg(1, 1 << 16);
+    assert_eq!(cpu.step(&mut bus), Step::Retired);
+    assert_eq!(cpu.run_plain(&mut bus, 1), 1);
+    assert_eq!(bus.read(0x100, Word), Ok(0xdead_beef));
 }
 
 const DMA2: u32 = 0x1f80_10a0;
@@ -715,6 +755,7 @@ fn memory_control_holds_the_bios_values_and_refuses_what_it_cannot_model() {
     bus.write(0x10_0000, Word, 0x1234_5678).unwrap();
     assert_eq!(bus.read(0x70_0000, Word), Ok(0x1234_5678));
     assert_eq!(bus.write(0x1f80_1060, Word, 0x888), Ok(()));
+    assert!(bus.ram_word_mut(0x20_0000).is_none());
     assert_eq!(bus.read(0x1f_fffc, Word), Ok(0));
     assert_eq!(bus.read(0x20_0000, Word), Err(Unmapped));
     assert_eq!(bus.fetch32(0x8070_0000), Err(Unmapped));

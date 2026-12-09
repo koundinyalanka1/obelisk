@@ -38,6 +38,13 @@ pub fn direct_ram_offset<const CAPACITY: u32>(address: u32, window: u32) -> Opti
 pub trait PlainMemory: Bus {
     fn instruction(&self, pc: u32) -> Option<u32>;
     fn is_ram(&self, address: u32) -> bool;
+
+    /// The CPU supplies a word-aligned address. A board can lend four RAM bytes
+    /// when reading or writing them has exactly the effects of a bus transfer.
+    /// Return None for devices or memory that needs a board callback.
+    fn ram_word_mut(&mut self, _address: u32) -> Option<&mut [u8; 4]> {
+        None
+    }
 }
 
 pub trait Bus {
@@ -217,18 +224,12 @@ impl Cpu {
                 continue;
             }
             let op = word >> 26;
-            if op >= 0x10 {
-                if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {
-                    break;
-                }
-                let base = self.reg(((word >> 21) & 31) as u8);
-                if !bus.is_ram(base.wrapping_add_signed(i32::from(word as i16))) {
-                    break;
-                }
-            }
-            // For integer ops and RAM, a fault occurs before an effect is
-            // committed. The scalar step below the deadline handles the fault.
-            let Ok(effect) = self.execute(bus, word, None) else {
+            let effect = if op < 0x10 {
+                self.execute(bus, word, None)
+            } else {
+                self.plain_memory(bus, word, op)
+            };
+            let Ok(effect) = effect else {
                 break;
             };
             self.retire(effect);

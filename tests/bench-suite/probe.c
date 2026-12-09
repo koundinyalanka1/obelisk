@@ -769,6 +769,10 @@ int main(int argc, char **argv)
         bool bios = strcmp(argv[1], "operator-bios") == 0;
         enum operator_result result = check_operator_content(bios ? argv[3] : getenv("OBELISK_OPERATOR_SYSTEM"), bios ? NULL : argv[3]);
         CHECK(dlclose(handle) == 0);
+        if (result == OPERATOR_IDENTIFIED && (getenv("OBELISK_OPERATOR_START_STATE") || getenv("OBELISK_OPERATOR_END_STATE"))) {
+            fprintf(stderr, "A checkpoint requires a running PS1 session.\n");
+            return EXIT_FAILURE;
+        }
         return result == OPERATOR_RUNNING || result == OPERATOR_IDENTIFIED ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 #endif

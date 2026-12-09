@@ -330,6 +330,7 @@ static void operator_file(const char *variable, void *bytes, size_t size, bool w
     FILE *file = fopen(path, write ? "wb" : "rb");
     CHECK(file);
     CHECK((write ? fwrite(bytes, 1, size, file) : fread(bytes, 1, size, file)) == size);
+    CHECK(write || (fgetc(file) == EOF && !ferror(file)));
     CHECK(fclose(file) == 0);
 }
 
@@ -387,6 +388,8 @@ static enum operator_result check_operator_content(const char *system_dir, const
     uint64_t first_pcm = 0;
     unsigned first_fields = 0;
     uint8_t *checkpoint = NULL;
+    uint8_t *final_state = NULL;
+    size_t final_size = 0;
     frontend.pad_script = true;
     frontend.pad_buttons[1] = 0;
     const char *device = getenv("OBELISK_OPERATOR_DEVICE");
@@ -425,6 +428,19 @@ static enum operator_result check_operator_content(const char *system_dir, const
         unsigned fields = 0;
         const char *measure = getenv("OBELISK_OPERATOR_MEASURE_FROM");
         unsigned first = measure ? (unsigned)strtoul(measure, NULL, 10) : max_fields;
+        if (getenv("OBELISK_OPERATOR_START_STATE")) {
+            CHECK(measure && first < max_fields);
+            size_t size = core.retro_serialize_size();
+            CHECK(size > PS1_RAM_SIZE && size <= 4u * 1024 * 1024);
+            uint8_t *saved = malloc(size);
+            CHECK(saved);
+            operator_file("OBELISK_OPERATOR_START_STATE", saved, size, false);
+            CHECK(core.retro_unserialize(saved, size));
+            free(saved);
+            fields = first;
+            if (!replay)
+                memcpy(start_card, card, sizeof(start_card));
+        }
         const char *pcm_path = replay ? NULL : getenv("OBELISK_OPERATOR_PCM");
         const char *pcm_from = getenv("OBELISK_OPERATOR_PCM_FROM");
         unsigned capture_from = pcm_from ? (unsigned)strtoul(pcm_from, NULL, 10) : 0;
@@ -487,6 +503,18 @@ static enum operator_result check_operator_content(const char *system_dir, const
                (unsigned long long)operator_pcm.hash);
         if (frontend.messages)
             outcome = OPERATOR_HALTED;
+        if (getenv("OBELISK_OPERATOR_END_STATE")) {
+            uint8_t *saved = save_ps1_state();
+            size_t size = core.retro_serialize_size();
+            if (!replay) {
+                final_state = saved;
+                final_size = size;
+            } else {
+                CHECK(size == final_size && memcmp(final_state, saved, size) == 0);
+                operator_file("OBELISK_OPERATOR_END_STATE", saved, size, true);
+                free(saved);
+            }
+        }
         uint8_t *ram = ps1_ram();
         if (!replay) {
             write_operator_frame();
@@ -507,6 +535,7 @@ static enum operator_result check_operator_content(const char *system_dir, const
         check_storage(NULL);
     }
     free(checkpoint);
+    free(final_state);
     free(snapshot);
     frontend.pad_script = false;
     frontend.analog = NULL;

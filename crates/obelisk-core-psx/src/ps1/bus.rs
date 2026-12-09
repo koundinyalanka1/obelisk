@@ -437,6 +437,12 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
     }
 
     #[inline]
+    fn ram_word_mut(&mut self, address: u32) -> Option<&mut [u8; 4]> {
+        let offset = self.ram_offset(address)?;
+        self.ram_mut().get_mut(offset..)?.first_chunk_mut()
+    }
+
+    #[inline]
     fn is_ram(&self, address: u32) -> bool {
         self.ram_offset(address).is_some()
     }

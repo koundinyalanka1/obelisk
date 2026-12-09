@@ -84,6 +84,92 @@ fn no_op_retires_loads_and_branch_delay_slots_at_their_own_boundaries() {
 }
 
 #[test]
+fn dependent_word_load_matches_single_steps_through_the_load_delay() {
+    for dest in [0, 2, 3] {
+        compare_prefixes(
+            &[
+                0x8c02_0100,                // an earlier load to the address register
+                0x3c02_a000,                // lui r2,0xa000
+                0x8c40_0100 | (dest << 16), // lw dest,0x100(r2)
+                (dest << 21) | 0x2021,      // copy dest during the load delay
+                (dest << 21) | 0x2821,      // copy dest after it retires
+            ],
+            5,
+        );
+    }
+}
+
+#[test]
+fn word_stores_sample_the_register_before_the_delayed_load_retires() {
+    compare_prefixes(
+        &[
+            0x3c02_a000, // uncached RAM alias
+            0x8c43_0100, // lw r3,0x100(r2)
+            0xac43_0104, // store the old r3
+            0xac43_0108, // store the loaded r3
+            0xac40_0100, // clear the original word
+            0x8c40_0108, // discard the nonzero word
+        ],
+        6,
+    );
+}
+
+#[test]
+fn word_load_faults_and_cache_modes_stop_at_the_original_pc() {
+    for (status, upper, offset, exception) in [
+        (0, 0x8000, 1, Step::Exception(4)),           // unaligned RAM
+        (2, 0x8000, 0, Step::Exception(4)),           // privileged address
+        (0, 0x1f80, 0x1100, Step::Exception(7)),      // outside the test RAM
+        (1 << 16, 0, 0x100, Step::Unsupported),       // isolated cache
+        (2 | (1 << 25), 0, 0x100, Step::Unsupported), // reverse-endian user mode
+    ] {
+        let words = [
+            0x4081_6000, // mtc0 r1,Status
+            0x3c02_0000 | upper,
+            0x8c43_0000 | offset,
+        ];
+        let machine = || {
+            let mut cpu = Cpu::new(0);
+            let mut ram = Ram::with_words(0, &words);
+            cpu.set_reg(1, status);
+            assert_eq!(cpu.step(&mut ram), Step::Retired);
+            (cpu, ram)
+        };
+        let (mut fast, mut ram) = machine();
+        let (mut scalar, mut reference) = machine();
+        assert_eq!(fast.run_plain(&mut ram, 2), 1);
+        assert_eq!(scalar.step(&mut reference), Step::Retired);
+        assert_eq!(fast.pc(), 8);
+        assert_eq!(snapshot(&mut fast), snapshot(&mut scalar));
+        assert_eq!(fast.step(&mut ram), exception);
+        assert_eq!(scalar.step(&mut reference), exception);
+        assert_eq!(snapshot(&mut fast), snapshot(&mut scalar));
+    }
+}
+
+#[test]
+fn unaligned_word_transfer_in_a_delay_slot_preserves_epc_and_bd() {
+    for (word, code) in [(0x8c43_0001, 4), (0xac43_0001, 5)] {
+        let words = [
+            0x3c02_8000, // lui r2,0x8000
+            0x1000_0002, // taken branch
+            word,        // lw or sw r3,1(r2)
+        ];
+        let (mut cpu, mut ram) = (Cpu::new(0), Ram::with_words(0, &words));
+        let (mut scalar, mut reference) = (Cpu::new(0), Ram::with_words(0, &words));
+        assert_eq!(cpu.run_plain(&mut ram, 3), 2);
+        assert_eq!(scalar.step(&mut reference), Step::Retired);
+        assert_eq!(scalar.step(&mut reference), Step::Retired);
+        assert_eq!(cpu.step(&mut ram), Step::Exception(code));
+        assert_eq!(scalar.step(&mut reference), Step::Exception(code));
+        assert_eq!(cpu.cp0(14), 4); // EPC points to the branch
+        assert_ne!(cpu.cp0(13) >> 31, 0);
+        assert_eq!(snapshot(&mut cpu), snapshot(&mut scalar));
+        assert_eq!(ram.bytes, reference.bytes);
+    }
+}
+
+#[test]
 #[ignore = "serial host throughput benchmark"]
 fn benchmark_instruction_pairs() {
     use std::{hint::black_box, time::Instant};
@@ -91,12 +177,15 @@ fn benchmark_instruction_pairs() {
     // Each four-instruction loop consumes the result in the branch delay slot.
     for (name, pair) in [
         ("lui+addiu", [0x3c02_7fff, 0x2443_ffff]),
+        ("lui+lw", [0x3c02_a000, 0x8c43_0100]),
+        ("sw+lw", [0xac01_0100, 0x8c03_0100]),
         ("lw+nop", [0x8c03_0100, 0]),
     ] {
         let words = [pair[0], pair[1], 0x1000_fffd, 0x0083_2021];
         let mut ram = Ram::with_words(0, &words);
         ram.put_words(0x100, &[0x7ffe_ffff]);
         let mut cpu = Cpu::new(0);
+        cpu.set_reg(1, 0x7ffe_ffff);
         let budget = black_box(251); // split pairs and branch delay slots
         let batches = 32_768;
         let start = Instant::now();

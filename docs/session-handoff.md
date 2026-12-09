@@ -6,6 +6,27 @@ Obelisk boots PS1 discs through RetroPal’s read-only VFS. Crash Bandicoot reac
 
 Read the [engineering contract](../AGENTS.md), its [delivery decisions](../AGENTS.md#delivery-decisions--7-december-2026), the [geometry checkpoint](ps1-geometry-checkpoint.md), and this handoff before implementing another slice. Record the exact Rust interfaces, bounded state, raw-output oracle and benchmark first. Neither session redefined a gate; the second recorded the owner's approval of the re-sequenced PS1 order, and the owner then asked for slices to continue without stopping for agreement (the [pace decision](../AGENTS.md#delivery-decisions--7-december-2026)).
 
+### Shared R3000A word loads and stores
+
+The event-bounded interpreter can now borrow four bytes of ordinary RAM for an aligned `lw` or `sw`. The board translates the address once and lends the bytes for that instruction only. The CPU checks privilege, alignment and cache mode, retains load delays and charges each retirement its usual guest tick. Devices, isolated stores and boards that need a memory callback keep their existing bus path. The change adds no allocation, host pointer to a save state, or game-dependent behavior.
+
+Two 600-field traces counted instructions that actually retired in a batch under SCPH-5501. On N. Sanity Beach, Crash executed 14,922,425 dependent `lui + lw` pairs among 285,859,079 instructions, with 43,313,569 word loads and 18,738,979 word stores. In Tekken 3's Arcade fight, the corresponding counts were 6,970,243 pairs, 285,665,802 instructions, 29,816,244 loads and 17,400,304 stores. The counts exclude scalar instructions and pairs split by device deadlines. A fusion prototype shortened the Crash replay and slowed Tekken on both platforms. We dropped it. Optimizing ordinary word transfers covers both games without a lookahead or a change to instruction ordering.
+
+The differential tests interrupt each prefix and compare serialized CPU state and RAM with single stepping. They check the old register value in a store during a load delay, discarded loads, faulting transfers in a branch delay slot, EPC and BD, and cache isolation. Board tests exercise every RAM mirror, a reduced RAM window, live code overwritten by the guest, and a timer flag that clears on the scalar MMIO read. Reproduce the synthetic throughput measurements with `cargo test --release --locked --offline -p cpu-r3000a --test instruction_pairs -- --ignored --nocapture`.
+
+Mean host time saved against `3524165` in checkpointed retail replays on the same M4 Pro, including the probe's GPU readback:
+
+| Scene | Fields per replay | Replays per build and platform | Android emulator, Vulkan | iOS Simulator, Metal |
+|---|---:|---:|---:|---:|
+| Crash Bandicoot, N. Sanity Beach | 600 | 4 | 8.0% | 10.0% |
+| Tekken 3, Arcade fight | 600 | 4 | 4.5% | 3.2% |
+| Spider-Man, rooftop | 300 | 4 | 4.1% | 2.6% |
+| Castlevania: Symphony of the Night, Richter's stairs | 300 | 2 | 13.4% | 9.6% |
+
+For each scene the final 4 MiB state, last RGB frame and complete stereo recording matched byte for byte across both versions and both platforms. Tail latency varied. One optimized Spider-Man replay on iOS reached a 14.34 ms P95 compared with 12.93 ms on the control. Two repeat runs with the public checkpoint command had a P95 at or below 12.75 ms, compared with 13.00 ms on both controls. These are unpaced emulator measurements. Physical phone frame pacing and CPU/GPU attribution remain open.
+
+The macOS arm64 `check`, Rust 1.88 `msrv`, 16-target `cross` and serial `bench` stages passed. Android 16 arm64 with 16 KiB pages and the arm64 iPhone Duo simulator each passed 423 default and 432 all-feature Rust tests. Each platform's release C probes checked 302 default and 303 diagnostic PS1 frames.
+
 ### R3000A instruction pairs and no-op retirement
 
 The shared R3000A interpreter recognizes the all-zero encoding of `sll r0,r0,0` immediately after fetching it from live memory. It charges one guest tick and uses the usual retirement code to advance the PC and complete any pending load or branch delay. The scalar executor supplies the reference. The optimization adds no persistent state, allocation or game identifier.
