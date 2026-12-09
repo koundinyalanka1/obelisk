@@ -23,6 +23,16 @@ pub enum BusFault {
     Unsupported,
 }
 
+/// Offset in a mirrored R3000A RAM window with direct user, cached kernel and
+/// uncached kernel aliases. The board supplies its current physical window.
+#[inline]
+pub fn direct_ram_offset<const CAPACITY: u32>(address: u32, window: u32) -> Option<usize> {
+    const { assert!(CAPACITY.is_power_of_two()) };
+    let physical = address & 0x1fff_ffff;
+    (matches!(address >> 29, 0 | 4 | 5) && physical < window)
+        .then_some((physical & (CAPACITY - 1)) as usize)
+}
+
 /// Ordinary instruction reads and data addresses whose accesses have no device
 /// side effects. Failed RAM writes must leave memory unchanged.
 pub trait PlainMemory: Bus {

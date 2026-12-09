@@ -4,6 +4,33 @@ const ENTRY: u32 = 0x1000;
 const DATA: u32 = 0xffff_fff8;
 const RFE: u32 = 0x4200_0010;
 
+#[test]
+fn direct_ram_checks_the_board_window_before_applying_the_mirror() {
+    const RAM: u32 = 2 << 20;
+    for alias in [0, 0x8000_0000, 0xa000_0000] {
+        for window in [RAM, 2 * RAM, 4 * RAM] {
+            assert_eq!(
+                crate::direct_ram_offset::<RAM>(alias + window - 1, window),
+                Some(RAM as usize - 1)
+            );
+            assert_eq!(
+                crate::direct_ram_offset::<RAM>(alias + window, window),
+                None
+            );
+        }
+    }
+    for addr in [
+        0x2000_0000,
+        0x4000_0000,
+        0x6000_0000,
+        0xc000_0000,
+        0xe000_0000,
+        0xbf80_1810,
+    ] {
+        assert_eq!(crate::direct_ram_offset::<RAM>(addr, 4 * RAM), None);
+    }
+}
+
 const fn i(op: u32, rs: u32, rt: u32, imm: i16) -> u32 {
     (op << 26) | (rs << 21) | (rt << 16) | imm as u16 as u32
 }

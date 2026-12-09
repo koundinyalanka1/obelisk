@@ -81,6 +81,7 @@ fn ram_window(dram: u32) -> Option<u32> {
     (size >= RAM_SIZE as u32).then_some(size)
 }
 
+#[inline]
 fn read_le(data: &[u8], offset: usize, len: usize) -> Result<u32, BusFault> {
     match data.get(offset..offset + len) {
         Some([a, b, c, d]) => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
@@ -147,10 +148,23 @@ impl Ps1Bus {
         self.refused.take()
     }
 
+    #[inline]
+    fn ram_offset(&self, addr: u32) -> Option<usize> {
+        cpu_r3000a::direct_ram_offset::<{ RAM_SIZE as u32 }>(addr, self.ram_window)
+    }
+
+    #[inline]
     fn decode(&self, addr: u32, len: usize) -> Result<Target, BusFault> {
         if addr & (len as u32 - 1) != 0 {
             return Err(BusFault::Unsupported);
         }
+        if let Some(offset) = self.ram_offset(addr) {
+            return Ok(Target::Ram(offset));
+        }
+        self.decode_non_ram(addr, len)
+    }
+
+    fn decode_non_ram(&self, addr: u32, len: usize) -> Result<Target, BusFault> {
         let segment = addr >> 29;
         if !matches!(segment, 0 | 4 | 5) {
             return match addr {
@@ -160,10 +174,6 @@ impl Ps1Bus {
             };
         }
         match addr & 0x1fff_ffff {
-            p @ 0..=0x007f_ffff if p < self.ram_window => {
-                Ok(Target::Ram(p as usize & (RAM_SIZE - 1)))
-            }
-            0..=0x007f_ffff => Err(BusFault::Unmapped),
             p @ SCRATCH_BASE..=0x1f80_03ff if segment != 5 => {
                 if self.cache_control & SCRATCH_ENABLE == SCRATCH_ENABLE {
                     Ok(Target::Scratch((p - SCRATCH_BASE) as usize))
@@ -304,6 +314,7 @@ impl Ps1Bus {
 }
 
 impl Ps1Bus {
+    #[inline]
     fn load(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
         let len = bytes(width);
         match self.decode(addr, len)? {
@@ -329,6 +340,7 @@ impl Ps1Bus {
         }
     }
 
+    #[inline]
     fn store(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault> {
         let len = bytes(width);
         match self.decode(addr, len)? {
@@ -352,9 +364,14 @@ impl Ps1Bus {
             Target::Dev8 | Target::TimerPadding => {}
             Target::Post => self.post = value as u8,
             Target::Bios(_) | Target::Dev0 => return Err(BusFault::Unsupported),
-            target => self
-                .memory_mut(target, len)?
-                .copy_from_slice(&value.to_le_bytes()[..len]),
+            target => {
+                let dst = self.memory_mut(target, len)?;
+                match width {
+                    Width::Byte => dst[0] = value as u8,
+                    Width::Half => dst.copy_from_slice(&(value as u16).to_le_bytes()),
+                    Width::Word => dst.copy_from_slice(&value.to_le_bytes()),
+                }
+            }
         }
         Ok(())
     }
@@ -403,8 +420,7 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
             return None;
         }
         let address = pc & 0x1fff_ffff;
-        let (bytes, offset) = if address < self.ram_window {
-            let offset = address as usize & (RAM_SIZE - 1);
+        let (bytes, offset) = if let Some(offset) = self.ram_offset(pc) {
             // A direct boot has no BIOS handler behind the three call vectors.
             if self.bios.is_none() && matches!(offset, 0xa0 | 0xb0 | 0xc0) {
                 return None;
@@ -422,7 +438,7 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
 
     #[inline]
     fn is_ram(&self, address: u32) -> bool {
-        matches!(address >> 29, 0 | 4 | 5) && address & 0x1fff_ffff < self.ram_window
+        self.ram_offset(address).is_some()
     }
 }
 
