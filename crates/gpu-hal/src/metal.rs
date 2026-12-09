@@ -200,6 +200,7 @@ impl crate::raster::Rasterizer for Scanout {
         if self.pending.is_some() || vram.len() != 1024 * 512 {
             return None;
         }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         let upload = batch.take_upload();
         let ranges = [upload.start * 2, upload.len() * 2];
         self.pending = NonNull::new(unsafe {
@@ -216,8 +217,9 @@ impl crate::raster::Rasterizer for Scanout {
             )
         });
         if self.pending.is_some()
-            && let Some(stats) = &mut self.stats
+            && let (Some(start), Some(stats)) = (start, &mut self.stats)
         {
+            stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
             stats.submitted(batch, ranges[1], written.len() * 2);
         }
         self.pending.map(|_| written)
@@ -248,6 +250,7 @@ impl Scanout {
         } else {
             core::ptr::null_mut()
         };
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         let ok = unsafe {
             ob_metal_resolve(
                 self.objects.as_ptr(),
@@ -260,6 +263,9 @@ impl Scanout {
                 out,
             )
         };
+        if ok && let (Some(start), Some(stats)) = (start, &mut self.stats) {
+            stats.resolve_host_ns += start.elapsed().as_nanos() as u64;
+        }
         if ok
             && seconds > 0.0
             && let Some(stats) = &mut self.stats

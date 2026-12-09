@@ -150,6 +150,7 @@ impl Drawing {
         meter: &mut Meter,
     ) -> u32 {
         use super::raster;
+        let setup_start = hw.triangle_setup_ns.map(|_| std::time::Instant::now());
         let textured = style.op.textured();
         let raw = textured && style.op.0 & 1 != 0;
         let gouraud = style.op.gouraud() && !raw;
@@ -184,6 +185,9 @@ impl Drawing {
                 hw.batch.push(span);
             },
         );
+        if let (Some(start), Some(total)) = (setup_start, &mut hw.triangle_setup_ns) {
+            *total += start.elapsed().as_nanos() as u64;
+        }
         hw.submit(vram);
         let pixels = style.pixels();
         for row in &hw.batch.rows[..hw.batch.count as usize] {

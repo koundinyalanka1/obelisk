@@ -56,12 +56,58 @@ enum Boot {
 }
 
 #[derive(Default)]
+pub(crate) struct SampledTime {
+    pub calls: u64,
+    pub timed: u64,
+    pub ns: u64,
+}
+
+impl SampledTime {
+    fn record(&mut self, start: Option<std::time::Instant>) {
+        self.calls += 1;
+        if let Some(start) = start {
+            self.ns += start.elapsed().as_nanos() as u64;
+            self.timed += 1;
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.timed += other.timed;
+        self.ns += other.ns;
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct CpuWork {
     pub ordinary: u64,
     pub scalar_retired: u64,
     pub exceptions: u64,
     pub dma_steps: u64,
     pub gte_wait_ticks: u64,
+    pub plain: SampledTime,
+    pub scalar: SampledTime,
+    until_sample: u32,
+    seed: u32,
+}
+
+impl CpuWork {
+    pub(crate) fn seed_samples(&mut self, field: u64) {
+        self.seed = (field as u32).wrapping_mul(0x9e37_79b9);
+        self.until_sample = self.seed >> 24;
+    }
+
+    // Jitter the interval so a repeating DMA/CPU sequence cannot phase-lock
+    // to a fixed sample stride. The untraced executor compiles this out.
+    fn sample_turn(&mut self) -> bool {
+        if self.until_sample != 0 {
+            self.until_sample -= 1;
+            return false;
+        }
+        self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        self.until_sample = self.seed >> 23;
+        true
+    }
 }
 
 pub struct Machine {
@@ -261,6 +307,7 @@ impl Machine {
                 return Some(request);
             }
 
+            let sample = COUNT && work.sample_turn();
             let budget = self
                 .bus
                 .io
@@ -269,8 +316,10 @@ impl Machine {
                 .min(*left as u32);
             if budget > 1 && !self.gte.retry_pending() {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
+                let start = sample.then(std::time::Instant::now);
                 let ran = self.cpu.run_plain(&mut self.bus, budget);
                 if COUNT {
+                    work.plain.record(start);
                     work.ordinary += u64::from(ran);
                 }
                 *left -= u64::from(ran);
@@ -289,7 +338,11 @@ impl Machine {
                     }
                 }
             }
+            let start = sample.then(std::time::Instant::now);
             let cost = self.step_counted::<COUNT>(work);
+            if COUNT {
+                work.scalar.record(start);
+            }
             let elapsed = (*left).min(cost);
             self.advance_time(elapsed as u32);
             self.overrun = cost - elapsed;
@@ -345,6 +398,10 @@ impl Machine {
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn gpu_hal::raster::Rasterizer>) {
         self.bus.gpu.set_renderer(renderer);
+    }
+
+    pub(crate) fn triangle_setup_timer(&mut self) -> &mut Option<u64> {
+        self.bus.gpu.triangle_setup_timer()
     }
 
     pub(crate) fn gpu_status(&self) -> u32 {

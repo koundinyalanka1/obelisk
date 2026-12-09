@@ -52,6 +52,7 @@ impl Line {
 pub(super) struct FieldWork {
     pub cpu: CpuWork,
     pub board_us: u64,
+    pub triangle_setup_ns: u64,
     pub present_us: u64,
     pub read_us: u64,
     pub reads: u32,
@@ -79,6 +80,10 @@ impl Default for Samples {
 }
 
 impl Window {
+    pub(super) fn completed_fields(&self) -> u64 {
+        self.field
+    }
+
     pub(super) fn restart(&mut self) {
         *self = Self::default();
     }
@@ -91,7 +96,7 @@ impl Window {
         pcm: &[[i16; 2]],
         machine: &Machine,
         output: &mut Output,
-    ) -> Option<[Line; 3]> {
+    ) -> Option<[Line; 4]> {
         self.field += 1;
         self.samples.0[self.count] = elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
         self.count += 1;
@@ -101,6 +106,9 @@ impl Window {
         sum.cpu.exceptions += work.cpu.exceptions;
         sum.cpu.dma_steps += work.cpu.dma_steps;
         sum.cpu.gte_wait_ticks += work.cpu.gte_wait_ticks;
+        sum.cpu.plain.add(work.cpu.plain);
+        sum.cpu.scalar.add(work.cpu.scalar);
+        sum.triangle_setup_ns += work.triangle_setup_ns;
         sum.board_us += work.board_us;
         sum.present_us += work.present_us;
         sum.read_us += work.read_us;
@@ -170,6 +178,18 @@ impl Window {
                 display[1],
                 display[2],
                 display[3]
+            )),
+            Line::new(format_args!(
+                "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={}",
+                sum.cpu.plain.calls,
+                sum.cpu.plain.timed,
+                sum.cpu.plain.ns,
+                sum.cpu.scalar.calls,
+                sum.cpu.scalar.timed,
+                sum.cpu.scalar.ns,
+                sum.triangle_setup_ns,
+                gpu.enqueue_host_ns,
+                gpu.resolve_host_ns
             )),
             Line::new(format_args!(
                 "field={field} gen={generation} n={n} kind=av width={} height={} target_hz={:.4} reads={} read_errors={} read_us={} last_lba={} stereo_frames={} nonzero_frames={} peak={} revision={revision} firmware=\"{firmware}\"",

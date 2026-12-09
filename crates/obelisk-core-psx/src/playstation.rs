@@ -38,6 +38,7 @@ impl Guest {
     fn restart_trace(&mut self) {
         if let Some(trace) = &mut self.trace {
             trace.restart();
+            *self.machine.triangle_setup_timer() = Some(0);
             self.output.take_stats();
         }
     }
@@ -100,6 +101,7 @@ impl Session {
         logger: Option<obelisk_abi::raw::LogPrintf>,
     ) -> Arc<Self> {
         output.attach(&mut machine);
+        *machine.triangle_setup_timer() = logger.map(|_| 0);
         let region = if machine.firmware_region() == Some(Region::Europe) {
             obelisk_abi::raw::REGION_PAL
         } else {
@@ -202,6 +204,9 @@ impl Session {
                     guest.machine.set_input(port, input.buttons, input.sticks);
                 }
             }
+            if let Some(trace) = &guest.trace {
+                work.cpu.seed_samples(trace.completed_fields());
+            }
             let halt = if let Some(mut left) = guest.machine.begin_field() {
                 while let Some(lba) = if start.is_some() {
                     guest.machine.run_counted::<true>(&mut left, &mut work.cpu)
@@ -255,6 +260,9 @@ impl Session {
             }
             if let Some(t) = start {
                 work.board_us = t.elapsed().as_micros() as u64;
+                if let Some(ns) = machine.triangle_setup_timer() {
+                    work.triangle_setup_ns = core::mem::take(ns);
+                }
             }
             let (frame, picture) = output.prepare(machine);
             let change = if picture.field_rate != reported.field_rate {

@@ -235,6 +235,7 @@ struct Registers {
 }
 
 struct Submission {
+    triangle_setup_ns: Option<u64>,
     renderer: Option<Box<dyn Rasterizer>>,
     batch: Box<Batch>,
     queued: Option<Box<Batch>>,
@@ -252,6 +253,7 @@ impl Submission {
         let renderer = None;
         Self {
             renderer,
+            triangle_setup_ns: None,
             batch: Batch::new(),
             queued: None,
             texture_timing: None,
@@ -513,6 +515,10 @@ impl Gpu {
         self.render.renderer = Some(renderer);
         self.render.queued.get_or_insert_with(Batch::new);
         self.render.batch.upload_all();
+    }
+
+    pub(crate) fn triangle_setup_timer(&mut self) -> &mut Option<u64> {
+        &mut self.render.triangle_setup_ns
     }
 
     pub(crate) fn finish_draws(&mut self) -> Result<(), BusFault> {

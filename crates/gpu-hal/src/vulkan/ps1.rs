@@ -562,6 +562,7 @@ impl Rasterizer for Renderer {
             batch.upload_all();
             self.needs_vram = false;
         }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         let upload = batch.take_upload();
         let bytes_to_upload = &vram[upload.clone()];
         unsafe {
@@ -612,7 +613,8 @@ impl Rasterizer for Renderer {
                 return None;
             }
         }
-        if let Some(stats) = &mut self.stats {
+        if let (Some(start), Some(stats)) = (start, &mut self.stats) {
+            stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
             stats.submitted(batch, size_of_val(bytes_to_upload), written.len() * 2);
         }
         self.draw_pending = true;
@@ -622,6 +624,7 @@ impl Rasterizer for Renderer {
         if !self.draw_pending || written.end > vram.len() || size_of_val(vram) != VRAM_BYTES {
             return false;
         }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         unsafe {
             if self
                 .device
@@ -639,6 +642,9 @@ impl Rasterizer for Renderer {
                 dst.as_mut_ptr().cast(),
                 size_of_val(dst),
             );
+        }
+        if let (Some(start), Some(stats)) = (start, &mut self.stats) {
+            stats.resolve_host_ns += start.elapsed().as_nanos() as u64;
         }
         true
     }

@@ -98,7 +98,15 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
     ];
     let mut batched = Machine::load(&mut File::program(&program)).unwrap();
     let mut scalar = Machine::load(&mut File::program(&program)).unwrap();
+    let mut traced = Machine::load(&mut File::program(&program)).unwrap();
+    let mut work = super::CpuWork::default();
     for cycles in [1, 4, 11, 756, 1, 2048, 37] {
+        let mut traced_budget = cycles;
+        assert_eq!(
+            traced.run_counted::<true>(&mut traced_budget, &mut work),
+            None
+        );
+        assert_eq!(traced_budget, 0);
         let mut budget = cycles;
         assert_eq!(batched.run_budget(&mut budget), None);
         assert_eq!(budget, 0);
@@ -114,7 +122,11 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
         };
         assert_eq!(cpu_state(&mut batched), cpu_state(&mut scalar));
         assert_eq!(batched.ram(), scalar.ram());
+        assert_eq!(cpu_state(&mut traced), cpu_state(&mut scalar));
+        assert_eq!(traced.ram(), scalar.ram());
     }
+    assert!(work.plain.timed > 0 && work.plain.timed < work.plain.calls);
+    assert!(work.scalar.timed > 0 && work.scalar.timed < work.scalar.calls);
     assert!(batched.cpu.reg(8) > 5);
 }
 

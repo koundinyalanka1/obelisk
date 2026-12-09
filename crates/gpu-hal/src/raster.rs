@@ -357,6 +357,8 @@ pub struct DrawStats {
     pub batch_bytes: u64,
     pub draw_ns: u64,
     pub timed_draws: u64,
+    pub enqueue_host_ns: u64,
+    pub resolve_host_ns: u64,
     pub stage_bytes: u64,
     pub scanout_ns: u64,
     pub timed_scanouts: u64,
