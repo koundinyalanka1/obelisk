@@ -17,7 +17,26 @@ The 25 archived 180-field scenes replayed twice per backend on the Mac, using de
 
 Scanout also consumes outstanding CPU writes from the same tracker as draw submission. Reset, state restore and the first use of a new Vulkan context require a complete upload. Across the reported windows this changed display staging from 6,265,241,600 to 127,662,080 bytes on Vulkan and from 6,343,884,800 to 125,591,552 bytes on Metal. Nineteen scenes on each backend needed no scanout upload in those windows.
 
-On Vulkan the old core at `ff3a683` reported the same full-row byte count as the new comparator for each of the 25 scenes. Tekken’s sampled readback fell 92.55%, Spider-Man’s 66.23% and Need for Speed’s 82.69%. The hardware backend can report a different number of completed commands at a window boundary. Compare bytes within a backend. Phone FPS and audio-starvation changes require another handset capture. [Trace counters](../building.md#ps1-playtest-trace)
+On Vulkan the old core at `ff3a683` reported the same full-row byte count as the new comparator for each of the 25 scenes. Tekken’s sampled readback fell 92.55%, Spider-Man’s 66.23% and Need for Speed’s 82.69%. The hardware backend can report a different number of completed commands at a window boundary. Compare bytes within a backend. [Trace counters](../building.md#ps1-playtest-trace)
+
+### Nothing Phone (2) Vulkan playtest
+
+On 9 December 2026, RetroPal 25.0.0+25 ran Obelisk `d4197c9` with OpenBIOS and tracing enabled on the Adreno 730. The six sessions in `ps1-vram-playtest.log` cover 25 minutes at normal speed. Rates below divide total core runs or successful frame publications by the sum of the reported host-window durations. Menus and boot are included. Readback savings compare actual bytes with the full-row extent for the same GPU submissions across complete 120-field windows.
+
+| Game | Recorded seconds | Core fields/s | Frames published/s | Readback bytes saved | Missing audio frames |
+|---|---:|---:|---:|---:|---:|
+| Tekken 3 | 213 | 47.2 | 47.0 | 92.3% | 17,576 |
+| Spider-Man | 491 | 53.5 | 51.2 | 73.5% | 210,084 |
+| Need for Speed: Porsche Unleashed | 205 | 46.4 | 46.2 | 81.0% | 5,387 |
+| Hercules | 382 | 47.2 | 46.1 | 78.7% | 37,676 |
+| Harry Potter and the Sorcerer’s Stone | 42 | 49.8 | 47.4 | 69.1% | 36,886 |
+| Marvel vs. Capcom | 169 | 56.4 | 53.8 | 77.1% | 13,909 |
+
+Over 75,360 fields, Vulkan copied 22.44 GB of the 115.89 GB full-row extent (80.6% saved, decimal GB). The completion wait averaged 2.24 ms per field and copying the pixels averaged 0.21 ms. The six sessions recorded zero failed frame publications, core halts or sector-read errors. The Android thermal status remained 0 at all 154 samples. Process peak RSS reached 386.7 MiB. A seventh disc, Doom.chd, was refused at load with `obelisk_ps1_incomplete_disc=disabled`. The local Doom image previously booted under the explicit incomplete-disc option.
+
+The previous capture, `ps1-fd618055-catchup.log` at `ff3a683`, averaged 40.8 published frames/s for Tekken and 54.5 for Spider-Man. The two captures have different play durations and player inputs. At the start, six Tekken windows and seven Spider-Man windows matched on guest PC, instruction and DMA counts, span coverage, sampled VRAM, sector reads and audio counters. Over those matching windows, mean draw completion fell from 1.12 to 0.45 ms per field in Tekken and from 0.88 to 0.59 ms in Spider-Man.
+
+The largest sustained stall was in Spider-Man. Four consecutive windows ending at fields 17,161 through 17,521 averaged 18.6–26.8 ms per field waiting on the GPU, 12.7–21.1 ms of GPU draw work and 0.31–0.35 ms copying pixels. The GPU and host timing intervals overlap. Across the six host windows ending between runs 17,161 and 17,401, RetroPal published 17.0 frames/s and missed 100,058 stereo output frames. Harry Potter also recorded 14.6 ms of GPU wait per field in the window ending at 1,081. The next renderer investigation should attribute GPU time to serial draws, parallel draws, fills and copies, and count why each batch was submitted. The current trace combines their GPU durations.
 
 ## Physical Android graphics qualification
 
