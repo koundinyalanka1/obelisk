@@ -75,7 +75,7 @@ impl DrawList {
     }
 
     pub fn can_append(&mut self, next: &Batch) -> bool {
-        self.batch.material_count < self.batch.materials.len()
+        self.batch.material_count < self.batch.materials.entries.len()
             && (self.batch.count + next.count) as usize <= self.batch.rows.len()
             && !self
                 .reads
@@ -87,8 +87,8 @@ impl DrawList {
         let start = b.count as usize;
         let end = start + next.count as usize;
         b.rows[start..end].copy_from_slice(&next.rows[..next.count as usize]);
-        b.material_index[start..end].fill(b.material_count as u32);
-        b.materials[b.material_count] = Material {
+        b.materials.indices[start..end].fill(b.material_count as u32);
+        b.materials.entries[b.material_count] = Material {
             mode: next.mode,
             mask: next.mask,
             window: next.window,

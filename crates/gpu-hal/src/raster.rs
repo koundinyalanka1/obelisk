@@ -29,6 +29,14 @@ struct Material {
     palette: [u32; 256],
 }
 
+// The native draw shader binds this region separately from the spans. The
+// alignment accommodates Vulkan storage-buffer offsets on mobile devices.
+#[repr(C, align(256))]
+struct DrawMaterials {
+    indices: [u32; 4096],
+    entries: [Material; 256],
+}
+
 pub const FILL: u32 = 0;
 pub const COPY: u32 = 1;
 pub const DRAW: u32 = 2;
@@ -57,8 +65,7 @@ pub struct Batch {
     tail: u32,
     heads: [u32; 512],
     pub rows: [Span; 4096],
-    material_index: [u32; 4096],
-    materials: [Material; 256],
+    materials: DrawMaterials,
     // Host-only, excluded from byte_len(). CPU uploads and resets change VRAM
     // independently of GPU writes. Track their extent across GP0 commands.
     upload_start: u32,
@@ -70,6 +77,8 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub(crate) const MATERIAL_OFFSET: usize = core::mem::offset_of!(Self, materials);
+
     pub fn new() -> Box<Self> {
         // Every field is an integer and zero is a valid initial value.
         let mut storage = Box::<Self>::new_uninit();
@@ -246,7 +255,9 @@ impl Batch {
 
     pub fn byte_len(&self) -> usize {
         if self.material_count != 0 {
-            core::mem::offset_of!(Self, materials) + self.material_count * size_of::<Material>()
+            Self::MATERIAL_OFFSET
+                + core::mem::offset_of!(DrawMaterials, entries)
+                + self.material_count * size_of::<Material>()
         } else {
             core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
         }
@@ -467,7 +478,7 @@ mod tests {
         assert_eq!(list.batch.heads[0], 1);
         assert_eq!(list.batch.rows[0].transparent, 2);
         assert_eq!(list.batch.rows[1].transparent, 0);
-        assert_eq!(list.batch.material_index[..2], [0, 1]);
+        assert_eq!(list.batch.materials.indices[..2], [0, 1]);
     }
 
     #[test]

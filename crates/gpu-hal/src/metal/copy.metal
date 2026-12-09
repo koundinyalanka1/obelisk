@@ -13,21 +13,7 @@ struct _44
     uint _m4;
 };
 
-struct _48
-{
-    uint _m0;
-    uint _m1;
-    uint _m2;
-    uint _m3;
-};
-
-struct _50
-{
-    _48 _m0;
-    uint _m1[256];
-};
-
-struct _52
+struct _47
 {
     uint _m0;
     uint _m1;
@@ -46,61 +32,59 @@ struct _52
     uint _m14;
     uint _m15[512];
     _44 _m16[4096];
-    uint _m17[4096];
-    _50 _m18[256];
 };
 
-struct _98
+struct _93
 {
     uint _m0[262144];
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-kernel void ps1_copy(device _98& _100 [[buffer(0)]], device _52& _54 [[buffer(1)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void ps1_copy(device _93& _95 [[buffer(0)]], device _47& _49 [[buffer(1)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
-    uint _72 = uint(_54._m16[gl_WorkGroupID.x]._m2[0]);
-    uint _78 = 2u * gl_LocalInvocationID.x;
-    for (uint _179 = _78; _179 < _54._m16[gl_WorkGroupID.x]._m1; _179 += 128u)
+    uint _67 = uint(_49._m16[gl_WorkGroupID.x]._m2[0]);
+    uint _73 = 2u * gl_LocalInvocationID.x;
+    for (uint _174 = _73; _174 < _49._m16[gl_WorkGroupID.x]._m1; _174 += 128u)
     {
-        uint _94 = ((_54._m16[gl_WorkGroupID.x]._m0 & 4294966272u) | ((_54._m16[gl_WorkGroupID.x]._m0 + _179) & 1023u)) >> uint(1);
-        uint _106 = ((_72 & 4294966272u) | ((_72 + _179) & 1023u)) >> uint(1);
-        uint _180;
-        if ((_54._m2 & 1u) != 0u)
+        uint _89 = ((_49._m16[gl_WorkGroupID.x]._m0 & 4294966272u) | ((_49._m16[gl_WorkGroupID.x]._m0 + _174) & 1023u)) >> uint(1);
+        uint _101 = ((_67 & 4294966272u) | ((_67 + _174) & 1023u)) >> uint(1);
+        uint _175;
+        if ((_49._m2 & 1u) != 0u)
         {
-            _180 = _100._m0[_106] | 2147516416u;
+            _175 = _95._m0[_101] | 2147516416u;
         }
         else
         {
-            _180 = _100._m0[_106];
+            _175 = _95._m0[_101];
         }
-        uint _182;
-        if ((_54._m2 & 2u) != 0u)
+        uint _177;
+        if ((_49._m2 & 2u) != 0u)
         {
-            uint _181;
-            if ((_100._m0[_94] & 32768u) != 0u)
+            uint _176;
+            if ((_95._m0[_89] & 32768u) != 0u)
             {
-                _181 = (_180 & 4294901760u) | (_100._m0[_94] & 65535u);
+                _176 = (_175 & 4294901760u) | (_95._m0[_89] & 65535u);
             }
             else
             {
-                _181 = _180;
+                _176 = _175;
             }
-            uint _183;
-            if ((_100._m0[_94] & 2147483648u) != 0u)
+            uint _178;
+            if ((_95._m0[_89] & 2147483648u) != 0u)
             {
-                _183 = (_181 & 65535u) | (_100._m0[_94] & 4294901760u);
+                _178 = (_176 & 65535u) | (_95._m0[_89] & 4294901760u);
             }
             else
             {
-                _183 = _181;
+                _178 = _176;
             }
-            _182 = _183;
+            _177 = _178;
         }
         else
         {
-            _182 = _180;
+            _177 = _175;
         }
-        _100._m0[_94] = _182;
+        _95._m0[_89] = _177;
     }
 }

@@ -64,7 +64,7 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
     }
 }
 
-void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size_t bytes, const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups) {
+void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size_t bytes, const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
@@ -79,6 +79,7 @@ void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size
         [encoder setComputePipelineState:resources[drawGroups ? 6 : (transferRows ? (copy ? 7 : 5) : 2)]];
         [encoder setBuffer:pixels offset:0 atIndex:0];
         [encoder setBuffer:spans offset:0 atIndex:1];
+        if (drawGroups) [encoder setBuffer:spans offset:materialOffset atIndex:3];
         [encoder dispatchThreadgroups:MTLSizeMake(groups ? groups : 1,1,1)
                 threadsPerThreadgroup:MTLSizeMake(drawGroups ? 32 : (transferRows ? 64 : 1),1,1)];
         [encoder endEncoding];

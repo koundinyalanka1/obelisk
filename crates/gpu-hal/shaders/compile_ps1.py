@@ -1,11 +1,23 @@
 """Build the Vulkan kernels and native Metal sources from the same GLSL."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 
 SHADERS = Path(__file__).resolve().parent
 METAL = SHADERS.parent / "src/metal"
+
+
+def check_storage_layout(spirv_cross, spv):
+    # The tested Adreno 730 driver wraps static storage-block member offsets
+    # at 64 KiB. Array indexing can still span the full buffer.
+    layout = json.loads(subprocess.check_output([spirv_cross, spv, "--reflect"]))
+    for block in layout.get("ssbos", []):
+        for member in layout["types"][block["type"]]["members"]:
+            if member["offset"] >= 65536:
+                raise ValueError(f"{spv.name} binding {block['binding']} has a member at "
+                                 f"byte {member['offset']}; bind that region separately")
 
 
 def main():
@@ -25,6 +37,7 @@ def main():
                 defines.append(f"-DPARALLEL_{kernel.upper()}=1")
             subprocess.run([args.glslc, "--target-env=vulkan1.1", "-O", "-fshader-stage=" + stage,
                             *defines, source, "-o", spv], check=True)
+            check_storage_layout(args.spirv_cross, spv)
             if stage == "comp":
                 outputs[SHADERS / spv.name] = spv.read_bytes()
             if kernel in ("raster", "fill", "copy", "draw") or stage == "frag":

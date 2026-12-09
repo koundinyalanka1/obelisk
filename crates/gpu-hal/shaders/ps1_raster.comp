@@ -21,9 +21,13 @@ layout(std430, binding = 1) buffer Batch {
     uint tags[256], texels[1024], palette[256], prefix, tail;
     uint heads[512];
     Span rows[4096];
+} draw;
+#ifdef PARALLEL_DRAW
+layout(std430, binding = 3) readonly buffer DrawMaterials {
     uint materialIndex[4096];
     Material materials[256];
-} draw;
+} table;
+#endif
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
 #ifdef PARALLEL_FILL
@@ -87,7 +91,7 @@ uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
     if (depth >= 2u) return word;
     uint index = four ? ((word >> ((u & 3u)*4)) & 15u) : ((word >> ((u & 1u)*8)) & 255u);
 #ifdef PARALLEL_DRAW
-    return draw.materials[material].palette[index];
+    return table.materials[material].palette[index];
 #else
     return draw.palette[index];
 #endif
@@ -145,8 +149,8 @@ void main() {
     uint link = draw.heads[gl_WorkGroupID.x];
     while (link != 0u) {
         uint r = link - 1u;
-        uint material = draw.materialIndex[r];
-        Style style = draw.materials[material].style;
+        uint material = table.materialIndex[r];
+        Style style = table.materials[material].style;
         uint depth = (style.mode >> 7) & 3u;
         bool textured = (style.flags & 1u) != 0u;
         uint start = draw.rows[r].address;

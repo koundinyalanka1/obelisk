@@ -174,7 +174,7 @@ impl Renderer {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 2,
+                    descriptor_count: 3,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -191,6 +191,7 @@ impl Renderer {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
             ]
             .into_iter()
             .enumerate()
@@ -223,14 +224,20 @@ impl Renderer {
                     .descriptor_pool(self.descriptors)
                     .set_layouts(&sets),
             )?[0];
-            for (index, buffer) in [self.vram.buffer, self.work.buffer].into_iter().enumerate() {
+            let materials = Batch::MATERIAL_OFFSET as u64;
+            for (binding, buffer, offset, range) in [
+                (0, self.vram.buffer, 0, vk::WHOLE_SIZE),
+                (1, self.work.buffer, 0, materials),
+                (3, self.work.buffer, materials, vk::WHOLE_SIZE),
+            ] {
                 let info = [vk::DescriptorBufferInfo::default()
                     .buffer(buffer)
-                    .range(vk::WHOLE_SIZE)];
+                    .offset(offset)
+                    .range(range)];
                 d.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
                         .dst_set(self.set)
-                        .dst_binding(index as u32)
+                        .dst_binding(binding)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(&info)],
                     &[],

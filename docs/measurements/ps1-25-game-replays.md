@@ -4,6 +4,14 @@ On 9 December 2026, all 25 local discs completed the selected 180-field replay t
 
 The field-by-field video checksum, final RGB image, entire stereo stream and serialized state matched across both platforms and all three core builds. Several checkpoints show menus, and Bust-A-Groove has an open gameplay failure. Mean and P95 time each call to `retro_run`, including the test frontend's GPU readback. Comparisons alternate build order. These measurements cover unpaced emulator runs. [Input timelines, checkpoint hashes, per-field timings, P95s, copy counts and test observer](ps1-25-game-replays.zip)
 
+## Physical Android graphics qualification
+
+The Nothing Phone (2) (AIN065, Adreno 730, Android 16) displayed flat gray menu lettering, cars and scenery in Need for Speed: Porsche Unleashed with the shipped renderer at `2cfabd6`. The Android emulator and iOS Simulator displayed the textures. With identical starting VRAM and command bytes, the first 1,037-span native draw produced 2,503 different pixels on the handset. A shader readback located the first material-index lookup at byte 24,624 instead of 221,232, exactly the original offset modulo 65,536.
+
+Vulkan and Metal now bind the span-to-material indices and palettes as a separate region of the existing staging buffer. During regeneration, the shader layout check rejects storage blocks with static member offsets of 64 KiB or more. The original handset also failed the synthetic polygon check at pixel `0x2b41`. The corrected core passed the default and diagnostic C probes on the handset, the Android emulator and the iOS Simulator, including polygon color, texture sampling and VRAM readback.
+
+All three targets replayed the 25 checkpoints below twice for 180 fields each. Each matched the archived rolling video CRC, final image, complete stereo stream and serialized state. The Need for Speed race finished with a textured red Porsche, legible HUD and video CRC `4693a2d1`. A separate cold boot to field 2,599 produced the legible Quick Races menu on the handset and iOS Simulator, with PPM SHA-256 `37483b8a433a96143f7bbee01f9a7c36070147350ee92e3b4a8042dc85984aa2`. Coverage is limited to the listed scenes. The Bust-A-Groove stage issue below remains open.
+
 ## Shared RAM word access
 
 Comparing `3524165` with `f996378`, mean field time improved in 25 of 25 iOS scenes and 24 of 25 Android scenes. The median reductions were 10.48% and 10.94% respectively. Nightmare Creatures II on Android took 1.6% longer on the first pass. Reversing the build order gave a shorter runtime for the RAM change. The archive preserves both passes.

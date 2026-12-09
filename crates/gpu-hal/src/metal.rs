@@ -24,6 +24,7 @@ unsafe extern "C" {
         transfer_rows: u32,
         copy: bool,
         draw_groups: u32,
+        material_offset: usize,
     ) -> *mut c_void;
     fn ob_metal_resolve(
         objects: *mut c_void,
@@ -179,6 +180,7 @@ impl crate::raster::Rasterizer for Scanout {
                 batch.parallel_transfer_rows(),
                 batch.kind == crate::raster::COPY,
                 batch.draw_groups,
+                crate::raster::Batch::MATERIAL_OFFSET,
             )
         });
         self.pending.map(|_| written)
