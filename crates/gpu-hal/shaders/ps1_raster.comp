@@ -3,7 +3,7 @@
 // primitive. The reference compute kernel processes spans in command order.
 #if defined(PARALLEL_FILL) || defined(PARALLEL_COPY)
 layout(local_size_x = 64) in;
-#elif defined(PARALLEL_DRAW)
+#elif defined(PARALLEL_DRAW) || defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
 layout(local_size_x = 32) in;
 #else
 layout(local_size_x = 1) in;
@@ -27,6 +27,12 @@ layout(std430, binding = 3) readonly buffer DrawMaterials {
     uint materialIndex[4096];
     Material materials[256];
 } table;
+#endif
+
+#if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+layout(std430, binding = 3) readonly buffer RowInfo { uint info[]; } prepared;
+layout(std430, binding = 4) buffer Scratch { uint data[]; } scratch;
+const uint PALETTES = 0u, INPUTS = 16384u, COLORS = 49152u, MASKS = 81920u;
 #endif
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
@@ -124,7 +130,11 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
         if ((style.flags & 16u) != 0u && (style.mode & 4096u) == 0u &&
             (((style.flags >> 5) ^ i) & 1u) != 0u &&
             (u & (15u >> min(depth,2u))) == 0u) --u;
+#ifdef TIMING_SHADE
+        texel = scratch.data[COLORS + (prepared.info[r] & 32767u) + i];
+#else
         texel = sampleTexel(u, uint(attrs[4]), depth, style, material);
+#endif
         if (texel == 0u) return false;
         blend = blend && (texel & 32768u) != 0u;
     }
@@ -142,7 +152,9 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
     return true;
 }
 
-#ifdef PARALLEL_DRAW
+#if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+#include "ps1_timing.glsl"
+#elif defined(PARALLEL_DRAW)
 // Fixed ownership of each packed word retains ordering even when two spans
 // blend different halves of the same word. Spans are clipped to one row.
 void main() {
@@ -178,6 +190,9 @@ void main() {
         draw.prefix = draw.clut;
         draw.paletteEntries = len;
     }
+#ifdef TIMING_SERIAL
+    uint duration = 0u;
+#endif
     for (uint r=0; r<draw.count; ++r) {
         uint n = draw.rows[r].width;
         uint start = draw.rows[r].address;
@@ -201,7 +216,16 @@ void main() {
             storeColor(at, value, blend, style);
         }
         draw.rows[r].transparent = transparent;
+#ifdef TIMING_SERIAL
+        if (textured) {
+            uint write = draw.heads[0] + draw.heads[1]*(n-transparent) + draw.heads[2]*transparent;
+            duration += max(max(write,draw.heads[3]), draw.heads[4]+draw.heads[5]*n);
+        }
+#endif
     }
+#ifdef TIMING_SERIAL
+    if (textured) draw.heads[8] = duration + draw.misses*draw.heads[6] + draw.paletteEntries*draw.heads[7];
+#endif
 }
 #endif
 #endif

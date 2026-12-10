@@ -9,7 +9,7 @@ static id<MTLComputePipelineState> rasterPipeline(id<MTLDevice> device, const ch
 
 // The retained objects live until the session ends. A single staging buffer
 // suffices because the frame sink waits for the command buffer to finish.
-void *ob_metal_create(const char *source, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes) {
+void *ob_metal_create(const char *source, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes, const char *const *timing, size_t scratchBytes) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return NULL;
@@ -22,14 +22,26 @@ void *ob_metal_create(const char *source, const char *raster, const char *fill, 
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         id<MTLBuffer> vram = [device newBufferWithLength:1024 * 512 * 2 options:MTLResourceStorageModeShared];
-        id<MTLComputePipelineState> draw = rasterPipeline(device, raster, @"ps1_raster");
+        id<MTLComputePipelineState> draw = rasterPipeline(device, raster, timing ? @"ps1_timing_serial" : @"ps1_raster");
         id<MTLComputePipelineState> fillPipeline = rasterPipeline(device, fill, @"ps1_fill");
         id<MTLComputePipelineState> copyPipeline = rasterPipeline(device, copy, @"ps1_copy");
         id<MTLComputePipelineState> parallel = rasterPipeline(device, parallelDraw, @"ps1_draw");
         id<MTLCommandQueue> queue = [device newCommandQueue];
         id<MTLBuffer> batch = [device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared];
         if (!pipeline || !vram || !draw || !queue || !batch || !fillPipeline || !copyPipeline || !parallel) return NULL;
-        return (__bridge_retained void *)@[pipeline, vram, draw, queue, batch, fillPipeline, parallel, copyPipeline];
+        NSMutableArray *resources = [@[pipeline, vram, draw, queue, batch, fillPipeline, parallel, copyPipeline] mutableCopy];
+        if (timing) {
+            NSArray *names = @[@"ps1_timing_bin", @"ps1_timing_prefix", @"ps1_timing_resolve", @"ps1_timing_shade"];
+            for (unsigned i = 0; i < 4; ++i) {
+                id<MTLComputePipelineState> pass = rasterPipeline(device, timing[i], names[i]);
+                if (!pass) return NULL;
+                [resources addObject:pass];
+            }
+            id<MTLBuffer> scratch = [device newBufferWithLength:scratchBytes options:MTLResourceStorageModePrivate];
+            if (!scratch) return NULL;
+            [resources addObject:scratch];
+        }
+        return (__bridge_retained void *)resources;
     }
 }
 
@@ -72,25 +84,33 @@ double ob_metal_finished_duration(void *command) {
         ? cb.GPUEndTime - cb.GPUStartTime : 0;
 }
 
-void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, size_t bytes, const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset) {
+void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, const size_t parts[3][2], const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset, const uint32_t *timingGroups) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
         id<MTLCommandQueue> queue = resources[3];
-        if (bytes > spans.length) return NULL;
         memcpy((uint8_t *)pixels.contents + ranges[0], (uint8_t *)vram + ranges[0], ranges[1]);
-        memcpy(spans.contents, batch, bytes);
+        for (unsigned i = 0; i < 3; ++i) {
+            size_t offset = parts[i][0], length = parts[i][1];
+            if (offset > spans.length || length > spans.length - offset) return NULL;
+            memcpy((uint8_t *)spans.contents + offset, (const uint8_t *)batch + offset, length);
+        }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
-        if (!encoder) return NULL;
-        uint32_t groups = drawGroups ? drawGroups : transferRows;
-        [encoder setComputePipelineState:resources[drawGroups ? 6 : (transferRows ? (copy ? 7 : 5) : 2)]];
-        [encoder setBuffer:pixels offset:0 atIndex:0];
-        [encoder setBuffer:spans offset:0 atIndex:1];
-        if (drawGroups) [encoder setBuffer:spans offset:materialOffset atIndex:3];
-        [encoder dispatchThreadgroups:MTLSizeMake(groups ? groups : 1,1,1)
-                threadsPerThreadgroup:MTLSizeMake(drawGroups ? 32 : (transferRows ? 64 : 1),1,1)];
-        [encoder endEncoding];
+        for (unsigned i = 0; i < (timingGroups ? 4u : 1u); ++i) {
+            uint32_t groups = timingGroups ? timingGroups[i] : (drawGroups ? drawGroups : transferRows);
+            if (timingGroups && !groups) continue;
+            id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+            if (!encoder) return NULL;
+            NSUInteger pipeline = timingGroups ? 8u+i : (drawGroups ? 6 : (transferRows ? (copy ? 7 : 5) : 2));
+            [encoder setComputePipelineState:resources[pipeline]];
+            [encoder setBuffer:pixels offset:0 atIndex:0];
+            [encoder setBuffer:spans offset:0 atIndex:1];
+            if (drawGroups || timingGroups) [encoder setBuffer:spans offset:materialOffset atIndex:3];
+            if (timingGroups) [encoder setBuffer:resources[12] offset:0 atIndex:4];
+            [encoder dispatchThreadgroups:MTLSizeMake(groups ? groups : 1,1,1)
+                    threadsPerThreadgroup:MTLSizeMake((drawGroups || timingGroups) ? 32 : (transferRows ? 64 : 1),1,1)];
+            [encoder endEncoding];
+        }
         [cb commit];
         return (__bridge_retained void *)cb;
     }

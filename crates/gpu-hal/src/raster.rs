@@ -258,14 +258,70 @@ impl Batch {
         Some(start.min(end)..end)
     }
 
-    pub fn byte_len(&self) -> usize {
-        if self.material_count != 0 {
-            Self::MATERIAL_OFFSET
-                + core::mem::offset_of!(DrawMaterials, entries)
-                + self.material_count * size_of::<Material>()
-        } else {
-            core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn timing_groups(&self) -> Option<[u32; 4]> {
+        #[cfg(feature = "gpu-timing")]
+        if self.kind == ordered::PARALLEL_ORDERED {
+            return Some([
+                self.window.div_ceil(32) + 1,
+                if self.mode > 1 { 8 } else { 0 },
+                8 * self.mode,
+                self.mask,
+            ]);
         }
+        None
+    }
+
+    /// Byte extent of the populated native submission, including fixed
+    /// binding gaps. The individual staging copies may cover fewer bytes.
+    pub fn byte_len(&self) -> usize {
+        self.uploads()
+            .into_iter()
+            .map(|[offset, length]| offset + length)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The native binding offsets stay fixed while only populated elements
+    /// cross into the GPU staging buffer. Each pair is [byte offset, length].
+    pub(crate) fn uploads(&self) -> [[usize; 2]; 3] {
+        let count = self.count as usize;
+        let mut parts = [
+            [
+                0,
+                core::mem::offset_of!(Self, rows) + count * size_of::<Span>(),
+            ],
+            [0; 2],
+            [0; 2],
+        ];
+        #[cfg(feature = "gpu-timing")]
+        if self.kind == ordered::PARALLEL_ORDERED {
+            parts[1] = [Self::MATERIAL_OFFSET, count * 4];
+            parts[2] = [
+                Self::MATERIAL_OFFSET + ordered::ORDERED_HEADS * 4,
+                (512 + self.heads[0] as usize * 8) * 4,
+            ];
+            return parts;
+        }
+        if self.material_count != 0 {
+            parts[1] = [Self::MATERIAL_OFFSET, count * 4];
+            parts[2] = [
+                Self::MATERIAL_OFFSET + core::mem::offset_of!(DrawMaterials, entries),
+                self.material_count * size_of::<Material>(),
+            ];
+        }
+        parts
+    }
+
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn result_len(&self) -> usize {
+        #[cfg(feature = "gpu-timing")]
+        if self.kind == ordered::PARALLEL_ORDERED
+            || (self.kind == DRAW && self.flags & TEXTURED != 0)
+        {
+            return core::mem::offset_of!(Self, rows);
+        }
+        core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
     }
 
     /// Return one group per independent destination row. The serial shader
@@ -332,6 +388,12 @@ impl Batch {
 #[cfg(any(test, feature = "reference"))]
 mod color;
 mod draw_list;
+#[cfg(feature = "gpu-timing")]
+mod ordered;
+#[cfg(feature = "gpu-timing")]
+pub use ordered::OrderedDraws;
+#[cfg(all(feature = "gpu-timing", any(feature = "vulkan", target_os = "ios")))]
+pub(crate) use ordered::SCRATCH_BYTES;
 #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
 mod readback;
 #[cfg(feature = "vulkan")]
@@ -363,6 +425,9 @@ pub struct DrawStats {
     pub copies: u64,
     pub spans: u64,
     pub span_pixels: u64,
+    pub timing_lists: u64,
+    pub timing_list_texels: u64,
+    pub serial_timing_texels: u64,
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub batch_bytes: u64,
@@ -380,23 +445,37 @@ pub struct DrawStats {
 
 impl DrawStats {
     #[cfg(any(feature = "vulkan", target_os = "ios"))]
-    pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize) {
+    pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize, parts: [[usize; 2]; 3]) {
         match batch.kind {
             FILL => self.fills += 1,
             COPY => self.copies += 1,
             _ => self.draws += 1,
         }
         self.spans += u64::from(batch.count);
-        self.span_pixels += batch.rows[..batch.count as usize]
+        let covered = batch.rows[..batch.count as usize]
             .iter()
             .map(|span| u64::from(span.length))
             .sum::<u64>();
-        self.batch_bytes += batch.byte_len() as u64;
+        self.span_pixels += covered;
+        #[cfg(feature = "gpu-timing")]
+        if batch.kind == ordered::PARALLEL_ORDERED {
+            self.timing_lists += 1;
+            self.timing_list_texels += u64::from(batch.window);
+        } else if batch.kind == DRAW && batch.flags & TEXTURED != 0 && batch.draw_groups == 0 {
+            self.serial_timing_texels += covered;
+        }
+        self.batch_bytes += parts.into_iter().map(|p| p[1] as u64).sum::<u64>();
         self.upload_bytes += upload as u64;
     }
 }
 
 pub trait Rasterizer: Send {
+    /// This backend implements native timing results for ordered draws.
+    #[cfg(feature = "gpu-timing")]
+    fn supports_texture_timing(&self) -> bool {
+        false
+    }
+
     /// The hardware shader takes the starting guest cache from Batch and
     /// returns its final contents there. Independent oracles may own their cache.
     fn uses_batch_cache(&self) -> bool {
@@ -420,6 +499,27 @@ pub trait Rasterizer: Send {
         let written = batch.written()?;
         self.execute(vram, batch).then_some(written)
     }
+    /// Submit against canonical guest VRAM without publishing speculative
+    /// writes. The backend owns all outstanding storage until resolve_timing.
+    #[cfg(feature = "gpu-timing")]
+    fn enqueue_timing(
+        &mut self,
+        _source: &[u16],
+        _batch: &mut Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        None
+    }
+
+    /// Complete a GPU-timed list and copy its guest cache and command durations.
+    #[cfg(feature = "gpu-timing")]
+    fn resolve_timing(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        _batch: &mut Batch,
+    ) -> bool {
+        self.resolve(vram, written)
+    }
     /// Complete the single outstanding list and make the indicated pixels visible.
     fn resolve(&mut self, _vram: &mut [u16], _written: core::ops::Range<usize>) -> bool {
         true
@@ -427,6 +527,12 @@ pub trait Rasterizer: Send {
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    #[cfg(feature = "gpu-timing")]
+    fn supports_texture_timing(&self) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .supports_texture_timing()
+    }
     fn uses_batch_cache(&self) -> bool {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -450,6 +556,27 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .enqueue(vram, batch)
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn enqueue_timing(
+        &mut self,
+        source: &[u16],
+        batch: &mut Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue_timing(source, batch)
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn resolve_timing(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: &mut Batch,
+    ) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve_timing(vram, written, batch)
     }
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
         self.lock()

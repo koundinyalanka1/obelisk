@@ -4,6 +4,42 @@ On 9 December 2026, all 25 local discs completed the selected 180-field replay t
 
 The field-by-field video checksum, final RGB image, entire stereo stream and serialized state matched across both platforms and all three core builds. Several checkpoints show menus, and Bust-A-Groove has an open gameplay failure. Mean and P95 time each call to `retro_run`, including the test frontend's GPU readback. Comparisons alternate build order. These measurements cover unpaced emulator runs. [Input timelines, checkpoint hashes, per-field timings, P95s, copy counts and test observer](ps1-25-game-replays.zip)
 
+## GPU-owned texture timing
+
+The experimental `gpu-timing` build has the GPU sample the PS1 texture cache, load indexed palettes, resolve transparency, shade and blend pixels, and calculate each textured draw's variable guest duration. The CPU still emulates the R3000A and GTE, decodes GP0 commands into spans, and schedules the guest FIFO, DMA and interrupts. The guest clock uses the emulated cache and transparency costs regardless of how long the host GPU takes. [Build and trace instructions](../building.md#experimental-ps1-gpu-texture-timing)
+
+The DMA preview reads up to 384 future words, spanning at most 96 list headers. The native queue batches independent texture reads, tracks each cache slot in guest order, and returns one cost per primitive. Every actual DMA word still passes through the guest FIFO at its scheduled time. Before consuming a result, the core checks the command parameters and spans against what the guest submitted. On a mismatch it replays the confirmed prefix against the original cache and VRAM. Draws that write their own texture source use an ordered GPU shader. A recreated context uploads canonical VRAM before speculative results can become visible. A regression test changes the destination of a predicted draw after DMA lookahead.
+
+### Test coverage
+
+The host is an Apple M4 Pro running native Metal and the desktop SwiftShader Vulkan driver. The test frontend reads presented pixels on every field. An independent cold boot from firmware runs the archived controller inputs to each game's starting field. Its serialized state must match the existing SHA-256. The observer also records a cumulative CRC32 for boot video and a 64-bit FNV-1a signature for boot audio. Each backend then runs the next 180 fields twice. Both replays must match the archived sequence of frames, final image, complete stereo PCM and end state. The C frontend compares replay RAM, memory cards and both audio callback styles. The local set contains 11 CHDs and 14 CUE/BIN images. Contra and Doom each require the explicit incomplete-disc option after the standard load refuses the image.
+
+With automatic firmware selection, 21 games used the SCPH-5501. Bust-A-Groove, Dragon Ball Z, NBA Fastbreak and One Piece used RetroPal's OpenBIOS. The final captures show a car on a GTA street, Spider-Man in red and blue on the rooftop, and the Porsche on track in Need for Speed. Doom's pause screen, Dragon Ball Z's story text, the Marvel vs. Capcom intro and NBA Fastbreak's licensing screen each produced 180 fields of silent PCM matching the archive. Twenty-one scenes produced nonzero stereo samples.
+
+On 10 December 2026, all 25 cold-boot states on each backend matched the archive. The entire cold-boot video and audio signatures also matched between backends for all 25 games. Each backend ran 115,840 fields from boot and another 9,000 fields in the repeated checkpoint runs, for 249,680 fields in total. Both scene replays matched for all 25 games. The default build with the feature disabled also reproduced all 25 checkpoints twice on each backend. These scripts include pause screens, menus and licensing screens alongside active gameplay.
+
+Bust-A-Groove's final checkpoint image is black at field 4,129. Extending the replay on both backends produced the archived stage matchup at field 4,249, with 77,339 nonblack pixels. With no further input after the transition, both backends also reproduced the existing video checksum through field 4,999 (`fdaefdd0`). Dancer geometry and playable rhythm timing remain open. [Bust-A-Groove findings](#bust-a-groove)
+
+The synthetic native C probe checked 302 frames on each backend, including stale texture lines, indexed palette switches, feedback, mask bits, GPU readback and reset. The desktop Vulkan probe also passed with the Khronos validation layer enabled. All generated shader modules passed `spirv-val --target-env vulkan1.1`. The ARM64 iOS and Android release libraries linked with the experimental feature enabled. The qualification used desktop hardware and drivers.
+
+### Field times and release decision
+
+The unpaced timing pass rebuilds RetroPal's pinned Obelisk revision `d4197c9` and compares it with `gpu-timing`. Both use the same state, input timeline, test frontend and firmware. One process runs at a time, with tracing off and build order alternating between discs. The mean and nearest-rank P95 use 360 calls to `retro_run` per scene and build, including the test frontend's GPU readback. Each timed run also verifies the archived checksums. Desktop SwiftShader exercises the Vulkan implementation in software. Native Metal exercises the Apple M4 Pro GPU. Neither measures mobile presentation cadence.
+
+All 25 scenes took longer with GPU-owned timing on each backend. The median increase in *mean field time* across scenes was 47.2% on Metal and 157.2% on desktop Vulkan. The median increases in P95 field time were 61.4% and 209.0%, respectively. RetroPal stays on its pinned release. [Per-game results, firmware, scene coverage, checksums and field times](ps1-native-texture-timing.csv)
+
+| Scene on native Metal | Shipped mean (ms) | GPU timing mean (ms) | Shipped P95 (ms) | GPU timing P95 (ms) |
+|---|---:|---:|---:|---:|
+| Crash Bandicoot, N. Sanity Beach | 6.37 | 11.62 | 8.55 | 17.41 |
+| Need for Speed, Porsche on track | 10.93 | 20.45 | 12.41 | 23.70 |
+| Nightmare Creatures II, street | 9.92 | 16.67 | 11.03 | 18.46 |
+| Spider-Man, rooftop | 6.87 | 11.01 | 10.62 | 16.44 |
+| Tekken 3, arcade fight | 8.32 | 16.35 | 8.79 | 18.10 |
+
+In a separate one-field diagnostic at each of the 25 checkpoints, each backend issued 409 GPU timing lists covering 2,892,842 textured samples. A further 12,502 samples used the ordered single-draw GPU shader. The lists accounted for 99.57% of submitted textured samples in these fields. Predicted work that is submitted twice counts twice.
+
+A separate Metal trace measured two 120-field windows per scene on an idle host. In Need for Speed, draw submissions rose from 4.78 to 59.97 per field. The CPU's completion waits rose from 1.47 to 12.06 ms, and the GPU's measured draw time rose from 1.63 to 4.99 ms. Copying finished pixels took 0.11 ms per field in the experimental core. In Spider-Man, the wait rose from 0.63 to 5.30 ms. In Tekken, it rose from 0.96 to 9.47 ms. Waits include time spent on GPU execution. The next experiment should reduce the number of times the guest scheduler waits for a GPU duration, while preserving the tick at which DMA, GPUSTAT and interrupts can first observe completion.
+
 ## PS1 VRAM transfers on Vulkan and Metal
 
 The Nothing Phone (2) catch-up capture of Tekken 3 and Spider-Man pointed to the cost of waiting for draws and copying their results into guest VRAM. The previous renderer copied all 1,024 pixels on every row between the batch’s first and last destination rows. Vulkan now marks 32-pixel regions while validating spans, merges adjacent marked regions, and copies them after the same completion fence. The fixed map occupies 2 KiB per Vulkan renderer. Metal uses a contiguous copy from shared memory. In Mac tests with tracing off, the sparse-copy prototype took longer in several scenes on two passes with reversed build order. For example, Tekken took 8.61 vs. 8.46 ms per field on the first pass and 8.68 vs. 8.44 ms on the second.

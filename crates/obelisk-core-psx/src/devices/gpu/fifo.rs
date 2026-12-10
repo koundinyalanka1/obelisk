@@ -10,7 +10,7 @@ use super::{X_MASK, Y_MASK, extent};
 pub(super) const CAPACITY: usize = 16;
 
 /// Words written to GP0 that the GPU has not yet taken.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Fifo {
     words: [u32; CAPACITY],
     head: u8,

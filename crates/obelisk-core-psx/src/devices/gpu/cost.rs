@@ -139,6 +139,51 @@ pub(super) fn polygon_row(pixels: Pixels, drawn: u32, skipped: u32) -> u64 {
         .max(POLYGON_ROW_MIN)
 }
 
+/// Coefficients for the native texture timing kernels, in the same 1/64
+/// ticks as the reference meter. A command is rounded only after setup,
+/// clipped rows, cache loads and visible rows have all been added.
+#[cfg(feature = "gpu-timing")]
+pub(super) fn native_texture_rates(polygon: bool, indexed: bool, reads: bool) -> [u32; 8] {
+    let (base, pixel, minimum, shade, shade_pixel) = match (polygon, reads) {
+        (true, true) => (
+            POLYGON_READ_ROW,
+            POLYGON_READ_PIXEL,
+            POLYGON_ROW_MIN,
+            SHADE_ROW,
+            SHADE_PIXEL,
+        ),
+        (true, false) => (
+            POLYGON_ROW,
+            POLYGON_PIXEL,
+            POLYGON_ROW_MIN,
+            SHADE_ROW,
+            SHADE_PIXEL,
+        ),
+        (false, true) => (RECT_READ_ROW, RECT_READ_PIXEL, RECT_ROW_MIN, 0, 0),
+        (false, false) => (RECT_ROW, RECT_PIXEL, RECT_ROW_MIN, 0, 0),
+    };
+    let miss = texture(
+        TextureLoads {
+            lines: 1,
+            clut_entries: 0,
+        },
+        indexed,
+        polygon,
+        reads,
+    );
+    [
+        base,
+        pixel,
+        SKIPPED_PIXEL,
+        minimum,
+        shade,
+        shade_pixel,
+        miss,
+        CLUT_ENTRY,
+    ]
+    .map(|v| v as u32)
+}
+
 pub(super) fn polygon_setup(gouraud: bool, textured: bool) -> u64 {
     match (gouraud, textured) {
         (false, false) => 0,

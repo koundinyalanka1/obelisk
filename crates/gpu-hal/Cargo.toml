@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [features]
 reference = []
+gpu-timing = []
 diagnostic = ["vulkan"]
 default = ["vulkan"]
 vulkan = ["dep:ash", "obelisk-abi/vulkan"]

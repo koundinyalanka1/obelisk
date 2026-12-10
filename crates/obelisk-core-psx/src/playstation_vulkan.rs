@@ -144,6 +144,11 @@ impl Context {
 }
 
 impl Rasterizer for Context {
+    #[cfg(feature = "gpu-timing")]
+    fn supports_texture_timing(&self) -> bool {
+        true
+    }
+
     fn uses_batch_cache(&self) -> bool {
         true
     }
@@ -157,6 +162,27 @@ impl Rasterizer for Context {
         self.active
             .as_mut()
             .and_then(|a| a.renderer.enqueue(vram, batch))
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn enqueue_timing(
+        &mut self,
+        source: &[u16],
+        batch: &mut Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        self.active
+            .as_mut()
+            .and_then(|a| a.renderer.enqueue_timing(source, batch))
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn resolve_timing(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: &mut Batch,
+    ) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| a.renderer.resolve_timing(vram, written, batch))
     }
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
         self.active

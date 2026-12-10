@@ -5,6 +5,12 @@ use cpu_r3000a::BusFault;
 
 /// Graphics endpoint of the PS1-compatible DMA controller.
 pub(crate) trait GpuPort {
+    #[cfg(feature = "gpu-timing")]
+    fn wants_draw_preview(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn preview_words(&mut self, _words: &[u32]) {}
     fn dma_ready(&self, from_ram: bool) -> bool;
     fn dma_word_ready(&self, from_ram: bool) -> bool;
     fn write_gp0(&mut self, word: u32) -> Result<(), BusFault>;
@@ -363,6 +369,11 @@ impl Dma {
             ch.remaining = u32::from((ch.bcr as u16).wrapping_sub(1)) + 1;
         }
 
+        #[cfg(feature = "gpu-timing")]
+        if port == Port::Gpu && ch.reads_ram() && ch.chcr & 2 == 0 && gpu.wants_draw_preview() {
+            preview_words(ram, ch, mode, gpu);
+        }
+
         let addr = if port == Port::MdecOut {
             let offset = mdec.dma_offset();
             ch.addr
@@ -427,12 +438,48 @@ impl Dma {
     }
 }
 
-fn ram_word(ram: &mut [u8], addr: u32) -> Option<&mut [u8; 4]> {
-    if addr >= 0x0080_0000 {
-        return None;
+/// Read a bounded hint from ordinary RAM. DMA still fetches every real word
+/// on its original tick, including headers and links changed by other writers.
+#[cfg(feature = "gpu-timing")]
+fn preview_words(ram: &[u8], channel: &Channel, mode: Mode, gpu: &mut impl GpuPort) {
+    let read = |addr: u32| {
+        let i = ram_offset(addr)?;
+        Some(u32::from_le_bytes(ram.get(i..i + 4)?.try_into().ok()?))
+    };
+    let mut words = [0; 384];
+    let mut len = 0;
+    let (mut addr, mut count, mut link) = (channel.addr, channel.remaining, channel.next_node);
+    for _ in 0..96 {
+        for _ in 0..count {
+            let Some(word) = read(addr) else {
+                return gpu.preview_words(&words[..len]);
+            };
+            words[len] = word;
+            len += 1;
+            if len == words.len() {
+                return gpu.preview_words(&words);
+            }
+            addr = (addr + 4) & ADDRESS_MASK;
+        }
+        if mode != Mode::List || link == ADDRESS_MASK || link & 3 != 0 {
+            break;
+        }
+        let Some(header) = read(link) else {
+            break;
+        };
+        addr = (link + 4) & ADDRESS_MASK;
+        count = header >> 24;
+        link = header & ADDRESS_MASK;
     }
-    // The PS1-compatible RAM window repeats every 2 MiB.
-    let offset = addr as usize & 0x001f_fffc;
+    gpu.preview_words(&words[..len]);
+}
+
+fn ram_offset(addr: u32) -> Option<usize> {
+    (addr < 0x0080_0000).then_some(addr as usize & 0x001f_fffc)
+}
+
+fn ram_word(ram: &mut [u8], addr: u32) -> Option<&mut [u8; 4]> {
+    let offset = ram_offset(addr)?;
     ram.get_mut(offset..offset + 4)?.try_into().ok()
 }
 

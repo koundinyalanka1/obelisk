@@ -1,0 +1,26 @@
+disc,scene,container,incomplete_opt_in,boot_fields,scene_fields_per_replay,cold_video_crc32,cold_audio_fnv64,scene_video_crc32,nonzero_stereo_frames,stereo_frames,last_frame_nonblack_pixels,metal_shipped_mean_ms,metal_gpu_mean_ms,metal_shipped_p95_ms,metal_gpu_p95_ms,vulkan_shipped_mean_ms,vulkan_gpu_mean_ms,vulkan_shipped_p95_ms,vulkan_gpu_p95_ms,firmware
+Bust-A-Groove,Character selection fades to black,CHD,False,3950,180,3f037706,aacb41913922d0b9,ac6c7393,128875,158066,0,5.557,7.336,6.922,11.13,6.315,17.209,7.248,24.268,OpenBIOS (RetroPal build)
+Castlevania - Symphony of the Night (USA),Richter on the castle stairs,CUE,False,4450,180,acad6f2d,1ef551027454f2c5,f4f6426f,132254,132685,52295,5.359,7.781,5.567,8.329,6.045,16.837,5.797,17.376,SCPH-5501 v3.0A
+Contra - Legacy Of War,Top-down combat,CHD,True,4800,180,543f35b3,6b3a0b7795e13918,b5fb1c5a,37144,132684,76572,5.339,9.335,5.512,10.337,6.122,15.613,5.997,15.515,SCPH-5501 v3.0A
+Crash Bandicoot 1,N. Sanity Beach,CHD,False,3600,180,b9ebb97e,9772b594582b8def,402bba00,132678,132685,108440,6.373,11.619,8.545,17.413,7.074,18.898,9.022,24.759,SCPH-5501 v3.0A
+Digimon World (USA),Jijimon dialogue,CUE,False,4600,180,d6eb0caf,5c9fbcb1262a9f2f,45d8fb65,10920,132685,16982,3.769,5.013,4.076,5.732,3.954,6.615,3.824,7.209,SCPH-5501 v3.0A
+Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,CUE,False,7200,180,0cc348d7,9b96fd6c37785be0,07c5d203,116574,132684,75120,8.3,12.22,10.412,17.456,8.804,22.08,10.688,35.034,SCPH-5501 v3.0A
+Disney's Tarzan (USA),Pause menu over level,CUE,False,7200,180,cc6f3dd7,f26ddf1e9da488d6,9a78ffab,27230,132684,121597,6.7,11.596,9.107,18.021,7.411,22.843,9.604,31.482,SCPH-5501 v3.0A
+Doom,Paused first-person level,CHD,True,3200,180,0cdda27d,687e3f227f600b7c,40df53a5,0,132684,57203,4.577,60.627,6.091,119.37,5.138,17.649,6.533,31.119,SCPH-5501 v3.0A
+Dragon Ball Z - The Legend,Episode story text,CHD,False,4770,180,aad8e0ee,806fc0ea37530be3,bbfb16ec,0,132684,9029,3.239,3.476,3.438,4.022,3.418,5.247,3.136,4.39,OpenBIOS (RetroPal build)
+FIFA 98 - Road to World Cup,Controller/team menu,CHD,False,3600,180,d6e617e4,abb93bec1bf12548,8a753d70,38593,132684,122217,4.42,6.487,5.577,8.326,5.209,18.016,6.187,28.29,SCPH-5501 v3.0A
+Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,CUE,False,5370,180,11d41432,e1f7dc140779cbee,2e0f209f,132685,132685,70949,9.573,19.126,12.199,25.198,9.945,24.711,12.132,33.195,SCPH-5501 v3.0A
+Grand Theft Auto (USA),Car on city street,CUE,False,3600,180,bead25b5,b700db9bea3c6f07,90d46f6a,132685,132685,76800,3.381,4.748,3.874,6.026,4.027,9.701,3.963,11.118,SCPH-5501 v3.0A
+"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,CUE,False,7100,180,d125eeb1,98f8e9a0569f13e3,5f764bd3,132685,132685,122368,4.946,6.87,6.366,10.273,5.537,17.7,6.8,23.655,SCPH-5501 v3.0A
+Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,CUE,False,4660,180,ee07bec7,af3ffe7c3de25fe4,e41602f6,0,132685,86016,4.742,5.268,5.081,12.019,5.15,6.873,5.448,20.716,SCPH-5501 v3.0A
+Metal Gear Solid - VR Missions,Paused VR mission,CHD,False,4730,180,937d7b18,bc93f0c01c1ecdeb,6bd8ea47,132685,132685,23074,4.222,6.749,5.532,11.407,4.891,12.416,6.007,18.001,SCPH-5501 v3.0A
+Metal Slug X (USA),Mission on foot,CUE,False,3280,180,c3432566,01ba293c92f8297f,5322362f,132685,132685,68096,3.827,5.52,4.158,5.994,4.152,12.559,3.997,12.616,SCPH-5501 v3.0A
+Mortal Kombat - Special Forces,Prison yard,CHD,False,3650,180,d6c20bc7,94189373c747d826,b356bc22,132684,132684,120787,5.495,11.334,6.349,12.688,6.147,19.077,6.564,24.213,SCPH-5501 v3.0A
+NBA Fastbreak '98 (Europe),Midway licensing splash,CUE,False,3490,180,2b3e36ef,b88b4c95c6be4c12,83a217a1,0,158067,81920,3.054,3.757,3.274,5.273,3.224,3.959,2.948,3.185,OpenBIOS (RetroPal build)
+Need For Speed 5 - Porsche Unleashed,Porsche on track,CHD,False,4950,180,9446a203,a68a9f55c06ca26c,4693a2d1,132654,132684,76114,10.934,20.452,12.411,23.695,10.861,27.308,11.347,29.825,SCPH-5501 v3.0A
+Nightmare Creatures 2,Street level,CHD,False,3770,180,25458aa5,cb7922e49f21ae68,913d2ef3,132685,132685,105985,9.918,16.671,11.031,18.459,11.023,40.928,11.839,46.963,SCPH-5501 v3.0A
+One Piece - Grand Battle 1,Character selection,CHD,False,3000,180,b56fa624,cdbffb7eb9e42954,0e7d9bd3,76508,157311,242727,4.602,5.874,5.486,7.834,5.721,14.714,6.274,22.791,OpenBIOS (RetroPal build)
+Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,CUE,False,7100,180,eae23781,9ac25cea558600e9,7117e8d3,132684,132685,33478,4.517,4.646,5.98,6.246,4.886,5.52,5.895,5.947,SCPH-5501 v3.0A
+Spider-Man (USA),Rooftop,CUE,False,5450,180,55983299,c363e29811d4c231,50a5005b,132682,132685,122664,6.866,11.014,10.624,16.442,7.655,28.042,10.892,39.167,SCPH-5501 v3.0A
+Tekken 3 (USA),Arcade fight,CUE,False,3720,180,dcfb49c7,abfd244ce5bb7c58,c3895bb4,132432,132433,164072,8.323,16.352,8.79,18.104,9.318,24.62,9.311,25.179,SCPH-5501 v3.0A
+Tony Hawk's Pro Skater 2 (USA),Skater on ramp,CUE,False,4600,180,afd9943a,18d27a4926945da8,5e48cdd9,132685,132685,119823,6.482,9.594,11.284,17.192,6.678,16.739,10.725,33.136,SCPH-5501 v3.0A

@@ -4,7 +4,7 @@ Everything under `target/`, `.tools/` and `.venv/` can be regenerated and is not
 
 The desktop PS1 release probes create a Vulkan device and read back the images returned by the core. On Linux use Vulkan development headers, a loader and an ICD. On macOS set `VULKAN_SDK`, or install the Android Studio emulator and NDK. The latter includes a host loader, SwiftShader and Vulkan headers. On Android the Vulkan test frontend is built for API 24 or newer.
 
-To verify or regenerate PS1 shader assets, run `python3 crates/gpu-hal/shaders/compile_ps1.py --check` with `glslc` and `spirv-cross` on PATH. Omit `--check` to regenerate after editing the GLSL. Metal compilation consumes the generated MSL directly on the frontend’s device. The machine-only firmware example uses `cargo run --release -p obelisk-core-psx --features reference --example firmware_bringup -- BIOS.bin`.
+To verify the PS1 shader assets and validate the generated modules, run `python3 crates/gpu-hal/shaders/compile_ps1.py --check --spirv-val spirv-val` with `glslc`, `spirv-cross` and `spirv-val` on PATH. Omit `--check` to regenerate after editing the GLSL. Metal compilation consumes the generated MSL directly on the frontend’s device. The machine-only firmware example uses `cargo run --release -p obelisk-core-psx --features reference --example firmware_bringup -- BIOS.bin`.
 
 ## Scripts
 
@@ -49,6 +49,20 @@ Set `obelisk_ps1_trace=enabled` before loading content and provide the standard 
 For a matching `gen` and `field`, compare `gpu.download_bytes` (VRAM bytes copied) with `work.enclosing_bytes` (the equivalent full-row copy before region tracking). Both count completed readbacks. `gpu.stage_bytes` counts CPU-modified VRAM bytes staged before scanout. A field drawn from current GPU memory can report zero. When the enclosing count is positive, `1 - download_bytes / enclosing_bytes` gives the fraction of copy traffic avoided. Divide host times by `n` for cost per field.
 
 The C release probe accepts `OBELISK_PROBE_TRACE=1` to exercise the same option. RetroPal adds device identity, observed run and publication rates, process and thread CPU time, memory and thermal readings to the same console capture. [RetroPal phone capture instructions](https://github.com/koundinyalanka1/yage/blob/main/docs/ARCHITECTURE.md#ps1-phone-playtests)
+
+## Experimental PS1 GPU texture timing
+
+Build a core with `cargo build --release --locked --offline -p obelisk-core-psx --features gpu-timing`. Add the target triple for an Android or iOS build. This feature moves texture cache transitions, palette loads and transparency-dependent draw timing to the native renderer. It is opt-in at build time. RetroPal's shipped core uses its existing timing path.
+
+The `gpu` trace record includes `timing_lists`, the number of submitted GPU timing lists, `timing_list_texels`, the sampled positions in those lists, and `serial_timing_texels`, the sampled positions submitted to the ordered single-draw shader. A discarded or replayed prediction contributes to submitted work. The counters are zero in the default build.
+
+To qualify the 25 archived scenes, build the operator C probe with the archive's `observer.patch` and link zlib. Supply its native renderer, the core, the frontend system directory and your local discs. Use a fresh output directory for each backend. It contains private state, images, audio, per-field timings and a CSV with the boot checksums. Each successful run verifies a fresh-boot state and runs the subsequent scene twice. Jobs greater than one are for correctness testing. Use one job on an idle machine for timing. [Archive and scene descriptions](measurements/ps1-25-game-replays.md)
+
+```sh
+python3 tests/bench-suite/ps1_retail_replays.py \
+  --probe /path/to/operator-probe --core /path/to/libobelisk_psx_libretro.dylib \
+  --system /path/to/system --discs /path/to/PS1 --output /tmp/obelisk-metal-results
+```
 
 ## Platform packages
 

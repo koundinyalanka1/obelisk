@@ -24,23 +24,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--glslc", default="glslc")
     parser.add_argument("--spirv-cross", default="spirv-cross")
+    parser.add_argument("--spirv-val", help="validate each generated module against Vulkan 1.1")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     outputs = {}
     with tempfile.TemporaryDirectory() as temp:
-        for kernel, stage in (("raster", "comp"), ("fill", "comp"), ("copy", "comp"), ("draw", "comp"), ("scanout", "comp"), ("scanout", "frag")):
+        compute = ("raster", "fill", "copy", "draw", "timing_serial", "timing_bin",
+                   "timing_prefix", "timing_resolve", "timing_shade", "scanout")
+        stages = [(kernel, "comp") for kernel in compute] + [("scanout", "frag")]
+        for kernel, stage in stages:
             name = "ps1_" + kernel
-            source = SHADERS / ("ps1_raster.comp" if kernel in ("fill", "copy", "draw") else name + ".comp")
+            source = SHADERS / ("ps1_scanout.comp" if kernel == "scanout" else "ps1_raster.comp")
             spv = Path(temp, name + "." + stage + ".spv")
             defines = ["-DMETAL_FRAGMENT=1"] if stage == "frag" else []
             if kernel in ("fill", "copy", "draw"):
                 defines.append(f"-DPARALLEL_{kernel.upper()}=1")
+            if kernel.startswith("timing_"):
+                defines.append(f"-D{kernel.upper()}=1")
             subprocess.run([args.glslc, "--target-env=vulkan1.1", "-O", "-fshader-stage=" + stage,
                             *defines, source, "-o", spv], check=True)
+            if args.spirv_val:
+                subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", spv], check=True)
             check_storage_layout(args.spirv_cross, spv)
             if stage == "comp":
                 outputs[SHADERS / spv.name] = spv.read_bytes()
-            if kernel in ("raster", "fill", "copy", "draw") or stage == "frag":
+            if stage == "frag" or kernel != "scanout":
                 msl = subprocess.check_output([args.spirv_cross, spv, "--msl", "--msl-decoration-binding",
                                                "--msl-version", "20100", "--rename-entry-point", "main", name, stage])
                 lines = [line.rstrip() for line in msl.rstrip().splitlines()]

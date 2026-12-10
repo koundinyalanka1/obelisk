@@ -14,18 +14,21 @@ unsafe extern "C" {
         copy: *const c_char,
         parallel_draw: *const c_char,
         batch_bytes: usize,
+        timing: *const *const c_char,
+        scratch_bytes: usize,
     ) -> *mut c_void;
     fn ob_metal_destroy(objects: *mut c_void);
     fn ob_metal_draw(
         objects: *mut c_void,
         vram: *const u16,
         batch: *const crate::raster::Batch,
-        bytes: usize,
+        parts: *const [usize; 2],
         ranges: *const usize,
         transfer_rows: u32,
         copy: bool,
         draw_groups: u32,
         material_offset: usize,
+        timing_groups: *const u32,
     ) -> *mut c_void;
     fn ob_metal_wait(command: *mut c_void, gpu_seconds: *mut f64) -> bool;
     fn ob_metal_readback(
@@ -65,10 +68,27 @@ impl Scanout {
             include_str!("metal/scanout.metal")
         ))
         .ok()?;
-        let raster = CString::new(include_str!("metal/raster.metal")).ok()?;
+        #[cfg(not(feature = "gpu-timing"))]
+        let serial = include_str!("metal/raster.metal");
+        #[cfg(feature = "gpu-timing")]
+        let serial = include_str!("metal/timing_serial.metal");
+        let raster = CString::new(serial).ok()?;
         let parallel_draw = CString::new(include_str!("metal/draw.metal")).ok()?;
         let fill = CString::new(include_str!("metal/fill.metal")).ok()?;
         let copy = CString::new(include_str!("metal/copy.metal")).ok()?;
+        #[cfg(feature = "gpu-timing")]
+        let timing = [
+            CString::new(include_str!("metal/timing_bin.metal")).ok()?,
+            CString::new(include_str!("metal/timing_prefix.metal")).ok()?,
+            CString::new(include_str!("metal/timing_resolve.metal")).ok()?,
+            CString::new(include_str!("metal/timing_shade.metal")).ok()?,
+        ];
+        #[cfg(feature = "gpu-timing")]
+        let sources = timing.each_ref().map(|s| s.as_ptr());
+        #[cfg(feature = "gpu-timing")]
+        let (timing_ptr, scratch_bytes) = (sources.as_ptr(), crate::raster::SCRATCH_BYTES);
+        #[cfg(not(feature = "gpu-timing"))]
+        let (timing_ptr, scratch_bytes) = (core::ptr::null(), 0);
         Some(Self {
             objects: NonNull::new(unsafe {
                 ob_metal_create(
@@ -78,6 +98,8 @@ impl Scanout {
                     copy.as_ptr(),
                     parallel_draw.as_ptr(),
                     size_of::<crate::raster::Batch>(),
+                    timing_ptr,
+                    scratch_bytes,
                 )
             })?,
             render,
@@ -174,7 +196,51 @@ impl Drop for Scanout {
     }
 }
 
+impl Scanout {
+    fn enqueue_batch(
+        &mut self,
+        vram: &[u16],
+        batch: &mut crate::raster::Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        if self.pending.is_some() || vram.len() != 1024 * 512 {
+            return None;
+        }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
+        let written = batch.written()?;
+        let upload = batch.take_upload();
+        let ranges = [upload.start * 2, upload.len() * 2];
+        let passes = batch.timing_groups();
+        let parts = batch.uploads();
+        self.pending = NonNull::new(unsafe {
+            ob_metal_draw(
+                self.objects.as_ptr(),
+                vram.as_ptr(),
+                batch,
+                parts.as_ptr(),
+                ranges.as_ptr(),
+                batch.parallel_transfer_rows(),
+                batch.kind == crate::raster::COPY,
+                batch.draw_groups,
+                crate::raster::Batch::MATERIAL_OFFSET,
+                passes.as_ref().map_or(core::ptr::null(), |p| p.as_ptr()),
+            )
+        });
+        if self.pending.is_some()
+            && let (Some(start), Some(stats)) = (start, &mut self.stats)
+        {
+            stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
+            stats.submitted(batch, ranges[1], parts);
+        }
+        self.pending.map(|_| written)
+    }
+}
+
 impl crate::raster::Rasterizer for Scanout {
+    #[cfg(feature = "gpu-timing")]
+    fn supports_texture_timing(&self) -> bool {
+        true
+    }
+
     fn uses_batch_cache(&self) -> bool {
         true
     }
@@ -184,7 +250,7 @@ impl crate::raster::Rasterizer for Scanout {
             return false;
         };
         let bytes = if batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0 {
-            batch.byte_len()
+            batch.result_len()
         } else {
             0
         };
@@ -196,33 +262,25 @@ impl crate::raster::Rasterizer for Scanout {
         vram: &mut [u16],
         batch: &mut crate::raster::Batch,
     ) -> Option<core::ops::Range<usize>> {
-        if self.pending.is_some() || vram.len() != 1024 * 512 {
-            return None;
-        }
-        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
-        let written = batch.written()?;
-        let upload = batch.take_upload();
-        let ranges = [upload.start * 2, upload.len() * 2];
-        self.pending = NonNull::new(unsafe {
-            ob_metal_draw(
-                self.objects.as_ptr(),
-                vram.as_ptr(),
-                batch,
-                batch.byte_len(),
-                ranges.as_ptr(),
-                batch.parallel_transfer_rows(),
-                batch.kind == crate::raster::COPY,
-                batch.draw_groups,
-                crate::raster::Batch::MATERIAL_OFFSET,
-            )
-        });
-        if self.pending.is_some()
-            && let (Some(start), Some(stats)) = (start, &mut self.stats)
-        {
-            stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
-            stats.submitted(batch, ranges[1]);
-        }
-        self.pending.map(|_| written)
+        self.enqueue_batch(vram, batch)
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn enqueue_timing(
+        &mut self,
+        source: &[u16],
+        batch: &mut crate::raster::Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        self.enqueue_batch(source, batch)
+    }
+
+    #[cfg(feature = "gpu-timing")]
+    fn resolve_timing(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: &mut crate::raster::Batch,
+    ) -> bool {
+        self.complete(vram, written, batch, batch.result_len())
     }
 
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {

@@ -9,6 +9,8 @@ mod copy;
 mod cost;
 mod fifo;
 mod line;
+#[cfg(feature = "gpu-timing")]
+mod lookahead;
 mod polygon;
 mod rectangle;
 use copy::CopyPacket;
@@ -215,7 +217,7 @@ enum ReadLatch {
     Word(u32),
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Registers {
     packet: Packet,
     drawing: Drawing,
@@ -235,6 +237,12 @@ struct Registers {
 }
 
 struct Submission {
+    #[cfg(feature = "gpu-timing")]
+    preview: Option<lookahead::Preview>,
+    #[cfg(feature = "gpu-timing")]
+    recording: Option<raster::OrderedDraws>,
+    #[cfg(feature = "gpu-timing")]
+    stop_recording: bool,
     triangle_setup_ns: Option<u64>,
     renderer: Option<Box<dyn Rasterizer>>,
     batch: Box<Batch>,
@@ -253,6 +261,12 @@ impl Submission {
         let renderer = None;
         Self {
             renderer,
+            #[cfg(feature = "gpu-timing")]
+            preview: None,
+            #[cfg(feature = "gpu-timing")]
+            recording: None,
+            #[cfg(feature = "gpu-timing")]
+            stop_recording: false,
             triangle_setup_ns: None,
             batch: Batch::new(),
             queued: None,
@@ -314,6 +328,8 @@ impl Submission {
     }
 
     fn flush(&mut self, vram: &mut [u16]) {
+        #[cfg(feature = "gpu-timing")]
+        self.finish_preview(vram);
         self.finish_group(vram);
         self.drain(vram);
         self.resolve(vram);
@@ -324,10 +340,11 @@ impl Submission {
             return;
         };
         let textured = queued.flags & raster::TEXTURED != 0;
-        let parallel = self
-            .texture_timing
-            .as_ref()
-            .is_some_and(|timing| !textured || timing.finish_parallel(queued));
+        let parallel = (!textured && self.pending.is_some())
+            || self
+                .texture_timing
+                .as_ref()
+                .is_some_and(|timing| !textured || timing.finish_parallel(queued));
         if parallel {
             if !self.pending.as_mut().unwrap().can_append(queued) {
                 self.drain(vram);
@@ -360,7 +377,36 @@ impl Submission {
         queued.count = 0;
     }
 
+    fn invalidate(&mut self, vram: &mut [u16], all: bool) {
+        #[cfg(feature = "gpu-timing")]
+        {
+            if let Some(record) = &mut self.recording {
+                self.stop_recording |= !record.append_clear(all);
+                return;
+            }
+            if let Some(preview) = &mut self.preview
+                && preview.draws.consume_clear(all)
+            {
+                if preview.draws.consumed == preview.draws.len() {
+                    self.finish_preview(vram);
+                }
+                return;
+            }
+        }
+        self.finish_textures(vram);
+        if all {
+            self.batch.clear_cache();
+        } else {
+            self.batch.clear_texels();
+        }
+    }
+
     fn finish_textures(&mut self, vram: &mut [u16]) {
+        #[cfg(feature = "gpu-timing")]
+        {
+            self.stop_recording |= self.recording.is_some();
+            self.finish_preview(vram);
+        }
         if self
             .queued
             .as_ref()
@@ -371,6 +417,26 @@ impl Submission {
     }
 
     fn submit(&mut self, vram: &mut [u16]) {
+        #[cfg(feature = "gpu-timing")]
+        {
+            if let Some(record) = &mut self.recording {
+                self.stop_recording |= !record.append(&self.batch);
+                return;
+            }
+            if let Some(preview) = &mut self.preview {
+                preview.can_retry = true;
+            }
+            if self.consume_preview(vram) || self.draw_large_texture(vram) {
+                return;
+            }
+            if self.preview.is_some()
+                && self.batch.kind == raster::DRAW
+                && self.batch.count == 0
+                && (self.batch.flags & raster::TEXTURED == 0 || !self.batch.needs_palette())
+            {
+                return;
+            }
+        }
         let count = self.batch.count as usize;
         let textured = self.batch.flags & raster::TEXTURED != 0;
         if count == 0 && self.batch.kind == raster::DRAW && self.texture_timing.is_some() {
@@ -459,6 +525,8 @@ impl Submission {
 }
 
 pub(crate) struct Gpu {
+    #[cfg(feature = "gpu-timing")]
+    preview_decoder: Option<Box<Gpu>>,
     render: Submission,
     vram: Vec<u16>,
     regs: Registers,
@@ -492,6 +560,8 @@ impl Gpu {
         vram.try_reserve_exact(VRAM_WIDTH * VRAM_HEIGHT).ok()?;
         vram.resize(VRAM_WIDTH * VRAM_HEIGHT, 0);
         Some(Self {
+            #[cfg(feature = "gpu-timing")]
+            preview_decoder: None,
             render: Submission::new(),
             vram,
             regs: Registers::default(),
@@ -510,7 +580,19 @@ impl Gpu {
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
         self.render.flush(&mut self.vram);
         let hardware = renderer.uses_batch_cache();
-        self.render.texture_timing = hardware.then(Box::default);
+        #[cfg(not(feature = "gpu-timing"))]
+        let native_timing = false;
+        #[cfg(feature = "gpu-timing")]
+        let native_timing = renderer.supports_texture_timing();
+        self.render.texture_timing = (hardware && !native_timing).then(Box::default);
+        #[cfg(feature = "gpu-timing")]
+        {
+            self.render.preview = native_timing.then(lookahead::Preview::new);
+            self.preview_decoder = native_timing.then(Self::new).flatten().map(|mut decoder| {
+                decoder.render.recording = Some(raster::OrderedDraws::default());
+                Box::new(decoder)
+            });
+        }
         self.render.pending = hardware.then(raster::DrawList::default);
         self.render.renderer = Some(renderer);
         self.render.queued.get_or_insert_with(Batch::new);
@@ -531,6 +613,8 @@ impl Gpu {
     }
 
     pub(crate) fn reset(&mut self, video: Video) {
+        #[cfg(feature = "gpu-timing")]
+        self.render.finish_preview(&mut self.vram);
         self.render.resolve(&mut self.vram);
         self.render.failed = false;
         if let Some(list) = &mut self.render.pending {
@@ -569,8 +653,7 @@ impl Gpu {
         let old = self.regs.draw_mode;
         let four_bit = |mode: u32| mode & (3 << 7) == 0;
         if (old ^ mode) & 0x1f != 0 || four_bit(old) != four_bit(mode) {
-            self.render.finish_textures(&mut self.vram);
-            self.render.batch.clear_texels();
+            self.render.invalidate(&mut self.vram, false);
         }
         self.regs.draw_mode = mode;
     }
@@ -802,10 +885,7 @@ impl Gpu {
                 // The SCPH-5501 consumed no parameter word and changed no state
                 // for 00h, 04h, 08h, 10h, 1Eh, E0h, E7h, E8h and EFh.
                 0x00 | 0x04..=0x1e | 0xe0 | 0xe7..=0xef => {}
-                0x01 => {
-                    self.render.finish_textures(&mut self.vram);
-                    self.render.batch.clear_cache();
-                }
+                0x01 => self.render.invalidate(&mut self.vram, true),
                 0x02 => self.regs.packet = Packet::Origin(Rectangle::Fill(rgb555(word))),
                 0x1f => {
                     self.regs.irq_edge |= !self.regs.irq;
@@ -1120,6 +1200,19 @@ impl Gpu {
 }
 
 impl crate::devices::dma::GpuPort for Gpu {
+    #[cfg(feature = "gpu-timing")]
+    fn wants_draw_preview(&self) -> bool {
+        self.preview_decoder.is_some()
+            && self
+                .render
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.draws.is_empty() && p.can_retry)
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn preview_words(&mut self, words: &[u32]) {
+        self.preview_dma_words(words);
+    }
     fn dma_ready(&self, from_ram: bool) -> bool {
         self.dma_ready(from_ram)
     }
@@ -1206,6 +1299,15 @@ emu_common::state_fields!(
 
 impl emu_common::state::State for Gpu {
     fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        #[cfg(feature = "gpu-timing")]
+        if self
+            .render
+            .preview
+            .as_ref()
+            .is_some_and(|p| !p.draws.is_empty())
+        {
+            return Err(emu_common::state::InvalidState);
+        }
         self.regs.state(stream)?;
         self.upload.state(stream)?;
         self.fifo.state(stream)?;

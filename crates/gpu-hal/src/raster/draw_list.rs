@@ -6,6 +6,14 @@ use super::{Batch, DRAW, Material, TEXTURED};
 pub struct VramTiles([u64; 32]);
 
 impl VramTiles {
+    #[cfg(feature = "gpu-timing")]
+    pub(super) fn mark(&mut self, batch: &Batch) {
+        self.destinations(batch, |tiles, mask| {
+            *tiles |= mask;
+            false
+        });
+    }
+
     pub fn overlaps_source(&mut self, next: &Batch) -> bool {
         self.sources(next, |tiles, mask| *tiles & mask != 0)
     }

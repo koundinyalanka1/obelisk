@@ -85,6 +85,10 @@ pub struct Renderer {
     fence: vk::Fence,
     vram: Buffer,
     work: Buffer,
+    #[cfg(feature = "gpu-timing")]
+    scratch: Buffer,
+    #[cfg(feature = "gpu-timing")]
+    timing: [vk::Pipeline; 4],
     descriptors: vk::DescriptorPool,
     bindings: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -137,6 +141,10 @@ impl Renderer {
             fence: Default::default(),
             vram: Default::default(),
             work: Default::default(),
+            #[cfg(feature = "gpu-timing")]
+            scratch: Default::default(),
+            #[cfg(feature = "gpu-timing")]
+            timing: Default::default(),
             descriptors: Default::default(),
             bindings: Default::default(),
             layout: Default::default(),
@@ -180,6 +188,9 @@ impl Renderer {
             }
             self.vram.allocate(d, types, VRAM_BYTES)?;
             self.work.allocate(d, types, size_of::<Batch>())?;
+            #[cfg(feature = "gpu-timing")]
+            self.scratch
+                .allocate(d, types, crate::raster::SCRATCH_BYTES)?;
             self.commands = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(self.api.queue_index)
@@ -196,7 +207,7 @@ impl Renderer {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 3,
+                    descriptor_count: 3 + u32::from(cfg!(feature = "gpu-timing")),
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -213,6 +224,8 @@ impl Renderer {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+                #[cfg(feature = "gpu-timing")]
                 vk::DescriptorType::STORAGE_BUFFER,
             ]
             .into_iter()
@@ -251,6 +264,8 @@ impl Renderer {
                 (0, self.vram.buffer, 0, vk::WHOLE_SIZE),
                 (1, self.work.buffer, 0, materials),
                 (3, self.work.buffer, materials, vk::WHOLE_SIZE),
+                #[cfg(feature = "gpu-timing")]
+                (4, self.scratch.buffer, 0, vk::WHOLE_SIZE),
             ] {
                 let info = [vk::DescriptorBufferInfo::default()
                     .buffer(buffer)
@@ -276,7 +291,20 @@ impl Renderer {
                     )
                 })
             };
-            self.draw = pipeline(include_bytes!("../../shaders/ps1_raster.comp.spv"))?;
+            #[cfg(feature = "gpu-timing")]
+            for (slot, shader) in self.timing.iter_mut().zip([
+                include_bytes!("../../shaders/ps1_timing_bin.comp.spv").as_slice(),
+                include_bytes!("../../shaders/ps1_timing_prefix.comp.spv").as_slice(),
+                include_bytes!("../../shaders/ps1_timing_resolve.comp.spv").as_slice(),
+                include_bytes!("../../shaders/ps1_timing_shade.comp.spv").as_slice(),
+            ]) {
+                *slot = pipeline(shader)?;
+            }
+            #[cfg(feature = "gpu-timing")]
+            let serial = include_bytes!("../../shaders/ps1_timing_serial.comp.spv").as_slice();
+            #[cfg(not(feature = "gpu-timing"))]
+            let serial = include_bytes!("../../shaders/ps1_raster.comp.spv").as_slice();
+            self.draw = pipeline(serial)?;
             self.parallel_draw = pipeline(include_bytes!("../../shaders/ps1_draw.comp.spv"))?;
             self.fill = pipeline(include_bytes!("../../shaders/ps1_fill.comp.spv"))?;
             self.copy = pipeline(include_bytes!("../../shaders/ps1_copy.comp.spv"))?;
@@ -539,37 +567,48 @@ impl Renderer {
             for slot in self.outputs {
                 slot.image.destroy(d);
             }
+            #[cfg(feature = "gpu-timing")]
+            {
+                for pipeline in self.timing {
+                    d.destroy_pipeline(pipeline, None);
+                }
+                self.scratch.destroy(d);
+            }
             self.work.destroy(d);
             self.vram.destroy(d);
         }
     }
 }
 
-impl Rasterizer for Renderer {
-    fn uses_batch_cache(&self) -> bool {
-        true
-    }
-
-    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
-        let Some(written) = self.enqueue(vram, batch) else {
-            return false;
-        };
+impl Renderer {
+    fn complete_batch(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: Option<&mut Batch>,
+    ) -> bool {
         if !self.resolve(vram, written) {
             return false;
         }
-        if batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0 {
+        if let Some(batch) = batch {
             unsafe {
                 ptr::copy_nonoverlapping(
                     self.work.mapped,
                     ptr::from_mut(batch).cast(),
-                    batch.byte_len(),
+                    batch.result_len(),
                 );
             }
         }
         true
     }
+}
 
-    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+impl Renderer {
+    fn enqueue_batch(
+        &mut self,
+        vram: &[u16],
+        batch: &mut Batch,
+    ) -> Option<core::ops::Range<usize>> {
         if self.draw_pending || size_of_val(vram) != VRAM_BYTES {
             return None;
         }
@@ -589,10 +628,12 @@ impl Rasterizer for Renderer {
             );
         }
 
-        let bytes = batch.byte_len();
+        let parts = batch.uploads();
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
-            ptr::copy_nonoverlapping(data, self.work.mapped, bytes);
+            for [offset, len] in parts {
+                ptr::copy_nonoverlapping(data.add(offset), self.work.mapped.add(offset), len);
+            }
             let (pipeline, groups) = if batch.draw_groups != 0 {
                 (self.parallel_draw, batch.draw_groups)
             } else {
@@ -606,10 +647,41 @@ impl Rasterizer for Renderer {
                 };
                 (pipeline, rows)
             };
-            if self.record(pipeline).is_err() {
-                return None;
+            let passes = batch.timing_groups();
+            if passes.is_none() {
+                self.record(pipeline).ok()?;
+                self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
             }
-            self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
+            #[cfg(feature = "gpu-timing")]
+            if let Some(counts) = passes {
+                self.record(self.timing[0]).ok()?;
+                for (i, count) in counts.into_iter().enumerate() {
+                    if i != 0 {
+                        let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+                        self.device.cmd_pipeline_barrier(
+                            self.cmd,
+                            compute,
+                            compute,
+                            vk::DependencyFlags::empty(),
+                            &[vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(
+                                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                                )],
+                            &[],
+                            &[],
+                        );
+                        self.device.cmd_bind_pipeline(
+                            self.cmd,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.timing[i],
+                        );
+                    }
+                    if count > 0 {
+                        self.device.cmd_dispatch(self.cmd, count, 1, 1);
+                    }
+                }
+            }
             self.device.cmd_pipeline_barrier(
                 self.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -631,10 +703,51 @@ impl Rasterizer for Renderer {
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
-            stats.submitted(batch, size_of_val(bytes_to_upload));
+            stats.submitted(batch, size_of_val(bytes_to_upload), parts);
         }
         self.draw_pending = true;
         Some(written)
+    }
+}
+
+impl Rasterizer for Renderer {
+    #[cfg(feature = "gpu-timing")]
+    fn supports_texture_timing(&self) -> bool {
+        true
+    }
+
+    fn uses_batch_cache(&self) -> bool {
+        true
+    }
+
+    fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+        let Some(written) = self.enqueue(vram, batch) else {
+            return false;
+        };
+        let needs_results = batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0;
+        self.complete_batch(vram, written, needs_results.then_some(batch))
+    }
+
+    #[cfg(feature = "gpu-timing")]
+    fn resolve_timing(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: &mut Batch,
+    ) -> bool {
+        self.complete_batch(vram, written, Some(batch))
+    }
+
+    fn enqueue(&mut self, vram: &mut [u16], batch: &mut Batch) -> Option<core::ops::Range<usize>> {
+        self.enqueue_batch(vram, batch)
+    }
+    #[cfg(feature = "gpu-timing")]
+    fn enqueue_timing(
+        &mut self,
+        source: &[u16],
+        batch: &mut Batch,
+    ) -> Option<core::ops::Range<usize>> {
+        self.enqueue_batch(source, batch)
     }
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
         if !self.draw_pending || written.end > vram.len() || size_of_val(vram) != VRAM_BYTES {

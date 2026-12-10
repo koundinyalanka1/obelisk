@@ -188,8 +188,12 @@ impl Drawing {
         if let (Some(start), Some(total)) = (setup_start, &mut hw.triangle_setup_ns) {
             *total += start.elapsed().as_nanos() as u64;
         }
-        hw.submit(vram);
         let pixels = style.pixels();
+        #[cfg(feature = "gpu-timing")]
+        if textured && hw.time_texture(vram, true, pixels.reads, meter) {
+            return work;
+        }
+        hw.submit(vram);
         for row in &hw.batch.rows[..hw.batch.count as usize] {
             meter.add(cost::polygon_row(
                 pixels,

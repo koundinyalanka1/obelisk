@@ -603,3 +603,45 @@ fn drawing_times_follow_the_gputime_figures() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[cfg(feature = "gpu-timing")]
+#[test]
+fn native_coefficients_reproduce_guest_row_costs_before_rounding() {
+    for polygon in [false, true] {
+        for indexed in [false, true] {
+            for reads in [false, true] {
+                let rate =
+                    super::cost::native_texture_rates(polygon, indexed, reads).map(u64::from);
+                let pixels = super::cost::Pixels {
+                    reads,
+                    shaded: true,
+                };
+                for width in [0, 1, 4, 8, 10, 11, 16, 255, 1023] {
+                    for skipped in 0..=width {
+                        let drawn = width - skipped;
+                        let write =
+                            rate[0] + rate[1] * u64::from(drawn) + rate[2] * u64::from(skipped);
+                        let shade = rate[4] + rate[5] * u64::from(width);
+                        let reference = if polygon {
+                            super::cost::polygon_row
+                        } else {
+                            super::cost::rect_row
+                        };
+                        assert_eq!(
+                            write.max(shade).max(rate[3]),
+                            reference(pixels, drawn, skipped)
+                        );
+                    }
+                }
+                let loads = super::cost::TextureLoads {
+                    lines: 17,
+                    clut_entries: 256,
+                };
+                assert_eq!(
+                    17 * rate[6] + 256 * rate[7],
+                    super::cost::texture(loads, indexed, polygon, reads)
+                );
+            }
+        }
+    }
+}

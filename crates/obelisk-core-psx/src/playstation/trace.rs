@@ -30,11 +30,12 @@ pub(super) fn logger(env: EnvironmentFn) -> Option<LogPrintf> {
         .flatten()
 }
 
-pub(super) struct Line([u8; 640]);
+const LINE_BYTES: usize = 896;
+pub(super) struct Line([u8; LINE_BYTES]);
 impl Line {
     fn new(args: std::fmt::Arguments<'_>) -> Self {
-        let mut line = Self([0; 640]);
-        let _ = line.0[..639].as_mut().write_fmt(args);
+        let mut line = Self([0; LINE_BYTES]);
+        let _ = line.0[..LINE_BYTES - 1].as_mut().write_fmt(args);
         line
     }
     pub(super) fn emit(&self, log: LogPrintf) {
@@ -159,7 +160,7 @@ impl Window {
                 u8::from(halted)
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={}",
+                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={}",
                 gpu.draws,
                 gpu.fills,
                 gpu.copies,
@@ -177,7 +178,10 @@ impl Window {
                 display[0],
                 display[1],
                 display[2],
-                display[3]
+                display[3],
+                gpu.timing_lists,
+                gpu.timing_list_texels,
+                gpu.serial_timing_texels
             )),
             Line::new(format_args!(
                 "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={} wait_host_ns={} vram_copy_host_ns={} enclosing_bytes={}",

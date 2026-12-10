@@ -119,6 +119,10 @@ impl RectanglePacket {
 
     fn finish(self, gpu: &mut Gpu, pixels: Pixels) {
         let hw = &mut gpu.render;
+        #[cfg(feature = "gpu-timing")]
+        if self.textured() && hw.time_texture(&mut gpu.vram, false, pixels.reads, &mut gpu.meter) {
+            return;
+        }
         hw.submit(&mut gpu.vram);
         for row in &hw.batch.rows[..hw.batch.count as usize] {
             gpu.meter.add(cost::rect_row(
