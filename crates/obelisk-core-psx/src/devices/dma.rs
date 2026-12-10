@@ -25,6 +25,11 @@ const MASTER_ENABLE: u32 = 1 << 23;
 const FLAGS: u32 = 0x7f00_0000;
 const MASTER_FLAG: u32 = 1 << 31;
 const LIST_HEADER_TICKS: u32 = 9;
+// The SCPH-5501 DGL sweep measures about ten clocks per empty node while
+// the CPU continues polling DMA2. Model three of those clocks as bus grants
+// before the next header. The exact arbitration split is an estimate.
+const EMPTY_NODE_PERIOD: u32 = 10;
+const EMPTY_NODE_CPU_TICKS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Port {
@@ -374,10 +379,17 @@ impl Dma {
                 ch.next_node = header & ADDRESS_MASK;
                 ch.remaining = header >> 24;
                 ch.addr = (ch.addr + 4) & ADDRESS_MASK;
-                if ch.remaining == 0 {
-                    self.end_unit(port, mode);
+                if ch.remaining != 0 {
+                    return Ok(Some(LIST_HEADER_TICKS));
                 }
-                return Ok(Some(LIST_HEADER_TICKS));
+                let ticks = if ch.next_node == ADDRESS_MASK {
+                    LIST_HEADER_TICKS
+                } else {
+                    ch.resume_at = self.clock + u64::from(EMPTY_NODE_PERIOD);
+                    EMPTY_NODE_PERIOD - EMPTY_NODE_CPU_TICKS
+                };
+                self.end_unit(port, mode);
+                return Ok(Some(ticks));
             }
             ch.remaining = u32::from((ch.bcr as u16).wrapping_sub(1)) + 1;
         }

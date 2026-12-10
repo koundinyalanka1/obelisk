@@ -35,7 +35,9 @@ fn run(b: &mut Ps1Bus, base: u32, limit: u32) -> u32 {
         if read(b, base + 8) & (1 << 24) == 0 {
             return ticks;
         }
-        ticks += b.step_dma().unwrap().unwrap_or(1);
+        let elapsed = b.step_dma().unwrap().unwrap_or(1);
+        b.io.advance(elapsed).unwrap();
+        ticks += elapsed;
     }
     panic!("DMA at {base:#x} did not finish in {limit} steps");
 }
@@ -201,6 +203,29 @@ fn arbitration_and_w1c_flags_distinguish_gpu_and_otc_at_one_ram_address() {
 }
 
 #[test]
+fn next_empty_list_header_is_fetched_after_the_inter_node_grant() {
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 0x800);
+    write(&mut b, GP1, 0x0400_0002);
+    write(&mut b, 0x100, 0x104);
+    write(&mut b, 0x104, 0xff_ffff);
+    arm(&mut b, GPU, 0x100, 0, 0x0100_0401);
+
+    let header_ticks = b.step_dma().unwrap().unwrap();
+    b.io.advance(header_ticks).unwrap();
+    for _ in header_ticks..10 {
+        assert_eq!(read(&mut b, GPU), 0x104);
+        assert_eq!(b.step_dma(), Ok(None));
+        b.io.advance(1).unwrap();
+    }
+    // An edit before the second fetch must be visible to DMA.
+    write(&mut b, 0x104, 0x108);
+    assert!(b.step_dma().unwrap().is_some());
+    assert_eq!(read(&mut b, GPU), 0x108);
+    assert_ne!(read(&mut b, GPU + 8) & (1 << 24), 0);
+}
+
+#[test]
 fn linked_headers_are_not_gp0_words_and_packets_can_span_an_empty_node() {
     let mut b = Ps1Bus::new().unwrap();
     for (addr, value) in [
@@ -244,7 +269,7 @@ fn invalid_dma_addresses_raise_a_bus_error_instead_of_aliasing_ram() {
         write(&mut b, DPCR, 0x800);
         write(&mut b, GP1, 0x0400_0002);
         arm(&mut b, GPU, 0x100, 0, 0x0100_0401);
-        run(&mut b, GPU, 5);
+        run(&mut b, GPU, 6);
         assert_eq!(read(&mut b, GPU), pointer);
         assert_eq!(read(&mut b, GPU + 8), 0x401);
         assert_eq!(read(&mut b, DICR), 0x8000_8000);

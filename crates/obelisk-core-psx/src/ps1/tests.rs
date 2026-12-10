@@ -790,6 +790,61 @@ mod dma {
     }
 
     #[test]
+    fn two_pad_bytes_raise_successive_irqs_while_dma_walks_an_empty_ordering_table() {
+        use cpu_r3000a::Width::Byte;
+        const SIO: u32 = 0x1f80_1040;
+        const I_STAT: u32 = 0x1f80_1070;
+        const TABLE: u32 = 0x2000;
+
+        let mut code = vec![
+            0xa10a_0000, // sb r10,0(r8): select the pad
+            0x952f_0000, // lhu r15,0(r9): poll IRQ7
+            0,
+            0x31ef_0080,
+            0x11e0_fffc,
+            0,
+            0xa10b_0000, // sb r11,0(r8): start the read command
+        ];
+        // Wait for the previous /ACK pulse to rise before clearing its latch.
+        code.extend([0; 166]);
+        code.extend([
+            0xa50d_000a, // sh r13,10(r8): clear SIO IRQ
+            0xa52e_0000, // sh r14,0(r9): acknowledge IRQ7
+            0x952f_0000, // wait for the second /ACK
+            0,
+            0x31ef_0080,
+            0x11e0_fffc,
+            0,
+            0x2410_0001, // signal success
+            0x1000_ffff,
+            0,
+        ]);
+        let mut m = Machine::load(&mut File::program(&code)).unwrap();
+        for (reg, value) in [
+            (8, SIO),
+            (9, I_STAT),
+            (10, 1),
+            (11, 0x42),
+            (13, 0x1013),
+            (14, !0x80),
+        ] {
+            m.cpu.set_reg(reg, value);
+        }
+        m.bus.write(SIO + 8, Half, 0x0d).unwrap();
+        m.bus.write(SIO + 14, Half, 0x88).unwrap();
+        m.bus.write(SIO + 10, Half, 0x1003).unwrap();
+        enable_gpu_list(&mut m.bus);
+        m.bus.write(TABLE, Word, TABLE).unwrap();
+        start_list(&mut m.bus, TABLE);
+        let mut clocks = 5_000;
+        m.run_budget(&mut clocks);
+        assert_eq!(m.cpu.reg(16), 1);
+        assert_eq!(m.bus.read(SIO, Byte), Ok(0xff));
+        assert_eq!(m.bus.read(SIO, Byte), Ok(0x41));
+        assert_eq!(m.bus.read(GPU_CHCR, Word).unwrap() & BUSY, BUSY);
+    }
+
+    #[test]
     fn empty_self_link_keeps_field_timer_vblank_and_audio_running_until_reset() {
         const FIRST: u32 = 0x400;
         const CYCLE: u32 = FIRST + 16;
