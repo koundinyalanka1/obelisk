@@ -169,6 +169,11 @@ impl OrderedDraws {
         h.fill(0);
         h[0] = self.batch.count;
         h[5] = Self::clear_flag(all);
+        // A texel cache clear ends the lifetime of every earlier tag. VRAM
+        // writes still precede later texture and palette reads in this list.
+        if cfg!(feature = "geometry-timing") {
+            self.tag_columns = [[0; 2]; 2];
+        }
         self.count += 1;
         self.batch.clut = self.count as u32;
         true
@@ -419,6 +424,38 @@ mod tests {
         assert!(list.append(&draw));
         draw.rows[0] = Span::new(400 * 1024 + 16, 2);
         assert!(!list.append(&draw));
+    }
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn cache_clear_separates_tag_aliases_but_preserves_vram_dependencies() {
+        for clear_palette in [false, true] {
+            let mut list = OrderedDraws::default();
+            let mut draw = Batch::new();
+            draw.begin(DRAW, 0, 0);
+            draw.flags = TEXTURED;
+            draw.push(Span::new(400 * 1024, 8));
+            assert!(list.append(&draw));
+            draw.mode = 1 << 7;
+            assert!(!list.append(&draw));
+            assert!(list.append_clear(clear_palette));
+
+            // The new depth can reuse the same tags after the clear. A CLUT
+            // read from the preceding draw's destination still needs a split.
+            draw.rows[0].address = 350 * 1024;
+            draw.clut = 400 << 6;
+            assert!(!list.append(&draw));
+            draw.clut = 0;
+            assert!(list.append(&draw));
+            draw.mode = 0;
+            assert!(!list.append(&draw));
+
+            list.prepare();
+            let commands = list.batch.materials.commands();
+            assert_eq!(commands[0][2] >> 16, 0);
+            assert_eq!(commands[2][2] >> 16, 1);
+            assert_eq!(list.batch.color, 1);
+        }
     }
 
     #[cfg(feature = "geometry-timing")]
