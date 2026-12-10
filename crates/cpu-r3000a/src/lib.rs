@@ -39,6 +39,12 @@ pub trait PlainMemory: Bus {
     fn instruction(&self, pc: u32) -> Option<u32>;
     fn is_ram(&self, address: u32) -> bool;
 
+    /// A side-effect-free load whose value cannot change before the board's
+    /// deadline for this uninterrupted CPU slice. Unknown registers use step.
+    fn stable_load(&self, _address: u32, _width: Width) -> Option<u32> {
+        None
+    }
+
     /// The CPU supplies a word-aligned address. A board can lend four RAM bytes
     /// when reading or writing them has exactly the effects of a bus transfer.
     /// Return None for devices or memory that needs a board callback.
@@ -79,13 +85,13 @@ pub enum Step {
     Unsupported,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Load {
     reg: u8,
     value: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct DelaySlot {
     branch_pc: u32,
     taken: bool,
@@ -163,10 +169,12 @@ impl Cpu {
         cpu
     }
 
+    #[inline]
     pub fn reg(&self, index: u8) -> u32 {
         self.regs.get(usize::from(index)).copied().unwrap_or(0)
     }
 
+    #[inline]
     pub fn set_reg(&mut self, index: u8, value: u32) {
         if (1..32).contains(&index) {
             self.regs[usize::from(index)] = value;
@@ -212,7 +220,11 @@ impl Cpu {
         if self.interrupt_pending() {
             return 0;
         }
-        let mut retired = 0;
+        let mut retired = if budget >= 48 {
+            self.read_only_period(bus, budget)
+        } else {
+            0
+        };
         while retired < budget && self.check_address(self.pc, 3, false).is_ok() {
             let Some(word) = bus.instruction(self.pc) else {
                 break;
@@ -236,6 +248,46 @@ impl Cpu {
             retired += 1;
         }
         retired
+    }
+
+    /// Repeat a complete period only if ordinary, read-only instructions
+    /// reproduce every CPU register and pipeline latch before the next event.
+    /// Stores, MMIO, exceptions and coprocessor operations end the attempt.
+    fn read_only_period(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
+        let (pc, next_pc) = (self.pc, self.next_pc);
+        let registers = self.regs;
+        let pending = self.pending;
+        let delay = self.delay_slot;
+        let hi_lo = (self.hi, self.lo);
+        for retired in 0..16 {
+            if self.check_address(self.pc, 3, false).is_err() {
+                return retired;
+            }
+            let Some(word) = bus.instruction(self.pc) else {
+                return retired;
+            };
+            let effect = match word >> 26 {
+                0..=0x0f => self.execute(bus, word, None),
+                op @ 0x20..=0x26 => self.plain_memory(bus, word, op),
+                _ => return retired,
+            };
+            let Ok(effect) = effect else {
+                return retired;
+            };
+            self.retire(effect);
+            if (self.pc, self.next_pc) == (pc, next_pc) {
+                let period = retired + 1;
+                if self.pending == pending
+                    && self.delay_slot == delay
+                    && (self.hi, self.lo) == hi_lo
+                    && self.regs == registers
+                {
+                    return budget - budget % period;
+                }
+                return period;
+            }
+        }
+        16
     }
 
     fn step_inner<B: Bus>(&mut self, bus: &mut B, cop2: Option<&mut dyn Cop2>) -> Step {
@@ -299,7 +351,9 @@ impl Cpu {
         let destination = match effect {
             Effect::Next => 0,
             Effect::Write(reg, value) => {
-                self.set_reg(reg, value);
+                if reg != 0 {
+                    self.regs[usize::from(reg & 31)] = value;
+                }
                 reg
             }
             Effect::Load(reg, value) => {
@@ -307,7 +361,9 @@ impl Cpu {
                 reg
             }
             Effect::Branch { target, link } => {
-                self.set_reg(link, self.next_pc);
+                if link != 0 {
+                    self.regs[usize::from(link & 31)] = self.next_pc;
+                }
                 self.delay_slot = Some(DelaySlot {
                     branch_pc,
                     taken: target.is_some(),
@@ -318,8 +374,8 @@ impl Cpu {
                 link
             }
         };
-        if previous.reg != destination {
-            self.set_reg(previous.reg, previous.value);
+        if previous.reg != 0 && previous.reg != destination {
+            self.regs[usize::from(previous.reg & 31)] = previous.value;
         }
     }
 }

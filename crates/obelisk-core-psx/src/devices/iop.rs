@@ -78,6 +78,19 @@ impl IopDevices {
         self.timing = Timing::new(video);
     }
 
+    // Neither DMA registers nor MDEC status change without a device or CPU
+    // transaction. cpu_budget ends before a DMA grant or the next device event.
+    pub(crate) fn stable_load(&self, address: u32, width: Width) -> Option<u32> {
+        let bytes = bytes(width);
+        let word = match address {
+            0x1f80_1044..=0x1f80_1047 => self.sio.stable_status()?,
+            0x1f80_1080..=0x1f80_10ff => self.dma.read(DmaRegister::decode(address & !3)?),
+            0x1f80_1824 if bytes == 4 => self.mdec.status(),
+            _ => return None,
+        };
+        Some((word >> ((address & 3) * 8)) & width_mask(bytes))
+    }
+
     /// Reads a physical peripheral address at the specified bus width.
     pub fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault> {
         let len = bytes(width);

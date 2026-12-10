@@ -14,6 +14,7 @@ unsafe extern "C" {
         copy: *const c_char,
         parallel_draw: *const c_char,
         batch_bytes: usize,
+        slot_count: u32,
         timing: *const *const c_char,
         scratch_bytes: usize,
     ) -> *mut c_void;
@@ -22,6 +23,9 @@ unsafe extern "C" {
         objects: *mut c_void,
         vram: *const u16,
         batch: *const crate::raster::Batch,
+        slot: u32,
+        seed_cache: bool,
+        cache_gap: *const usize,
         parts: *const [usize; 2],
         ranges: *const usize,
         transfer_rows: u32,
@@ -36,6 +40,7 @@ unsafe extern "C" {
         batch: *mut crate::raster::Batch,
         bytes: usize,
         receipts: *const usize,
+        cache_snapshot: bool,
     ) -> *const u16;
     fn ob_metal_stage(objects: *mut c_void, changed: *const u16, offset: usize, bytes: usize);
     fn ob_metal_encode(
@@ -50,9 +55,11 @@ unsafe extern "C" {
 
 pub struct Scanout {
     stats: Option<DrawStats>,
+    cache_live: bool,
     objects: NonNull<c_void>,
     render: Render,
-    pending: Option<NonNull<c_void>>,
+    pending: [Option<NonNull<c_void>>; crate::raster::DRAW_SLOTS],
+    cursor: usize,
 }
 
 // Metal objects can move between threads. Staging and submission both require
@@ -71,13 +78,22 @@ impl Scanout {
         .ok()?;
         #[cfg(not(feature = "gpu-timing"))]
         let serial = include_str!("metal/raster.metal");
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(feature = "geometry-timing")]
+        let serial = include_str!("metal/geometry_serial.metal");
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         let serial = include_str!("metal/timing_serial.metal");
         let raster = CString::new(serial).ok()?;
         let parallel_draw = CString::new(include_str!("metal/draw.metal")).ok()?;
         let fill = CString::new(include_str!("metal/fill.metal")).ok()?;
         let copy = CString::new(include_str!("metal/copy.metal")).ok()?;
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(feature = "geometry-timing")]
+        let timing = [
+            CString::new(include_str!("metal/geometry_bin.metal")).ok()?,
+            CString::new(include_str!("metal/geometry_prefix.metal")).ok()?,
+            CString::default(),
+            CString::new(include_str!("metal/geometry_shade.metal")).ok()?,
+        ];
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         let timing = [
             CString::new(include_str!("metal/timing_bin.metal")).ok()?,
             CString::new(include_str!("metal/timing_prefix.metal")).ok()?,
@@ -87,10 +103,15 @@ impl Scanout {
         #[cfg(feature = "gpu-timing")]
         let sources = timing.each_ref().map(|s| s.as_ptr());
         #[cfg(feature = "gpu-timing")]
-        let (timing_ptr, scratch_bytes) = (sources.as_ptr(), crate::raster::SCRATCH_BYTES);
+        let (timing_ptr, scratch_bytes) = (
+            sources.as_ptr(),
+            crate::raster::SCRATCH_BYTES + crate::raster::Batch::CACHE_END
+                - crate::raster::Batch::CACHE_START,
+        );
         #[cfg(not(feature = "gpu-timing"))]
         let (timing_ptr, scratch_bytes) = (core::ptr::null(), 0);
         Some(Self {
+            cache_live: false,
             objects: NonNull::new(unsafe {
                 ob_metal_create(
                     shader.as_ptr(),
@@ -99,13 +120,15 @@ impl Scanout {
                     copy.as_ptr(),
                     parallel_draw.as_ptr(),
                     size_of::<crate::raster::Batch>(),
+                    crate::raster::DRAW_SLOTS as u32,
                     timing_ptr,
                     scratch_bytes,
                 )
             })?,
             render,
             stats: profile.then(DrawStats::default),
-            pending: None,
+            pending: [None; crate::raster::DRAW_SLOTS],
+            cursor: 0,
         })
     }
 
@@ -114,7 +137,7 @@ impl Scanout {
     }
 
     pub fn stage(&mut self, vram: &[u16], uploads: &mut crate::raster::Batch) {
-        if self.pending.is_some() {
+        if self.pending.iter().any(Option::is_some) {
             return;
         }
         assert_eq!(vram.len(), 1024 * 512);
@@ -138,7 +161,7 @@ impl Scanout {
     }
 
     pub fn present(&mut self, width: u32, height: u32, display: [u32; 4]) -> bool {
-        if self.pending.is_some() {
+        if self.pending.iter().any(Option::is_some) {
             return false;
         }
         struct Frame {
@@ -188,7 +211,7 @@ impl Scanout {
 
 impl Drop for Scanout {
     fn drop(&mut self) {
-        if let Some(cb) = self.pending.take() {
+        for cb in self.pending.iter_mut().filter_map(Option::take) {
             unsafe {
                 ob_metal_wait(cb.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut());
             }
@@ -203,7 +226,7 @@ impl Scanout {
         vram: &[u16],
         batch: &mut crate::raster::Batch,
     ) -> Option<core::ops::Range<usize>> {
-        if self.pending.is_some() || vram.len() != 1024 * 512 {
+        if vram.len() != 1024 * 512 {
             return None;
         }
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
@@ -212,11 +235,31 @@ impl Scanout {
         let ranges = [upload.start * 2, upload.len() * 2];
         let passes = batch.timing_groups();
         let parts = batch.uploads();
-        self.pending = NonNull::new(unsafe {
+        let slot = self.cursor;
+        self.cursor = (slot + 1) % self.pending.len();
+        let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
+        if (seed || !upload.is_empty()) && !self.drain_slots() {
+            return None;
+        }
+        if !self.wait_slot(slot) {
+            return None;
+        }
+        self.pending[slot] = NonNull::new(unsafe {
             ob_metal_draw(
                 self.objects.as_ptr(),
                 vram.as_ptr(),
                 batch,
+                slot as u32,
+                seed,
+                if cfg!(feature = "geometry-timing") {
+                    [
+                        crate::raster::Batch::CACHE_START,
+                        crate::raster::Batch::CACHE_END,
+                    ]
+                } else {
+                    [0, 0]
+                }
+                .as_ptr(),
                 parts.as_ptr(),
                 ranges.as_ptr(),
                 batch.parallel_transfer_rows(),
@@ -226,17 +269,32 @@ impl Scanout {
                 passes.as_ref().map_or(core::ptr::null(), |p| p.as_ptr()),
             )
         });
-        if self.pending.is_some()
+        self.cache_live |= self.pending[slot].is_some();
+        if self.pending[slot].is_some()
             && let (Some(start), Some(stats)) = (start, &mut self.stats)
         {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
             stats.submitted(batch, ranges[1], parts);
         }
-        self.pending.map(|_| written)
+        self.pending[slot].map(|_| written)
     }
 }
 
 impl crate::raster::Rasterizer for Scanout {
+    fn snapshot_cache(&mut self, batch: &mut crate::raster::Batch) -> bool {
+        if self.pending.iter().any(Option::is_some) {
+            return false;
+        }
+        if self.cache_live {
+            let start = crate::raster::Batch::CACHE_START;
+            let range = [start, crate::raster::Batch::CACHE_END - start];
+            unsafe {
+                ob_metal_readback(self.objects.as_ptr(), batch, 0, range.as_ptr(), true);
+            }
+        }
+        true
+    }
+
     fn vram_visibility(&self) -> crate::raster::VramVisibility {
         if crate::raster::RESIDENT_VRAM {
             crate::raster::VramVisibility::OnCpuRead
@@ -246,7 +304,7 @@ impl crate::raster::Rasterizer for Scanout {
     }
 
     fn read_tiles(&mut self, vram: &mut [u16], tiles: &crate::raster::VramTiles) -> bool {
-        if self.pending.is_some() || vram.len() != 1024 * 512 {
+        if self.pending.iter().any(Option::is_some) || vram.len() != 1024 * 512 {
             return false;
         }
         // The single native writer has retired and the renderer lock excludes another submit.
@@ -257,6 +315,7 @@ impl crate::raster::Rasterizer for Scanout {
                     core::ptr::null_mut(),
                     0,
                     [0, 0].as_ptr(),
+                    false,
                 ),
                 vram.len(),
             )
@@ -285,7 +344,10 @@ impl crate::raster::Rasterizer for Scanout {
         let Some(written) = self.enqueue(vram, batch) else {
             return false;
         };
-        let bytes = if batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0 {
+        let bytes = if !cfg!(feature = "geometry-timing")
+            && batch.draw_groups == 0
+            && batch.parallel_transfer_rows() == 0
+        {
             batch.result_len()
         } else {
             0
@@ -325,18 +387,12 @@ impl crate::raster::Rasterizer for Scanout {
 }
 
 impl Scanout {
-    fn complete(
-        &mut self,
-        vram: &mut [u16],
-        written: core::ops::Range<usize>,
-        batch: *mut crate::raster::Batch,
-        bytes: usize,
-    ) -> bool {
-        if vram.len() != 1024 * 512 || written.end > vram.len() {
-            return false;
-        }
-        let Some(cb) = self.pending.take() else {
-            return false;
+    fn drain_slots(&mut self) -> bool {
+        (0..self.pending.len()).all(|i| self.wait_slot((self.cursor + i) % self.pending.len()))
+    }
+    fn wait_slot(&mut self, slot: usize) -> bool {
+        let Some(cb) = self.pending[slot].take() else {
+            return true;
         };
         let mut seconds = 0.0;
         let out = if self.stats.is_some() {
@@ -364,6 +420,28 @@ impl Scanout {
                 sampled.then_some(unfinished),
             );
         }
+        if seconds > 0.0
+            && let Some(stats) = &mut self.stats
+        {
+            stats.draw_ns += (seconds * 1e9) as u64;
+            stats.timed_draws += 1;
+        }
+        true
+    }
+    fn complete(
+        &mut self,
+        vram: &mut [u16],
+        written: core::ops::Range<usize>,
+        batch: *mut crate::raster::Batch,
+        bytes: usize,
+    ) -> bool {
+        if vram.len() != 1024 * 512 || written.end > vram.len() {
+            return false;
+        }
+        let start = self.stats.as_ref().map(|_| std::time::Instant::now());
+        if !self.drain_slots() {
+            return false;
+        }
         // The renderer owns this shared Metal buffer until Drop. The single
         // outstanding writer completed above and the next draw needs &mut self.
         let pixels = unsafe {
@@ -371,22 +449,22 @@ impl Scanout {
                 .as_ref()
                 .filter(|_| bytes != 0)
                 .map_or([0, 0], |b| b.receipt_range());
-            let ptr = ob_metal_readback(self.objects.as_ptr(), batch, bytes, receipts.as_ptr());
+            let ptr = ob_metal_readback(
+                self.objects.as_ptr(),
+                batch,
+                bytes,
+                receipts.as_ptr(),
+                false,
+            );
             core::slice::from_raw_parts(ptr, vram.len())
         };
         if !crate::raster::RESIDENT_VRAM {
             copy_vram(pixels, vram, written, None, self.stats.as_mut());
         } else if let Some(stats) = &mut self.stats {
-            stats.enclosing_bytes += (written.len() * size_of::<u16>()) as u64;
+            stats.enclosing_bytes += (written.len() * 2) as u64;
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;
-        }
-        if seconds > 0.0
-            && let Some(stats) = &mut self.stats
-        {
-            stats.draw_ns += (seconds * 1e9) as u64;
-            stats.timed_draws += 1;
         }
         true
     }

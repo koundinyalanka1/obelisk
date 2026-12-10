@@ -9,7 +9,10 @@ mod copy;
 mod cost;
 mod fifo;
 mod line;
-#[cfg(feature = "gpu-timing")]
+#[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
+mod lookahead;
+#[cfg(feature = "geometry-timing")]
+#[path = "gpu/geometry.rs"]
 mod lookahead;
 #[cfg(feature = "gpu-timing")]
 pub(crate) use lookahead::WAIT_COUNTERS;
@@ -241,10 +244,16 @@ struct Registers {
 struct Submission {
     #[cfg(feature = "gpu-timing")]
     preview: Option<lookahead::Preview>,
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     recording: Option<raster::OrderedDraws>,
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     stop_recording: bool,
+    #[cfg(feature = "geometry-timing")]
+    cache_seed: bool,
+    #[cfg(feature = "geometry-timing")]
+    pending_clear: u8,
+    #[cfg(feature = "geometry-timing")]
+    native_writes: bool,
     triangle_setup_ns: Option<u64>,
     visibility: raster::VramVisibility,
     dirty: raster::VramTiles,
@@ -264,14 +273,20 @@ impl Submission {
         #[cfg(not(any(test, feature = "reference")))]
         let renderer = None;
         Self {
+            #[cfg(feature = "geometry-timing")]
+            cache_seed: true,
+            #[cfg(feature = "geometry-timing")]
+            pending_clear: 0,
+            #[cfg(feature = "geometry-timing")]
+            native_writes: false,
             visibility: raster::VramVisibility::Immediate,
             dirty: raster::VramTiles::default(),
             renderer,
             #[cfg(feature = "gpu-timing")]
             preview: None,
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             recording: None,
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             stop_recording: false,
             triangle_setup_ns: None,
             batch: Batch::new(),
@@ -321,6 +336,21 @@ impl Submission {
     }
 
     fn publish(&mut self, vram: &mut [u16]) {
+        #[cfg(feature = "geometry-timing")]
+        {
+            if self.preview.is_some() && !self.cache_seed {
+                self.failed |= !self
+                    .renderer
+                    .as_mut()
+                    .unwrap()
+                    .snapshot_cache(&mut self.batch);
+            }
+            match self.pending_clear {
+                1 => self.batch.clear_texels(),
+                2 => self.batch.clear_cache(),
+                _ => {}
+            }
+        }
         if self.resident() {
             let tiles = core::mem::take(&mut self.dirty);
             self.read_dirty(vram, tiles);
@@ -417,7 +447,7 @@ impl Submission {
     }
 
     fn invalidate(&mut self, vram: &mut [u16], all: bool) {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         {
             if let Some(record) = &mut self.recording {
                 self.stop_recording |= !record.append_clear(all);
@@ -432,6 +462,11 @@ impl Submission {
                 return;
             }
         }
+        #[cfg(feature = "geometry-timing")]
+        if self.preview.is_some() {
+            self.pending_clear = self.pending_clear.max(if all { 2 } else { 1 });
+            return;
+        }
         self.finish_textures(vram);
         if all {
             self.batch.clear_cache();
@@ -443,7 +478,10 @@ impl Submission {
     fn finish_textures(&mut self, vram: &mut [u16]) {
         #[cfg(feature = "gpu-timing")]
         {
-            self.stop_recording |= self.recording.is_some();
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
+            {
+                self.stop_recording |= self.recording.is_some();
+            }
             self.finish_preview(vram);
         }
         if self
@@ -455,8 +493,26 @@ impl Submission {
         }
     }
 
+    #[cfg(feature = "geometry-timing")]
+    fn enqueue_transfer(&mut self, vram: &mut [u16]) {
+        self.batch.seed_cache = core::mem::take(&mut self.cache_seed);
+        self.native_writes = true;
+        self.dirty.mark(&self.batch);
+        if let Some(range) = self
+            .renderer
+            .as_mut()
+            .unwrap()
+            .enqueue(vram, &mut self.batch)
+        {
+            self.in_flight = Some((raster::VramTiles::default(), range));
+        } else {
+            self.failed = true;
+        }
+        self.batch.seed_cache = false;
+    }
+
     fn submit(&mut self, vram: &mut [u16]) {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         {
             if let Some(record) = &mut self.recording {
                 self.stop_recording |= !record.append(&self.batch);
@@ -475,6 +531,16 @@ impl Submission {
             {
                 return;
             }
+        }
+        #[cfg(feature = "geometry-timing")]
+        if self.preview.is_some() {
+            if self.batch.kind == raster::DRAW {
+                self.issue_draw(vram);
+            } else {
+                self.finish_preview(vram);
+                self.enqueue_transfer(vram);
+            }
+            return;
         }
         let count = self.batch.count as usize;
         let textured = self.batch.flags & raster::TEXTURED != 0;
@@ -567,7 +633,7 @@ impl Submission {
 }
 
 pub(crate) struct Gpu {
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     preview_decoder: Option<Box<Gpu>>,
     render: Submission,
     vram: Vec<u16>,
@@ -602,7 +668,7 @@ impl Gpu {
         vram.try_reserve_exact(VRAM_WIDTH * VRAM_HEIGHT).ok()?;
         vram.resize(VRAM_WIDTH * VRAM_HEIGHT, 0);
         Some(Self {
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             preview_decoder: None,
             render: Submission::new(),
             vram,
@@ -620,7 +686,7 @@ impl Gpu {
     }
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         self.observe_clock(lookahead::Boundary::Hazard);
         self.render.flush(&mut self.vram);
         self.render.publish(&mut self.vram);
@@ -634,10 +700,14 @@ impl Gpu {
         #[cfg(feature = "gpu-timing")]
         {
             self.render.preview = native_timing.then(lookahead::Preview::new);
-            self.preview_decoder = native_timing.then(Self::new).flatten().map(|mut decoder| {
-                decoder.render.recording = Some(raster::OrderedDraws::default());
-                Box::new(decoder)
-            });
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
+            {
+                self.preview_decoder =
+                    native_timing.then(Self::new).flatten().map(|mut decoder| {
+                        decoder.render.recording = Some(raster::OrderedDraws::default());
+                        Box::new(decoder)
+                    });
+            }
         }
         self.render.pending = hardware.then(raster::DrawList::default);
         self.render.renderer = Some(renderer);
@@ -659,7 +729,7 @@ impl Gpu {
     }
 
     pub(crate) fn finish_draws(&mut self) -> Result<(), BusFault> {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         self.observe_clock(lookahead::Boundary::Hazard);
         self.render.flush(&mut self.vram);
         if self.render.failed {
@@ -689,6 +759,12 @@ impl Gpu {
         #[cfg(feature = "gpu-timing")]
         self.render.finish_preview(&mut self.vram);
         self.render.resolve(&mut self.vram);
+        #[cfg(feature = "geometry-timing")]
+        {
+            self.render.cache_seed = true;
+            self.render.pending_clear = 0;
+            self.render.native_writes = false;
+        }
         self.render.dirty = raster::VramTiles::default();
         self.render.failed = false;
         if let Some(list) = &mut self.render.pending {
@@ -712,7 +788,7 @@ impl Gpu {
     /// running: GPUSTAT bit 27 stayed set and GPUREAD went on returning the
     /// rectangle after either reset (07SRS, gputime 15GRS).
     fn command_reset(&mut self) {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         self.forget_clock();
         self.fifo.clear();
         self.busy = 0;
@@ -795,7 +871,7 @@ impl Gpu {
     /// GPUSTAT with bits 13 and 31 taken from the beam. Bit 31 is the
     /// parity of the VRAM row on display, zero during VBlank.
     pub(crate) fn status_at(&mut self, beam: Beam) -> u32 {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         if self.fifo.is_empty() && matches!(self.regs.packet, Packet::Command) {
             self.observe_if_uncertain(lookahead::Boundary::Status);
         }
@@ -852,7 +928,7 @@ impl Gpu {
     /// the word directly, and a word written behind others only queues.
     pub(crate) fn write_gp0(&mut self, word: u32) -> Result<(), BusFault> {
         if self.fifo.is_empty() {
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             if !(self.framer == Framer::Command && skips_queue(word)) {
                 self.observe_if_uncertain(lookahead::Boundary::Write);
             }
@@ -879,7 +955,7 @@ impl Gpu {
     }
 
     pub(crate) fn ticks_to_event(&self) -> u32 {
-        #[cfg(feature = "gpu-timing")]
+        #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         if let Some(earliest) = self.fifo_deadline() {
             return earliest.max(1);
         }
@@ -889,7 +965,7 @@ impl Gpu {
     /// Lets `ticks` system clock ticks of GPU time pass.
     pub(crate) fn advance(&mut self, mut ticks: u32) -> Result<(), BusFault> {
         while self.busy != 0 {
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             if self
                 .fifo_deadline()
                 .is_some_and(|earliest| ticks >= earliest)
@@ -900,7 +976,7 @@ impl Gpu {
                 self.busy -= ticks;
                 return Ok(());
             }
-            #[cfg(feature = "gpu-timing")]
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             self.forget_clock();
             ticks -= self.busy;
             self.busy = 0;
@@ -1069,8 +1145,7 @@ impl Gpu {
             }
             Packet::Size { rectangle, origin } => {
                 if matches!(rectangle, Rectangle::Upload | Rectangle::Readback) {
-                    self.render.finish_textures(&mut self.vram);
-                    self.render.batch.clear_texels();
+                    self.clear_transfer_texels();
                 }
                 self.regs.packet = match rectangle {
                     Rectangle::Fill(color) => {
@@ -1129,11 +1204,40 @@ impl Gpu {
         }
     }
 
+    fn clear_transfer_texels(&mut self) {
+        #[cfg(feature = "geometry-timing")]
+        self.render.invalidate(&mut self.vram, false);
+        #[cfg(not(feature = "geometry-timing"))]
+        {
+            self.render.finish_textures(&mut self.vram);
+            self.render.batch.clear_texels();
+        }
+    }
+
     fn flush_upload(&mut self) {
-        self.render.flush(&mut self.vram);
-        // Upload ranges can enclose untouched rows. Preserve GPU writes in
-        // those rows before editing the CPU mirror or testing destination masks.
-        self.publish_vram();
+        #[cfg(feature = "geometry-timing")]
+        if self.render.preview.is_none()
+            || self.render.native_writes
+            || self
+                .render
+                .preview
+                .as_ref()
+                .is_some_and(|p| !p.draws.is_empty())
+        {
+            self.render.flush(&mut self.vram);
+            if self.render.resident() {
+                let tiles = core::mem::take(&mut self.render.dirty);
+                self.render.read_dirty(&mut self.vram, tiles);
+                self.render.native_writes = false;
+            }
+        }
+        #[cfg(not(feature = "geometry-timing"))]
+        {
+            self.render.flush(&mut self.vram);
+            // Upload ranges can enclose untouched rows. Preserve GPU writes in
+            // those rows before editing the CPU mirror or testing destination masks.
+            self.publish_vram();
+        }
         let UploadBuffer {
             row,
             x,
@@ -1304,14 +1408,14 @@ impl Gpu {
 }
 
 impl crate::devices::dma::GpuPort for Gpu {
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     fn wants_draw_preview(&self) -> bool {
         self.preview_decoder.is_some()
             && self.render.preview.as_ref().is_some_and(|p| {
                 (p.draws.is_empty() || p.draws.consumed == p.draws.len()) && p.can_retry
             })
     }
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     fn preview_words(&mut self, words: impl Iterator<Item = u32>) {
         self.preview_dma_words(words);
     }
@@ -1414,6 +1518,12 @@ impl emu_common::state::State for Gpu {
         self.field.state(stream)?;
         self.second_megabyte.state(stream)?;
         if stream.reading() {
+            #[cfg(feature = "geometry-timing")]
+            {
+                self.render.cache_seed = true;
+                self.render.pending_clear = 0;
+                self.render.native_writes = false;
+            }
             self.render.dirty = raster::VramTiles::default();
         } else {
             self.publish_vram();

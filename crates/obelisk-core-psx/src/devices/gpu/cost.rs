@@ -88,7 +88,7 @@ impl Meter {
         Self::ticks(core::mem::take(&mut self.0))
     }
 
-    #[cfg(feature = "gpu-timing")]
+    #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
     pub(super) fn units(&self) -> u64 {
         self.0
     }

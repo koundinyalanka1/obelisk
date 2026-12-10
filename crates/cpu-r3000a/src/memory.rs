@@ -1,7 +1,7 @@
 use crate::{Bus, Cpu, Effect, Fault, PlainMemory, Width};
 
 impl Cpu {
-    #[inline]
+    #[inline(always)]
     pub(super) fn plain_memory(
         &self,
         bus: &mut impl PlainMemory,
@@ -11,22 +11,68 @@ impl Cpu {
         if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {
             return Err(Fault::Unsupported);
         }
-        let base = self.reg(((word >> 21) & 31) as u8);
+        let base = self.regs[((word >> 21) & 31) as usize];
         let address = base.wrapping_add_signed(i32::from(word as i16));
         let rt = ((word >> 16) & 31) as u8;
-        if matches!(op, 0x23 | 0x2b) && !self.isolated() {
-            self.check_data_address(address, 3, op == 0x2b)?;
-            if let Some(bytes) = bus.ram_word_mut(address) {
-                if op == 0x2b {
-                    *bytes = self.reg(rt).to_le_bytes();
+        let alignment = match op {
+            0x21 | 0x25 | 0x29 => 1,
+            0x23 | 0x2b => 3,
+            _ => 0,
+        };
+        self.check_data_address(address, alignment, op >= 0x28)?;
+        if !self.isolated()
+            && let Some(bytes) = bus.ram_word_mut(address & !3)
+        {
+            let lane = (address & 3) * 8;
+            let t = self.regs[rt as usize];
+            let word = u32::from_le_bytes(*bytes);
+            let shifted = word >> lane;
+            let value = match op {
+                0x20 => shifted as i8 as i32 as u32,
+                0x21 => shifted as i16 as i32 as u32,
+                0x23 => word,
+                0x24 => shifted & 255,
+                0x25 => shifted & 65535,
+                0x22 | 0x26 => {
+                    let old = if rt != 0 && self.pending.reg == rt {
+                        self.pending.value
+                    } else {
+                        t
+                    };
+                    if op == 0x22 {
+                        let shift = 24 - lane;
+                        (word << shift) | (old & !(u32::MAX << shift))
+                    } else {
+                        (word >> lane) | (old & !(u32::MAX >> lane))
+                    }
+                }
+                _ => {
+                    let (value, mask) = match op {
+                        0x28 => (t << lane, 255 << lane),
+                        0x29 => (t << lane, 65535 << lane),
+                        0x2a => (t >> (24 - lane), u32::MAX >> (24 - lane)),
+                        0x2e => (t << lane, u32::MAX << lane),
+                        _ => (t, u32::MAX),
+                    };
+                    *bytes = ((word & !mask) | (value & mask)).to_le_bytes();
                     return Ok(Effect::Next);
                 }
-                let value = if rt == 0 {
-                    0
-                } else {
-                    u32::from_le_bytes(*bytes)
+            };
+            return Ok(Effect::Load(rt, if rt == 0 { 0 } else { value }));
+        }
+        if matches!(op, 0x20 | 0x21 | 0x23..=0x25) {
+            let width = match op {
+                0x20 | 0x24 => Width::Byte,
+                0x21 | 0x25 => Width::Half,
+                _ => Width::Word,
+            };
+            if let Some(value) = bus.stable_load(address, width) {
+                let value = match op {
+                    0x20 => value as i8 as i32 as u32,
+                    0x21 => value as i16 as i32 as u32,
+                    _ => value,
                 };
-                return Ok(Effect::Load(rt, value));
+                return Ok(Effect::Load(rt, if rt == 0 { 0 } else { value }));
             }
         }
         if !bus.is_ram(address) {

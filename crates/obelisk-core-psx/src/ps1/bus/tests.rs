@@ -890,3 +890,93 @@ fn ps2_compatibility_io_matches_the_ps1_bus_and_dma_memory_writes() {
         assert_eq!(iop.read(addr, Half), Err(Unsupported));
     }
 }
+
+#[test]
+fn event_bounded_periods_preserve_load_and_branch_delays() {
+    use cpu_r3000a::{Cpu, Step};
+    use emu_common::state::{State, Stream};
+
+    // The load in the branch delay slot remains pending on the next iteration.
+    // The second loop changes a register on every trip; the third writes RAM.
+    for (first, delay) in [
+        (0x0060_2021, 0x8c43_0000), // addu r4,r3,zero / lw r3,0(r2)
+        (0x2463_0001, 0x0000_0000), // addiu r3,r3,1 / nop
+        (0xac43_0000, 0x2463_0001), // sw r3,0(r2) / addiu r3,r3,1
+    ] {
+        let make_bus = || {
+            let mut bus = Ps1Bus::new().unwrap();
+            for (at, word) in [
+                (0, first),
+                (4, 0x1000_fffe),
+                (8, delay),
+                (0x400, 0x1234_5678),
+            ] {
+                bus.write(at, Word, word).unwrap();
+            }
+            bus
+        };
+        let (mut actual, mut reference) = (Cpu::new(0), Cpu::new(0));
+        let (mut bus, mut reference_bus) = (make_bus(), make_bus());
+        for cpu in [&mut actual, &mut reference] {
+            cpu.set_reg(2, 0x400);
+        }
+        for budget in [1, 52, 373, 48, 49, 50] {
+            assert_eq!(actual.run_plain(&mut bus, budget), budget);
+            for _ in 0..budget {
+                assert_eq!(reference.step(&mut reference_bus), Step::Retired);
+            }
+            let saved = |cpu: &mut Cpu| {
+                let mut state = [0; 256];
+                cpu.state(&mut Stream::Write(&mut state)).unwrap();
+                state
+            };
+            assert_eq!(saved(&mut actual), saved(&mut reference));
+            assert_eq!(bus.read(0x400, Word), reference_bus.read(0x400, Word));
+        }
+    }
+}
+
+#[test]
+fn batched_memory_matches_scalar_byte_half_and_unaligned_transfers() {
+    use cpu_r3000a::{Cpu, Step};
+    use emu_common::state::{State, Stream};
+    let mut batched = Ps1Bus::new().unwrap();
+    let mut scalar = Ps1Bus::new().unwrap();
+    for base in [0x8000_0400, 0xa000_0400, SCRATCH_BASE] {
+        for op in [
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x28, 0x29, 0x2a, 0x2b, 0x2e,
+        ] {
+            for lane in 0..4 {
+                let align = match op {
+                    0x21 | 0x25 | 0x29 => 1,
+                    0x23 | 0x2b => 3,
+                    _ => 0,
+                };
+                if lane & align != 0 {
+                    continue;
+                }
+                let mut states = [[0; 256]; 2];
+                for (index, bus) in [&mut batched, &mut scalar].into_iter().enumerate() {
+                    let load = 0x8c43_0000; // lw r3,0(r2)
+                    let access = (op << 26) | (2 << 21) | (3 << 16) | lane;
+                    for (at, word) in [(0, load), (4, access), (8, 0), (base, 0x9182_f4c5)] {
+                        bus.write(at, Word, word).unwrap();
+                    }
+                    let mut cpu = Cpu::new(0);
+                    cpu.set_reg(2, base);
+                    cpu.set_reg(3, 0x7132_8536);
+                    if index == 0 {
+                        assert_eq!(cpu.run_plain(bus, 3), 3);
+                    } else {
+                        for _ in 0..3 {
+                            assert_eq!(cpu.step(bus), Step::Retired);
+                        }
+                    }
+                    cpu.state(&mut Stream::Write(&mut states[index])).unwrap();
+                }
+                assert_eq!(states[0], states[1], "op {op:x} lane {lane}");
+                assert_eq!(batched.read(base, Word), scalar.read(base, Word));
+            }
+        }
+    }
+}

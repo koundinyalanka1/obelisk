@@ -192,6 +192,18 @@ impl Sio0 {
         }
     }
 
+    pub(crate) fn stable_status(&self) -> Option<u32> {
+        // TX ready can rise one bit into the current byte, before the byte/ACK
+        // deadline. Scalar reads cover that interval.
+        if self.shifting.is_some()
+            && self.pending.is_none()
+            && self.byte_ticks - self.shift_ticks < self.bit_ticks
+        {
+            return None;
+        }
+        Some(self.status())
+    }
+
     fn status(&self) -> u32 {
         let tx_ready = self.pending.is_none()
             && (self.shifting.is_none() || self.byte_ticks - self.shift_ticks >= self.bit_ticks);

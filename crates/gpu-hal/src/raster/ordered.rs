@@ -32,6 +32,7 @@ pub struct OrderedDraws {
     pub consumed: usize,
     count: usize,
     pixels: u32,
+    tag_columns: [[u32; 2]; 2],
     writes: VramTiles,
 }
 
@@ -42,6 +43,7 @@ impl Default for OrderedDraws {
             consumed: 0,
             count: 0,
             pixels: 0,
+            tag_columns: [[0; 2]; 2],
             writes: VramTiles::default(),
         };
         list.reset();
@@ -55,6 +57,7 @@ impl OrderedDraws {
         self.batch.clut = 0;
         self.count = 0;
         self.pixels = 0;
+        self.tag_columns = [[0; 2]; 2];
         self.writes = VramTiles::default();
         self.consumed = 0;
     }
@@ -72,15 +75,37 @@ impl OrderedDraws {
         if draw.kind != DRAW || self.count == MAX_DRAWS || end > ROW_LIMIT {
             return false;
         }
-        let pixels = draw.rows[..draw.count as usize]
-            .iter()
-            .map(|r| r.length)
-            .sum::<u32>();
+        let pixels = if cfg!(feature = "geometry-timing") && draw.flags & TEXTURED == 0 {
+            0
+        } else {
+            draw.rows[..draw.count as usize]
+                .iter()
+                .map(|r| r.length)
+                .sum()
+        };
         if self.pixels + pixels >= 32768
             || (draw.flags & TEXTURED != 0
                 && (draw.writes_texture_source() || self.writes.overlaps_source(draw)))
         {
             return false;
+        }
+        if cfg!(feature = "geometry-timing") && pixels != 0 {
+            // Against 4-bit mapping only the low five tag bits and the VRAM
+            // half can collide with the alternate mapping. One bit represents
+            // every tag column the texture window could access on this page.
+            let depth = ((draw.mode >> 7) & 3).min(2);
+            let format = usize::from(depth != 0);
+            let half = ((draw.mode >> 4) & 1) as usize;
+            let page = draw.mode & 15;
+            let columns = if depth == 0 {
+                15u32.rotate_left(4 * page)
+            } else {
+                (if depth == 1 { 15u32 } else { 255u32 }).rotate_left(2 * page)
+            };
+            if self.tag_columns[half][1 - format] & columns != 0 {
+                return false;
+            }
+            self.tag_columns[half][format] |= columns;
         }
         self.writes.mark(draw);
         self.add_rows(draw, &draw.rows[..draw.count as usize], pixels);
@@ -194,23 +219,53 @@ impl OrderedDraws {
     pub fn prepare(&mut self) {
         self.batch.kind = PARALLEL_ORDERED;
         let (mut first, mut ordinal, mut epoch) = (0, 0u32, 0u32);
+        let mut prior_selector = None;
+        let mut palette_head = 0u32;
+        let mut representative = 0usize;
+        let mut anchors = [0u32; 1024];
         for command in 0..self.count {
+            if cfg!(feature = "geometry-timing") {
+                let header = self.batch.materials.commands()[command];
+                let depth = (header[1] >> 7) & 3;
+                let selector = (depth, header[4]);
+                let clear = header[5] & CLEAR_PALETTE != 0;
+                let indexed = header[5] & TEXTURED != 0 && depth < 2;
+                if clear || (indexed && Some(selector) != prior_selector) {
+                    if palette_head == 0 {
+                        palette_head = command as u32 + 1;
+                    } else {
+                        self.batch.materials.commands_mut()[representative][9] = command as u32 + 1;
+                    }
+                    representative = command;
+                    prior_selector = indexed.then_some(selector);
+                }
+            }
             let h = &mut self.batch.materials.commands_mut()[command];
             let end = h[0] as usize;
             if h[5] & CLEAR_TEXELS != 0 {
                 epoch += 1;
             }
             h[2] = (h[2] & 3) | (epoch << 16);
+            if cfg!(feature = "geometry-timing") {
+                h[8] = representative as u32;
+                h[9] = 0;
+            }
             h[6] = 0;
             h[7] = 0;
             let textured = h[5] & TEXTURED != 0;
-            for (index, row) in self.batch.materials.indices[first..end]
+            for (offset, (index, row)) in self.batch.materials.indices[first..end]
                 .iter_mut()
                 .zip(&mut self.batch.rows[first..end])
+                .enumerate()
             {
                 *index = ordinal | ((command as u32) << 15);
                 if textured {
-                    ordinal += row.length;
+                    let limit = ordinal + row.length;
+                    if cfg!(feature = "geometry-timing") {
+                        anchors[ordinal.div_ceil(32) as usize..limit.div_ceil(32) as usize]
+                            .fill((first + offset) as u32);
+                    }
+                    ordinal = limit;
                 }
                 row.transparent = 0;
             }
@@ -229,11 +284,19 @@ impl OrderedDraws {
         }
         self.batch.mask = active as u32;
         self.batch.window = ordinal;
-        self.batch.mode = if ordinal >= 2048 {
-            ordinal.div_ceil(512)
+        if cfg!(feature = "geometry-timing") {
+            self.batch.mode = palette_head;
+            let base = self.count * 16;
+            let n = ordinal.div_ceil(32) as usize;
+            self.batch.materials.entries.as_flattened_mut()[base..base + n]
+                .copy_from_slice(&anchors[..n]);
         } else {
-            1
-        };
+            self.batch.mode = if ordinal >= 2048 {
+                ordinal.div_ceil(512)
+            } else {
+                1
+            };
+        }
         self.batch.color = epoch;
     }
 
@@ -356,6 +419,47 @@ mod tests {
         assert!(list.append(&draw));
         draw.rows[0] = Span::new(400 * 1024 + 16, 2);
         assert!(!list.append(&draw));
+    }
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn palette_transitions_and_texel_workgroups_follow_draw_order() {
+        let mut list = OrderedDraws::default();
+        let mut draw = Batch::new();
+        draw.begin(DRAW, 0, 0);
+        draw.flags = TEXTURED;
+        draw.push(Span::new(400 * 1024, 17));
+        assert!(list.append(&draw));
+        assert!(list.append(&draw));
+        assert!(list.append_clear(true));
+        assert!(list.append(&draw));
+        draw.flags = 0;
+        assert!(list.append(&draw));
+        draw.flags = TEXTURED;
+        draw.clut = 1;
+        assert!(list.append(&draw));
+        list.prepare();
+        let headers = list.batch.materials.commands();
+        assert_eq!(list.batch.mode, 1);
+        assert_eq!(
+            [headers[0][9], headers[2][9], headers[3][9], headers[5][9]],
+            [3, 4, 6, 0]
+        );
+        assert_eq!(
+            [headers[0][8], headers[1][8], headers[3][8], headers[5][8]],
+            [0, 0, 3, 5]
+        );
+        // Four textured spans cover 68 texels. The untextured span occupies
+        // row slot 3 and contributes no texture addresses.
+        let start = 6 * 16;
+        assert_eq!(
+            &list.batch.materials.entries.as_flattened()[start..start + 3],
+            &[0, 1, 4]
+        );
+        draw.mode = 1 << 7;
+        assert!(!list.append(&draw)); // the two texture depths can alias one tag
+        draw.mode |= 4;
+        assert!(list.append(&draw)); // disjoint tag columns
     }
 
     #[test]

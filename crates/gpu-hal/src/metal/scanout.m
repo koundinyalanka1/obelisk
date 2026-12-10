@@ -7,9 +7,8 @@ static id<MTLComputePipelineState> rasterPipeline(id<MTLDevice> device, const ch
     return function ? [device newComputePipelineStateWithFunction:function error:NULL] : nil;
 }
 
-// The retained objects live until the session ends. A single staging buffer
-// suffices because the frame sink waits for the command buffer to finish.
-void *ob_metal_create(const char *source, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes, const char *const *timing, size_t scratchBytes) {
+// The session owns one input buffer per in-flight command buffer.
+void *ob_metal_create(const char *source, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes, unsigned slotCount, const char *const *timing, size_t scratchBytes) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return NULL;
@@ -27,18 +26,25 @@ void *ob_metal_create(const char *source, const char *raster, const char *fill, 
         id<MTLComputePipelineState> copyPipeline = rasterPipeline(device, copy, @"ps1_copy");
         id<MTLComputePipelineState> parallel = rasterPipeline(device, parallelDraw, @"ps1_draw");
         id<MTLCommandQueue> queue = [device newCommandQueue];
-        id<MTLBuffer> batch = [device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared];
+        NSMutableArray *batch = [NSMutableArray arrayWithCapacity:slotCount];
+        for (unsigned i = 0; i < slotCount; ++i) {
+            id<MTLBuffer> input = [device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared];
+            if (!input) return NULL;
+            [batch addObject:input];
+        }
         if (!pipeline || !vram || !draw || !queue || !batch || !fillPipeline || !copyPipeline || !parallel) return NULL;
         NSMutableArray *resources = [@[pipeline, vram, draw, queue, batch, fillPipeline, parallel, copyPipeline] mutableCopy];
         if (timing) {
             NSArray *names = @[@"ps1_timing_bin", @"ps1_timing_prefix", @"ps1_timing_resolve", @"ps1_timing_shade"];
             for (unsigned i = 0; i < 4; ++i) {
+                if (!timing[i][0]) { [resources addObject:[NSNull null]]; continue; }
                 id<MTLComputePipelineState> pass = rasterPipeline(device, timing[i], names[i]);
                 if (!pass) return NULL;
                 [resources addObject:pass];
             }
-            id<MTLBuffer> scratch = [device newBufferWithLength:scratchBytes options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> scratch = [device newBufferWithLength:scratchBytes options:MTLResourceStorageModeShared];
             if (!scratch) return NULL;
+            memset(scratch.contents, 0, scratchBytes);
             [resources addObject:scratch];
         }
         return (__bridge_retained void *)resources;
@@ -84,15 +90,23 @@ double ob_metal_finished_duration(void *command) {
         ? cb.GPUEndTime - cb.GPUStartTime : 0;
 }
 
-void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, const size_t parts[3][2], const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset, const uint32_t *timingGroups) {
+void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, unsigned slot, bool seedCache, const size_t cacheGap[2], const size_t parts[3][2], const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset, const uint32_t *timingGroups) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
-        id<MTLBuffer> pixels = resources[1], spans = resources[4];
+        id<MTLBuffer> pixels = resources[1], spans = resources[4][slot];
         id<MTLCommandQueue> queue = resources[3];
         memcpy((uint8_t *)pixels.contents + ranges[0], (uint8_t *)vram + ranges[0], ranges[1]);
+        if (seedCache) {
+            id<MTLBuffer> scratch = resources[12];
+            memcpy(scratch.contents, (const uint8_t *)batch + cacheGap[0], cacheGap[1]-cacheGap[0]);
+        }
         for (unsigned i = 0; i < 3; ++i) {
             size_t offset = parts[i][0], length = parts[i][1];
             if (offset > spans.length || length > spans.length - offset) return NULL;
+            if (i==0 && cacheGap[1]) {
+                memcpy(spans.contents,batch,cacheGap[0]);
+                offset=cacheGap[1]; length=parts[0][1]-offset;
+            }
             memcpy((uint8_t *)spans.contents + offset, (const uint8_t *)batch + offset, length);
         }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -106,7 +120,7 @@ void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, cons
             [encoder setBuffer:pixels offset:0 atIndex:0];
             [encoder setBuffer:spans offset:0 atIndex:1];
             if (drawGroups || timingGroups) [encoder setBuffer:spans offset:materialOffset atIndex:3];
-            if (timingGroups) [encoder setBuffer:resources[12] offset:0 atIndex:4];
+            if (resources.count > 12) [encoder setBuffer:resources[12] offset:0 atIndex:4];
             [encoder dispatchThreadgroups:MTLSizeMake(groups ? groups : 1,1,1)
                     threadsPerThreadgroup:MTLSizeMake((drawGroups || timingGroups) ? 32 : (transferRows ? 64 : 1),1,1)];
             [encoder endEncoding];
@@ -127,12 +141,16 @@ bool ob_metal_wait(void *command, double *gpuSeconds, bool *unfinished) {
     }
 }
 
-const uint16_t *ob_metal_readback(void *objects, void *batch, size_t bytes, const size_t receipts[2]) {
+const uint16_t *ob_metal_readback(void *objects, void *batch, size_t bytes, const size_t receipts[2], bool cacheSnapshot) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
-        id<MTLBuffer> pixels = resources[1], spans = resources[4];
+        id<MTLBuffer> pixels = resources[1], spans = resources[4][0];
         if (bytes) memcpy(batch, spans.contents, bytes);
-        if (receipts[1]) memcpy((char *)batch + receipts[0], (char *)spans.contents + receipts[0], receipts[1]);
+        if (receipts[1]) {
+            id<MTLBuffer> source = cacheSnapshot ? resources[12] : spans;
+            size_t offset = cacheSnapshot ? 0 : receipts[0];
+            memcpy((uint8_t *)batch + receipts[0], (uint8_t *)source.contents + offset, receipts[1]);
+        }
         return pixels.contents;
     }
 }

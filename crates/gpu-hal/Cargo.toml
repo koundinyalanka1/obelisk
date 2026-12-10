@@ -12,6 +12,7 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [features]
+geometry-timing = ["gpu-timing", "resident-vram"]
 resident-vram = []
 reference = []
 gpu-timing = []

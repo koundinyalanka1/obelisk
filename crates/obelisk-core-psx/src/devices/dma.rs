@@ -126,6 +126,8 @@ pub(crate) struct Dma {
     dpcr: u32,
     dicr: u32,
     armed: bool,
+    candidates: [Port; 6],
+    candidate_count: usize,
     cpu_turn: bool,
     clock: u64,
     irq_edge: bool,
@@ -148,6 +150,8 @@ impl Dma {
             dpcr: 0x0765_4321,
             dicr: 0,
             armed: false,
+            candidates: [Port::Gpu; 6],
+            candidate_count: 0,
             cpu_turn: false,
             clock: 0,
             irq_edge: false,
@@ -210,12 +214,31 @@ impl Dma {
     }
 
     fn update_armed(&mut self) {
-        self.armed = self.enabled(Port::MdecIn)
-            || self.enabled(Port::MdecOut)
-            || self.enabled(Port::Gpu)
-            || self.enabled(Port::Cd)
-            || self.enabled(Port::Spu)
-            || self.enabled(Port::Otc);
+        // CHCR and DPCR determine the candidate order. Device requests and
+        // chopping deadlines still have to be sampled at each arbitration.
+        let mut count = 0;
+        for port in [
+            Port::MdecIn,
+            Port::MdecOut,
+            Port::Gpu,
+            Port::Cd,
+            Port::Spu,
+            Port::Otc,
+        ] {
+            if self.enabled(port) {
+                self.candidates[count] = port;
+                count += 1;
+            }
+        }
+        self.candidates[..count].sort_unstable_by_key(|port| {
+            let channel = port.number();
+            (
+                (self.dpcr >> (4 * channel)) & 7,
+                core::cmp::Reverse(channel),
+            )
+        });
+        self.candidate_count = count;
+        self.armed = count != 0;
         if !self.armed {
             self.cpu_turn = false;
         }
@@ -246,10 +269,8 @@ impl Dma {
             .unwrap_or(u32::MAX)
     }
 
+    #[inline(always)]
     fn eligible(&self, port: Port, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> bool {
-        if !self.enabled(port) {
-            return false;
-        }
         let ch = &self.channels[port as usize];
         if self.clock < ch.resume_at {
             return false;
@@ -268,18 +289,10 @@ impl Dma {
     }
 
     fn select(&self, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> Option<Port> {
-        // Equal priority goes to the higher-numbered channel.
-        [
-            Port::Otc,
-            Port::Spu,
-            Port::Cd,
-            Port::Gpu,
-            Port::MdecOut,
-            Port::MdecIn,
-        ]
-        .into_iter()
-        .filter(|&port| self.eligible(port, gpu, spu, cd, mdec))
-        .min_by_key(|port| (self.dpcr >> (port.number() * 4)) & 7)
+        self.candidates[..self.candidate_count]
+            .iter()
+            .copied()
+            .find(|&p| self.eligible(p, gpu, spu, cd, mdec))
     }
 
     fn stop(&mut self, port: Port) {
@@ -490,4 +503,55 @@ emu_common::state_fields!(
     resume_at
 );
 
-emu_common::state_fields!(Dma, channels, dpcr, dicr, armed, cpu_turn, clock, irq_edge);
+impl emu_common::state::State for Dma {
+    fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.channels.state(stream)?;
+        self.dpcr.state(stream)?;
+        self.dicr.state(stream)?;
+        self.armed.state(stream)?;
+        self.cpu_turn.state(stream)?;
+        self.clock.state(stream)?;
+        self.irq_edge.state(stream)?;
+        if stream.reading() {
+            let armed = self.armed;
+            self.update_armed();
+            if self.armed != armed {
+                return Err(emu_common::state::InvalidState);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod arbitration_tests {
+    use super::*;
+    use emu_common::state::{State, Stream};
+
+    #[test]
+    fn channel_order_follows_priority_enable_and_state_restore() {
+        let mut dma = Dma::new();
+        for port in [Port::Gpu, Port::Spu, Port::Otc] {
+            dma.write(Register::Control(port), BUSY, u32::MAX);
+        }
+        let priorities = (8 << 24) | (12 << 16) | (8 << 8);
+        dma.write(Register::Priority, priorities, u32::MAX);
+        fn order(dma: &Dma) -> Vec<u32> {
+            dma.candidates[..dma.candidate_count]
+                .iter()
+                .map(|p| p.number())
+                .collect()
+        }
+        assert_eq!(order(&dma), [6, 2, 4]); // equal priority goes to the higher channel
+        let mut saved = [0; 512];
+        dma.state(&mut Stream::Write(&mut saved)).unwrap();
+        dma.write(Register::Priority, 0, u32::MAX);
+        assert!(!dma.armed());
+        dma.state(&mut Stream::Read(&saved)).unwrap();
+        assert_eq!(order(&dma), [6, 2, 4]);
+        dma.write(Register::Priority, 15 << 24, 15 << 24);
+        assert_eq!(order(&dma), [2, 4, 6]);
+        dma.write(Register::Control(Port::Gpu), 0, BUSY);
+        assert_eq!(order(&dma), [4, 6]);
+    }
+}

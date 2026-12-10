@@ -71,6 +71,19 @@ fn cpu_deadlines_include_the_byte_and_both_ack_edges() {
 }
 
 #[test]
+fn status_fast_path_excludes_the_mid_byte_tx_ready_transition() {
+    let mut sio = port(0);
+    assert_eq!(sio.stable_status(), Some(status(&mut sio)));
+    sio.write(0, 1, 0x01).unwrap();
+    assert_eq!(sio.stable_status(), None);
+    sio.advance(BYTE / 8 - 1).unwrap();
+    assert_eq!(sio.stable_status(), None);
+    sio.advance(1).unwrap();
+    assert_eq!(sio.stable_status(), Some(status(&mut sio)));
+    assert_ne!(sio.stable_status().unwrap() & 1, 0);
+}
+
+#[test]
 fn a_digital_pad_answers_42h_with_its_id_and_active_low_switches() {
     let mut sio = port(0);
     sio.set_pad(0, Some(CROSS | START | L3));

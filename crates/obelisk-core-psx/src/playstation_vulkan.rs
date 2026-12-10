@@ -144,6 +144,13 @@ impl Context {
 }
 
 impl Rasterizer for Context {
+    fn snapshot_cache(&mut self, batch: &mut Batch) -> bool {
+        // The last pre-callback snapshot is still valid before the new device's first draw.
+        self.active
+            .as_mut()
+            .is_none_or(|a| a.renderer.snapshot_cache(batch))
+    }
+
     fn vram_visibility(&self) -> gpu_hal::raster::VramVisibility {
         if gpu_hal::raster::RESIDENT_VRAM {
             gpu_hal::raster::VramVisibility::BeforeFrontend

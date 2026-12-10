@@ -76,6 +76,18 @@ struct Output {
     size: [u32; 2],
 }
 
+use crate::raster::DRAW_SLOTS;
+
+#[derive(Default)]
+struct DrawSlot {
+    work: Buffer,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    queries: vk::QueryPool,
+    set: vk::DescriptorSet,
+    pending: bool,
+}
+
 pub struct Renderer {
     api: VulkanInterface,
     device: Device,
@@ -84,6 +96,8 @@ pub struct Renderer {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     vram: Buffer,
+    parked: [DrawSlot; DRAW_SLOTS - 1],
+    cursor: usize,
     work: Buffer,
     #[cfg(feature = "gpu-timing")]
     scratch: Buffer,
@@ -100,6 +114,7 @@ pub struct Renderer {
     scanout: vk::Pipeline,
     outputs: [Output; 8],
     needs_vram: bool,
+    cache_live: bool,
     draw_pending: bool,
     readback: Readback,
     stats: Option<DrawStats>,
@@ -133,6 +148,7 @@ impl Renderer {
         }
         let memory = unsafe { instance.get_physical_device_memory_properties(api.gpu) };
         let mut renderer = Self {
+            cache_live: false,
             api,
             device,
             memory,
@@ -140,6 +156,8 @@ impl Renderer {
             cmd: Default::default(),
             fence: Default::default(),
             vram: Default::default(),
+            parked: Default::default(),
+            cursor: 0,
             work: Default::default(),
             #[cfg(feature = "gpu-timing")]
             scratch: Default::default(),
@@ -189,8 +207,17 @@ impl Renderer {
             self.vram.allocate(d, types, VRAM_BYTES)?;
             self.work.allocate(d, types, size_of::<Batch>())?;
             #[cfg(feature = "gpu-timing")]
-            self.scratch
-                .allocate(d, types, crate::raster::SCRATCH_BYTES)?;
+            self.scratch.allocate(
+                d,
+                types,
+                crate::raster::SCRATCH_BYTES + Batch::CACHE_END - Batch::CACHE_START,
+            )?;
+            #[cfg(feature = "geometry-timing")]
+            ptr::write_bytes(
+                self.scratch.mapped,
+                0,
+                crate::raster::SCRATCH_BYTES + Batch::CACHE_END - Batch::CACHE_START,
+            );
             self.commands = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(self.api.queue_index)
@@ -207,16 +234,17 @@ impl Renderer {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 3 + u32::from(cfg!(feature = "gpu-timing")),
+                    descriptor_count: DRAW_SLOTS as u32
+                        * (3 + u32::from(cfg!(feature = "gpu-timing"))),
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: 1,
+                    descriptor_count: DRAW_SLOTS as u32,
                 },
             ];
             self.descriptors = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(DRAW_SLOTS as u32)
                     .pool_sizes(&sizes),
                 None,
             )?;
@@ -260,25 +288,52 @@ impl Renderer {
                     .set_layouts(&sets),
             )?[0];
             let materials = Batch::MATERIAL_OFFSET as u64;
-            for (binding, buffer, offset, range) in [
-                (0, self.vram.buffer, 0, vk::WHOLE_SIZE),
-                (1, self.work.buffer, 0, materials),
-                (3, self.work.buffer, materials, vk::WHOLE_SIZE),
-                #[cfg(feature = "gpu-timing")]
-                (4, self.scratch.buffer, 0, vk::WHOLE_SIZE),
-            ] {
-                let info = [vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset(offset)
-                    .range(range)];
-                d.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(self.set)
-                        .dst_binding(binding)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&info)],
-                    &[],
-                );
+            let bind = |set, work| {
+                for (binding, buffer, offset, range) in [
+                    (0, self.vram.buffer, 0, vk::WHOLE_SIZE),
+                    (1, work, 0, materials),
+                    (3, work, materials, vk::WHOLE_SIZE),
+                    #[cfg(feature = "gpu-timing")]
+                    (4, self.scratch.buffer, 0, vk::WHOLE_SIZE),
+                ] {
+                    let info = [vk::DescriptorBufferInfo::default()
+                        .buffer(buffer)
+                        .offset(offset)
+                        .range(range)];
+                    d.update_descriptor_sets(
+                        &[vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&info)],
+                        &[],
+                    );
+                }
+            };
+            bind(self.set, self.work.buffer);
+            for slot in &mut self.parked {
+                slot.work.allocate(d, types, size_of::<Batch>())?;
+                slot.cmd = d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.commands)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0];
+                slot.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                slot.set = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&sets),
+                )?[0];
+                if self.queries != vk::QueryPool::null() {
+                    slot.queries = d.create_query_pool(
+                        &vk::QueryPoolCreateInfo::default()
+                            .query_type(vk::QueryType::TIMESTAMP)
+                            .query_count(2),
+                        None,
+                    )?;
+                }
+                bind(slot.set, slot.work.buffer);
             }
             let pipeline = |bytes| {
                 with_shader(d, bytes, |module| {
@@ -291,16 +346,29 @@ impl Renderer {
                     )
                 })
             };
-            #[cfg(feature = "gpu-timing")]
-            for (slot, shader) in self.timing.iter_mut().zip([
+            #[cfg(feature = "geometry-timing")]
+            let shaders = [
+                include_bytes!("../../shaders/ps1_geometry_bin.comp.spv").as_slice(),
+                include_bytes!("../../shaders/ps1_geometry_prefix.comp.spv").as_slice(),
+                &[],
+                include_bytes!("../../shaders/ps1_geometry_shade.comp.spv").as_slice(),
+            ];
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
+            let shaders = [
                 include_bytes!("../../shaders/ps1_timing_bin.comp.spv").as_slice(),
                 include_bytes!("../../shaders/ps1_timing_prefix.comp.spv").as_slice(),
                 include_bytes!("../../shaders/ps1_timing_resolve.comp.spv").as_slice(),
                 include_bytes!("../../shaders/ps1_timing_shade.comp.spv").as_slice(),
-            ]) {
-                *slot = pipeline(shader)?;
-            }
+            ];
             #[cfg(feature = "gpu-timing")]
+            for (slot, shader) in self.timing.iter_mut().zip(shaders) {
+                if !shader.is_empty() {
+                    *slot = pipeline(shader)?;
+                }
+            }
+            #[cfg(feature = "geometry-timing")]
+            let serial = include_bytes!("../../shaders/ps1_geometry_serial.comp.spv").as_slice();
+            #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
             let serial = include_bytes!("../../shaders/ps1_timing_serial.comp.spv").as_slice();
             #[cfg(not(feature = "gpu-timing"))]
             let serial = include_bytes!("../../shaders/ps1_raster.comp.spv").as_slice();
@@ -574,6 +642,11 @@ impl Renderer {
                 }
                 self.scratch.destroy(d);
             }
+            for slot in self.parked {
+                d.destroy_fence(slot.fence, None);
+                d.destroy_query_pool(slot.queries, None);
+                slot.work.destroy(d);
+            }
             self.work.destroy(d);
             self.vram.destroy(d);
         }
@@ -581,6 +654,29 @@ impl Renderer {
 }
 
 impl Renderer {
+    fn rotate(&mut self) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let slot = &mut self.parked[self.cursor];
+        self.cursor = (self.cursor + 1) % DRAW_SLOTS.saturating_sub(1).max(1);
+        core::mem::swap(&mut self.cmd, &mut slot.cmd);
+        core::mem::swap(&mut self.queries, &mut slot.queries);
+        core::mem::swap(&mut self.fence, &mut slot.fence);
+        core::mem::swap(&mut self.set, &mut slot.set);
+        core::mem::swap(&mut self.work, &mut slot.work);
+        core::mem::swap(&mut self.draw_pending, &mut slot.pending);
+    }
+
+    fn drain_slots(&mut self) -> bool {
+        for _ in 0..DRAW_SLOTS {
+            if !self.wait_slot() {
+                return false;
+            }
+            self.rotate();
+        }
+        true
+    }
     fn complete_batch(
         &mut self,
         vram: &mut [u16],
@@ -615,7 +711,7 @@ impl Renderer {
         vram: &[u16],
         batch: &mut Batch,
     ) -> Option<core::ops::Range<usize>> {
-        if self.draw_pending || size_of_val(vram) != VRAM_BYTES {
+        if size_of_val(vram) != VRAM_BYTES {
             return None;
         }
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
@@ -629,6 +725,26 @@ impl Renderer {
             self.needs_vram = false;
         }
         let upload = batch.take_upload();
+        let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
+        if (seed || !upload.is_empty()) && !self.drain_slots() {
+            return None;
+        }
+        if self.draw_pending {
+            self.rotate();
+        }
+        if !self.wait_slot() {
+            return None;
+        }
+        #[cfg(feature = "geometry-timing")]
+        if seed {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ptr::from_ref(batch).cast::<u8>().add(Batch::CACHE_START),
+                    self.scratch.mapped,
+                    Batch::CACHE_END - Batch::CACHE_START,
+                );
+            }
+        }
         let bytes_to_upload = &vram[upload.clone()];
         unsafe {
             ptr::copy_nonoverlapping(
@@ -641,7 +757,17 @@ impl Renderer {
         let parts = batch.uploads();
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
-            for [offset, len] in parts {
+            for [mut offset, mut len] in parts {
+                if cfg!(feature = "geometry-timing")
+                    && offset == 0
+                    && len > Batch::CACHE_END
+                    && self.cache_live
+                    && !batch.seed_cache
+                {
+                    ptr::copy_nonoverlapping(data, self.work.mapped, Batch::CACHE_START);
+                    offset = Batch::CACHE_END;
+                    len -= offset;
+                }
                 ptr::copy_nonoverlapping(data.add(offset), self.work.mapped.add(offset), len);
             }
             let (pipeline, groups) = if batch.draw_groups != 0 {
@@ -666,6 +792,9 @@ impl Renderer {
             if let Some(counts) = passes {
                 self.record(self.timing[0]).ok()?;
                 for (i, count) in counts.into_iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
                     if i != 0 {
                         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
                         self.device.cmd_pipeline_barrier(
@@ -715,12 +844,30 @@ impl Renderer {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
             stats.submitted(batch, size_of_val(bytes_to_upload), parts);
         }
+        self.cache_live = true;
         self.draw_pending = true;
         Some(written)
     }
 }
 
 impl Rasterizer for Renderer {
+    #[cfg(feature = "geometry-timing")]
+    fn snapshot_cache(&mut self, batch: &mut Batch) -> bool {
+        if self.draw_pending {
+            return false;
+        }
+        if self.cache_live {
+            let start = Batch::CACHE_START;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.scratch.mapped,
+                    core::ptr::from_mut(batch).cast::<u8>().add(start),
+                    Batch::CACHE_END - start,
+                );
+            }
+        }
+        true
+    }
     fn vram_visibility(&self) -> crate::raster::VramVisibility {
         if crate::raster::RESIDENT_VRAM {
             crate::raster::VramVisibility::BeforeFrontend
@@ -759,7 +906,9 @@ impl Rasterizer for Renderer {
         let Some(written) = self.enqueue(vram, batch) else {
             return false;
         };
-        let needs_results = batch.draw_groups == 0 && batch.parallel_transfer_rows() == 0;
+        let needs_results = !cfg!(feature = "geometry-timing")
+            && batch.draw_groups == 0
+            && batch.parallel_transfer_rows() == 0;
         self.complete_batch(vram, written, needs_results.then_some(batch))
     }
 
@@ -785,8 +934,31 @@ impl Rasterizer for Renderer {
         self.enqueue_batch(source, batch)
     }
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
-        if !self.draw_pending || written.end > vram.len() || size_of_val(vram) != VRAM_BYTES {
+        if written.end > vram.len() || size_of_val(vram) != VRAM_BYTES || !self.drain_slots() {
             return false;
+        }
+        if !crate::raster::RESIDENT_VRAM {
+            // Every queued writer has retired. The renderer lock owns this mapping.
+            let pixels =
+                unsafe { core::slice::from_raw_parts(self.vram.mapped.cast(), vram.len()) };
+            copy_vram(
+                pixels,
+                vram,
+                written,
+                Some(&self.readback),
+                self.stats.as_mut(),
+            );
+        } else if let Some(stats) = &mut self.stats {
+            stats.enclosing_bytes += (written.len() * 2) as u64;
+        }
+        true
+    }
+}
+
+impl Renderer {
+    fn wait_slot(&mut self) -> bool {
+        if !self.draw_pending {
+            return true;
         }
         let unfinished = if self
             .stats
@@ -813,18 +985,6 @@ impl Rasterizer for Renderer {
             }
             self.record_duration(false);
             self.draw_pending = false;
-            let pixels = core::slice::from_raw_parts(self.vram.mapped.cast(), vram.len());
-            if !crate::raster::RESIDENT_VRAM {
-                copy_vram(
-                    pixels,
-                    vram,
-                    written,
-                    Some(&self.readback),
-                    self.stats.as_mut(),
-                );
-            } else if let Some(stats) = &mut self.stats {
-                stats.enclosing_bytes += (written.len() * size_of::<u16>()) as u64;
-            }
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;

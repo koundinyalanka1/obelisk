@@ -416,11 +416,16 @@ impl Ps1Bus {
 impl cpu_r3000a::PlainMemory for Ps1Bus {
     #[inline]
     fn instruction(&self, pc: u32) -> Option<u32> {
-        if !matches!(pc >> 29, 0 | 4 | 5) || pc & 3 != 0 {
+        if pc & 3 != 0 {
             return None;
         }
         let address = pc & 0x1fff_ffff;
-        let (bytes, offset) = if let Some(offset) = self.ram_offset(pc) {
+        // KUSEG's direct window and the KSEG0/KSEG1 aliases are executable.
+        if pc >= 0x2000_0000 && !(0x8000_0000..0xc000_0000).contains(&pc) {
+            return None;
+        }
+        let (bytes, offset) = if address < self.ram_window {
+            let offset = (address as usize) & (RAM_SIZE - 1);
             // A direct boot has no BIOS handler behind the three call vectors.
             if self.bios.is_none() && matches!(offset, 0xa0 | 0xb0 | 0xc0) {
                 return None;
@@ -438,8 +443,22 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
 
     #[inline]
     fn ram_word_mut(&mut self, address: u32) -> Option<&mut [u8; 4]> {
-        let offset = self.ram_offset(address)?;
-        self.ram_mut().get_mut(offset..)?.first_chunk_mut()
+        if let Some(offset) = self.ram_offset(address) {
+            return self.ram_mut().get_mut(offset..)?.first_chunk_mut();
+        }
+        let offset = (address & !0x8000_0000).wrapping_sub(SCRATCH_BASE) as usize;
+        if offset < SCRATCH_SIZE && self.cache_control & SCRATCH_ENABLE == SCRATCH_ENABLE {
+            return self.scratch.get_mut(offset..)?.first_chunk_mut();
+        }
+        None
+    }
+
+    #[inline]
+    fn stable_load(&self, address: u32, width: Width) -> Option<u32> {
+        if !matches!(address >> 29, 0 | 4 | 5) {
+            return None;
+        }
+        self.io.stable_load(address & 0x1fff_ffff, width)
     }
 
     #[inline]

@@ -62,6 +62,7 @@ pub struct Batch {
     materials: DrawMaterials,
     // Host-only, excluded from byte_len(). CPU uploads and resets change VRAM
     // independently of GPU writes. Track their extent across GP0 commands.
+    pub seed_cache: bool,
     upload_start: u32,
     upload_end: u32,
     pub(crate) draw_groups: u32,
@@ -71,6 +72,8 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub const CACHE_START: usize = core::mem::offset_of!(Self, tags);
+    pub const CACHE_END: usize = core::mem::offset_of!(Self, heads);
     pub(crate) const MATERIAL_OFFSET: usize = core::mem::offset_of!(Self, materials);
 
     pub fn new() -> Box<Self> {
@@ -256,6 +259,14 @@ impl Batch {
     pub(crate) fn timing_groups(&self) -> Option<[u32; 4]> {
         #[cfg(feature = "gpu-timing")]
         if self.kind == ordered::PARALLEL_ORDERED {
+            if cfg!(feature = "geometry-timing") {
+                return Some([
+                    if self.mode == 0 { 8 } else { 9 },
+                    self.window.div_ceil(32),
+                    0,
+                    self.mask + 8,
+                ]);
+            }
             return Some([
                 self.window.div_ceil(32) + 1,
                 if self.mode > 1 { 8 } else { 0 },
@@ -293,7 +304,12 @@ impl Batch {
             parts[1] = [Self::MATERIAL_OFFSET, count * 4];
             parts[2] = [
                 Self::MATERIAL_OFFSET + core::mem::offset_of!(DrawMaterials, entries),
-                self.clut as usize * size_of::<ordered::Command>(),
+                self.clut as usize * size_of::<ordered::Command>()
+                    + if cfg!(feature = "geometry-timing") {
+                        self.window.div_ceil(32) as usize * 4
+                    } else {
+                        0
+                    },
             ];
             return parts;
         }
@@ -497,8 +513,16 @@ impl DrawStats {
     }
 }
 
-/// Speculative timing lists have a separate, rollback-capable VRAM image.
-pub const RESIDENT_VRAM: bool = cfg!(all(feature = "resident-vram", not(feature = "gpu-timing")));
+/// Exact GPU timing receipts own a separate, speculative view of memory.
+pub const RESIDENT_VRAM: bool = cfg!(all(
+    feature = "resident-vram",
+    any(not(feature = "gpu-timing"), feature = "geometry-timing")
+));
+pub(crate) const DRAW_SLOTS: usize = if cfg!(feature = "geometry-timing") {
+    8
+} else {
+    1
+};
 
 /// When a completed draw's pixels must also be present in the machine mirror.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,6 +534,9 @@ pub enum VramVisibility {
 }
 
 pub trait Rasterizer: Send {
+    fn snapshot_cache(&mut self, _batch: &mut Batch) -> bool {
+        true
+    }
     fn vram_visibility(&self) -> VramVisibility {
         VramVisibility::Immediate
     }
@@ -581,6 +608,11 @@ pub trait Rasterizer: Send {
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    fn snapshot_cache(&mut self, batch: &mut Batch) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot_cache(batch)
+    }
     fn vram_visibility(&self) -> VramVisibility {
         self.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

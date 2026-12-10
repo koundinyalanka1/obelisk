@@ -29,9 +29,21 @@ layout(std430, binding = 3) readonly buffer DrawMaterials {
 } table;
 #endif
 
+#if defined(GEOMETRY_TIMING)
+layout(std430, binding = 4) buffer Scratch {
+    uint tags[256], texels[1024], palette[256], prefix, tail;
+    uint data[];
+} scratch;
+#define CACHE scratch
+#else
+#define CACHE draw
+#endif
 #if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
-layout(std430, binding = 3) buffer RowInfo { uint info[]; } prepared;
+#ifndef GEOMETRY_TIMING
 layout(std430, binding = 4) buffer Scratch { uint data[]; } scratch;
+#endif
+layout(std430, binding = 3) buffer RowInfo { uint info[]; } prepared;
+
 const uint PALETTES = 0u, PALETTE_OFFSETS = 2048u*256u, INPUTS = PALETTE_OFFSETS + 2048u, COLORS = INPUTS + 32768u, MASKS = COLORS + 32768u;
 #endif
 
@@ -87,19 +99,19 @@ uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
 #else
     uint line = four ? ((y & 63u) << 2) | ((x & 15u) >> 2) : ((y & 31u) << 3) | ((x & 31u) >> 2);
     uint tag = four ? ((y >> 6) << 6) | (x >> 4) : ((y >> 5) << 5) | (x >> 5);
-    if (draw.tags[line] != tag) {
-        draw.tags[line] = tag;
-        for (uint k=0; k<4; ++k) draw.texels[line*4+k] = loadPixel(y*1024+(x & ~3u)+k);
+    if (CACHE.tags[line] != tag) {
+        CACHE.tags[line] = tag;
+        for (uint k=0; k<4; ++k) CACHE.texels[line*4+k] = loadPixel(y*1024+(x & ~3u)+k);
         ++draw.misses;
     }
-    uint word = draw.texels[line*4 + (x & 3u)];
+    uint word = CACHE.texels[line*4 + (x & 3u)];
 #endif
     if (depth >= 2u) return word;
     uint index = four ? ((word >> ((u & 3u)*4)) & 15u) : ((word >> ((u & 1u)*8)) & 255u);
 #ifdef PARALLEL_DRAW
     return table.materials[material].palette[index];
 #else
-    return draw.palette[index];
+    return CACHE.palette[index];
 #endif
 }
 
@@ -120,6 +132,9 @@ void storeColor(uint at, uint value, bool blend, Style style) {
     writePixel(at,value | ((style.mask & 1u) << 15));
 }
 
+#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
+uint resolved(uint ordinal, uint depth);
+#endif
 bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material) {
     bool blend = (style.flags & 4u) != 0u;
     int attrs[5];
@@ -130,7 +145,9 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
         if ((style.flags & 16u) != 0u && (style.mode & 4096u) == 0u &&
             (((style.flags >> 5) ^ i) & 1u) != 0u &&
             (u & (15u >> min(depth,2u))) == 0u) --u;
-#ifdef TIMING_SHADE
+#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
+        texel = resolved((prepared.info[r] & 32767u) + i, depth);
+#elif defined(TIMING_SHADE)
         texel = scratch.data[COLORS + (prepared.info[r] & 32767u) + i];
 #else
         texel = sampleTexel(u, uint(attrs[4]), depth, style, material);
@@ -153,7 +170,11 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
 }
 
 #if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+#ifdef GEOMETRY_TIMING
+#include "ps1_geometry.glsl"
+#else
 #include "ps1_timing.glsl"
+#endif
 #elif defined(PARALLEL_DRAW)
 // Fixed ownership of each packed word retains ordering even when two spans
 // blend different halves of the same word. Spans are clipped to one row.
@@ -183,14 +204,14 @@ void main() {
     bool textured = (draw.flags & 1u) != 0u;
     Style style = Style(draw.mode,draw.mask,draw.window,draw.flags);
     if (textured && depth < 2u) {
-        uint len = (depth == 1u && draw.tail != draw.clut) ? 256u : (draw.prefix != draw.clut ? 16u : 0u);
+        uint len = (depth == 1u && CACHE.tail != draw.clut) ? 256u : (CACHE.prefix != draw.clut ? 16u : 0u);
         uint base = ((draw.clut >> 6) & 511u)*1024 + (draw.clut & 63u)*16;
-        for (uint i=0; i<len; ++i) draw.palette[i] = loadPixel(lane(base,i));
-        if (len == 256u) draw.tail = draw.clut;
-        draw.prefix = draw.clut;
+        for (uint i=0; i<len; ++i) CACHE.palette[i] = loadPixel(lane(base,i));
+        if (len == 256u) CACHE.tail = draw.clut;
+        CACHE.prefix = draw.clut;
         draw.paletteEntries = len;
     }
-#ifdef TIMING_SERIAL
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
     uint duration = 0u;
 #endif
     for (uint r=0; r<draw.count; ++r) {
@@ -216,14 +237,14 @@ void main() {
             storeColor(at, value, blend, style);
         }
         draw.rows[r].transparent = transparent;
-#ifdef TIMING_SERIAL
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
         if (textured) {
             uint write = draw.heads[0] + draw.heads[1]*(n-transparent) + draw.heads[2]*transparent;
             duration += max(max(write,draw.heads[3]), draw.heads[4]+draw.heads[5]*n);
         }
 #endif
     }
-#ifdef TIMING_SERIAL
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
     if (textured) draw.heads[8] = duration + draw.misses*draw.heads[6] + draw.paletteEntries*draw.heads[7];
 #endif
 }

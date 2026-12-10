@@ -94,6 +94,10 @@ stage_check() {
     cargo test --workspace --locked --offline
     say "Tests (all features)"
     cargo test --workspace --all-features --locked --offline
+    # The geometry clock selects issued draws when both optional clocks are built.
+    # Exercise the exact GPU receipt and DMA lookahead independently, too.
+    say "Tests (exact GPU timing)"
+    cargo test -p obelisk-core-psx -p gpu-hal --features gpu-timing --locked --offline
     say "C release-library probes (default, diagnostic and synthetic firmware)"
     python3 tests/bench-suite/check_core.py
     stage_release

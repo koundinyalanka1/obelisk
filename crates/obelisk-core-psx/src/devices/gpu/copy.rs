@@ -36,8 +36,7 @@ impl CopyPacket {
         let (dst_x, dst_y) = origin(self.destination);
         // Not qualified by a capture: like an image-transfer header, a copy
         // discards cached texels but keeps the CLUT cache.
-        gpu.render.finish_textures(&mut gpu.vram);
-        gpu.render.batch.clear_texels();
+        gpu.clear_transfer_texels();
         let check = gpu.regs.mask_bits & 2 != 0;
         gpu.meter
             .add(cost::copy_row(width, CHUNK, check) * height as u64);
