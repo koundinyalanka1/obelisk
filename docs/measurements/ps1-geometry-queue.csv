@@ -1,0 +1,351 @@
+platform,disc,scene,first_field,round,build,field_calls,mean_ms,p95_ms,host_fence_wait_ms_per_field,native_draw_fill_copy_gpu_ms_per_field,draw_fill_copy_submissions_per_field,fence_calls_per_field,download_bytes_per_field,upload_bytes_per_field,stage_bytes_per_field
+ios,Bust-A-Groove,Character selection fades to black,3950,releasea,shipped,360,6.58087,8.37100,1.74362,0.13959,4.18333,,1699430.4,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,releasea,integrated,360,4.82336,6.33000,1.12704,0.17304,9.79167,9.79167,211899.733,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,releaseb,shipped,360,6.58802,7.99700,1.70881,0.11155,4.18333,,1699430.4,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,releaseb,integrated,360,4.94378,6.42700,1.12927,0.19252,9.79167,9.79167,211899.733,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,attribution,shipped,360,6.74020,8.28500,1.74751,0.12667,4.18333,,1699430.4,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,attribution,sharedcpu,360,5.53927,6.91700,1.44490,0.11642,4.18333,4.18333,1699430.4,234598.4,0.0
+ios,Bust-A-Groove,Character selection fades to black,3950,attribution,integrated,360,4.89413,6.18200,1.05191,0.16422,9.79167,9.79167,211899.733,234598.4,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releasea,shipped,360,6.03588,6.71300,1.20212,0.11128,5.12500,,1674069.333,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releasea,integrated,360,3.79637,3.98500,1.03778,0.13610,7.32500,7.32500,116723.2,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releaseb,shipped,360,6.14385,6.52700,1.21489,0.11644,5.12500,,1674069.333,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releaseb,integrated,360,4.00692,4.18600,1.02682,0.15076,7.32500,7.32500,116723.2,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,shipped,360,6.16599,6.59900,1.24853,0.11929,5.12500,,1674069.333,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,sharedcpu,360,4.38354,4.66000,1.17939,0.09799,5.12500,5.12500,1674069.333,99191.467,0.0
+ios,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,integrated,360,4.02384,4.19600,1.07267,0.14875,7.32500,7.32500,116723.2,99191.467,0.0
+ios,Contra - Legacy Of War,Top-down combat,4800,releasea,shipped,360,6.05957,6.68300,1.12519,0.11078,4.06667,,1573597.867,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,releasea,integrated,360,4.02126,4.49400,0.49266,0.09323,5.00000,5.00000,153600.0,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,releaseb,shipped,360,6.20373,6.48100,1.14046,0.10951,4.06667,,1573597.867,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,releaseb,integrated,360,4.13214,4.32400,0.48657,0.08687,5.00000,5.00000,153600.0,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,attribution,shipped,360,6.29302,6.56800,1.13922,0.11732,4.06667,,1573597.867,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,attribution,sharedcpu,360,4.88936,5.33100,0.93420,0.09716,4.06667,4.06667,1573597.867,0.0,120883.2
+ios,Contra - Legacy Of War,Top-down combat,4800,attribution,integrated,360,4.22952,4.53700,0.53131,0.09837,5.00000,5.00000,153600.0,0.0,120883.2
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,releasea,shipped,360,7.09999,10.20700,1.05010,0.13594,4.27500,,1094997.333,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,releasea,integrated,360,4.81653,7.41600,0.74082,0.24009,15.88333,15.88333,4096.0,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,releaseb,shipped,360,7.22057,9.55800,1.10968,0.13563,4.27500,,1094997.333,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,releaseb,integrated,360,4.89127,7.44400,0.74878,0.24249,15.88333,15.88333,4096.0,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,shipped,360,7.25887,9.86500,1.11089,0.15672,4.27500,,1094997.333,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,sharedcpu,360,6.14221,8.28500,1.14276,0.12176,4.27500,4.27500,1094997.333,0.0,0.0
+ios,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,integrated,360,4.97972,7.66800,0.76646,0.24146,15.88333,15.88333,4096.0,0.0,0.0
+ios,Digimon World (USA),Jijimon dialogue,4600,releasea,shipped,360,4.27474,4.66600,0.78600,0.07670,2.05000,,550604.8,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,releasea,integrated,360,3.82850,4.72100,0.98398,0.07960,2.54167,2.54167,6489.6,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,releaseb,shipped,360,4.48866,4.68700,0.84336,0.06298,2.05000,,550604.8,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,releaseb,integrated,360,3.71392,4.47500,0.91489,0.05398,2.54167,2.54167,6489.6,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,attribution,shipped,360,4.50465,4.76400,0.86501,0.08596,2.05000,,550604.8,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,attribution,sharedcpu,360,3.68573,4.04200,0.71840,0.07087,2.05000,2.05000,550604.8,938.667,187.733
+ios,Digimon World (USA),Jijimon dialogue,4600,attribution,integrated,360,3.88834,4.74100,0.96822,0.06833,2.54167,2.54167,6489.6,938.667,187.733
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releasea,shipped,360,9.03123,11.07900,0.84748,0.11566,3.00000,,1283072.0,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releasea,integrated,360,3.76749,4.63300,0.43621,0.10045,5.45833,5.45833,2730.667,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releaseb,shipped,360,8.97002,10.99500,0.85831,0.09496,3.00000,,1283072.0,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releaseb,integrated,360,3.85916,4.84900,0.42469,0.09197,5.45833,5.45833,2730.667,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,shipped,360,9.13693,11.29500,0.86463,0.11687,3.00000,,1283072.0,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,sharedcpu,360,4.62747,6.30800,0.69163,0.08876,3.00000,3.00000,1283072.0,0.0,0.0
+ios,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,integrated,360,4.01672,5.05900,0.46082,0.10395,5.45833,5.45833,2730.667,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,releasea,shipped,360,7.28368,10.75700,0.58705,0.08774,2.50000,,1108206.933,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,releasea,integrated,360,4.75198,6.09000,0.43964,0.14362,7.50000,7.50000,4096.0,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,releaseb,shipped,360,7.16999,9.84900,0.59304,0.07911,2.50000,,1108206.933,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,releaseb,integrated,360,4.70706,5.86500,0.42721,0.12375,7.50000,7.50000,4096.0,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,attribution,shipped,360,7.32276,10.16100,0.60107,0.08906,2.50000,,1108206.933,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,attribution,sharedcpu,360,5.37927,6.67300,0.59496,0.09000,2.50000,2.50000,1108206.933,0.0,0.0
+ios,Disney's Tarzan (USA),Pause menu over level,7200,attribution,integrated,360,4.83020,6.09900,0.44923,0.23135,7.50000,7.50000,4096.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,releasea,shipped,360,5.27572,6.66100,0.76910,0.10014,3.00000,,924672.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,releasea,integrated,360,3.28986,4.09100,0.22792,0.08871,5.00000,5.00000,2048.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,releaseb,shipped,360,5.31288,6.70700,0.73871,0.08083,3.00000,,924672.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,releaseb,integrated,360,3.38715,4.22900,0.24363,0.09400,5.00000,5.00000,2048.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,attribution,shipped,360,5.47740,6.87100,0.78459,0.10190,3.00000,,924672.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,attribution,sharedcpu,360,4.14703,4.88200,0.70593,0.09229,3.00000,3.00000,924672.0,0.0,0.0
+ios,Doom,Paused first-person level,3200,attribution,integrated,360,3.41074,4.23700,0.25047,0.09733,5.00000,5.00000,2048.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,releasea,shipped,360,3.80172,3.96200,0.88682,0.06726,2.00000,,688128.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,releasea,integrated,360,2.90620,3.16400,0.64140,0.05261,2.00000,2.00000,2560.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,releaseb,shipped,360,3.91476,4.14100,0.94257,0.07525,2.00000,,688128.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,releaseb,integrated,360,3.07442,3.26300,0.73632,0.05156,2.00000,2.00000,2560.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,attribution,shipped,360,3.95777,4.18700,0.92245,0.06560,2.00000,,688128.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,attribution,sharedcpu,360,3.25809,3.39300,0.86119,0.05534,2.00000,2.00000,688128.0,0.0,0.0
+ios,Dragon Ball Z - The Legend,Episode story text,4770,attribution,integrated,360,3.12204,3.33500,0.68661,0.05594,2.00000,2.00000,2560.0,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,releasea,shipped,360,5.15732,6.24100,0.88445,0.08747,3.00000,,859955.2,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,releasea,integrated,360,3.59980,4.39600,0.68536,0.14857,7.27500,7.27500,4096.0,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,releaseb,shipped,360,5.25997,6.35000,0.87339,0.07797,3.00000,,859955.2,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,releaseb,integrated,360,3.55505,4.27400,0.71556,0.14540,7.27500,7.27500,4096.0,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,shipped,360,5.33016,6.50500,0.80044,0.08988,3.00000,,859955.2,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,sharedcpu,360,4.42985,5.33000,0.79699,0.10144,3.00000,3.00000,859955.2,0.0,0.0
+ios,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,integrated,360,3.71328,4.62000,0.71704,0.15045,7.27500,7.27500,4096.0,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releasea,shipped,360,10.74930,14.09900,1.53829,0.16722,5.01667,,1468296.533,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releasea,integrated,360,7.02631,9.70200,1.98322,0.14215,6.12500,6.12500,2560.0,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releaseb,shipped,360,10.56726,13.38000,1.54252,0.14821,5.01667,,1468296.533,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releaseb,integrated,360,6.87472,9.40800,1.89545,0.11049,6.12500,6.12500,2560.0,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,shipped,360,10.93945,13.84100,1.59702,0.20177,5.01667,,1468296.533,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,sharedcpu,360,7.40304,10.10400,1.44916,0.17242,5.01667,5.01667,1468296.533,0.0,0.0
+ios,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,integrated,360,7.12193,9.78500,1.94009,0.17816,6.12500,6.12500,2560.0,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,releasea,shipped,360,4.16923,4.86100,0.67942,0.06380,2.17500,,998024.533,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,releasea,integrated,360,3.24068,4.05400,0.54037,0.08502,2.89167,2.89167,2560.0,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,releaseb,shipped,360,4.07407,4.69300,0.58828,0.05805,2.17500,,998024.533,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,releaseb,integrated,360,3.03455,3.63200,0.46824,0.05384,2.89167,2.89167,2560.0,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,attribution,shipped,360,4.20926,4.80300,0.60299,0.06124,2.17500,,998024.533,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,attribution,sharedcpu,360,3.43841,3.99400,0.57885,0.05297,2.17500,2.17500,998024.533,0.0,0.0
+ios,Grand Theft Auto (USA),Car on city street,3600,attribution,integrated,360,3.25069,4.05600,0.49531,0.06902,2.89167,2.89167,2560.0,0.0,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releasea,shipped,360,5.99250,8.07500,1.07146,0.09575,2.30833,,1113565.867,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releasea,integrated,360,4.12331,5.47500,0.48295,0.11451,5.66667,5.66667,49152.0,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releaseb,shipped,360,5.90930,8.05100,1.00886,0.07830,2.30833,,1113565.867,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releaseb,integrated,360,4.16223,5.42800,0.47296,0.11084,5.66667,5.66667,49152.0,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,shipped,360,6.00682,7.63900,1.05953,0.08653,2.30833,,1113565.867,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,sharedcpu,360,5.12344,7.05000,0.99323,0.09342,2.30833,2.30833,1113565.867,49186.133,0.0
+ios,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,integrated,360,4.14391,5.28700,0.46238,0.11125,5.66667,5.66667,49152.0,49186.133,0.0
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releasea,shipped,360,5.61271,6.06500,0.00000,0.00000,0.00000,,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releasea,integrated,360,5.09054,5.76600,0.00000,0.00000,0.00000,0.00000,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releaseb,shipped,360,5.57372,5.96200,0.00000,0.00000,0.00000,,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releaseb,integrated,360,5.11706,5.34800,0.00000,0.00000,0.00000,0.00000,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,shipped,360,5.62173,6.14000,0.00000,0.00000,0.00000,,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,sharedcpu,360,5.19428,5.46500,0.00000,0.00000,0.00000,0.00000,0.0,0.0,9557.333
+ios,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,integrated,360,5.01287,5.28700,0.00000,0.00000,0.00000,0.00000,0.0,0.0,9557.333
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,releasea,shipped,360,4.88205,6.53600,0.51589,0.07381,2.00000,,917504.0,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,releasea,integrated,360,2.20114,3.65700,0.40551,0.07707,4.28333,4.28333,2389.333,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,releaseb,shipped,360,4.81553,6.22200,0.44161,0.06711,2.00000,,917504.0,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,releaseb,integrated,360,2.12417,3.20900,0.32394,0.06445,4.28333,4.28333,2389.333,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,shipped,360,4.86183,6.24600,0.52074,0.07204,2.00000,,917504.0,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,sharedcpu,360,2.48658,3.81700,0.39042,0.04469,2.00000,2.00000,917504.0,0.0,0.0
+ios,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,integrated,360,2.16301,3.22400,0.34955,0.06862,4.28333,4.28333,2389.333,0.0,0.0
+ios,Metal Slug X (USA),Mission on foot,3280,releasea,shipped,360,4.54433,5.14200,1.07920,0.09308,3.88333,,1190007.467,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,releasea,integrated,360,2.96833,3.41500,0.45102,0.08308,4.50000,4.50000,5120.0,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,releaseb,shipped,360,4.52363,4.97800,1.03521,0.10927,3.88333,,1190007.467,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,releaseb,integrated,360,3.04835,3.25300,0.41716,0.08982,4.50000,4.50000,5120.0,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,attribution,shipped,360,4.46297,4.90700,1.01926,0.07824,3.88333,,1190007.467,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,attribution,sharedcpu,360,3.68009,4.08400,0.91755,0.09399,3.88333,3.88333,1190007.467,0.0,3891.2
+ios,Metal Slug X (USA),Mission on foot,3280,attribution,integrated,360,3.03467,3.30600,0.46338,0.09789,4.50000,4.50000,5120.0,0.0,3891.2
+ios,Mortal Kombat - Special Forces,Prison yard,3650,releasea,shipped,360,6.38269,7.99600,1.11202,0.12328,3.50000,,920593.067,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,releasea,integrated,360,4.89171,5.99900,0.99442,0.18543,11.82500,11.82500,4096.0,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,releaseb,shipped,360,6.23021,7.42000,0.97668,0.10128,3.50000,,920593.067,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,releaseb,integrated,360,4.93405,5.78200,0.85888,0.22390,11.82500,11.82500,4096.0,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,attribution,shipped,360,6.32749,7.50200,1.04433,0.10394,3.50000,,920593.067,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,attribution,sharedcpu,360,5.38213,6.40200,1.07100,0.09939,3.50000,3.50000,920593.067,0.0,0.0
+ios,Mortal Kombat - Special Forces,Prison yard,3650,attribution,integrated,360,4.83852,5.58300,0.91236,0.18093,11.82500,11.82500,4096.0,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releasea,shipped,360,4.08243,6.03100,0.71628,0.07816,1.42500,,532992.0,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releasea,integrated,360,1.09213,1.62200,0.10861,0.02922,1.42500,1.42500,2730.667,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releaseb,shipped,360,3.69372,3.94500,0.76709,0.04380,1.42500,,532992.0,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releaseb,integrated,360,1.00333,1.13500,0.05466,0.02337,1.42500,1.42500,2730.667,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,shipped,360,3.67121,3.93000,0.74211,0.05161,1.42500,,532992.0,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,sharedcpu,360,1.39162,1.66100,0.35806,0.03824,1.42500,1.42500,532992.0,0.0,0.0
+ios,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,integrated,360,0.99889,1.15600,0.04304,0.02412,1.42500,1.42500,2730.667,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releasea,shipped,360,12.34279,14.07700,1.94033,0.21206,6.14167,,1511970.133,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releasea,integrated,360,7.59108,12.35300,1.36269,0.18987,7.11667,7.11667,2747.733,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releaseb,shipped,360,11.89228,13.38900,1.91465,0.16199,6.14167,,1511970.133,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releaseb,integrated,360,6.59572,7.27400,1.28495,0.13324,7.11667,7.11667,2747.733,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,shipped,360,12.08232,13.66500,1.94718,0.20760,6.14167,,1511970.133,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,sharedcpu,360,8.38688,9.60300,1.88922,0.17516,6.14167,6.14167,1511970.133,0.0,0.0
+ios,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,integrated,360,6.68958,7.44900,1.29282,0.14624,7.11667,7.11667,2747.733,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,releasea,shipped,360,11.59749,13.06100,2.27396,0.23517,7.98333,,3241574.4,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,releasea,integrated,360,6.44207,7.58100,1.46211,0.25926,14.57500,14.57500,4096.0,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,releaseb,shipped,360,11.34531,12.59200,2.12827,0.19755,7.98333,,3241574.4,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,releaseb,integrated,360,6.07245,6.81600,1.31617,0.24896,14.57500,14.57500,4096.0,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,attribution,shipped,360,11.69203,12.82000,2.23527,0.26089,7.98333,,3241574.4,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,attribution,sharedcpu,360,7.66589,8.58500,1.72723,0.16525,7.98333,7.98333,3241574.4,0.0,0.0
+ios,Nightmare Creatures 2,Street level,3770,attribution,integrated,360,6.21784,6.96100,1.33554,0.25913,14.57500,14.57500,4096.0,0.0,0.0
+ios,One Piece - Grand Battle 1,Character selection,3000,releasea,shipped,360,5.36054,6.43800,0.41331,0.10660,0.93333,,741102.933,8738.133,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,releasea,integrated,360,4.67687,5.65900,0.42933,0.13955,2.94167,2.94167,4369.067,1689.6,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,releaseb,shipped,360,5.19002,5.92700,0.40659,0.08016,0.93333,,741102.933,8738.133,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,releaseb,integrated,360,4.51149,5.45600,0.44287,0.12975,2.94167,2.94167,4369.067,1689.6,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,attribution,shipped,360,5.31513,6.18700,0.36541,0.08928,0.93333,,741102.933,8738.133,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,attribution,sharedcpu,360,4.81520,5.80100,0.39563,0.09094,0.93333,0.93333,741102.933,8738.133,53691.733
+ios,One Piece - Grand Battle 1,Character selection,3000,attribution,integrated,360,4.58254,5.56000,0.41432,0.12296,2.94167,2.94167,4369.067,1689.6,53691.733
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releasea,shipped,360,5.18612,6.97500,0.00000,0.00000,0.00000,,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releasea,integrated,360,4.02236,5.32000,0.00000,0.00000,0.00000,0.00000,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releaseb,shipped,360,5.12766,6.59700,0.00000,0.00000,0.00000,,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releaseb,integrated,360,3.89547,4.99200,0.00000,0.00000,0.00000,0.00000,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,shipped,360,5.10149,6.50900,0.00000,0.00000,0.00000,,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,sharedcpu,360,3.99844,5.04000,0.00000,0.00000,0.00000,0.00000,0.0,0.0,305834.667
+ios,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,integrated,360,3.98098,5.12300,0.00000,0.00000,0.00000,0.00000,0.0,0.0,305834.667
+ios,Spider-Man (USA),Rooftop,5450,releasea,shipped,360,8.06434,12.74900,0.97082,0.15464,4.00000,,1497088.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,releasea,integrated,360,5.02536,7.45200,0.75750,0.28965,17.00000,17.00000,4096.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,releaseb,shipped,360,7.91528,12.32800,0.82577,0.10157,4.00000,,1497088.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,releaseb,integrated,360,4.85647,7.20600,0.70029,0.23573,17.00000,17.00000,4096.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,attribution,shipped,360,7.96268,12.36900,0.90518,0.13983,4.00000,,1497088.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,attribution,sharedcpu,360,5.60492,8.89200,0.89616,0.10260,4.00000,4.00000,1497088.0,0.0,0.0
+ios,Spider-Man (USA),Rooftop,5450,attribution,integrated,360,4.89695,7.41100,0.69661,0.22836,17.00000,17.00000,4096.0,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,releasea,shipped,360,9.77559,10.78400,1.58527,0.21109,6.22500,,4113459.2,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,releasea,integrated,360,7.41127,8.37600,2.24631,0.16466,7.81667,7.81667,2862.933,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,releaseb,shipped,360,9.53567,10.33500,1.47928,0.16199,6.22500,,4113459.2,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,releaseb,integrated,360,6.95231,7.31600,2.10179,0.14643,7.81667,7.81667,2862.933,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,attribution,shipped,360,9.60410,10.36900,1.49912,0.17308,6.22500,,4113459.2,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,attribution,sharedcpu,360,7.12797,7.64100,1.34526,0.11653,6.22500,6.22500,4113459.2,0.0,0.0
+ios,Tekken 3 (USA),Arcade fight,3720,attribution,integrated,360,7.07691,7.59600,2.12228,0.15847,7.81667,7.81667,2862.933,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releasea,shipped,360,7.95768,14.43500,2.04318,0.14983,4.20000,,1390114.133,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releasea,integrated,360,5.29491,9.87600,1.68084,0.19582,9.15833,9.15833,4096.0,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releaseb,shipped,360,7.79326,14.37900,1.98682,0.13619,4.20000,,1390114.133,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releaseb,integrated,360,5.09434,9.57100,1.54242,0.15211,9.15833,9.15833,4096.0,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,shipped,360,7.84972,14.32000,2.00869,0.13873,4.20000,,1390114.133,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,sharedcpu,360,5.46896,11.46300,1.63561,0.11104,4.20000,4.20000,1390114.133,0.0,0.0
+ios,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,integrated,360,5.05133,9.47900,1.55351,0.14805,9.15833,9.15833,4096.0,0.0,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,releasea,shipped,360,6.76716,8.67313,1.43017,,4.12083,,589696.267,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,releasea,integrated,360,5.92132,7.69313,1.48452,,9.65417,9.65417,566553.6,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,releaseb,shipped,360,6.60053,8.35696,1.39848,,4.12083,,589696.267,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,releaseb,integrated,360,5.82699,7.54525,1.38243,,9.65417,9.65417,566553.6,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,attribution,shipped,360,6.66374,8.32279,1.39061,,4.12083,,589696.267,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,attribution,sharedcpu,360,5.55836,7.13146,1.21413,,4.12083,4.12083,589696.267,234129.067,0.0
+android,Bust-A-Groove,Character selection fades to black,3950,attribution,integrated,360,5.82249,7.53546,1.38533,,9.65417,9.65417,566553.6,234129.067,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releasea,shipped,360,6.70641,7.44283,1.25819,,5.06250,,298492.0,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releasea,integrated,360,4.98093,5.55025,1.24325,,7.23750,7.23750,204819.2,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releaseb,shipped,360,6.36533,6.71833,1.12421,,5.06250,,298492.0,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,releaseb,integrated,360,4.73075,4.94850,1.11660,,7.23750,7.23750,204819.2,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,shipped,360,6.40665,6.79021,1.15177,,5.06250,,298492.0,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,sharedcpu,360,4.85546,5.15854,1.14184,,5.06250,5.06250,298492.0,102314.667,0.0
+android,Castlevania - Symphony of the Night (USA),Richter on the castle stairs,4450,attribution,integrated,360,4.80664,5.01542,1.15213,,7.23750,7.23750,204819.2,102314.667,0.0
+android,Contra - Legacy Of War,Top-down combat,4800,releasea,shipped,360,6.45494,7.10900,1.06966,,4.01667,,352744.267,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,releasea,integrated,360,4.80218,5.49538,0.63870,,4.93750,4.93750,151680.0,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,releaseb,shipped,360,6.30187,6.56438,1.05937,,4.01667,,352744.267,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,releaseb,integrated,360,4.74213,4.97479,0.62176,,4.93750,4.93750,151680.0,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,attribution,shipped,360,6.30673,6.49504,1.04990,,4.01667,,352744.267,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,attribution,sharedcpu,360,5.05178,5.40871,0.82676,,4.01667,4.01667,352744.267,4369.067,119133.867
+android,Contra - Legacy Of War,Top-down combat,4800,attribution,integrated,360,4.66332,4.80808,0.61013,,4.93750,4.93750,151680.0,4369.067,119133.867
+android,Crash Bandicoot 1,N. Sanity Beach,3600,releasea,shipped,360,7.69051,10.83392,1.07597,,4.22500,,297639.467,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,releasea,integrated,360,6.44702,11.02825,1.06159,,15.71250,15.71250,170536.533,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,releaseb,shipped,360,7.47626,10.55454,1.02414,,4.22500,,297639.467,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,releaseb,integrated,360,6.43168,10.72563,1.12589,,15.71250,15.71250,170536.533,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,shipped,360,7.43511,10.56092,1.03096,,4.22500,,297639.467,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,sharedcpu,360,6.26187,8.71508,1.07501,,4.22500,4.22500,297639.467,4369.067,0.0
+android,Crash Bandicoot 1,N. Sanity Beach,3600,attribution,integrated,360,6.33045,10.52367,0.95444,,15.71250,15.71250,170536.533,4369.067,0.0
+android,Digimon World (USA),Jijimon dialogue,4600,releasea,shipped,360,4.57324,5.19608,0.62864,,2.02500,,117122.4,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,releasea,integrated,360,4.16757,5.01892,0.97861,,2.50833,2.50833,103564.8,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,releaseb,shipped,360,4.47278,4.80208,0.63611,,2.02500,,117122.4,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,releaseb,integrated,360,4.10506,4.82575,0.93836,,2.50833,2.50833,103564.8,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,attribution,shipped,360,4.55489,4.90937,0.65518,,2.02500,,117122.4,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,attribution,sharedcpu,360,3.83848,4.30850,0.56691,,2.02500,2.02500,117122.4,5307.733,187.733
+android,Digimon World (USA),Jijimon dialogue,4600,attribution,integrated,360,4.13331,4.83796,0.93686,,2.50833,2.50833,103564.8,5307.733,187.733
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releasea,shipped,360,9.33808,12.00583,0.75743,,2.97083,,277542.667,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releasea,integrated,360,4.74391,6.23175,0.65850,,5.40000,5.40000,159093.333,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releaseb,shipped,360,9.30859,11.85125,0.75554,,2.97083,,277542.667,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,releaseb,integrated,360,4.61993,5.78950,0.60961,,5.40000,5.40000,159093.333,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,shipped,360,9.46128,11.97708,0.76436,,2.97083,,277542.667,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,sharedcpu,360,4.75340,6.58229,0.64237,,2.97083,2.97083,277542.667,4369.067,0.0
+android,Disney's Hercules Action Game (USA) (Rerelease),Pause menu over level,7200,attribution,integrated,360,4.62957,5.81104,0.59683,,5.40000,5.40000,159093.333,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,releasea,shipped,360,7.56398,10.50879,0.55897,,2.47083,,311319.733,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,releasea,integrated,360,5.68818,7.20817,0.58208,,7.41250,7.41250,210220.8,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,releaseb,shipped,360,7.48849,10.25483,0.55155,,2.47083,,311319.733,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,releaseb,integrated,360,5.57908,6.83779,0.55575,,7.41250,7.41250,210220.8,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,attribution,shipped,360,7.50345,10.33525,0.54636,,2.47083,,311319.733,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,attribution,sharedcpu,360,5.53259,7.00733,0.54533,,2.47083,2.47083,311319.733,4369.067,0.0
+android,Disney's Tarzan (USA),Pause menu over level,7200,attribution,integrated,360,5.60230,6.92567,0.53278,,7.41250,7.41250,210220.8,4369.067,0.0
+android,Doom,Paused first-person level,3200,releasea,shipped,360,5.60706,7.48517,0.69722,,2.95833,,177412.0,4369.067,0.0
+android,Doom,Paused first-person level,3200,releasea,integrated,360,4.16268,5.60967,0.35580,,4.92917,4.92917,145341.867,4369.067,0.0
+android,Doom,Paused first-person level,3200,releaseb,shipped,360,5.50486,7.13350,0.67496,,2.95833,,177412.0,4369.067,0.0
+android,Doom,Paused first-person level,3200,releaseb,integrated,360,3.95710,5.07521,0.25895,,4.92917,4.92917,145341.867,4369.067,0.0
+android,Doom,Paused first-person level,3200,attribution,shipped,360,5.47131,7.06617,0.66901,,2.95833,,177412.0,4369.067,0.0
+android,Doom,Paused first-person level,3200,attribution,sharedcpu,360,4.34750,5.21946,0.64618,,2.95833,2.95833,177412.0,4369.067,0.0
+android,Doom,Paused first-person level,3200,attribution,integrated,360,3.99899,5.10425,0.27004,,4.92917,4.92917,145341.867,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,releasea,shipped,360,4.07243,4.51508,0.73836,,1.97500,,188083.2,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,releasea,integrated,360,3.34731,3.77492,0.57094,,1.97500,1.97500,151680.0,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,releaseb,shipped,360,3.95203,4.12229,0.73666,,1.97500,,188083.2,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,releaseb,integrated,360,3.27774,3.35508,0.58728,,1.97500,1.97500,151680.0,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,attribution,shipped,360,3.95999,4.10404,0.74560,,1.97500,,188083.2,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,attribution,sharedcpu,360,3.48059,3.70113,0.70381,,1.97500,1.97500,188083.2,4369.067,0.0
+android,Dragon Ball Z - The Legend,Episode story text,4770,attribution,integrated,360,3.30327,3.42033,0.58014,,1.97500,1.97500,151680.0,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,releasea,shipped,360,5.53315,7.03142,0.83034,,2.95417,,269169.867,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,releasea,integrated,360,4.59345,6.05762,0.97347,,7.17083,7.17083,247701.333,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,releaseb,shipped,360,5.34990,6.66075,0.79070,,2.95417,,269169.867,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,releaseb,integrated,360,4.53986,5.73712,0.93545,,7.17083,7.17083,247701.333,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,shipped,360,5.39940,6.60346,0.78841,,2.95417,,269169.867,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,sharedcpu,360,4.17704,5.28346,0.69148,,2.95417,2.95417,269169.867,4369.067,0.0
+android,FIFA 98 - Road to World Cup,Controller/team menu,3600,attribution,integrated,360,4.53172,5.70212,0.93523,,7.17083,7.17083,247701.333,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releasea,shipped,360,11.21571,14.32942,1.44329,,4.95000,,250323.2,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releasea,integrated,360,7.90466,11.07996,2.19914,,6.04583,6.04583,191665.067,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releaseb,shipped,360,10.98446,13.81800,1.44932,,4.95000,,250323.2,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,releaseb,integrated,360,7.61177,10.42150,2.08008,,6.04583,6.04583,191665.067,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,shipped,360,11.58143,15.28025,1.66023,,4.95000,,250323.2,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,sharedcpu,360,7.98636,10.62967,1.38119,,4.95000,4.95000,250323.2,4369.067,0.0
+android,Gran Turismo 2 (USA) (Arcade Mode) (Rev 1),Corvette on track,5370,attribution,integrated,360,7.70887,10.55742,2.08663,,6.04583,6.04583,191665.067,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,releasea,shipped,360,4.14655,4.72296,0.49658,,2.15000,,165062.4,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,releasea,integrated,360,3.52320,4.25550,0.47953,,2.85833,2.85833,143799.467,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,releaseb,shipped,360,4.16461,4.75596,0.49791,,2.15000,,165062.4,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,releaseb,integrated,360,3.50292,4.20183,0.48669,,2.85833,2.85833,143799.467,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,attribution,shipped,360,4.17803,4.74750,0.48110,,2.15000,,165062.4,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,attribution,sharedcpu,360,3.61577,4.10167,0.50157,,2.15000,2.15000,165062.4,4369.067,0.0
+android,Grand Theft Auto (USA),Car on city street,3600,attribution,integrated,360,3.58567,4.35938,0.49976,,2.85833,2.85833,143799.467,4369.067,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releasea,shipped,360,5.90253,7.41746,0.81086,,2.27917,,391276.267,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releasea,integrated,360,4.75070,6.19987,0.53987,,5.60000,5.60000,261376.0,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releaseb,shipped,360,5.87126,7.38300,0.81694,,2.27917,,391276.267,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,releaseb,integrated,360,4.66339,6.13217,0.53690,,5.60000,5.60000,261376.0,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,shipped,360,5.90472,7.37162,0.75863,,2.27917,,391276.267,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,sharedcpu,360,4.95608,6.18687,0.69070,,2.27917,2.27917,391276.267,53555.2,0.0
+android,"Harry Potter and the Sorcerer's Stone (USA) (En,Fr,Es)",Language selection,7100,attribution,integrated,360,4.77490,6.45058,0.53128,,5.60000,5.60000,261376.0,53555.2,0.0
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releasea,shipped,360,5.44426,6.25742,0.00000,,0.00000,,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releasea,integrated,360,4.97902,5.18079,0.00000,,0.00000,0.00000,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releaseb,shipped,360,5.47800,6.33300,0.00000,,0.00000,,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,releaseb,integrated,360,5.04428,5.28942,0.00000,,0.00000,0.00000,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,shipped,360,5.46328,6.22304,0.00000,,0.00000,,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,sharedcpu,360,5.06644,5.55363,0.00000,,0.00000,0.00000,0.0,0.0,13926.4
+android,Marvel vs. Capcom - Clash of Super Heroes (USA),Intro graphic,4660,attribution,integrated,360,5.02714,5.29692,0.00000,,0.00000,0.00000,0.0,0.0,13926.4
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,releasea,shipped,360,5.04618,6.53062,0.44271,,1.97917,,249865.6,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,releasea,integrated,360,2.70471,4.28200,0.45553,,4.23750,4.23750,141568.0,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,releaseb,shipped,360,4.97990,6.47546,0.43607,,1.97917,,249865.6,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,releaseb,integrated,360,2.68557,4.23225,0.43884,,4.23750,4.23750,141568.0,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,shipped,360,5.10230,6.67992,0.40850,,1.97917,,249865.6,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,sharedcpu,360,2.65219,4.06021,0.35014,,1.97917,1.97917,249865.6,4369.067,0.0
+android,Metal Gear Solid - VR Missions,Paused VR mission,4730,attribution,integrated,360,2.77335,4.38246,0.45431,,4.23750,4.23750,141568.0,4369.067,0.0
+android,Metal Slug X (USA),Mission on foot,3280,releasea,shipped,360,4.78833,5.22875,0.99727,,3.83333,,289421.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,releasea,integrated,360,3.59612,3.81271,0.53041,,4.44167,4.44167,196113.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,releaseb,shipped,360,4.77977,5.21608,0.99314,,3.83333,,289421.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,releaseb,integrated,360,3.55834,3.85367,0.52258,,4.44167,4.44167,196113.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,attribution,shipped,360,4.82085,5.30296,0.95162,,3.83333,,289421.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,attribution,sharedcpu,360,4.12508,4.64171,0.87424,,3.83333,3.83333,289421.067,4369.067,3891.2
+android,Metal Slug X (USA),Mission on foot,3280,attribution,integrated,360,3.62975,3.85938,0.53011,,4.44167,4.44167,196113.067,4369.067,3891.2
+android,Mortal Kombat - Special Forces,Prison yard,3650,releasea,shipped,360,6.54345,7.48604,0.96407,,3.45833,,339142.4,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,releasea,integrated,360,6.23702,6.81679,1.32249,,11.70417,11.70417,242688.0,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,releaseb,shipped,360,6.53941,7.44625,0.97457,,3.45833,,339142.4,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,releaseb,integrated,360,6.23241,6.83812,1.30910,,11.70417,11.70417,242688.0,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,attribution,shipped,360,6.64370,7.63642,0.95637,,3.45833,,339142.4,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,attribution,sharedcpu,360,5.61889,6.54537,0.94141,,3.45833,3.45833,339142.4,4369.067,0.0
+android,Mortal Kombat - Special Forces,Prison yard,3650,attribution,integrated,360,6.33073,7.01758,1.31826,,11.70417,11.70417,242688.0,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releasea,shipped,360,3.66221,3.92567,0.57349,,1.40000,,163376.0,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releasea,integrated,360,1.25139,1.35642,0.05591,,1.40000,1.40000,164115.2,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releaseb,shipped,360,3.70033,3.95038,0.57935,,1.40000,,163376.0,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,releaseb,integrated,360,1.20966,1.31054,0.05580,,1.40000,1.40000,164115.2,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,shipped,360,3.67041,3.93450,0.52369,,1.40000,,163376.0,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,sharedcpu,360,1.43887,1.63679,0.29150,,1.40000,1.40000,163376.0,4369.067,0.0
+android,NBA Fastbreak '98 (Europe),Midway licensing splash,3490,attribution,integrated,360,1.22868,1.37158,0.05172,,1.40000,1.40000,164115.2,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releasea,shipped,360,12.41216,13.86992,1.84451,,6.06667,,258651.733,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releasea,integrated,360,10.26313,23.68371,1.83915,,7.03333,7.03333,181495.467,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releaseb,shipped,360,12.34930,13.75788,1.88408,,6.06667,,258651.733,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,releaseb,integrated,360,7.62740,8.32608,1.60181,,7.03333,7.03333,181495.467,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,shipped,360,12.63708,14.20108,1.85884,,6.06667,,258651.733,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,sharedcpu,360,8.84054,10.15038,1.83274,,6.06667,6.06667,258651.733,4369.067,0.0
+android,Need For Speed 5 - Porsche Unleashed,Porsche on track,4950,attribution,integrated,360,7.73461,8.42125,1.60212,,7.03333,7.03333,181495.467,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,releasea,shipped,360,15.28442,26.03487,2.75441,,7.87500,,718444.533,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,releasea,integrated,360,7.62649,8.41096,1.66015,,14.38333,14.38333,526577.067,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,releaseb,shipped,360,11.62908,12.79154,1.91451,,7.87500,,718444.533,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,releaseb,integrated,360,7.66198,8.40179,1.68129,,14.38333,14.38333,526577.067,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,attribution,shipped,360,11.92980,13.18662,1.87641,,7.87500,,718444.533,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,attribution,sharedcpu,360,8.13847,9.01879,1.65456,,7.87500,7.87500,718444.533,4369.067,0.0
+android,Nightmare Creatures 2,Street level,3770,attribution,integrated,360,7.74452,8.51908,1.67564,,14.38333,14.38333,526577.067,4369.067,0.0
+android,One Piece - Grand Battle 1,Character selection,3000,releasea,shipped,360,5.47043,6.31096,0.30692,,0.93333,,154322.667,8738.133,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,releasea,integrated,360,4.88015,5.93750,0.30893,,2.94167,2.94167,232891.733,1689.6,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,releaseb,shipped,360,5.34119,6.24167,0.29573,,0.93333,,154322.667,8738.133,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,releaseb,integrated,360,4.84405,5.95354,0.30520,,2.94167,2.94167,232891.733,1689.6,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,attribution,shipped,360,5.40121,6.21021,0.27130,,0.93333,,154322.667,8738.133,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,attribution,sharedcpu,360,4.92022,5.96779,0.28178,,0.93333,0.93333,154322.667,8738.133,58060.8
+android,One Piece - Grand Battle 1,Character selection,3000,attribution,integrated,360,4.91107,6.00354,0.30888,,2.94167,2.94167,232891.733,1689.6,58060.8
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releasea,shipped,360,5.12725,6.84496,0.00000,,0.00000,,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releasea,integrated,360,3.96848,5.01908,0.00000,,0.00000,0.00000,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releaseb,shipped,360,5.07803,6.81917,0.00000,,0.00000,,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,releaseb,integrated,360,3.90467,4.97200,0.00000,,0.00000,0.00000,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,shipped,360,5.12250,6.92875,0.00000,,0.00000,,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,sharedcpu,360,4.01465,5.12350,0.00000,,0.00000,0.00000,0.0,0.0,307473.067
+android,Resident Evil 2 - Dual Shock Ver. (USA) (Disc 1),Raccoon City street,7100,attribution,integrated,360,3.91007,4.99871,0.00000,,0.00000,0.00000,0.0,0.0,307473.067
+android,Spider-Man (USA),Rooftop,5450,releasea,shipped,360,8.12748,12.47754,0.82534,,3.95417,,499064.8,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,releasea,integrated,360,7.04300,10.05012,1.46160,,16.81250,16.81250,242184.533,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,releaseb,shipped,360,8.15590,12.58850,0.82638,,3.95417,,499064.8,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,releaseb,integrated,360,6.96873,9.97104,1.44642,,16.81250,16.81250,242184.533,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,attribution,shipped,360,8.26337,12.64075,0.78494,,3.95417,,499064.8,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,attribution,sharedcpu,360,5.95052,9.50821,0.85309,,3.95417,3.95417,499064.8,4369.067,0.0
+android,Spider-Man (USA),Rooftop,5450,attribution,integrated,360,7.10518,10.34529,1.43526,,16.81250,16.81250,242184.533,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,releasea,shipped,360,9.91453,10.54004,1.33330,,6.15000,,302589.6,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,releasea,integrated,360,7.89968,8.20271,2.26958,,7.72083,7.72083,475906.133,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,releaseb,shipped,360,9.93370,10.48625,1.31824,,6.15000,,302589.6,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,releaseb,integrated,360,7.91221,8.25529,2.29938,,7.72083,7.72083,475906.133,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,attribution,shipped,360,10.07261,10.60454,1.30516,,6.15000,,302589.6,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,attribution,sharedcpu,360,7.75796,8.33425,1.33370,,6.15000,6.15000,302589.6,4369.067,0.0
+android,Tekken 3 (USA),Arcade fight,3720,attribution,integrated,360,8.05983,8.36800,2.27488,,7.72083,7.72083,475906.133,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releasea,shipped,360,7.92635,14.60729,1.79224,,4.17917,,329284.0,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releasea,integrated,360,6.23958,11.91871,1.85891,,9.05833,9.05833,303658.667,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releaseb,shipped,360,7.93498,14.44571,1.80729,,4.17917,,329284.0,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,releaseb,integrated,360,6.23921,11.96871,1.84769,,9.05833,9.05833,303658.667,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,shipped,360,7.99935,14.77246,1.73647,,4.17917,,329284.0,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,sharedcpu,360,5.86445,12.16392,1.57008,,4.17917,4.17917,329284.0,4369.067,0.0
+android,Tony Hawk's Pro Skater 2 (USA),Skater on ramp,4600,attribution,integrated,360,6.34122,12.17675,1.83097,,9.05833,9.05833,303658.667,4369.067,0.0

@@ -69,10 +69,12 @@ An earlier iOS run recorded a single 370.339-second Hercules field. Its cause is
 | iOS, Hercules | 22.4 / 27.2 | 23.3 / 22.4 | 27.5 / 34.0 |
 | Android, Crash Bandicoot | 16.4 / 16.4 | 109.9 / 16.2 | 25.5 / 24.7 |
 
-## Rollout decision
+## Single-buffer trial decision
 
 iOS residency reduced CPU-visible VRAM copies by 98.0%. The mean field was faster in 13 of 25 scenes. The geometry trial increased mean field time by 55.0% and made zero guest-clock collections.
 
 Android residency reduced CPU-visible VRAM copies by 22.7%. The mean field was faster in 7 of 25 scenes. The geometry trial increased mean field time by 39.9% and made zero guest-clock collections.
 
 Keep fixed-clock residency opt-in and the geometry renderer as a research patch. RetroPal remains pinned to `d4197c9`. Eliminating texture reads for the clock is compatible with the tested rendering and gameplay. The geometry build was slower in all 25 paired scenes on each emulator. Its fence cost rose from 1.03 to 4.31 ms per field on iOS and from 0.89 to 3.74 ms on Android. The native code waits before reusing its single work buffer to submit the next ordered list. Separate per-submission command input from persistent GPU cache and VRAM before testing multiple in-flight lists. Those lists must preserve GP0 order and read-after-write dependencies. The replay, audio and native/scalar comparisons above supply the regression cases for that change.
+
+The subsequent eight-buffer implementation passed the per-game mean field-time gate against the shipped core on both emulators. [Integrated renderer and CPU control](ps1-geometry-queue.md)
