@@ -38,7 +38,28 @@ All 25 scenes took longer with GPU-owned timing on each backend. The median incr
 
 In a separate one-field diagnostic at each of the 25 checkpoints, each backend issued 409 GPU timing lists covering 2,892,842 textured samples. A further 12,502 samples used the ordered single-draw GPU shader. The lists accounted for 99.57% of submitted textured samples in these fields. Predicted work that is submitted twice counts twice.
 
-A separate Metal trace measured two 120-field windows per scene on an idle host. In Need for Speed, draw submissions rose from 4.78 to 59.97 per field. The CPU's completion waits rose from 1.47 to 12.06 ms, and the GPU's measured draw time rose from 1.63 to 4.99 ms. Copying finished pixels took 0.11 ms per field in the experimental core. In Spider-Man, the wait rose from 0.63 to 5.30 ms. In Tekken, it rose from 0.96 to 9.47 ms. Waits include time spent on GPU execution. The next experiment should reduce the number of times the guest scheduler waits for a GPU duration, while preserving the tick at which DMA, GPUSTAT and interrupts can first observe completion.
+### Why field time increased
+
+The shipped renderer computes the variable guest draw duration on the CPU, which lets the guest run ahead while the GPU renders many independent draws together. With GPU-owned timing, the FIFO needs the GPU's result to schedule the next command. Looking ahead in DMA amortizes that dependency across several draws. The current renderer still waits for the entire native command buffer, including the final shading pass, when the guest reaches the first textured draw that needs a result.
+
+The table gives arithmetic means per field across all 25 scenes, with tracing enabled in both unmodified builds. It covers the same two 120-field windows in each scene on native Metal. The guest PC, instruction counts, exception count, DMA steps and GTE wait ticks matched in every window. The CPU spent an additional 5.50 ms per field inside GPU completion waits. Total field time increased by 5.42 ms. Subtracting the wait leaves 5.17 ms in the shipped core and 5.10 ms with GPU timing. GPU execution overlaps the host wait.
+
+| Per-field measure | Shipped | GPU timing |
+|---|---:|---:|
+| Total field time | 5.86 ms | 11.28 ms |
+| Host waiting for GPU completion | 0.68 ms | 6.18 ms |
+| Native draw, fill and copy command-buffer GPU time | 0.52 ms | 2.64 ms |
+| Host enqueue work | 0.04 ms | 0.22 ms |
+| Host copying finished pixels | 0.02 ms | 0.07 ms |
+| Native draw submissions, excluding fills and copies | 2.82 | 32.97 |
+
+Across 6,000 measured fields in all 25 scenes, the core submitted 73,696 predicted lists. It collected 71,290 (96.7%) upon reaching a textured draw. It accepted 97.0% of all predicted entries, and 94.1% of lists completed intact. A partly consumed list required replay in 5.2% of cases. Recording potential draws on the CPU took 0.08 ms per field on average. The most frequent limit was 63 entries, which ended 49.8% of submitted lists. Another 22.8% reached the end of the available DMA words, 15.4% reached the 384-word preview bound, and 9.0% reached the pixel budget.
+
+GPU preparation also costs time. Hardware timestamps inside the Metal command buffers attributed 21.6% of the four measured passes to grouping texture addresses, 32.7% to reconstructing the cache at slice boundaries, 30.6% to resolving the ordered samples, and 15.1% to final shading, blending and row timing. These shares cover GPU timing lists across the corpus. Two scenes issued no such lists in the sampled windows. Spider-Man spent 40.4% of its list time in the cache-boundary pass, compared with 16.2% in Need for Speed.
+
+To test whether batching caused the waits, two series varied only the DMA preview bounds in five games and reversed the order of the second series. All 30 runs preserved their archived results. In the repeat, shortening Need for Speed's preview from 384 to 96 words increased predicted list submissions from 37.9 to 100.3 per field and mean field time from 20.50 to 31.62 ms. Expanding it to 1,536 words yielded 36.0 lists and 20.31 ms. At 384 words, 80.1% of that game's submitted lists had already reached the 63-entry limit. The wider preview improved Crash in both series. Spider-Man and Tekken took longer in both. The first series overlapped a build during part of its run. The second ran in isolation.
+
+The next design test is to let the CPU run to the earliest guest event that can observe draw completion before collecting exact timing. This would allow larger batches while preserving the GPU's ownership of texture timing. Qualification must include FIFO readiness, GPUSTAT polling, DMA ordering and interrupts. [Per-game CPU and GPU measurements, Metal pass samples, controlled comparisons and test-only observers](ps1-texture-timing-profile.zip)
 
 ## PS1 VRAM transfers on Vulkan and Metal
 
