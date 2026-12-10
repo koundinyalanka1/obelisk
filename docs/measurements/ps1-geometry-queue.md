@@ -36,6 +36,27 @@ The core booted the local firmware and discs through 120,340 fields **on each ba
 
 The new primitive-cost model changes the guest clock. Compared with the old clock, the archived geometry reference produced identical final cold-boot images in 16 of 25 games and identical final restored images in 20 of 25. The earlier side-by-side comparison records the scenes that differed. Bust-A-Groove still fades to black at character selection. The complete per-title records name the screen that was tested. [Scene descriptions, hashes and audio comparisons](ps1-geometry-replays.csv) · [Changed scenes and input checks](ps1-resident-vram.md#compatibility-and-gameplay)
 
+## Batching across guest texture cache clears
+
+On 10 December 2026, the Android trace for Crash Bandicoot at N. Sanity Beach recorded 4,094 rejected appends due to cache-tag aliasing and 246 due to the pixel limit over two 180-field replays. The guest had already cleared the texture cache when it switched between 4-bit and higher-depth textures. Obelisk still compared the new format against tags from before the clear, ending a batch whose commands could safely execute together.
+
+Core `faeed65` forgets the earlier tag columns when the ordered list accepts a clear. Within each interval it retains the format-alias check. Earlier writes to VRAM remain visible hazards across the entire list, including writes to a later draw’s palette. This changes native submission boundaries and preserves the guest clock. A regression covers both kinds of clear, a genuine alias within the new interval and a subsequent palette read from an earlier destination. [Regression test](../../crates/gpu-hal/src/raster/ordered.rs)
+
+The Android 16 arm64 emulator and iOS 27.2 arm64 Simulator ran on the same M4 Pro. Two paired rounds alternated the three builds by scene and reversed the order in the second round. Each mean and nearest-rank P95 includes 360 measured fields and the test frontend’s readback. Submission counts cover the two complete 120-field trace windows. The table compares the previous RetroPal core `ad8b9ff` with the cache batching change in the reverse-order round. [Both rounds, including the older baseline and per-game fence times](ps1-cache-clear-batches.csv)
+
+| Scene and backend | Submissions per field | Mean field | P95 field |
+|---|---:|---:|---:|
+| Crash Bandicoot · Android Vulkan | 15.71 → 4.55 | 6.54 → 5.43 ms | 10.91 → 7.43 ms |
+| Crash Bandicoot · iOS Metal | 15.88 → 4.60 | 5.05 → 4.91 ms | 7.66 → 6.89 ms |
+| Spider-Man · Android Vulkan | 16.81 → 7.90 | 7.11 → 5.95 ms | 10.18 → 8.39 ms |
+| Mortal Kombat · Android Vulkan | 11.70 → 4.82 | 6.30 → 5.51 ms | 6.94 → 6.33 ms |
+
+Nine scenes issued fewer submissions on each backend. Across all 25 scenes, mean field time on Android fell from 5.15 to 5.02 ms in the first round and from 5.19 to 5.03 ms in the reverse round. On iOS it went from 4.43 to 4.45 ms and from 4.40 to 4.36 ms. Harry Potter’s first-round P95 rose above both controls on both backends. Its submission count stayed constant, and in the reverse round its P95 was lower than the pre-residency baseline on both. All 25 means beat the pre-residency baseline `d4197c9` in both orders on each platform.
+
+All 25 cold boots reached their archived scenes. Rolling video over the measured window, final image, stereo PCM and ending state matched the scalar renderer at the same guest clock in every cold and restored replay on both backends. The portable, Rust 1.88, cross-target and benchmark stages passed. Both emulator C probes checked 302 native PS1 frames. The packaged Android arm64 library and iOS simulator framework repeated all 25 restored scenes with matching output. These runs qualify the archived portions of each game. Physical-phone pacing and thermals require separate measurements. [Scenes and scalar reference hashes](ps1-gte-dma-replays.csv)
+
+A separate shader trial read incoming texels directly from their GPU cache storage, removing the per-batch copy into GPU scratch memory. All nine scenes matched the reference, but every Android scene had a higher mean field time in both orders. Across those nine the increases were 0.31 ms and 0.09 ms. The iOS means changed by −0.01 ms and +0.02 ms. The released shader retains the scratch copy.
+
 ## Reproduction
 
 Use `d4197c9095d2121fb7516a34af766f778b4316e7` with default features as the shipped control. At `016ba48bf9bacc8e33bdd1e48ad0ac64c24f56c1`, build with default features for the shared-CPU control and with `--features geometry-timing` for the integrated renderer. Use independent Cargo target directories. The scalar and field-observer patches, base revisions and operator probe options are in the earlier experiment archive. The 25-game manifest supplies the local disc identity, firmware, start field, input timeline, checkpoint hash and any incomplete-disc opt-in. [Build instructions](../building.md) · [Observer and scalar reference](ps1-resident-geometry-trial.zip) · [Replay archive](ps1-25-game-replays.zip)
