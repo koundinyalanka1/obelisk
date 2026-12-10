@@ -13,6 +13,7 @@ name = "obelisk_psx_libretro"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+resident-vram = ["gpu-hal/resident-vram"]
 firmware-probe = []
 gpu-timing = ["gpu-hal/gpu-timing"]
 reference = ["gpu-hal/reference"]

@@ -237,6 +237,34 @@ impl Scanout {
 }
 
 impl crate::raster::Rasterizer for Scanout {
+    fn vram_visibility(&self) -> crate::raster::VramVisibility {
+        if crate::raster::RESIDENT_VRAM {
+            crate::raster::VramVisibility::OnCpuRead
+        } else {
+            crate::raster::VramVisibility::Immediate
+        }
+    }
+
+    fn read_tiles(&mut self, vram: &mut [u16], tiles: &crate::raster::VramTiles) -> bool {
+        if self.pending.is_some() || vram.len() != 1024 * 512 {
+            return false;
+        }
+        // The single native writer has retired and the renderer lock excludes another submit.
+        let pixels = unsafe {
+            core::slice::from_raw_parts(
+                ob_metal_readback(
+                    self.objects.as_ptr(),
+                    core::ptr::null_mut(),
+                    0,
+                    [0, 0].as_ptr(),
+                ),
+                vram.len(),
+            )
+        };
+        tiles.copy_pixels(pixels, vram, self.stats.as_mut());
+        true
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn trace_timing_wait(&mut self, field_end: bool) {
         if let Some(stats) = &mut self.stats {
@@ -346,7 +374,11 @@ impl Scanout {
             let ptr = ob_metal_readback(self.objects.as_ptr(), batch, bytes, receipts.as_ptr());
             core::slice::from_raw_parts(ptr, vram.len())
         };
-        copy_vram(pixels, vram, written, None, self.stats.as_mut());
+        if !crate::raster::RESIDENT_VRAM {
+            copy_vram(pixels, vram, written, None, self.stats.as_mut());
+        } else if let Some(stats) = &mut self.stats {
+            stats.enclosing_bytes += (written.len() * size_of::<u16>()) as u64;
+        }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;
         }

@@ -246,6 +246,8 @@ struct Submission {
     #[cfg(feature = "gpu-timing")]
     stop_recording: bool,
     triangle_setup_ns: Option<u64>,
+    visibility: raster::VramVisibility,
+    dirty: raster::VramTiles,
     renderer: Option<Box<dyn Rasterizer>>,
     batch: Box<Batch>,
     queued: Option<Box<Batch>>,
@@ -262,6 +264,8 @@ impl Submission {
         #[cfg(not(any(test, feature = "reference")))]
         let renderer = None;
         Self {
+            visibility: raster::VramVisibility::Immediate,
+            dirty: raster::VramTiles::default(),
             renderer,
             #[cfg(feature = "gpu-timing")]
             preview: None,
@@ -303,8 +307,31 @@ impl Submission {
         list.reset();
     }
 
+    fn resident(&self) -> bool {
+        cfg!(feature = "resident-vram") && self.visibility != raster::VramVisibility::Immediate
+    }
+
+    fn read_dirty(&mut self, vram: &mut [u16], tiles: raster::VramTiles) {
+        if !tiles.is_empty() {
+            self.failed |= !self
+                .renderer
+                .as_mut()
+                .is_some_and(|r| r.read_tiles(vram, &tiles));
+        }
+    }
+
+    fn publish(&mut self, vram: &mut [u16]) {
+        if self.resident() {
+            let tiles = core::mem::take(&mut self.dirty);
+            self.read_dirty(vram, tiles);
+        }
+    }
+
     fn resolve(&mut self, vram: &mut [u16]) {
-        if let Some((_, written)) = self.in_flight.take() {
+        if let Some((tiles, written)) = self.in_flight.take() {
+            if self.resident() {
+                self.dirty.merge(&tiles);
+            }
             self.failed |= !self
                 .renderer
                 .as_mut()
@@ -320,12 +347,18 @@ impl Submission {
         {
             self.drain(vram);
         }
-        if self
-            .in_flight
-            .as_mut()
-            .is_some_and(|(tiles, _)| tiles.overlaps_source(&self.batch))
+        let earlier_source = self.resident() && self.dirty.overlaps_source(&self.batch);
+        if earlier_source
+            || self
+                .in_flight
+                .as_mut()
+                .is_some_and(|(tiles, _)| tiles.overlaps_source(&self.batch))
         {
             self.resolve(vram);
+            if self.resident() {
+                let tiles = self.dirty.take_sources(&self.batch);
+                self.read_dirty(vram, tiles);
+            }
         }
     }
 
@@ -367,7 +400,11 @@ impl Submission {
         }
         self.drain(vram);
         self.resolve(vram);
+        let resident = self.resident();
         let queued = self.queued.as_mut().unwrap();
+        if resident {
+            self.dirty.mark(queued);
+        }
         queued.take_upload_from(&mut self.batch);
         self.failed |= !self
             .renderer
@@ -519,6 +556,9 @@ impl Submission {
             return;
         }
         self.flush(vram);
+        if self.resident() {
+            self.dirty.mark(&self.batch);
+        }
         self.failed |= !self
             .renderer
             .as_mut()
@@ -583,6 +623,8 @@ impl Gpu {
         #[cfg(feature = "gpu-timing")]
         self.observe_clock(lookahead::Boundary::Hazard);
         self.render.flush(&mut self.vram);
+        self.render.publish(&mut self.vram);
+        self.render.visibility = renderer.vram_visibility();
         let hardware = renderer.uses_batch_cache();
         #[cfg(not(feature = "gpu-timing"))]
         let native_timing = false;
@@ -599,7 +641,16 @@ impl Gpu {
         }
         self.render.pending = hardware.then(raster::DrawList::default);
         self.render.renderer = Some(renderer);
-        self.render.queued.get_or_insert_with(Batch::new);
+        let resident = self.render.resident();
+        let queued = self.render.queued.get_or_insert_with(Batch::new);
+        if resident {
+            // Only the machine batch owns CPU uploads. A new scratch batch's
+            // initial full upload would overwrite newer native pixels.
+            queued.take_upload();
+            if let Some(list) = &mut self.render.pending {
+                list.batch.take_upload();
+            }
+        }
         self.render.batch.upload_all();
     }
 
@@ -618,10 +669,27 @@ impl Gpu {
         }
     }
 
+    pub(crate) fn publish_vram(&mut self) {
+        self.render.publish(&mut self.vram);
+    }
+
+    pub(crate) fn frontend_boundary(&mut self) -> Result<(), BusFault> {
+        self.finish_draws()?;
+        if self.render.visibility == raster::VramVisibility::BeforeFrontend {
+            self.publish_vram();
+        }
+        if self.render.failed {
+            Err(BusFault::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn reset(&mut self, video: Video) {
         #[cfg(feature = "gpu-timing")]
         self.render.finish_preview(&mut self.vram);
         self.render.resolve(&mut self.vram);
+        self.render.dirty = raster::VramTiles::default();
         self.render.failed = false;
         if let Some(list) = &mut self.render.pending {
             list.reset();
@@ -767,6 +835,10 @@ impl Gpu {
         }
         let high = high.unwrap_or((low & !X_MASK) | ((low + 1) & X_MASK));
         self.finish_draws()?;
+        self.publish_vram();
+        if self.render.failed {
+            return Err(BusFault::Unsupported);
+        }
         let word = u32::from(self.vram[low]) | (u32::from(self.vram[high]) << 16);
         self.regs.read_latch = ReadLatch::Word(word);
         Ok(word)
@@ -1059,6 +1131,9 @@ impl Gpu {
 
     fn flush_upload(&mut self) {
         self.render.flush(&mut self.vram);
+        // Upload ranges can enclose untouched rows. Preserve GPU writes in
+        // those rows before editing the CPU mirror or testing destination masks.
+        self.publish_vram();
         let UploadBuffer {
             row,
             x,
@@ -1338,6 +1413,11 @@ impl emu_common::state::State for Gpu {
         self.meter.state(stream)?;
         self.field.state(stream)?;
         self.second_megabyte.state(stream)?;
+        if stream.reading() {
+            self.render.dirty = raster::VramTiles::default();
+        } else {
+            self.publish_vram();
+        }
         stream.words(&mut self.vram)?;
         let render = &mut self.render;
         if render.failed

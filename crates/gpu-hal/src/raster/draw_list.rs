@@ -6,12 +6,74 @@ use super::{Batch, DRAW, TEXTURED};
 pub struct VramTiles([u64; 32]);
 
 impl VramTiles {
-    #[cfg(feature = "gpu-timing")]
-    pub(super) fn mark(&mut self, batch: &Batch) {
+    pub fn mark(&mut self, batch: &Batch) {
         self.destinations(batch, |tiles, mask| {
             *tiles |= mask;
             false
         });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&row| row == 0)
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for (row, writes) in self.0.iter_mut().zip(&other.0) {
+            *row |= writes;
+        }
+    }
+
+    /// Remove only tiles containing the texture page or CLUT about to be sampled.
+    pub fn take_sources(&mut self, batch: &Batch) -> Self {
+        let mut reads = Self::default();
+        reads.sources(batch, |row, mask| {
+            *row |= mask;
+            false
+        });
+        for (dirty, read) in self.0.iter_mut().zip(&mut reads.0) {
+            *read &= *dirty;
+            *dirty &= !*read;
+        }
+        reads
+    }
+
+    /// Called only after the native writer has completed. Runs on adjacent
+    /// tile columns share a copy, including one copy per full-width band.
+    pub fn copy_pixels(
+        &self,
+        source: &[u16],
+        dest: &mut [u16],
+        stats: Option<&mut super::DrawStats>,
+    ) {
+        let start = stats.as_ref().map(|_| std::time::Instant::now());
+        let mut bytes = 0;
+        for (band, &columns) in self.0.iter().enumerate() {
+            let base = band * 16 * 1024;
+            if columns == u64::MAX {
+                let range = base..base + 16 * 1024;
+                dest[range.clone()].copy_from_slice(&source[range]);
+                bytes += 16 * 1024 * 2;
+                continue;
+            }
+            let mut bits = columns;
+            while bits != 0 {
+                let first = bits.trailing_zeros();
+                let width = (bits >> first).trailing_ones();
+                let x = first as usize * 16;
+                let len = width as usize * 16;
+                for y in 0..16 {
+                    let offset = base + y * 1024 + x;
+                    let range = offset..offset + len;
+                    dest[range.clone()].copy_from_slice(&source[range]);
+                }
+                bytes += len * 16 * 2;
+                bits &= !(u64::MAX >> (64 - width) << first);
+            }
+        }
+        if let (Some(s), Some(start)) = (stats, start) {
+            s.vram_copy_host_ns += start.elapsed().as_nanos() as u64;
+            s.download_bytes += bytes as u64;
+        }
     }
 
     pub fn overlaps_source(&mut self, next: &Batch) -> bool {
@@ -107,5 +169,36 @@ impl DrawList {
         };
         self.reads.sources(next, mark);
         self.writes.destinations(next, mark);
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    #[test]
+    fn texture_and_wrapped_palette_gather_only_dirty_tiles_once() {
+        let mut dirty = VramTiles::default();
+        let mut batch = Batch::new();
+        batch.begin(DRAW, 0, 0);
+        for address in [0, 32 * 1024 + 32, 300 * 1024 + 1018, 500 * 1024 + 128] {
+            batch.push(super::super::Span::new(address, 16));
+        }
+        dirty.mark(&batch);
+        batch.begin(DRAW, 1 << 7, 0);
+        batch.flags = TEXTURED;
+        batch.clut = 300 * 64 + 63;
+        batch.push(super::super::Span::new(800, 1));
+        let reads = dirty.take_sources(&batch);
+        let source = vec![0x1234; 1024 * 512];
+        let mut dest = vec![0; source.len()];
+        reads.copy_pixels(&source, &mut dest, None);
+        for index in [0, 32 * 1024 + 32, 300 * 1024, 300 * 1024 + 1023] {
+            assert_eq!(dest[index], 0x1234);
+        }
+        assert_eq!(dest[500 * 1024 + 128], 0);
+        assert!(dirty.take_sources(&batch).is_empty());
+        dirty.copy_pixels(&source, &mut dest, None);
+        assert_eq!(dest[500 * 1024 + 128], 0x1234);
     }
 }

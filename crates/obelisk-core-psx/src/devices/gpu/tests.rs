@@ -1195,3 +1195,54 @@ fn gp1_09h_survives_gpu_reset_and_a_second_megabyte_page_is_refused() {
     assert_eq!(gpu.write_gp1(0x09ff_fffe), Ok(()));
     assert_eq!(gpu.write_now(0xe100_0800), Ok(0));
 }
+
+#[cfg(feature = "resident-vram")]
+#[test]
+fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
+    use raster::{VramTiles, VramVisibility};
+
+    struct NativeFill(VramVisibility, Vec<u16>);
+    impl Rasterizer for NativeFill {
+        fn vram_visibility(&self) -> VramVisibility {
+            self.0
+        }
+
+        fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
+            assert_eq!(batch.kind, raster::FILL);
+            let upload = batch.take_upload();
+            self.1[upload.clone()].copy_from_slice(&vram[upload]);
+            for span in &batch.rows[..batch.count as usize] {
+                let first = span.address as usize;
+                self.1[first..first + span.length as usize].fill(batch.color as u16);
+            }
+            true
+        }
+
+        fn read_tiles(&mut self, vram: &mut [u16], tiles: &VramTiles) -> bool {
+            tiles.copy_pixels(&self.1, vram, None);
+            true
+        }
+    }
+
+    for policy in [VramVisibility::OnCpuRead, VramVisibility::BeforeFrontend] {
+        let mut gpu = Gpu::new().unwrap();
+        gpu.set_renderer(Box::new(NativeFill(policy, vec![0; 1024 * 512])));
+        fill(&mut gpu, 0xff, 0, xy(16, 1));
+        assert_eq!(gpu.vram[1], 0);
+        gpu.frontend_boundary().unwrap();
+        let checkpoint = if policy == VramVisibility::BeforeFrontend {
+            31
+        } else {
+            0
+        };
+        assert_eq!(gpu.vram[1], checkpoint);
+
+        // The CPU upload is only one pixel. Its later row-sized upload
+        // must preserve the fifteen neighboring native fill pixels.
+        image(&mut gpu, 0xa000_0000, 0, xy(1, 1));
+        gpu.write_now(0x03e0).unwrap();
+        fill(&mut gpu, 0xff0000, xy(32, 0), xy(16, 1));
+        image(&mut gpu, 0xc000_0000, 0, xy(2, 1));
+        assert_eq!(gpu.read_gp0(), Ok(0x001f_03e0));
+    }
+}

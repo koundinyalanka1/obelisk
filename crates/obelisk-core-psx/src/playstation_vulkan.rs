@@ -144,6 +144,19 @@ impl Context {
 }
 
 impl Rasterizer for Context {
+    fn vram_visibility(&self) -> gpu_hal::raster::VramVisibility {
+        if gpu_hal::raster::RESIDENT_VRAM {
+            gpu_hal::raster::VramVisibility::BeforeFrontend
+        } else {
+            gpu_hal::raster::VramVisibility::Immediate
+        }
+    }
+    fn read_tiles(&mut self, vram: &mut [u16], tiles: &gpu_hal::raster::VramTiles) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| a.renderer.read_tiles(vram, tiles))
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn supports_texture_timing(&self) -> bool {
         true

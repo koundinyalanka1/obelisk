@@ -301,7 +301,7 @@ impl Machine {
         while *left != 0 && self.halted.is_none() {
             if let Some(request) = self.bus.io.cdrom.sector_request() {
                 // The frontend VFS callback can replace the graphics context.
-                if self.bus.gpu.finish_draws().is_err() {
+                if self.bus.gpu.frontend_boundary().is_err() {
                     break;
                 }
                 return Some(request);
@@ -351,7 +351,7 @@ impl Machine {
         #[cfg(feature = "gpu-timing")]
         let finished = self.bus.gpu.finish_field_draws();
         #[cfg(not(feature = "gpu-timing"))]
-        let finished = self.bus.gpu.finish_draws();
+        let finished = self.bus.gpu.frontend_boundary();
         if finished.is_err() && self.halted.is_none() {
             self.halted = Some(Halt::Unsupported {
                 pc: self.cpu.pc(),
@@ -417,12 +417,13 @@ impl Machine {
         self.bus.gpu.status()
     }
 
-    pub(crate) fn scanout_source(&self) -> (&[u16], [u32; 4]) {
+    pub(crate) fn scanout_source(&mut self) -> (&[u16], [u32; 4]) {
+        self.bus.gpu.publish_vram();
         self.bus.gpu.scanout_source(self.field, self.blank)
     }
 
     pub(crate) fn scanout_staging(&mut self) -> (&[u16], [u32; 4], &mut gpu_hal::raster::Batch) {
-        let (_, display) = self.scanout_source();
+        let (_, display) = self.bus.gpu.scanout_source(self.field, self.blank);
         let (vram, uploads) = self.bus.gpu.scanout_staging();
         (vram, display, uploads)
     }

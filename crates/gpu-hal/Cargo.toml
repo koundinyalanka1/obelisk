@@ -12,6 +12,7 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [features]
+resident-vram = []
 reference = []
 gpu-timing = []
 diagnostic = ["vulkan"]

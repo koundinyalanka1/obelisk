@@ -619,7 +619,11 @@ impl Renderer {
             return None;
         }
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
-        let written = self.readback.prepare(batch)?;
+        let written = if crate::raster::RESIDENT_VRAM {
+            batch.written()?
+        } else {
+            self.readback.prepare(batch)?
+        };
         if self.needs_vram {
             batch.upload_all();
             self.needs_vram = false;
@@ -717,6 +721,24 @@ impl Renderer {
 }
 
 impl Rasterizer for Renderer {
+    fn vram_visibility(&self) -> crate::raster::VramVisibility {
+        if crate::raster::RESIDENT_VRAM {
+            crate::raster::VramVisibility::BeforeFrontend
+        } else {
+            crate::raster::VramVisibility::Immediate
+        }
+    }
+
+    fn read_tiles(&mut self, vram: &mut [u16], tiles: &crate::raster::VramTiles) -> bool {
+        if self.draw_pending || self.needs_vram || vram.len() != 1024 * 512 {
+            return false;
+        }
+        // The single native writer has retired and the renderer lock excludes another submit.
+        let pixels = unsafe { core::slice::from_raw_parts(self.vram.mapped.cast(), vram.len()) };
+        tiles.copy_pixels(pixels, vram, self.stats.as_mut());
+        true
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn trace_timing_wait(&mut self, field_end: bool) {
         if let Some(stats) = &mut self.stats {
@@ -792,13 +814,17 @@ impl Rasterizer for Renderer {
             self.record_duration(false);
             self.draw_pending = false;
             let pixels = core::slice::from_raw_parts(self.vram.mapped.cast(), vram.len());
-            copy_vram(
-                pixels,
-                vram,
-                written,
-                Some(&self.readback),
-                self.stats.as_mut(),
-            );
+            if !crate::raster::RESIDENT_VRAM {
+                copy_vram(
+                    pixels,
+                    vram,
+                    written,
+                    Some(&self.readback),
+                    self.stats.as_mut(),
+                );
+            } else if let Some(stats) = &mut self.stats {
+                stats.enclosing_bytes += (written.len() * size_of::<u16>()) as u64;
+            }
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;

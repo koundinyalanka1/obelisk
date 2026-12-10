@@ -497,7 +497,28 @@ impl DrawStats {
     }
 }
 
+/// Speculative timing lists have a separate, rollback-capable VRAM image.
+pub const RESIDENT_VRAM: bool = cfg!(all(feature = "resident-vram", not(feature = "gpu-timing")));
+
+/// When a completed draw's pixels must also be present in the machine mirror.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VramVisibility {
+    Immediate,
+    /// Preserve guest VRAM across an unannounced frontend Vulkan context loss.
+    BeforeFrontend,
+    OnCpuRead,
+}
+
 pub trait Rasterizer: Send {
+    fn vram_visibility(&self) -> VramVisibility {
+        VramVisibility::Immediate
+    }
+
+    /// Gather the requested tiles after the last GPU writer has retired.
+    fn read_tiles(&mut self, _vram: &mut [u16], _tiles: &VramTiles) -> bool {
+        false
+    }
+
     /// Tag the next native completion for the optional trace. Called only
     /// when tracing is enabled and immediately before the corresponding wait.
     #[cfg(feature = "gpu-timing")]
@@ -560,6 +581,18 @@ pub trait Rasterizer: Send {
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    fn vram_visibility(&self) -> VramVisibility {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vram_visibility()
+    }
+
+    fn read_tiles(&mut self, vram: &mut [u16], tiles: &VramTiles) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_tiles(vram, tiles)
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn trace_timing_wait(&mut self, field_end: bool) {
         self.lock()

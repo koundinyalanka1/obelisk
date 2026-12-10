@@ -96,7 +96,7 @@ impl Window {
         elapsed: Duration,
         work: FieldWork,
         pcm: &[[i16; 2]],
-        machine: &Machine,
+        machine: &mut Machine,
         output: &mut Output,
     ) -> Option<[Line; 4]> {
         self.field += 1;
@@ -138,7 +138,7 @@ impl Window {
         let quantile = |p: usize| samples[(n * p).div_ceil(100) - 1];
         let picture = machine.picture();
         let (vram, display) = machine.scanout_source();
-        // A sparse signature of canonical VRAM, requiring no extra GPU copy.
+        // Sample the current guest pixels once per reported window.
         let vram_signature = vram.iter().step_by(509).fold(2166136261u32, |hash, word| {
             (hash ^ u32::from(*word)).wrapping_mul(16777619)
         });
