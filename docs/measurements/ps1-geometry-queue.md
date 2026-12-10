@@ -57,6 +57,21 @@ All 25 cold boots reached their archived scenes. Rolling video over the measured
 
 A separate shader trial read incoming texels directly from their GPU cache storage, removing the per-batch copy into GPU scratch memory. All nine scenes matched the reference, but every Android scene had a higher mean field time in both orders. Across those nine the increases were 0.31 ms and 0.09 ms. The iOS means changed by −0.01 ms and +0.02 ms. The released shader retains the scratch copy.
 
+## Vulkan fence waits after draw batching
+
+**Release status.** RetroPal ships the cache-clear batching change in Obelisk `faeed65` on Android and iOS. A subsequent Android Vulkan experiment grouped the fences of pending draw buffers into one wait when the CPU needed to observe all GPU writes. Reusing one staging buffer still waited only for that buffer. The experiment is local. [Shipped RetroPal revision](https://github.com/koundinyalanka1/yage/commit/648e14c979c8f6ed857d7c77b50aa62f16c5bd91)
+
+Two 25-scene rounds compared the prototype, the shipped core and the pre-residency baseline `d4197c9` on the Android 16 arm64 emulator. Each scene used the same archived state and inputs for 360 measured fields. Both orders averaged 5.12 draw, fill and copy submissions per field on the shipped core and the prototype. Grouping the waits reduced host draw-fence calls from 5.12 to 1.42 per field in both rounds. The P95 column below averages the 25 individual scene P95s. [Per-game measurements in both orders](ps1-vulkan-fence-groups.csv)
+
+| Run order | Mean field, shipped → prototype | Mean scene P95 | Host draw-fence time per field | Scenes with a lower mean than shipped |
+|---|---:|---:|---:|---:|
+| First | 5.056 → 4.939 ms | 6.278 → 6.113 ms | 0.860 → 0.761 ms | 24/25 |
+| Reverse | 5.026 → 4.997 ms | 6.275 → 6.265 ms | 0.863 → 0.772 ms | 20/25 |
+
+Against `d4197c9`, the prototype improved 25 of 25 means in the first round and 24 of 25 in reverse order. In the reverse run, GTA averaged 4.34 ms with grouped waits, 3.36 ms on the shipped core and 4.02 ms on the older baseline. Harry Potter rose from 4.60 to 5.06 ms against the shipped core. Tekken 3 rose from 7.88 to 8.84 ms, including one 394.19 ms field. The cause of these variations is unresolved.
+
+The prototype matched reference rolling video, final image, stereo PCM and ending state in all 25 restored scenes in both orders. Sixteen of 25 cold boots had also reached their checkpoints and matched when testing stopped. The synthetic probe checked 302 PS1 frames on the Android emulator and on desktop Vulkan with the Khronos validation layer enabled. The portable, Rust 1.88, cross-target and benchmark stages passed. The shipped revision’s complete Android and iOS results are recorded above.
+
 ## Reproduction
 
 Use `d4197c9095d2121fb7516a34af766f778b4316e7` with default features as the shipped control. At `016ba48bf9bacc8e33bdd1e48ad0ac64c24f56c1`, build with default features for the shared-CPU control and with `--features geometry-timing` for the integrated renderer. Use independent Cargo target directories. The scalar and field-observer patches, base revisions and operator probe options are in the earlier experiment archive. The 25-game manifest supplies the local disc identity, firmware, start field, input timeline, checkpoint hash and any incomplete-disc opt-in. [Build instructions](../building.md) · [Observer and scalar reference](ps1-resident-geometry-trial.zip) · [Replay archive](ps1-25-game-replays.zip)
