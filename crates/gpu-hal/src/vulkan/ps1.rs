@@ -88,6 +88,11 @@ struct DrawSlot {
     pending: bool,
 }
 
+enum DrawWait {
+    Current,
+    All,
+}
+
 pub struct Renderer {
     api: VulkanInterface,
     device: Device,
@@ -441,14 +446,14 @@ impl Renderer {
     }
 
     // The existing draw/scanout fence has completed. Never wait for profiling.
-    fn record_duration(&mut self, scanout: bool) {
-        if self.queries == vk::QueryPool::null() {
+    fn record_duration(&mut self, queries: vk::QueryPool, scanout: bool) {
+        if queries == vk::QueryPool::null() {
             return;
         }
         let mut ticks = [0u64; 2];
         if unsafe {
             self.device.get_query_pool_results(
-                self.queries,
+                queries,
                 0,
                 &mut ticks,
                 vk::QueryResultFlags::TYPE_64,
@@ -601,7 +606,7 @@ impl Renderer {
             );
             self.submit()?;
             self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            self.record_duration(true);
+            self.record_duration(self.queries, true);
             Ok(image)
         }
     }
@@ -668,15 +673,6 @@ impl Renderer {
         core::mem::swap(&mut self.draw_pending, &mut slot.pending);
     }
 
-    fn drain_slots(&mut self) -> bool {
-        for _ in 0..DRAW_SLOTS {
-            if !self.wait_slot() {
-                return false;
-            }
-            self.rotate();
-        }
-        true
-    }
     fn complete_batch(
         &mut self,
         vram: &mut [u16],
@@ -726,13 +722,13 @@ impl Renderer {
         }
         let upload = batch.take_upload();
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
-        if (seed || !upload.is_empty()) && !self.drain_slots() {
+        if (seed || !upload.is_empty()) && !self.wait_for_draws(DrawWait::All) {
             return None;
         }
         if self.draw_pending {
             self.rotate();
         }
-        if !self.wait_slot() {
+        if !self.wait_for_draws(DrawWait::Current) {
             return None;
         }
         #[cfg(feature = "geometry-timing")]
@@ -934,7 +930,10 @@ impl Rasterizer for Renderer {
         self.enqueue_batch(source, batch)
     }
     fn resolve(&mut self, vram: &mut [u16], written: core::ops::Range<usize>) -> bool {
-        if written.end > vram.len() || size_of_val(vram) != VRAM_BYTES || !self.drain_slots() {
+        if written.end > vram.len()
+            || size_of_val(vram) != VRAM_BYTES
+            || !self.wait_for_draws(DrawWait::All)
+        {
             return false;
         }
         if !crate::raster::RESIDENT_VRAM {
@@ -956,8 +955,23 @@ impl Rasterizer for Renderer {
 }
 
 impl Renderer {
-    fn wait_slot(&mut self) -> bool {
-        if !self.draw_pending {
+    /// Reusing the current command buffer only requires its own fence. CPU
+    /// access to shared VRAM or cache storage requires every pending writer.
+    fn wait_for_draws(&mut self, scope: DrawWait) -> bool {
+        let parked_slots = match scope {
+            DrawWait::Current => 0,
+            DrawWait::All => self.parked.len(),
+        };
+        let mut fences = [self.fence; DRAW_SLOTS];
+        let mut count = usize::from(self.draw_pending);
+        for slot in &self.parked[..parked_slots] {
+            if slot.pending {
+                fences[count] = slot.fence;
+                count += 1;
+            }
+        }
+        let fences = &fences[..count];
+        if fences.is_empty() {
             return true;
         }
         let unfinished = if self
@@ -965,26 +979,29 @@ impl Renderer {
             .as_ref()
             .is_some_and(|s| s.timing_field_end.is_some())
         {
-            unsafe { self.device.get_fence_status(self.fence) }
+            fences
+                .iter()
+                .try_fold(false, |pending, &fence| {
+                    unsafe { self.device.get_fence_status(fence) }.map(|done| pending || !done)
+                })
                 .ok()
-                .map(|done| !done)
         } else {
             None
         };
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
-        unsafe {
-            if self
-                .device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .is_err()
-            {
-                return false;
+        if unsafe { self.device.wait_for_fences(fences, true, u64::MAX) }.is_err() {
+            return false;
+        }
+        if let (Some(start), Some(stats)) = (start, &mut self.stats) {
+            stats.record_wait(start.elapsed().as_nanos() as u64, unfinished);
+        }
+        if core::mem::take(&mut self.draw_pending) {
+            self.record_duration(self.queries, false);
+        }
+        for i in 0..parked_slots {
+            if core::mem::take(&mut self.parked[i].pending) {
+                self.record_duration(self.parked[i].queries, false);
             }
-            if let (Some(start), Some(stats)) = (start, &mut self.stats) {
-                stats.record_wait(start.elapsed().as_nanos() as u64, unfinished);
-            }
-            self.record_duration(false);
-            self.draw_pending = false;
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;

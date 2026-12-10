@@ -59,7 +59,7 @@ A separate shader trial read incoming texels directly from their GPU cache stora
 
 ## Vulkan fence waits after draw batching
 
-**Release status.** RetroPal ships the cache-clear batching change in Obelisk `faeed65` on Android and iOS. A subsequent Android Vulkan experiment grouped the fences of pending draw buffers into one wait when the CPU needed to observe all GPU writes. Reusing one staging buffer still waited only for that buffer. The experiment is local. [Shipped RetroPal revision](https://github.com/koundinyalanka1/yage/commit/648e14c979c8f6ed857d7c77b50aa62f16c5bd91)
+**Release status.** RetroPal ships the cache-clear batching change in Obelisk `faeed65` on Android and iOS. On Obelisk `main`, the Vulkan renderer groups the fences of pending draw buffers into one wait when the CPU needs to observe all GPU writes. Reusing one staging buffer waits only for that buffer. This is the normal Vulkan path at this revision. RetroPal’s package manifest still selects `faeed65`. [Shipped RetroPal revision](https://github.com/koundinyalanka1/yage/commit/648e14c979c8f6ed857d7c77b50aa62f16c5bd91)
 
 Two 25-scene rounds compared the prototype, the shipped core and the pre-residency baseline `d4197c9` on the Android 16 arm64 emulator. Each scene used the same archived state and inputs for 360 measured fields. Both orders averaged 5.12 draw, fill and copy submissions per field on the shipped core and the prototype. Grouping the waits reduced host draw-fence calls from 5.12 to 1.42 per field in both rounds. The P95 column below averages the 25 individual scene P95s. [Per-game measurements in both orders](ps1-vulkan-fence-groups.csv)
 
