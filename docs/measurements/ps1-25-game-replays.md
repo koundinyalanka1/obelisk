@@ -40,6 +40,8 @@ In a separate one-field diagnostic at each of the 25 checkpoints, each backend i
 
 ### Why field time increased
 
+The follow-up measured 2,048-entry lists, deferred completion clocks and the native fence state at each observation. [Deferred texture timing](ps1-deferred-texture-timing.md)
+
 The shipped renderer computes the variable guest draw duration on the CPU, which lets the guest run ahead while the GPU renders many independent draws together. With GPU-owned timing, the FIFO needs the GPU's result to schedule the next command. Looking ahead in DMA amortizes that dependency across several draws. The current renderer still waits for the entire native command buffer, including the final shading pass, when the guest reaches the first textured draw that needs a result.
 
 The table gives arithmetic means per field across all 25 scenes, with tracing enabled in both unmodified builds. It covers the same two 120-field windows in each scene on native Metal. The guest PC, instruction counts, exception count, DMA steps and GTE wait ticks matched in every window. The CPU spent an additional 5.50 ms per field inside GPU completion waits. Total field time increased by 5.42 ms. Subtracting the wait leaves 5.17 ms in the shipped core and 5.10 ms with GPU timing. GPU execution overlaps the host wait.
