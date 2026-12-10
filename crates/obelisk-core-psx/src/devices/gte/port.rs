@@ -112,12 +112,13 @@ fn sample_tick(word: u32, reg: u8) -> u8 {
         // one NOP after issue. IR1 retains the issue-time sample.
         (0x12, 10) if (word >> 15) & 3 == 3 => 2,
         (0x12, 11) if (word >> 15) & 3 == 3 => 5,
-        (0x1e, 1) => 4,         // NCS: VZ0
-        (0x20, 5) => 12,        // NCT: VZ2
-        (0x1b, 6) => 12,        // NCCS: RGBC
-        (0x0c, 9..=11) => 2,    // OP vector; the console MAC2 sweep observes IR1/IR3
-        (0x3d | 0x3e, 11) => 2, // GPF lane 3; same multiplier path for GPL
-        (0x2e, 16) => 2,        // AVSZ4: SZ0
+        (0x1e, 1) => 4,      // NCS: VZ0
+        (0x20, 5) => 12,     // NCT: VZ2
+        (0x1b, 6) => 12,     // NCCS: RGBC
+        (0x0c, 9..=11) => 2, // OP vector; the console MAC2 sweep observes IR1/IR3
+        // The scalar multiplier takes one component per tick for GPF and GPL.
+        (0x3d | 0x3e, 9..=11) => reg - 9,
+        (0x2e, 16) => 2, // AVSZ4: SZ0
         _ => 0,
     }
 }

@@ -340,6 +340,41 @@ fn depths(g: &mut Gte) {
 }
 
 #[test]
+fn consecutive_vector_writes_feed_each_multiply_lane() {
+    for op in [0x3d, 0x3e] {
+        let code = [
+            mov(4, 2, 9),
+            mov(4, 3, 10),
+            mov(4, 4, 11),
+            cmd(op),
+            mov(0, 5, 25),
+            mov(0, 6, 26),
+            mov(0, 7, 27),
+            0,
+        ];
+        let mut m = machine(&code);
+        m.gte.regs.write_data(8, 2);
+        for lane in 0..3u8 {
+            m.cpu.set_reg(2 + lane, 5 + u32::from(lane));
+            m.gte.regs.write_data(25 + lane, 13);
+        }
+        for _ in code {
+            instruction(&mut m);
+        }
+        let addend = if op == 0x3e { 13 } else { 0 };
+        assert_eq!(
+            [m.cpu.reg(5), m.cpu.reg(6), m.cpu.reg(7)],
+            [10, 12, 14].map(|v| v + addend)
+        );
+        // A transfer immediately before issue lands at +2, after IR2 was sampled.
+        assert_eq!(
+            observe(op, 10, 26, false, false, 0, |g| g.write_data(8, 1)),
+            2
+        );
+    }
+}
+
+#[test]
 fn pending_transfers_feed_the_outer_product_and_middle_projected_depth() {
     let rotation: fn(&mut Gte) = |g| identity(g, 0);
     for memory in [false, true] {
