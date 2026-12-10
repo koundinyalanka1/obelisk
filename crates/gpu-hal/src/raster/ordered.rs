@@ -1,22 +1,31 @@
 //! One ordered dispatch carries several primitives and a receipt for each.
 //! The PS1 cache, palette and VRAM advance between commands inside the shader.
 //!
-//! The native layout reuses Batch's existing storage bindings. `heads[0]` is
-//! the command count. Each eight-word header stores the exclusive span end,
-//! mode, mask and cache-clear epoch, texture window, palette selector, flags
-//! and two GPU-written costs. In the separately bound index buffer, the first
-//! 2,048 words describe spans, the next 512 hold active-row list heads, and
-//! the remainder stores eight fixed-point cost coefficients per command.
+//! The material binding holds one span ordinal/command index per row and
+//! sixteen words per command (six state words, two receipts, eight rates).
+//! Row links use the span's otherwise unused transparency counter.
 use super::{Batch, DRAW, Span, TEXTURED, VramTiles};
 
 pub(super) const PARALLEL_ORDERED: u32 = 3;
-pub(super) const ORDERED_HEADS: usize = 2048;
+const ROW_LIMIT: usize = 4096;
 #[cfg(any(feature = "vulkan", target_os = "ios"))]
-pub(crate) const SCRATCH_BYTES: usize = (81920 + 1024 * 256 + 64 * 256 + 1280) * 4;
-const HEADER: usize = 8;
-const MAX_DRAWS: usize = 63;
+pub(crate) const SCRATCH_BYTES: usize =
+    (MAX_DRAWS * 257 + 65536 + 1024 * 256 + 64 * 256 + 1280) * 4;
+const MAX_DRAWS: usize = 2048;
 const CLEAR_TEXELS: u32 = 1 << 30;
 const CLEAR_PALETTE: u32 = 1 << 31;
+pub(super) type Command = [u32; 16];
+const _: () = assert!(MAX_DRAWS * size_of::<Command>() <= size_of::<[super::Material; 256]>());
+
+impl super::DrawMaterials {
+    fn commands(&self) -> &[Command] {
+        self.entries.as_flattened().as_chunks().0
+    }
+
+    fn commands_mut(&mut self) -> &mut [Command] {
+        self.entries.as_flattened_mut().as_chunks_mut().0
+    }
+}
 
 pub struct OrderedDraws {
     pub batch: Box<Batch>,
@@ -43,7 +52,7 @@ impl Default for OrderedDraws {
 impl OrderedDraws {
     pub fn reset(&mut self) {
         self.batch.begin(PARALLEL_ORDERED, 0, 0);
-        self.batch.heads[0] = 0;
+        self.batch.clut = 0;
         self.count = 0;
         self.pixels = 0;
         self.writes = VramTiles::default();
@@ -60,7 +69,7 @@ impl OrderedDraws {
     pub fn append(&mut self, draw: &Batch) -> bool {
         let first = self.batch.count as usize;
         let end = first + draw.count as usize;
-        if draw.kind != DRAW || self.count == MAX_DRAWS || end >= ORDERED_HEADS {
+        if draw.kind != DRAW || self.count == MAX_DRAWS || end > ROW_LIMIT {
             return false;
         }
         let pixels = draw.rows[..draw.count as usize]
@@ -84,10 +93,7 @@ impl OrderedDraws {
         self.reset();
         let mut pixels = 0;
         let mut end = first;
-        for row in draw.rows[first..draw.count as usize]
-            .iter()
-            .take(ORDERED_HEADS - 1)
-        {
+        for row in draw.rows[first..draw.count as usize].iter().take(ROW_LIMIT) {
             if pixels + row.length >= 32768 {
                 break;
             }
@@ -100,18 +106,16 @@ impl OrderedDraws {
     }
 
     pub fn duration(&self, command: usize) -> u32 {
-        let at = 1 + command * HEADER;
-        self.batch.heads[at + 6] + self.batch.heads[at + 7]
+        let h = &self.batch.materials.commands()[command];
+        h[6] + h[7]
     }
 
     fn add_rows(&mut self, draw: &Batch, rows: &[Span], pixels: u32) {
         let first = self.batch.count as usize;
         let end = first + rows.len();
         self.pixels += pixels;
-        let at = 1 + self.count * HEADER;
-        let rates = 2560 + self.count * 8;
-        self.batch.materials.indices[rates..rates + 8].copy_from_slice(&draw.heads[..8]);
-        self.batch.heads[at..at + HEADER].copy_from_slice(&[
+        let header = &mut self.batch.materials.commands_mut()[self.count];
+        header[..8].copy_from_slice(&[
             end as u32,
             draw.mode,
             draw.mask,
@@ -121,10 +125,11 @@ impl OrderedDraws {
             0,
             0,
         ]);
+        header[8..].copy_from_slice(&draw.heads[..8]);
         self.batch.rows[first..end].copy_from_slice(rows);
         self.batch.count = end as u32;
         self.count += 1;
-        self.batch.heads[0] = self.count as u32;
+        self.batch.clut = self.count as u32;
     }
 
     fn clear_flag(all: bool) -> u32 {
@@ -135,25 +140,18 @@ impl OrderedDraws {
         if self.count == MAX_DRAWS {
             return false;
         }
-        let at = 1 + self.count * HEADER;
-        self.batch.heads[at..at + HEADER].copy_from_slice(&[
-            self.batch.count,
-            0,
-            0,
-            0,
-            0,
-            Self::clear_flag(all),
-            0,
-            0,
-        ]);
+        let h = &mut self.batch.materials.commands_mut()[self.count];
+        h.fill(0);
+        h[0] = self.batch.count;
+        h[5] = Self::clear_flag(all);
         self.count += 1;
-        self.batch.heads[0] = self.count as u32;
+        self.batch.clut = self.count as u32;
         true
     }
 
     pub fn consume_clear(&mut self, all: bool) -> bool {
         if self.consumed == self.count
-            || self.batch.heads[1 + self.consumed * HEADER + 5] != Self::clear_flag(all)
+            || self.batch.materials.commands()[self.consumed][5] != Self::clear_flag(all)
         {
             return false;
         }
@@ -166,13 +164,13 @@ impl OrderedDraws {
         if self.consumed >= self.count || draw.kind != DRAW {
             return false;
         }
-        let at = 1 + self.consumed * HEADER;
+        let commands = self.batch.materials.commands();
         let first = if self.consumed == 0 {
             0
         } else {
-            self.batch.heads[at - HEADER]
+            commands[self.consumed - 1][0]
         } as usize;
-        let h = &self.batch.heads[at..at + HEADER];
+        let h = &commands[self.consumed];
         let rows = &self.batch.rows[first..h[0] as usize];
         if rows.len() != draw.count as usize
             || [h[1], h[2] & 3, h[3], h[4], h[5]]
@@ -196,22 +194,22 @@ impl OrderedDraws {
     pub fn prepare(&mut self) {
         self.batch.kind = PARALLEL_ORDERED;
         let (mut first, mut ordinal, mut epoch) = (0, 0u32, 0u32);
-        let info = &mut self.batch.materials.indices;
         for command in 0..self.count {
-            let at = 1 + command * HEADER;
-            let end = self.batch.heads[at] as usize;
-            if self.batch.heads[at + 5] & CLEAR_TEXELS != 0 {
+            let h = &mut self.batch.materials.commands_mut()[command];
+            let end = h[0] as usize;
+            if h[5] & CLEAR_TEXELS != 0 {
                 epoch += 1;
             }
-            self.batch.heads[at + 2] = (self.batch.heads[at + 2] & 3) | (epoch << 16);
-            self.batch.heads[at + 6] = 0;
-            self.batch.heads[at + 7] = 0;
-            for (index, row) in info[first..end]
+            h[2] = (h[2] & 3) | (epoch << 16);
+            h[6] = 0;
+            h[7] = 0;
+            let textured = h[5] & TEXTURED != 0;
+            for (index, row) in self.batch.materials.indices[first..end]
                 .iter_mut()
                 .zip(&mut self.batch.rows[first..end])
             {
                 *index = ordinal | ((command as u32) << 15);
-                if self.batch.heads[at + 5] & TEXTURED != 0 {
+                if textured {
                     ordinal += row.length;
                 }
                 row.transparent = 0;
@@ -221,12 +219,12 @@ impl OrderedDraws {
         let mut heads = [0; 512];
         for r in (0..first).rev() {
             let head = &mut heads[(self.batch.rows[r].address >> 10) as usize];
-            info[r] |= *head << 21;
+            self.batch.rows[r].transparent = *head;
             *head = r as u32 + 1;
         }
         let mut active = 0;
         for head in heads.into_iter().filter(|h| *h != 0) {
-            info[ORDERED_HEADS + active] = head;
+            self.batch.heads[active] = head;
             active += 1;
         }
         self.batch.mask = active as u32;
@@ -241,17 +239,29 @@ impl OrderedDraws {
 
     pub fn keep_consumed_prefix(&mut self) {
         self.count = self.consumed;
-        self.batch.heads[0] = self.count as u32;
+        self.batch.clut = self.count as u32;
         self.batch.count = if self.count == 0 {
             0
         } else {
-            self.batch.heads[1 + (self.count - 1) * HEADER]
+            self.batch.materials.commands()[self.count - 1][0]
         };
         self.batch.misses = 0;
     }
 }
 
 impl Batch {
+    /// Preserve native command inputs while its GPU receipt is outstanding.
+    pub fn copy_texture_command(&mut self, source: &Batch) {
+        self.begin(DRAW, source.mode, source.mask);
+        self.window = source.window;
+        self.clut = source.clut;
+        self.flags = source.flags;
+        self.count = source.count;
+        self.heads[..9].copy_from_slice(&source.heads[..9]);
+        let rows = self.count as usize;
+        self.rows[..rows].copy_from_slice(&source.rows[..rows]);
+    }
+
     pub fn set_texture_rates(&mut self, rates: [u32; 8]) {
         self.heads[..8].copy_from_slice(&rates);
         self.heads[8] = 0;
@@ -282,12 +292,12 @@ mod tests {
         assert!(list.append_clear(false));
         assert!(list.append(&draw));
         list.prepare();
-        assert_eq!(list.batch.materials.indices[0] >> 21, 2);
-        assert_eq!(list.batch.materials.indices[ORDERED_HEADS], 1);
+        assert_eq!(list.batch.rows[0].transparent, 2);
+        assert_eq!(list.batch.heads[0], 1);
         assert_eq!(list.batch.window, 16);
         // A GPU duration can exceed 65535 fractional ticks.
-        list.batch.heads[7] = 197000;
-        list.batch.heads[8] = 128;
+        list.batch.materials.commands_mut()[0][6] = 197000;
+        list.batch.materials.commands_mut()[0][7] = 128;
         draw.rows[0].base[3] ^= 1;
         assert!(!list.consume(&mut draw));
         draw.rows[0].base[3] ^= 1;
@@ -302,7 +312,32 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list.batch.count, 1);
         assert_eq!(list.batch.color, 1);
-        assert_eq!(list.batch.materials.indices[0] >> 21, 0);
+        assert_eq!(list.batch.rows[0].transparent, 0);
+    }
+
+    #[test]
+    fn full_list_keeps_command_indices_row_links_and_receipts_distinct() {
+        let mut list = OrderedDraws::default();
+        let mut draw = Batch::new();
+        draw.begin(DRAW, 1 << 8, 0);
+        draw.flags = TEXTURED;
+        draw.push(Span::new(400 * 1024, 1));
+        for _ in 0..MAX_DRAWS {
+            assert!(list.append(&draw));
+        }
+        assert!(!list.append_clear(true));
+        assert!(!list.append(&draw));
+        list.prepare();
+        for i in 0..MAX_DRAWS {
+            assert_eq!(list.batch.materials.indices[i], (i | i << 15) as u32);
+            assert_eq!(
+                list.batch.rows[i].transparent,
+                if i + 1 == MAX_DRAWS { 0 } else { i as u32 + 2 }
+            );
+            list.batch.materials.commands_mut()[i][6] = i as u32 + 70000;
+            assert!(list.consume(&mut draw));
+            assert_eq!(draw.texture_duration(), i as u64 + 70000);
+        }
     }
 
     #[test]

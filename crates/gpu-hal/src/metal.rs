@@ -30,11 +30,12 @@ unsafe extern "C" {
         material_offset: usize,
         timing_groups: *const u32,
     ) -> *mut c_void;
-    fn ob_metal_wait(command: *mut c_void, gpu_seconds: *mut f64) -> bool;
+    fn ob_metal_wait(command: *mut c_void, gpu_seconds: *mut f64, unfinished: *mut bool) -> bool;
     fn ob_metal_readback(
         objects: *mut c_void,
         batch: *mut crate::raster::Batch,
         bytes: usize,
+        receipts: *const usize,
     ) -> *const u16;
     fn ob_metal_stage(objects: *mut c_void, changed: *const u16, offset: usize, bytes: usize);
     fn ob_metal_encode(
@@ -189,7 +190,7 @@ impl Drop for Scanout {
     fn drop(&mut self) {
         if let Some(cb) = self.pending.take() {
             unsafe {
-                ob_metal_wait(cb.as_ptr(), core::ptr::null_mut());
+                ob_metal_wait(cb.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut());
             }
         }
         unsafe { ob_metal_destroy(self.objects.as_ptr()) }
@@ -236,6 +237,13 @@ impl Scanout {
 }
 
 impl crate::raster::Rasterizer for Scanout {
+    #[cfg(feature = "gpu-timing")]
+    fn trace_timing_wait(&mut self, field_end: bool) {
+        if let Some(stats) = &mut self.stats {
+            stats.timing_field_end = Some(field_end);
+        }
+    }
+
     #[cfg(feature = "gpu-timing")]
     fn supports_texture_timing(&self) -> bool {
         true
@@ -309,16 +317,33 @@ impl Scanout {
             core::ptr::null_mut()
         };
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
-        if !unsafe { ob_metal_wait(cb.as_ptr(), out) } {
+        let mut unfinished = false;
+        let sampled = self
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.timing_field_end.is_some());
+        let pending = if sampled {
+            &raw mut unfinished
+        } else {
+            core::ptr::null_mut()
+        };
+        if !unsafe { ob_metal_wait(cb.as_ptr(), out, pending) } {
             return false;
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
-            stats.wait_host_ns += start.elapsed().as_nanos() as u64;
+            stats.record_wait(
+                start.elapsed().as_nanos() as u64,
+                sampled.then_some(unfinished),
+            );
         }
         // The renderer owns this shared Metal buffer until Drop. The single
         // outstanding writer completed above and the next draw needs &mut self.
         let pixels = unsafe {
-            let ptr = ob_metal_readback(self.objects.as_ptr(), batch, bytes);
+            let receipts = batch
+                .as_ref()
+                .filter(|_| bytes != 0)
+                .map_or([0, 0], |b| b.receipt_range());
+            let ptr = ob_metal_readback(self.objects.as_ptr(), batch, bytes, receipts.as_ptr());
             core::slice::from_raw_parts(ptr, vram.len())
         };
         copy_vram(pixels, vram, written, None, self.stats.as_mut());

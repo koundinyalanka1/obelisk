@@ -20,12 +20,17 @@ inline T spvFindUMSB(T x)
     return select(clz(T(0)) - (clz(x) + T(1)), T(-1), x == T(0));
 }
 
-struct _17
+struct _23
 {
     uint _m0[262144];
 };
 
-struct _96
+struct _51
+{
+    uint _m0[1];
+};
+
+struct _128
 {
     uint _m0;
     uint _m1;
@@ -34,7 +39,7 @@ struct _96
     uint _m4;
 };
 
-struct _99
+struct _130
 {
     uint _m0;
     uint _m1;
@@ -52,123 +57,124 @@ struct _99
     uint _m13;
     uint _m14;
     uint _m15[512];
-    _96 _m16[4096];
+    _128 _m16[4096];
 };
 
-struct _107
+struct _138
 {
     uint _m0[1];
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(32u, 1u, 1u);
 
-kernel void ps1_timing_prefix(device _17& _19 [[buffer(0)]], device _99& _101 [[buffer(1)]], device _107& _109 [[buffer(4)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void ps1_timing_prefix(device _23& _25 [[buffer(0)]], device _130& _132 [[buffer(1)]], device _51& _53 [[buffer(3)]], device _138& _140 [[buffer(4)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
-    uint _104 = _101._m10[gl_GlobalInvocationID.x];
-    _109._m0[360448u + gl_GlobalInvocationID.x] = _104;
-    for (uint _390 = 0u; _390 < 4u; )
+    uint _135 = _132._m10[gl_GlobalInvocationID.x];
+    _140._m0[870400u + gl_GlobalInvocationID.x] = _135;
+    for (uint _453 = 0u; _453 < 4u; )
     {
-        uint _126 = 4u * gl_GlobalInvocationID.x;
-        _109._m0[(360704u + _126) + _390] = _101._m11[_126 + _390];
-        _390++;
+        uint _157 = 4u * gl_GlobalInvocationID.x;
+        _140._m0[(870656u + _157) + _453] = _132._m11[_157 + _453];
+        _453++;
         continue;
     }
-    uint _149 = (_101._m3 + 31u) / 32u;
-    uint _419;
-    bool _423;
-    uint _391 = 0u;
-    uint _392 = 0u;
-    bool _394 = false;
-    for (; _391 < _149; _394 = _423, _392 = _419, _391++)
+    uint _180 = (_132._m3 + 31u) / 32u;
+    uint _482;
+    bool _486;
+    uint _454 = 0u;
+    uint _455 = 0u;
+    bool _457 = false;
+    for (; _454 < _180; _457 = _486, _455 = _482, _454++)
     {
-        if ((_391 & 15u) == 0u)
+        if ((_454 & 15u) == 0u)
         {
-            _109._m0[(344064u + ((_391 / 16u) * 256u)) + gl_GlobalInvocationID.x] = _392 | (_394 ? 2147483648u : 0u);
+            _140._m0[(854016u + ((_454 / 16u) * 256u)) + gl_GlobalInvocationID.x] = _455 | (_457 ? 2147483648u : 0u);
         }
-        uint _184 = (81920u + (_391 * 256u)) + gl_GlobalInvocationID.x;
-        if (_109._m0[_184] == 0u)
+        uint _215 = (591872u + (_454 * 256u)) + gl_GlobalInvocationID.x;
+        if (_140._m0[_215] == 0u)
         {
-            _423 = _394;
-            _419 = _392;
+            _486 = _457;
+            _482 = _455;
             continue;
         }
-        bool _409;
-        if ((!_394) && (_392 == 0u))
+        bool _472;
+        if ((!_457) && (_455 == 0u))
         {
-            uint _207 = (16384u + (_391 * 32u)) + uint(int(spvFindLSB(_109._m0[_184])));
-            uint _327 = _109._m0[_207] & 1023u;
-            uint _330 = (_109._m0[_207] >> uint(10)) & 511u;
-            uint _398;
-            if ((_109._m0[_207] >> uint(27)) == 0u)
+            uint _238 = (526336u + (_454 * 32u)) + uint(int(spvFindLSB(_140._m0[_215])));
+            uint _350 = _140._m0[_238] & 1023u;
+            uint _353 = (_140._m0[_238] >> uint(10)) & 511u;
+            uint _461;
+            if (min(((_53._m0[(16u * (_140._m0[_238] >> uint(21))) + 4097u] >> uint(7)) & 3u), 2u) == 0u)
             {
-                _398 = ((_330 >> uint(6)) * 64u) + (_327 >> uint(4));
+                _461 = ((_353 >> uint(6)) * 64u) + (_350 >> uint(4));
             }
             else
             {
-                _398 = ((_330 >> uint(5)) * 32u) + (_327 >> uint(5));
+                _461 = ((_353 >> uint(5)) * 32u) + (_350 >> uint(5));
             }
-            bool _214 = _398 != _104;
-            bool _410;
-            if (!_214)
+            bool _245 = _461 != _135;
+            bool _473;
+            if (!_245)
             {
-                bool _411;
-                _411 = true;
-                bool _245;
-                for (uint _399 = 0u; _399 < 4u; _411 = _245, _399++)
+                bool _474;
+                _474 = true;
+                bool _276;
+                for (uint _462 = 0u; _462 < 4u; _474 = _276, _462++)
                 {
-                    if (_411)
+                    if (_474)
                     {
-                        uint _241 = (_109._m0[_207] & 524284u) + _399;
-                        _245 = _101._m11[(4u * gl_GlobalInvocationID.x) + _399] == ((_19._m0[_241 >> uint(1)] >> ((_241 & 1u) * 16u)) & 65535u);
+                        uint _272 = (_140._m0[_238] & 524284u) + _462;
+                        _276 = _132._m11[(4u * gl_GlobalInvocationID.x) + _462] == ((_25._m0[_272 >> uint(1)] >> ((_272 & 1u) * 16u)) & 65535u);
                     }
                     else
                     {
-                        _245 = _411;
+                        _276 = _474;
                     }
                 }
-                _410 = _411;
+                _473 = _474;
             }
             else
             {
-                _410 = _214;
+                _473 = _245;
             }
-            _409 = _410;
+            _472 = _473;
         }
         else
         {
-            _409 = _394;
+            _472 = _457;
         }
-        uint _249 = _391 * 32u;
-        bool _408;
-        _408 = _409;
-        uint _305;
-        bool _301;
-        for (uint _412 = _109._m0[_184]; (!_408) && (_412 != 0u); _412 = _305, _408 = _301)
+        uint _280 = _454 * 32u;
+        bool _471;
+        _471 = _472;
+        uint _330;
+        bool _326;
+        for (uint _475 = _140._m0[_215]; (!_471) && (_475 != 0u); _475 = _330, _471 = _326)
         {
-            uint _272 = (16384u + _249) + uint(int(spvFindLSB(_412)));
-            uint _367 = _109._m0[_272] & 1023u;
-            uint _370 = (_109._m0[_272] >> uint(10)) & 511u;
-            uint _414;
-            if ((_109._m0[_272] >> uint(27)) == 0u)
+            uint _303 = (526336u + _280) + uint(int(spvFindLSB(_475)));
+            uint _408 = _140._m0[_303] & 1023u;
+            uint _411 = (_140._m0[_303] >> uint(10)) & 511u;
+            uint _446 = 16u * (_140._m0[_303] >> uint(21));
+            uint _477;
+            if (min(((_53._m0[_446 + 4097u] >> uint(7)) & 3u), 2u) == 0u)
             {
-                _414 = ((_370 >> uint(6)) * 64u) + (_367 >> uint(4));
+                _477 = ((_411 >> uint(6)) * 64u) + (_408 >> uint(4));
             }
             else
             {
-                _414 = ((_370 >> uint(5)) * 32u) + (_367 >> uint(5));
+                _477 = ((_411 >> uint(5)) * 32u) + (_408 >> uint(5));
             }
-            bool _285 = _414 != _104;
-            if (!_285)
+            bool _313 = _477 != _135;
+            if (!_313)
             {
-                _301 = (_101._m15[(((_109._m0[_272] >> uint(21)) & 63u) * 8u) + 3u] >> uint(16)) != 0u;
+                _326 = (_53._m0[_446 + 4098u] >> uint(16)) != 0u;
             }
             else
             {
-                _301 = _285;
+                _326 = _313;
             }
-            _305 = _412 & (_412 - 1u);
+            _330 = _475 & (_475 - 1u);
         }
-        _423 = _408;
-        _419 = (_249 + uint(int(spvFindUMSB(_109._m0[_184])))) + 1u;
+        _486 = _471;
+        _482 = (_280 + uint(int(spvFindUMSB(_140._m0[_215])))) + 1u;
     }
 }

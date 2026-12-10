@@ -30,9 +30,9 @@ layout(std430, binding = 3) readonly buffer DrawMaterials {
 #endif
 
 #if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
-layout(std430, binding = 3) readonly buffer RowInfo { uint info[]; } prepared;
+layout(std430, binding = 3) buffer RowInfo { uint info[]; } prepared;
 layout(std430, binding = 4) buffer Scratch { uint data[]; } scratch;
-const uint PALETTES = 0u, INPUTS = 16384u, COLORS = 49152u, MASKS = 81920u;
+const uint PALETTES = 0u, PALETTE_OFFSETS = 2048u*256u, INPUTS = PALETTE_OFFSETS + 2048u, COLORS = INPUTS + 32768u, MASKS = COLORS + 32768u;
 #endif
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }

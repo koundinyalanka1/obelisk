@@ -1,11 +1,14 @@
 // The host excludes all earlier writes to a later texture source. This lets
 // 256 independent PS1 cache slots resolve their own ordered access streams.
 // Each access ordinal is a pixel in the original command/scanline order.
-const uint BOUNDARIES = 344064u, ORIGINAL = BOUNDARIES + 64u*256u;
+const uint BOUNDARIES = MASKS + 1024u*256u, ORIGINAL = BOUNDARIES + 64u*256u;
+
+uint header(uint cmd) { return 4096u + 16u*cmd; }
+uint depthOf(uint entry) { return min((prepared.info[header(entry >> 21)+1u] >> 7) & 3u, 2u); }
 
 uint cacheTag(uint entry) {
     uint x = entry & 1023u, y = (entry >> 10) & 511u;
-    return (entry >> 27) == 0u ? ((y>>6)*64u + (x>>4)) : ((y>>5)*32u + (x>>5));
+    return depthOf(entry) == 0u ? ((y>>6)*64u + (x>>4)) : ((y>>5)*32u + (x>>5));
 }
 
 #ifdef TIMING_BIN
@@ -19,12 +22,12 @@ void palettes(uint id) {
     uint colors[8];
     for (uint k=0u; k<8u; ++k) colors[k] = draw.palette[id + k*32u];
     uint saved = 0u, savedSize = 0u;
-    for (uint cmd=0u; cmd<draw.heads[0]; ++cmd) {
-        uint at = 1u+8u*cmd, flags = draw.heads[at+5u];
+    for (uint cmd=0u; cmd<draw.clut; ++cmd) {
+        uint at = header(cmd), flags = prepared.info[at+5u];
         if ((flags & 0x80000000u) != 0u) { prefix = 0xffffffffu; tail = prefix; }
-        uint depth = (draw.heads[at+1u] >> 7) & 3u;
+        uint depth = (prepared.info[at+1u] >> 7) & 3u;
         if ((flags & 1u) == 0u || depth >= 2u) continue;
-        uint clut = draw.heads[at+4u], size = depth == 0u ? 16u : 256u;
+        uint clut = prepared.info[at+4u], size = depth == 0u ? 16u : 256u;
         uint n = depth == 1u && tail != clut ? 256u : (prefix != clut ? 16u : 0u);
         uint base = ((clut >> 6) & 511u)*1024u + (clut & 63u)*16u;
         for (uint i=id; i<n; i+=32u) colors[i/32u] = loadPixel(lane(base,i));
@@ -36,8 +39,8 @@ void palettes(uint id) {
             for (uint i=id; i<size; i+=32u) scratch.data[saved+i] = colors[i/32u];
         }
         if (id == 0u) {
-            scratch.data[16128u+cmd] = saved;
-            draw.heads[at+7u] = n * prepared.info[2560u+cmd*8u+7u];
+            scratch.data[PALETTE_OFFSETS+cmd] = saved;
+            prepared.info[at+7u] = n * prepared.info[header(cmd)+8u+7u];
         }
     }
     if (id == 0u) { draw.prefix = prefix; draw.tail = tail; }
@@ -60,10 +63,10 @@ void main() {
             if ((prepared.info[mid] & 32767u) <= ordinal) first = mid;
             else end = mid;
         }
-        uint meta = prepared.info[first], cmd = (meta >> 15) & 63u;
-        uint at = 1u+8u*cmd, flags = draw.heads[at+5u];
+        uint meta = prepared.info[first], cmd = meta >> 15;
+        uint at = header(cmd), flags = prepared.info[at+5u];
         if ((flags & 1u) != 0u) {
-            uint i = ordinal - (meta & 32767u), mode = draw.heads[at+1u], win = draw.heads[at+3u];
+            uint i = ordinal - (meta & 32767u), mode = prepared.info[at+1u], win = prepared.info[at+3u];
             uint depth = min((mode >> 7) & 3u,2u);
             uint u = (uint(draw.rows[first].base[3])+i*uint(draw.rows[first].step[3])) >> 12;
             uint v = (uint(draw.rows[first].base[4])+i*uint(draw.rows[first].step[4])) >> 12;
@@ -75,7 +78,7 @@ void main() {
             uint x = (((mode & 15u)*64u) + (u >> (2u-depth))) & 1023u;
             uint y = ((mode & 16u)*16u + v) & 511u;
             uint line = depth == 0u ? ((y&63u)*4u + ((x&15u)>>2)) : ((y&31u)*8u + ((x&31u)>>2));
-            scratch.data[INPUTS+ordinal] = (y*1024u+x) | ((u&3u)<<19) | (cmd<<21) | (depth<<27);
+            scratch.data[INPUTS+ordinal] = (y*1024u+x) | ((u&3u)<<19) | (cmd<<21);
             atomicOr(tileState[line], 1u<<id);
         }
     }
@@ -109,8 +112,8 @@ void main() {
         last = tile*32u + uint(findMSB(mask)) + 1u;
         while (!live && mask != 0u) {
             uint entry = scratch.data[INPUTS+tile*32u+uint(findLSB(mask))];
-            uint cmd = (entry >> 21) & 63u;
-            live = cacheTag(entry) != initial || (draw.heads[1u+cmd*8u+2u] >> 16) != 0u;
+            uint cmd = entry >> 21;
+            live = cacheTag(entry) != initial || (prepared.info[header(cmd)+2u] >> 16) != 0u;
             mask &= mask-1u;
         }
     }
@@ -126,7 +129,7 @@ void main() {
     if (seed != 0u) {
         uint entry = scratch.data[INPUTS+(seed & 0x7fffffffu)-1u];
         tag = cacheTag(entry);
-        epoch = draw.heads[1u+8u*((entry >> 21) & 63u)+2u] >> 16;
+        epoch = prepared.info[header(entry >> 21)+2u] >> 16;
         address = entry & 0x7fffcu;
     }
     uint cache[4];
@@ -146,15 +149,15 @@ void main() {
             uint ordinal = tile*32u+bit;
             uint entry = scratch.data[INPUTS+ordinal];
             uint pos = entry & 0x7ffffu;
-            uint depth = entry >> 27, cmd = (entry >> 21) & 63u;
-            uint at = 1u+cmd*8u;
+            uint depth = depthOf(entry), cmd = entry >> 21;
+            uint at = header(cmd);
             if (previous != cmd) {
-                if (cost != 0u) atomicAdd(draw.heads[1u+8u*previous+6u],cost);
+                if (cost != 0u) atomicAdd(prepared.info[header(previous)+6u],cost);
                 cost = 0u;
                 previous = cmd;
-                cmdEpoch = draw.heads[at+2u] >> 16;
-                missCost = prepared.info[2560u+cmd*8u+6u];
-                if (depth < 2u) palette = scratch.data[16128u+cmd];
+                cmdEpoch = prepared.info[at+2u] >> 16;
+                missCost = prepared.info[header(cmd)+8u+6u];
+                if (depth < 2u) palette = scratch.data[PALETTE_OFFSETS+cmd];
             }
             uint newTag = cacheTag(entry);
             if (epoch != cmdEpoch || tag != newTag) {
@@ -168,7 +171,7 @@ void main() {
             scratch.data[COLORS+ordinal] = depth == 2u ? word : scratch.data[palette+index];
         }
     }
-    if (cost != 0u) atomicAdd(draw.heads[1u+8u*previous+6u],cost);
+    if (cost != 0u) atomicAdd(prepared.info[header(previous)+6u],cost);
     if (slice+1u == draw.mode) {
         draw.tags[line] = epoch == draw.color ? tag : 0xffffffffu;
         for (uint i=0u; i<4u; ++i) draw.texels[line*4u+i] = cache[i];
@@ -177,10 +180,10 @@ void main() {
 #elif defined(TIMING_SHADE)
 shared uint rowSkipped;
 void main() {
-    uint link = prepared.info[2048u+gl_WorkGroupID.x];
+    uint link = draw.heads[gl_WorkGroupID.x];
     while (link != 0u) {
-        uint r = link-1u, meta = prepared.info[r], at = 1u+8u*((meta >> 15) & 63u);
-        Style style = Style(draw.heads[at+1u], draw.heads[at+2u], draw.heads[at+3u],draw.heads[at+5u]);
+        uint r = link-1u, meta = prepared.info[r], at = header(meta >> 15);
+        Style style = Style(prepared.info[at+1u], prepared.info[at+2u], prepared.info[at+3u],prepared.info[at+5u]);
         bool textured = (style.flags & 1u) != 0u;
         uint start = draw.rows[r].address, end = start + draw.rows[r].width;
         uint first = start >> 1;
@@ -197,14 +200,14 @@ void main() {
             if (skipped != 0u) atomicAdd(rowSkipped,skipped);
             barrier();
             if (gl_LocalInvocationID.x == 0u) {
-                uint rate = 2560u + 8u*((meta >> 15) & 63u);
+                uint rate = header(meta >> 15)+8u;
                 uint n = end-start;
                 uint write = prepared.info[rate] + prepared.info[rate+1u]*(n-rowSkipped) + prepared.info[rate+2u]*rowSkipped;
                 uint cost = max(max(write, prepared.info[rate+3u]), prepared.info[rate+4u]+prepared.info[rate+5u]*n);
-                atomicAdd(draw.heads[at+6u],cost);
+                atomicAdd(prepared.info[at+6u],cost);
             }
         }
-        link = meta >> 21;
+        link = draw.rows[r].transparent;
     }
 }
 #endif

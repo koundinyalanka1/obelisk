@@ -10,7 +10,7 @@ pub(crate) trait GpuPort {
         false
     }
     #[cfg(feature = "gpu-timing")]
-    fn preview_words(&mut self, _words: &[u32]) {}
+    fn preview_words(&mut self, _words: impl Iterator<Item = u32>) {}
     fn dma_ready(&self, from_ram: bool) -> bool;
     fn dma_word_ready(&self, from_ram: bool) -> bool;
     fn write_gp0(&mut self, word: u32) -> Result<(), BusFault>;
@@ -446,32 +446,27 @@ fn preview_words(ram: &[u8], channel: &Channel, mode: Mode, gpu: &mut impl GpuPo
         let i = ram_offset(addr)?;
         Some(u32::from_le_bytes(ram.get(i..i + 4)?.try_into().ok()?))
     };
-    let mut words = [0; 384];
-    let mut len = 0;
     let (mut addr, mut count, mut link) = (channel.addr, channel.remaining, channel.next_node);
-    for _ in 0..96 {
-        for _ in 0..count {
-            let Some(word) = read(addr) else {
-                return gpu.preview_words(&words[..len]);
-            };
-            words[len] = word;
-            len += 1;
-            if len == words.len() {
-                return gpu.preview_words(&words);
+    // Empty or cyclic lists also need a bound. Read only as far as the
+    // decoder consumes, so a feedback hazard never scans the rest of an OT.
+    let mut headers = 0;
+    let words = std::iter::from_fn(|| {
+        while count == 0 {
+            if mode != Mode::List || link == ADDRESS_MASK || link & 3 != 0 || headers == 4096 {
+                return None;
             }
-            addr = (addr + 4) & ADDRESS_MASK;
+            let header = read(link)?;
+            headers += 1;
+            addr = (link + 4) & ADDRESS_MASK;
+            count = header >> 24;
+            link = header & ADDRESS_MASK;
         }
-        if mode != Mode::List || link == ADDRESS_MASK || link & 3 != 0 {
-            break;
-        }
-        let Some(header) = read(link) else {
-            break;
-        };
-        addr = (link + 4) & ADDRESS_MASK;
-        count = header >> 24;
-        link = header & ADDRESS_MASK;
-    }
-    gpu.preview_words(&words[..len]);
+        let word = read(addr)?;
+        count -= 1;
+        addr = (addr + 4) & ADDRESS_MASK;
+        Some(word)
+    });
+    gpu.preview_words(words.take(32768));
 }
 
 fn ram_offset(addr: u32) -> Option<usize> {

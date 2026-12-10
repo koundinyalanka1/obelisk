@@ -85,7 +85,16 @@ impl Meter {
 
     /// Ends a command, returning its drawing time in whole ticks.
     pub(super) fn take_ticks(&mut self) -> u32 {
-        let ticks = (core::mem::take(&mut self.0) + UNIT / 2) / UNIT;
+        Self::ticks(core::mem::take(&mut self.0))
+    }
+
+    #[cfg(feature = "gpu-timing")]
+    pub(super) fn units(&self) -> u64 {
+        self.0
+    }
+
+    pub(super) fn ticks(units: u64) -> u32 {
+        let ticks = (units + UNIT / 2) / UNIT;
         ticks.min(u64::from(u32::MAX)) as u32
     }
 }

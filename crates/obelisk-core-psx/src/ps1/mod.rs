@@ -348,7 +348,11 @@ impl Machine {
             self.overrun = cost - elapsed;
             *left -= elapsed;
         }
-        if self.bus.gpu.finish_draws().is_err() && self.halted.is_none() {
+        #[cfg(feature = "gpu-timing")]
+        let finished = self.bus.gpu.finish_field_draws();
+        #[cfg(not(feature = "gpu-timing"))]
+        let finished = self.bus.gpu.finish_draws();
+        if finished.is_err() && self.halted.is_none() {
             self.halted = Some(Halt::Unsupported {
                 pc: self.cpu.pc(),
                 access: None,
@@ -398,6 +402,11 @@ impl Machine {
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn gpu_hal::raster::Rasterizer>) {
         self.bus.gpu.set_renderer(renderer);
+    }
+
+    #[cfg(feature = "gpu-timing")]
+    pub(crate) fn take_timing_waits(&mut self) -> [u64; crate::devices::gpu::WAIT_COUNTERS] {
+        self.bus.gpu.take_timing_waits()
     }
 
     pub(crate) fn triangle_setup_timer(&mut self) -> &mut Option<u64> {

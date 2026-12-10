@@ -54,6 +54,7 @@ pub(super) struct FieldWork {
     pub cpu: CpuWork,
     pub board_us: u64,
     pub triangle_setup_ns: u64,
+    pub timing_waits: [u64; 7],
     pub present_us: u64,
     pub read_us: u64,
     pub reads: u32,
@@ -109,6 +110,9 @@ impl Window {
         sum.cpu.gte_wait_ticks += work.cpu.gte_wait_ticks;
         sum.cpu.plain.add(work.cpu.plain);
         sum.cpu.scalar.add(work.cpu.scalar);
+        for (total, n) in sum.timing_waits.iter_mut().zip(work.timing_waits) {
+            *total += n;
+        }
         sum.triangle_setup_ns += work.triangle_setup_ns;
         sum.board_us += work.board_us;
         sum.present_us += work.present_us;
@@ -160,7 +164,7 @@ impl Window {
                 u8::from(halted)
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={}",
+                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={} timing_commands={} largest_timing_list={}",
                 gpu.draws,
                 gpu.fills,
                 gpu.copies,
@@ -181,10 +185,12 @@ impl Window {
                 display[3],
                 gpu.timing_lists,
                 gpu.timing_list_texels,
-                gpu.serial_timing_texels
+                gpu.serial_timing_texels,
+                gpu.timing_commands,
+                gpu.largest_timing_list
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={} wait_host_ns={} vram_copy_host_ns={} enclosing_bytes={}",
+                "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={} wait_host_ns={} vram_copy_host_ns={} enclosing_bytes={} fence_calls={} timing_fifo={} timing_gp0={} timing_status={} timing_field={} timing_hazard={} timing_standalone={} timing_replay={} mid_pending={} field_pending={} mid_wait_ns={} field_wait_ns={} poll_unknown={}",
                 sum.cpu.plain.calls,
                 sum.cpu.plain.timed,
                 sum.cpu.plain.ns,
@@ -196,7 +202,20 @@ impl Window {
                 gpu.resolve_host_ns,
                 gpu.wait_host_ns,
                 gpu.vram_copy_host_ns,
-                gpu.enclosing_bytes
+                gpu.enclosing_bytes,
+                gpu.fence_calls,
+                sum.timing_waits[0],
+                sum.timing_waits[1],
+                sum.timing_waits[2],
+                sum.timing_waits[3],
+                sum.timing_waits[4],
+                sum.timing_waits[5],
+                sum.timing_waits[6],
+                gpu.timing_unfinished[0],
+                gpu.timing_unfinished[1],
+                gpu.timing_wait_ns[0],
+                gpu.timing_wait_ns[1],
+                gpu.timing_poll_unknown
             )),
             Line::new(format_args!(
                 "field={field} gen={generation} n={n} kind=av width={} height={} target_hz={:.4} reads={} read_errors={} read_us={} last_lba={} stereo_frames={} nonzero_frames={} peak={} revision={revision} firmware=\"{firmware}\"",

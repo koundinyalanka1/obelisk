@@ -259,6 +259,10 @@ impl Session {
                 *told = now;
             }
             if let Some(t) = start {
+                #[cfg(feature = "gpu-timing")]
+                {
+                    work.timing_waits = machine.take_timing_waits();
+                }
                 work.board_us = t.elapsed().as_micros() as u64;
                 if let Some(ns) = machine.triangle_setup_timer() {
                     work.triangle_setup_ns = core::mem::take(ns);

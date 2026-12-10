@@ -116,9 +116,10 @@ void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, cons
     }
 }
 
-bool ob_metal_wait(void *command, double *gpuSeconds) {
+bool ob_metal_wait(void *command, double *gpuSeconds, bool *unfinished) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = CFBridgingRelease(command);
+        if (unfinished) *unfinished = cb.status < MTLCommandBufferStatusCompleted;
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return false;
         if (gpuSeconds && cb.GPUStartTime > 0) *gpuSeconds = cb.GPUEndTime - cb.GPUStartTime;
@@ -126,11 +127,12 @@ bool ob_metal_wait(void *command, double *gpuSeconds) {
     }
 }
 
-const uint16_t *ob_metal_readback(void *objects, void *batch, size_t bytes) {
+const uint16_t *ob_metal_readback(void *objects, void *batch, size_t bytes, const size_t receipts[2]) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4];
         if (bytes) memcpy(batch, spans.contents, bytes);
+        if (receipts[1]) memcpy((char *)batch + receipts[0], (char *)spans.contents + receipts[0], receipts[1]);
         return pixels.contents;
     }
 }

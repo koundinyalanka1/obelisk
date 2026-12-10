@@ -592,6 +592,12 @@ impl Renderer {
         }
         if let Some(batch) = batch {
             unsafe {
+                let [offset, length] = batch.receipt_range();
+                ptr::copy_nonoverlapping(
+                    self.work.mapped.add(offset),
+                    ptr::from_mut(batch).cast::<u8>().add(offset),
+                    length,
+                );
                 ptr::copy_nonoverlapping(
                     self.work.mapped,
                     ptr::from_mut(batch).cast(),
@@ -712,6 +718,13 @@ impl Renderer {
 
 impl Rasterizer for Renderer {
     #[cfg(feature = "gpu-timing")]
+    fn trace_timing_wait(&mut self, field_end: bool) {
+        if let Some(stats) = &mut self.stats {
+            stats.timing_field_end = Some(field_end);
+        }
+    }
+
+    #[cfg(feature = "gpu-timing")]
     fn supports_texture_timing(&self) -> bool {
         true
     }
@@ -753,6 +766,17 @@ impl Rasterizer for Renderer {
         if !self.draw_pending || written.end > vram.len() || size_of_val(vram) != VRAM_BYTES {
             return false;
         }
+        let unfinished = if self
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.timing_field_end.is_some())
+        {
+            unsafe { self.device.get_fence_status(self.fence) }
+                .ok()
+                .map(|done| !done)
+        } else {
+            None
+        };
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         unsafe {
             if self
@@ -763,7 +787,7 @@ impl Rasterizer for Renderer {
                 return false;
             }
             if let (Some(start), Some(stats)) = (start, &mut self.stats) {
-                stats.wait_host_ns += start.elapsed().as_nanos() as u64;
+                stats.record_wait(start.elapsed().as_nanos() as u64, unfinished);
             }
             self.record_duration(false);
             self.draw_pending = false;

@@ -11,6 +11,8 @@ mod fifo;
 mod line;
 #[cfg(feature = "gpu-timing")]
 mod lookahead;
+#[cfg(feature = "gpu-timing")]
+pub(crate) use lookahead::WAIT_COUNTERS;
 mod polygon;
 mod rectangle;
 use copy::CopyPacket;
@@ -426,7 +428,7 @@ impl Submission {
             if let Some(preview) = &mut self.preview {
                 preview.can_retry = true;
             }
-            if self.consume_preview(vram) || self.draw_large_texture(vram) {
+            if self.consume_preview(vram) || self.start_texture(vram) {
                 return;
             }
             if self.preview.is_some()
@@ -578,6 +580,8 @@ impl Gpu {
     }
 
     pub(crate) fn set_renderer(&mut self, renderer: Box<dyn Rasterizer>) {
+        #[cfg(feature = "gpu-timing")]
+        self.observe_clock(lookahead::Boundary::Hazard);
         self.render.flush(&mut self.vram);
         let hardware = renderer.uses_batch_cache();
         #[cfg(not(feature = "gpu-timing"))]
@@ -604,6 +608,8 @@ impl Gpu {
     }
 
     pub(crate) fn finish_draws(&mut self) -> Result<(), BusFault> {
+        #[cfg(feature = "gpu-timing")]
+        self.observe_clock(lookahead::Boundary::Hazard);
         self.render.flush(&mut self.vram);
         if self.render.failed {
             Err(BusFault::Unsupported)
@@ -638,6 +644,8 @@ impl Gpu {
     /// running: GPUSTAT bit 27 stayed set and GPUREAD went on returning the
     /// rectangle after either reset (07SRS, gputime 15GRS).
     fn command_reset(&mut self) {
+        #[cfg(feature = "gpu-timing")]
+        self.forget_clock();
         self.fifo.clear();
         self.busy = 0;
         self.upload.len = 0;
@@ -718,7 +726,11 @@ impl Gpu {
 
     /// GPUSTAT with bits 13 and 31 taken from the beam. Bit 31 is the
     /// parity of the VRAM row on display, zero during VBlank.
-    pub(crate) fn status_at(&self, beam: Beam) -> u32 {
+    pub(crate) fn status_at(&mut self, beam: Beam) -> u32 {
+        #[cfg(feature = "gpu-timing")]
+        if self.fifo.is_empty() && matches!(self.regs.packet, Packet::Command) {
+            self.observe_if_uncertain(lookahead::Boundary::Status);
+        }
         let odd = beam
             .row
             .is_some_and(|row| row ^ (self.regs.display_y & 1 != 0));
@@ -768,6 +780,10 @@ impl Gpu {
     /// the word directly, and a word written behind others only queues.
     pub(crate) fn write_gp0(&mut self, word: u32) -> Result<(), BusFault> {
         if self.fifo.is_empty() {
+            #[cfg(feature = "gpu-timing")]
+            if !(self.framer == Framer::Command && skips_queue(word)) {
+                self.observe_if_uncertain(lookahead::Boundary::Write);
+            }
             if self.busy == 0 {
                 self.framer.push(word)?;
                 self.busy = self.execute(word)?;
@@ -791,16 +807,29 @@ impl Gpu {
     }
 
     pub(crate) fn ticks_to_event(&self) -> u32 {
+        #[cfg(feature = "gpu-timing")]
+        if let Some(earliest) = self.fifo_deadline() {
+            return earliest.max(1);
+        }
         if self.busy() { self.busy } else { u32::MAX }
     }
 
     /// Lets `ticks` system clock ticks of GPU time pass.
     pub(crate) fn advance(&mut self, mut ticks: u32) -> Result<(), BusFault> {
         while self.busy != 0 {
+            #[cfg(feature = "gpu-timing")]
+            if self
+                .fifo_deadline()
+                .is_some_and(|earliest| ticks >= earliest)
+            {
+                self.observe_clock(lookahead::Boundary::Fifo);
+            }
             if self.busy > ticks {
                 self.busy -= ticks;
                 return Ok(());
             }
+            #[cfg(feature = "gpu-timing")]
+            self.forget_clock();
             ticks -= self.busy;
             self.busy = 0;
             self.run()?;
@@ -1203,14 +1232,12 @@ impl crate::devices::dma::GpuPort for Gpu {
     #[cfg(feature = "gpu-timing")]
     fn wants_draw_preview(&self) -> bool {
         self.preview_decoder.is_some()
-            && self
-                .render
-                .preview
-                .as_ref()
-                .is_some_and(|p| p.draws.is_empty() && p.can_retry)
+            && self.render.preview.as_ref().is_some_and(|p| {
+                (p.draws.is_empty() || p.draws.consumed == p.draws.len()) && p.can_retry
+            })
     }
     #[cfg(feature = "gpu-timing")]
-    fn preview_words(&mut self, words: &[u32]) {
+    fn preview_words(&mut self, words: impl Iterator<Item = u32>) {
         self.preview_dma_words(words);
     }
     fn dma_ready(&self, from_ram: bool) -> bool {
@@ -1300,12 +1327,7 @@ emu_common::state_fields!(
 impl emu_common::state::State for Gpu {
     fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
         #[cfg(feature = "gpu-timing")]
-        if self
-            .render
-            .preview
-            .as_ref()
-            .is_some_and(|p| !p.draws.is_empty())
-        {
+        if self.render.preview.as_ref().is_some_and(|p| p.has_work()) {
             return Err(emu_common::state::InvalidState);
         }
         self.regs.state(stream)?;

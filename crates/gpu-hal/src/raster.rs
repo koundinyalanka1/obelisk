@@ -20,14 +20,8 @@ impl Span {
     }
 }
 
-#[repr(C)]
-struct Material {
-    mode: u32,
-    mask: u32,
-    window: u32,
-    flags: u32,
-    palette: [u32; 256],
-}
+// Four style words followed by the 256-entry palette, matching std430 Material.
+type Material = [u32; 260];
 
 // The native draw shader binds this region separately from the spans. The
 // alignment accommodates Vulkan storage-buffer offsets on mobile devices.
@@ -298,8 +292,8 @@ impl Batch {
         if self.kind == ordered::PARALLEL_ORDERED {
             parts[1] = [Self::MATERIAL_OFFSET, count * 4];
             parts[2] = [
-                Self::MATERIAL_OFFSET + ordered::ORDERED_HEADS * 4,
-                (512 + self.heads[0] as usize * 8) * 4,
+                Self::MATERIAL_OFFSET + core::mem::offset_of!(DrawMaterials, entries),
+                self.clut as usize * size_of::<ordered::Command>(),
             ];
             return parts;
         }
@@ -322,6 +316,15 @@ impl Batch {
             return core::mem::offset_of!(Self, rows);
         }
         core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
+    }
+
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn receipt_range(&self) -> [usize; 2] {
+        #[cfg(feature = "gpu-timing")]
+        if self.kind == ordered::PARALLEL_ORDERED {
+            return self.uploads()[2];
+        }
+        [0, 0]
     }
 
     /// Return one group per independent destination row. The serial shader
@@ -426,6 +429,8 @@ pub struct DrawStats {
     pub spans: u64,
     pub span_pixels: u64,
     pub timing_lists: u64,
+    pub timing_commands: u64,
+    pub largest_timing_list: u32,
     pub timing_list_texels: u64,
     pub serial_timing_texels: u64,
     pub upload_bytes: u64,
@@ -436,6 +441,13 @@ pub struct DrawStats {
     pub enqueue_host_ns: u64,
     pub resolve_host_ns: u64,
     pub wait_host_ns: u64,
+    pub fence_calls: u64,
+    // Index 0 is a mid-field timing collection, index 1 is field completion.
+    pub timing_unfinished: [u64; 2],
+    pub timing_wait_ns: [u64; 2],
+    pub timing_poll_unknown: u64,
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) timing_field_end: Option<bool>,
     pub vram_copy_host_ns: u64,
     pub enclosing_bytes: u64,
     pub stage_bytes: u64,
@@ -444,6 +456,20 @@ pub struct DrawStats {
 }
 
 impl DrawStats {
+    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    pub(crate) fn record_wait(&mut self, ns: u64, unfinished: Option<bool>) {
+        self.fence_calls += 1;
+        self.wait_host_ns += ns;
+        if let Some(field_end) = self.timing_field_end.take() {
+            let i = usize::from(field_end);
+            self.timing_wait_ns[i] += ns;
+            match unfinished {
+                Some(value) => self.timing_unfinished[i] += u64::from(value),
+                None => self.timing_poll_unknown += 1,
+            }
+        }
+    }
+
     #[cfg(any(feature = "vulkan", target_os = "ios"))]
     pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize, parts: [[usize; 2]; 3]) {
         match batch.kind {
@@ -460,6 +486,8 @@ impl DrawStats {
         #[cfg(feature = "gpu-timing")]
         if batch.kind == ordered::PARALLEL_ORDERED {
             self.timing_lists += 1;
+            self.timing_commands += u64::from(batch.clut);
+            self.largest_timing_list = self.largest_timing_list.max(batch.clut);
             self.timing_list_texels += u64::from(batch.window);
         } else if batch.kind == DRAW && batch.flags & TEXTURED != 0 && batch.draw_groups == 0 {
             self.serial_timing_texels += covered;
@@ -470,6 +498,11 @@ impl DrawStats {
 }
 
 pub trait Rasterizer: Send {
+    /// Tag the next native completion for the optional trace. Called only
+    /// when tracing is enabled and immediately before the corresponding wait.
+    #[cfg(feature = "gpu-timing")]
+    fn trace_timing_wait(&mut self, _field_end: bool) {}
+
     /// This backend implements native timing results for ordered draws.
     #[cfg(feature = "gpu-timing")]
     fn supports_texture_timing(&self) -> bool {
@@ -527,6 +560,12 @@ pub trait Rasterizer: Send {
 }
 
 impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
+    #[cfg(feature = "gpu-timing")]
+    fn trace_timing_wait(&mut self, field_end: bool) {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trace_timing_wait(field_end);
+    }
     #[cfg(feature = "gpu-timing")]
     fn supports_texture_timing(&self) -> bool {
         self.lock()

@@ -1,6 +1,6 @@
 //! Independent draws share a native dispatch. A 16x16-pixel map conservatively
 //! excludes texture reads that could race a write on another GPU workgroup.
-use super::{Batch, DRAW, Material, TEXTURED};
+use super::{Batch, DRAW, TEXTURED};
 
 #[derive(Default)]
 pub struct VramTiles([u64; 32]);
@@ -96,13 +96,9 @@ impl DrawList {
         let end = start + next.count as usize;
         b.rows[start..end].copy_from_slice(&next.rows[..next.count as usize]);
         b.materials.indices[start..end].fill(b.material_count as u32);
-        b.materials.entries[b.material_count] = Material {
-            mode: next.mode,
-            mask: next.mask,
-            window: next.window,
-            flags: next.flags,
-            palette: next.palette,
-        };
+        let material = &mut b.materials.entries[b.material_count];
+        material[..4].copy_from_slice(&[next.mode, next.mask, next.window, next.flags]);
+        material[4..].copy_from_slice(&next.palette);
         b.material_count += 1;
         b.count += next.count;
         let mark = |tiles: &mut u64, mask| {
