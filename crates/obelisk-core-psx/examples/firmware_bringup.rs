@@ -126,10 +126,9 @@ fn main() {
         if let Some(halt) = machine.run_frame() {
             println!("field {field}: halted: {halt:x?}");
             // The code around a halt in RAM, for disassembly.
-            if let obelisk_psx_libretro::ps1::Halt::Unsupported { pc, .. }
-            | obelisk_psx_libretro::ps1::Halt::Exception { pc, .. } = halt
-                && (pc & 0x1fff_ffff) < 0x0080_0000
-            {
+            let (obelisk_psx_libretro::ps1::Halt::Unsupported { pc, .. }
+            | obelisk_psx_libretro::ps1::Halt::Exception { pc, .. }) = halt;
+            if (pc & 0x1fff_ffff) < 0x0080_0000 {
                 let at = (pc & 0x001f_fffc) as usize;
                 for addr in (at.saturating_sub(0x40)..at + 0x10).step_by(4) {
                     let word =

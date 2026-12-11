@@ -384,7 +384,7 @@ impl emu_common::state::State for Sio0 {
         self.edge.state(stream)?;
         self.pads.state(stream)?;
         stream.existing(self.card.as_mut())?;
-        if stream.reading() && !(self.rx_len <= 8) {
+        if stream.reading() && self.rx_len > 8 {
             return Err(emu_common::state::InvalidState);
         }
         Ok(())
