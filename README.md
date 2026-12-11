@@ -1,54 +1,37 @@
 # Obelisk
 
-Obelisk is a JIT-less Libretro core written in Rust. One library, `obelisk_psx_libretro`, will emulate both the PlayStation and PlayStation 2. It is loaded by existing Libretro frontends such as RetroArch; it is not a frontend.
-
-## Status
-
-Early development. The core runs BIOS-independent PS1 homebrew executables (`PS-X EXE`). That includes the R3000A CPU, interrupts, timers, DMA, GPU rendering of textured and blended polygons, rectangles, sprites, lines and VRAM copies, and the GTE for guest-projected, lit 3D geometry. It boots verified PS1 discs (ISO, BIN/CUE, CHD and M3U playlists) from the BIOS reset vector. Castlevania: Symphony of the Night reaches the opening scene with Richter Belmont. Need for Speed renders the Porsche and road during a race. Mortal Kombat – Special Forces renders the prison yard, and Tekken 3 renders Xiaoyu and Yoshimitsu in an Arcade Mode fight. Crash Bandicoot reaches N. Sanity Beach, Dragon Ball Z reaches its first battle, Doom reaches a first-person level with the incomplete-disc option, and Nightmare Creatures II reaches a street level. [Retail test results](docs/session-handoff.md#retail-ps1-disc-results). The drive plays CD-DA tracks and streams XA-ADPCM audio through the SPU. PS2 discs currently reach identification only. With no content, the default core can start a known Sony BIOS or OpenBIOS through the frontend’s system directory and read-only VFS. The tested Sony BIOS reaches its menu screen. The frontend can select a digital pad or DualShock in either port, including analog sticks and rumble. It persists memory card 1 as save RAM. The tested OpenBIOS finds no disc and waits. [Firmware setup](docs/firmware.md). PS1 save states preserve the machine, memory card and active disc position. A second memory card, full streaming qualification and PS2 execution remain open. See the [roadmap](AGENTS.md#roadmap-and-exit-gates).
-
-## Platforms
-
-| Platform | Core file |
-|---|---|
-| macOS (universal) | `obelisk_psx_libretro.dylib` |
-| iOS, tvOS | `obelisk_psx_libretro_ios.dylib`, `obelisk_psx_libretro_tvos.dylib` |
-| Android (arm64-v8a, armeabi-v7a, x86_64, x86) | `obelisk_psx_libretro_android.so` |
-| Linux (x86_64, aarch64, armv7) | `obelisk_psx_libretro.so` |
-| Windows (x86_64, i686) | `obelisk_psx_libretro.dll` |
-
-Production PS1 rendering uses Vulkan on the frontend’s device and queue, or native Metal on iOS. On iOS, RetroPal lends Obelisk a command buffer and a texture for the completed field. Both backends use shaders built from the same drawing and scanout sources. [Rendering evidence](docs/session-handoff.md#production-ps1-rendering)
-
-The test suite and conformance probes run on macOS, Linux, the iOS Simulator and Android. Mobile performance has not yet been measured on physical devices. [Retail disc results and timing](docs/session-handoff.md#ps1-disc-boot)
+Obelisk is a Rust Libretro core with a JIT-less PlayStation interpreter. A frontend such as RetroPal supplies files, input, graphics and audio callbacks. Obelisk executes the guest and returns each emulated field. One library exports the ABI as `obelisk_psx_libretro`. It runs PS1 homebrew, recognized firmware and verified PS1 discs. Its PS2 path identifies media and stops before execution. [Entry points](crates/obelisk-core-psx/src/lib.rs) · [Content handling](crates/obelisk-media/src/lib.rs)
 
 ## Workspace
 
-| Crate | Responsibility |
+| Crate | Boundary |
 |---|---|
-| `obelisk-core-psx` | Exports the core. `src/ps1/` owns the PS1 boot path, memory map and board wiring. `src/ps2/` exposes the IOP compatibility registers and handles verified PS2 disc status. `src/devices/` owns the guest peripherals, GTE, GPU command decoder and display clock. |
-| `cpu-r3000a` | Executes guest CPU instructions and models exceptions and pipeline delays. |
-| `audio-spu` | Decodes and mixes 24 ADPCM voices and CD audio, and implements sound RAM, transfers, capture and interrupts. |
-| `gpu-hal` | Executes drawing and scanout on the frontend’s GPU. The independent CPU pixel oracle is available to tests, benchmarks and the firmware example. |
-| `obelisk-media` | Reads disc containers and track layouts and identifies the boot executable using bounded reads. |
-| `obelisk-abi` | Defines the C layouts for Libretro and the versioned RetroPal Metal interface. |
-| `emu-common` | Provides aligned guest memory and SHA-1. |
+| [obelisk-core-psx](crates/obelisk-core-psx/src) | Owns Libretro lifecycle, content routing, console bus, devices, field scheduling, save states and frontend callbacks. |
+| [obelisk-abi](crates/obelisk-abi/src) | Defines C-compatible callback types, environment commands, Vulkan interfaces and the RetroPal Metal interface. |
+| [obelisk-media](crates/obelisk-media/src) | Parses bounded media reads, tracks, CHD hunks, ISO filesystems and M3U playlists. Identifies console and boot program. |
+| [cpu-r3000a](crates/cpu-r3000a/src) | Executes MIPS instructions, including branch and load delays, exceptions and COP2 operations through the machine's bus and coprocessor interfaces. |
+| [emu-common](crates/emu-common/src) | Supplies shared primitives including state streams and SHA-1 identification. |
+| [gpu-hal](crates/gpu-hal/src) | Turns prepared drawing work and display parameters into pixels via Vulkan or Metal. Includes the scalar reference used for comparisons. |
+| [audio-spu](crates/audio-spu/src) | Models SPU voices, ADPCM, envelopes, interpolation, mixing and reverb. The board connects the registers, sound RAM, DMA and interrupts. |
 
-The PS1 bus and `ps2::Ps1ModeIo` use the same device state and register dispatch for compatible serial, CD, DMA, timer, interrupt and sound hardware. The parity test exercises both interfaces, including DMA writes to RAM and CD interrupts. Native PS2 execution still requires the EE, GS, SIO2, CDVD and PS2-specific DMA channels. [Device wiring](crates/obelisk-core-psx/src/devices/iop.rs) · [IOP memory map](https://psi-rockin.github.io/ps2tek/#memorymap)
+## How a field runs
 
-## Building
+1. The frontend registers callbacks and loads content. The session obtains read-only VFS handles. A direct PS-X EXE supplies its own entry point. A PS1 disc requires compatible firmware, which starts at the reset vector with the disc mounted. Eject, replace and insert go through Libretro disk control. [Session](crates/obelisk-core-psx/src/playstation.rs) · [Disk lifecycle](crates/obelisk-core-psx/src/playstation/disks.rs) · [Firmware](docs/firmware.md)
+2. At `retro_run`, Obelisk samples frontend input. The guest sees a digital pad or DualShock over SIO0 and accesses its memory card through the serial protocol. The session exposes card save RAM to the frontend. Device code also translates the guest's motor commands into frontend rumble. [Ports and cards](crates/obelisk-core-psx/src/devices/sio) · [Libretro input](crates/obelisk-core-psx/src/input.rs)
+3. The board advances the R3000A and devices on guest time. Ordinary RAM operations can run together up to the next observable event. MMIO, exceptions, DMA bus ownership, COP2 dependencies and interrupt sampling constrain that work. The GTE transforms guest coordinates and colors. The MDEC decodes compressed image data. The CD controller reads sectors and routes CD audio. [Board and memory map](crates/obelisk-core-psx/src/ps1) · [Devices](crates/obelisk-core-psx/src/devices)
+4. CPU writes or DMA2 send commands to the GPU. GP0 supplies drawing and transfers, GP1 controls display and GPU state. The board emulates command availability and raster timing. The renderer shades in guest order and scans out the requested display rectangle. iOS uses native Metal. Vulkan uses the device and queue negotiated with the frontend. [Geometry and synchronization](docs/ps1-geometry-checkpoint.md)
+5. At the field boundary the session publishes geometry and timing changes, the image and stereo PCM. The SPU's 44.1 kHz sample schedule follows emulated time. NTSC/PAL field lengths and interlace affect how many samples are due. Audio can be delivered as a batch or individual samples. The frontend owns playback, pacing, presentation and persistence. [Raster timing](crates/obelisk-core-psx/src/devices/raster.rs) · [Field delivery](crates/obelisk-core-psx/src/playstation.rs)
 
-You need stable Rust (1.88 or newer). All dependencies are vendored, so builds work offline.
+Main RAM is 2 MiB, scratchpad is 1 KiB, firmware is 512 KiB and sound RAM is 512 KiB. GPU VRAM holds 1,024 × 512 16-bit words. A PS1 save state uses a fixed 4 MiB envelope at a field boundary, with a version, checksum and session identity covering the machine, mounted media and controller configuration. The reader checks compatibility before applying the state and can roll back a failed decode. The core advertises its achievement opt-out to the frontend. [Machine](crates/obelisk-core-psx/src/ps1/mod.rs) · [State format](crates/obelisk-core-psx/src/playstation/state.rs) · [ABI registration](crates/obelisk-core-psx/src/lib.rs)
 
-```sh
-cargo build --release -p obelisk-core-psx     # this host's core, under target/release/
-scripts/package.sh                            # this host, Libretro-named, under target/dist/
-scripts/package.sh apple android              # macOS, iOS, tvOS and all Android ABIs
-scripts/build.sh check                        # formatting, lints, tests and C ABI probes
-```
+## Memory and media boundaries
 
-Android packages need the Android NDK, and Apple packages need Xcode. [docs/building.md](docs/building.md) covers every platform, the verification stages, and on-device testing.
+Guest addresses go through the board bus. It resolves RAM mirrors, the scratchpad at physical `0x1f800000`, I/O registers and firmware. DMA uses the same guest memory and device state. GP0 at `0x1f801810` carries drawing commands and transfer data. GP1 at `0x1f801814` controls display and reports status on reads. A CPU fast path must give up when an access can observe a device change, fault or depend on a pending load. [Address map](crates/obelisk-core-psx/src/ps1/bus.rs) · [CPU memory operations](crates/cpu-r3000a/src/memory.rs) · [DMA channels](crates/obelisk-core-psx/src/devices/dma.rs)
 
-No BIOS, games or other copyrighted media are included or needed for the tests. Supply your own legally obtained content.
+The media layer normalizes logical block reads across cooked ISO sectors, raw BIN/CUE tracks and standalone v5 CHDs. The CUE supplies track boundaries and audio layout. The CHD reader caches a decoded hunk. M3U supplies an ordered disc list. The ISO parser verifies the boot configuration and executable before console selection. VFS handles stay with the mounted disc across reset and close on eject or unload. [Tracks](crates/obelisk-media/src/tracks.rs) · [CHD reader](crates/obelisk-media/src/chd_image.rs) · [Playlist reader](crates/obelisk-media/src/playlist.rs) · [Frontend VFS](crates/obelisk-core-psx/src/vfs.rs)
 
-## License
+## Development and evidence
 
-Apache License 2.0; see [LICENSE](LICENSE). Vendored dependencies in `vendor/`, the pinned Libretro headers and the GTE test vectors keep their own licenses.
+Build from this repository's `main` with Rust 1.88 or newer. RetroPal's mobile build uses `--features geometry-timing`. The standalone default, scalar reference and diagnostic configurations serve different purposes. [Builds and toolchains](docs/building.md) · [Contributor instructions](AGENTS.md)
+
+The 25-disc corpus records the actual scene, input timeline, firmware and comparison hashes. It includes races, fights, menus and transitions. The records distinguish unpaced core time, paced app presentation and physical handset measurements. [Scene table](docs/measurements/ps1-25-game-replays.md) · [Vulkan experiments](docs/measurements/ps1-geometry-queue.md) · [Current qualification](docs/session-handoff.md)
