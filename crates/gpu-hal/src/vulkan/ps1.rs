@@ -16,12 +16,35 @@ struct Buffer {
     mapped: *mut u8,
 }
 
+fn mapped_memory_type(types: &[vk::MemoryType], allowed: u32, prefer_local: bool) -> Option<usize> {
+    use vk::MemoryPropertyFlags as Flags;
+    let compatible = |(i, ty): &(usize, &vk::MemoryType)| {
+        (allowed & (1 << i)) != 0
+            && ty
+                .property_flags
+                .contains(Flags::HOST_VISIBLE | Flags::HOST_COHERENT)
+            && !ty
+                .property_flags
+                .intersects(Flags::PROTECTED | Flags::DEVICE_COHERENT_AMD)
+    };
+    let mut candidates = types.iter().enumerate().filter(compatible);
+    if prefer_local
+        && let Some((index, _)) = candidates
+            .clone()
+            .find(|(_, ty)| ty.property_flags.contains(Flags::DEVICE_LOCAL))
+    {
+        return Some(index);
+    }
+    candidates.next().map(|(index, _)| index)
+}
+
 impl Buffer {
     unsafe fn allocate(
         &mut self,
         device: &Device,
         memory: &[vk::MemoryType],
         size: usize,
+        prefer_local: bool,
     ) -> VkResult<()> {
         unsafe {
             self.buffer = device.create_buffer(
@@ -32,19 +55,7 @@ impl Buffer {
                 None,
             )?;
             let req = device.get_buffer_memory_requirements(self.buffer);
-            let flags =
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = memory
-                .iter()
-                .enumerate()
-                .position(|(i, ty)| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && ty.property_flags.contains(flags)
-                        && !ty.property_flags.intersects(
-                            vk::MemoryPropertyFlags::PROTECTED
-                                | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD,
-                        )
-                })
+            let ty = mapped_memory_type(memory, req.memory_type_bits, prefer_local)
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
             self.allocation = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
@@ -88,6 +99,37 @@ struct DrawSlot {
     pending: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Commands {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    set: vk::DescriptorSet,
+    queries: vk::QueryPool,
+}
+
+#[derive(Default)]
+struct ScanoutSlot {
+    commands: Commands,
+    pending: bool,
+    // Scanout wraps vertically in the 512-line framebuffer, including RGB24.
+    first_row: usize,
+    rows: usize,
+}
+
+impl ScanoutSlot {
+    fn reads(&self, upload: &core::ops::Range<usize>) -> bool {
+        if !self.pending || self.rows == 0 || upload.is_empty() {
+            return false;
+        }
+        let start = upload.start / 1024;
+        let end = upload.end.div_ceil(1024);
+        let bottom = self.first_row + self.rows;
+        (start < bottom && self.first_row < end) || start < bottom.saturating_sub(512)
+    }
+}
+
+const SCANOUT_SLOTS: usize = 2;
+
 enum DrawWait {
     Current,
     All,
@@ -118,6 +160,7 @@ pub struct Renderer {
     parallel_draw: vk::Pipeline,
     scanout: vk::Pipeline,
     outputs: [Output; 8],
+    scans: [ScanoutSlot; SCANOUT_SLOTS],
     needs_vram: bool,
     cache_live: bool,
     draw_pending: bool,
@@ -178,6 +221,7 @@ impl Renderer {
             parallel_draw: Default::default(),
             scanout: Default::default(),
             outputs: Default::default(),
+            scans: Default::default(),
             needs_vram: true,
             draw_pending: false,
             readback: Readback::new(),
@@ -209,13 +253,14 @@ impl Renderer {
                     )
                     .unwrap_or_default();
             }
-            self.vram.allocate(d, types, VRAM_BYTES)?;
-            self.work.allocate(d, types, size_of::<Batch>())?;
+            self.vram.allocate(d, types, VRAM_BYTES, true)?;
+            self.work.allocate(d, types, size_of::<Batch>(), false)?;
             #[cfg(feature = "gpu-timing")]
             self.scratch.allocate(
                 d,
                 types,
                 crate::raster::SCRATCH_BYTES + Batch::CACHE_END - Batch::CACHE_START,
+                false,
             )?;
             #[cfg(feature = "geometry-timing")]
             ptr::write_bytes(
@@ -236,20 +281,20 @@ impl Renderer {
                     .command_buffer_count(1),
             )?[0];
             self.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let set_count = (DRAW_SLOTS + SCANOUT_SLOTS) as u32;
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: DRAW_SLOTS as u32
-                        * (3 + u32::from(cfg!(feature = "gpu-timing"))),
+                    descriptor_count: set_count * (3 + u32::from(cfg!(feature = "gpu-timing"))),
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_IMAGE,
-                    descriptor_count: DRAW_SLOTS as u32,
+                    descriptor_count: set_count,
                 },
             ];
             self.descriptors = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(DRAW_SLOTS as u32)
+                    .max_sets(set_count)
                     .pool_sizes(&sizes),
                 None,
             )?;
@@ -317,7 +362,7 @@ impl Renderer {
             };
             bind(self.set, self.work.buffer);
             for slot in &mut self.parked {
-                slot.work.allocate(d, types, size_of::<Batch>())?;
+                slot.work.allocate(d, types, size_of::<Batch>(), false)?;
                 slot.cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(self.commands)
@@ -339,6 +384,43 @@ impl Renderer {
                     )?;
                 }
                 bind(slot.set, slot.work.buffer);
+            }
+            for scan in &mut self.scans {
+                let submission = &mut scan.commands;
+                submission.cmd = d.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(self.commands)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0];
+                submission.fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                submission.set = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&sets),
+                )?[0];
+                if self.queries != vk::QueryPool::null() {
+                    submission.queries = d
+                        .create_query_pool(
+                            &vk::QueryPoolCreateInfo::default()
+                                .query_type(vk::QueryType::TIMESTAMP)
+                                .query_count(2),
+                            None,
+                        )
+                        .unwrap_or_default();
+                }
+                // Scanout statically uses bindings 0 and 2 only.
+                let vram = [vk::DescriptorBufferInfo::default()
+                    .buffer(self.vram.buffer)
+                    .range(vk::WHOLE_SIZE)];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(submission.set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&vram)],
+                    &[],
+                );
             }
             let pipeline = |bytes| {
                 with_shader(d, bytes, |module| {
@@ -386,56 +468,65 @@ impl Renderer {
         Ok(())
     }
 
-    fn record(&self, pipeline: vk::Pipeline) -> VkResult<()> {
+    fn draw_commands(&self) -> Commands {
+        Commands {
+            cmd: self.cmd,
+            fence: self.fence,
+            set: self.set,
+            queries: self.queries,
+        }
+    }
+
+    fn record(&self, work: Commands, pipeline: vk::Pipeline) -> VkResult<()> {
         unsafe {
             self.device
-                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(work.cmd, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
-                self.cmd,
+                work.cmd,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            if self.queries != vk::QueryPool::null() {
+            if work.queries != vk::QueryPool::null() {
                 self.device
-                    .cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
+                    .cmd_reset_query_pool(work.cmd, work.queries, 0, 2);
                 self.device.cmd_write_timestamp(
-                    self.cmd,
+                    work.cmd,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
-                    self.queries,
+                    work.queries,
                     0,
                 );
             }
             self.device
-                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                .cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
-                self.cmd,
+                work.cmd,
                 vk::PipelineBindPoint::COMPUTE,
                 self.layout,
                 0,
-                &[self.set],
+                &[work.set],
                 &[],
             );
         }
         Ok(())
     }
 
-    fn submit(&self) -> VkResult<()> {
+    fn submit(&self, work: Commands) -> VkResult<()> {
         unsafe {
             let d = &self.device;
-            if self.queries != vk::QueryPool::null() {
+            if work.queries != vk::QueryPool::null() {
                 d.cmd_write_timestamp(
-                    self.cmd,
+                    work.cmd,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.queries,
+                    work.queries,
                     1,
                 );
             }
-            d.end_command_buffer(self.cmd)?;
-            d.reset_fences(&[self.fence])?;
-            let commands = [self.cmd];
+            d.end_command_buffer(work.cmd)?;
+            d.reset_fences(&[work.fence])?;
+            let commands = [work.cmd];
             let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
             self.api.lock_queue.unwrap()(self.api.handle);
-            let result = d.queue_submit(self.api.queue, &submits, self.fence);
+            let result = d.queue_submit(self.api.queue, &submits, work.fence);
             self.api.unlock_queue.unwrap()(self.api.handle);
             result
         }
@@ -477,10 +568,33 @@ impl Renderer {
         }
     }
 
-    pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) {
-        if self.draw_pending {
-            return;
+    fn finish_scanout(&mut self, index: usize) -> VkResult<()> {
+        let slot = &mut self.scans[index];
+        if slot.pending {
+            let work = slot.commands;
+            let start = self.stats.as_ref().map(|_| std::time::Instant::now());
+            unsafe { self.device.wait_for_fences(&[work.fence], true, u64::MAX)? };
+            if let (Some(start), Some(stats)) = (start, &mut self.stats) {
+                stats.scanout_wait_host_ns += start.elapsed().as_nanos() as u64;
+            }
+            slot.pending = false;
+            self.record_duration(work.queries, true);
         }
+        Ok(())
+    }
+
+    // GPU writes are ordered by the scanout barrier. Mapped CPU writes need
+    // completion only when the upload touches a row that scanout can read.
+    fn before_vram_upload(&mut self, range: &core::ops::Range<usize>) -> VkResult<()> {
+        for index in 0..self.scans.len() {
+            if self.scans[index].reads(range) {
+                self.finish_scanout(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> VkResult<()> {
         assert_eq!(size_of_val(vram), VRAM_BYTES);
         if self.needs_vram {
             uploads.upload_all();
@@ -488,7 +602,15 @@ impl Renderer {
         }
         let upload = uploads.take_upload();
         if upload.is_empty() {
-            return;
+            return Ok(());
+        }
+        if !self.wait_for_draws(DrawWait::All) {
+            uploads.upload_all();
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
+        if let Err(err) = self.before_vram_upload(&upload) {
+            uploads.upload_all();
+            return Err(err);
         }
         let offset = upload.start * size_of::<u16>();
         let changed = &vram[upload];
@@ -502,6 +624,7 @@ impl Renderer {
                 size_of_val(changed),
             );
         }
+        Ok(())
     }
 
     pub fn frame(
@@ -511,10 +634,10 @@ impl Renderer {
         size: [u32; 2],
         display: [u32; 4],
     ) -> VkResult<VulkanImage> {
-        if self.draw_pending {
-            return Err(vk::Result::NOT_READY);
-        }
         let slot = slot_index(index, mask).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        let scan_index = slot % SCANOUT_SLOTS;
+        self.finish_scanout(scan_index)?;
+        let work = self.scans[scan_index].commands;
         let out = &mut self.outputs[slot];
         let [width, height] = size;
         let d = &self.device;
@@ -559,20 +682,20 @@ impl Renderer {
                 .image_layout(vk::ImageLayout::GENERAL)];
             d.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
+                    .dst_set(work.set)
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(&descriptor)],
                 &[],
             );
-            self.record(self.scanout)?;
+            self.record(work, self.scanout)?;
             let barrier = vk::ImageMemoryBarrier::default()
                 .image(view.image)
                 .subresource_range(view.subresource_range)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
             d.cmd_pipeline_barrier(
-                self.cmd,
+                work.cmd,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
@@ -584,15 +707,15 @@ impl Renderer {
                     .dst_access_mask(vk::AccessFlags::SHADER_WRITE)],
             );
             d.cmd_push_constants(
-                self.cmd,
+                work.cmd,
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
                 core::slice::from_raw_parts(display.as_ptr().cast(), 16),
             );
-            d.cmd_dispatch(self.cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            d.cmd_dispatch(work.cmd, width.div_ceil(8), height.div_ceil(8), 1);
             d.cmd_pipeline_barrier(
-                self.cmd,
+                work.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::ALL_COMMANDS,
                 vk::DependencyFlags::empty(),
@@ -604,9 +727,15 @@ impl Renderer {
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)],
             );
-            self.submit()?;
-            self.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            self.record_duration(self.queries, true);
+            self.submit(work)?;
+            let scan = &mut self.scans[scan_index];
+            scan.pending = true;
+            scan.first_row = display[1] as usize & 511;
+            scan.rows = if display[3] == 0 {
+                0
+            } else {
+                height.min(512) as usize
+            };
             Ok(image)
         }
     }
@@ -637,6 +766,10 @@ impl Renderer {
             d.destroy_pipeline(self.parallel_draw, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.bindings, None);
+            for scan in self.scans {
+                d.destroy_fence(scan.commands.fence, None);
+                d.destroy_query_pool(scan.commands.queries, None);
+            }
             for slot in self.outputs {
                 slot.image.destroy(d);
             }
@@ -722,6 +855,7 @@ impl Renderer {
         }
         let upload = batch.take_upload();
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
+        self.before_vram_upload(&upload).ok()?;
         if (seed || !upload.is_empty()) && !self.wait_for_draws(DrawWait::All) {
             return None;
         }
@@ -781,12 +915,12 @@ impl Renderer {
             };
             let passes = batch.timing_groups();
             if passes.is_none() {
-                self.record(pipeline).ok()?;
+                self.record(self.draw_commands(), pipeline).ok()?;
                 self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
             }
             #[cfg(feature = "gpu-timing")]
             if let Some(counts) = passes {
-                self.record(self.timing[0]).ok()?;
+                self.record(self.draw_commands(), self.timing[0]).ok()?;
                 for (i, count) in counts.into_iter().enumerate() {
                     if count == 0 {
                         continue;
@@ -832,7 +966,7 @@ impl Renderer {
                 &[],
                 &[],
             );
-            if self.submit().is_err() {
+            if self.submit(self.draw_commands()).is_err() {
                 return None;
             }
         }
@@ -1007,5 +1141,43 @@ impl Renderer {
             stats.resolve_host_ns += start.elapsed().as_nanos() as u64;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanout_upload_hazards_wrap_at_the_bottom_of_vram() {
+        let mut slot = ScanoutSlot {
+            pending: true,
+            first_row: 510,
+            rows: 4,
+            ..Default::default()
+        };
+        assert!(slot.reads(&(511 * 1024 + 1023..512 * 1024)));
+        assert!(slot.reads(&(1023..1025)));
+        assert!(!slot.reads(&(2 * 1024..510 * 1024)));
+        assert!(!slot.reads(&(0..0)));
+        slot.rows = 0;
+        assert!(!slot.reads(&(0..512 * 1024)));
+        slot.rows = 512;
+        assert!(slot.reads(&(509 * 1024..510 * 1024)));
+        slot.pending = false;
+        assert!(!slot.reads(&(0..512 * 1024)));
+    }
+
+    #[test]
+    fn mapped_vram_prefers_eligible_local_memory_and_keeps_a_coherent_fallback() {
+        use vk::MemoryPropertyFlags as F;
+        let mapped = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let local = mapped | F::DEVICE_LOCAL;
+        let memory = [mapped, local | F::PROTECTED, local, F::DEVICE_LOCAL]
+            .map(|flags| vk::MemoryType::default().property_flags(flags));
+        assert_eq!(mapped_memory_type(&memory, 15, true), Some(2));
+        assert_eq!(mapped_memory_type(&memory, 15, false), Some(0));
+        assert_eq!(mapped_memory_type(&memory, 11, true), Some(0));
+        assert_eq!(mapped_memory_type(&memory, 10, true), None);
     }
 }

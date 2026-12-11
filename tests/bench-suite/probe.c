@@ -257,6 +257,10 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
         return frontend.allow_xrgb && probe_get_metal(data);
 #endif
 #ifdef OBELISK_VULKAN_PROBE
+    case 0x4f420003u: /* RetroPal controlled Vulkan destroy, opt in per test. */
+        if (!getenv("OBELISK_PROBE_CONTROLLED_DESTROY")) return false;
+        *(uint32_t*)data = 1;
+        return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER:
         frontend.requested_xrgb = true;
         if (frontend.cancel_xrgb) { core.retro_unload_game(); return false; }

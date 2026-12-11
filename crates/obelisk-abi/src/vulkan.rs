@@ -4,6 +4,10 @@ pub use ash;
 pub use ash::vk;
 
 const EXPERIMENTAL: c_uint = 0x10000;
+/// RetroPal extension. Writes version 1 when a continuing session always
+/// receives context_destroy while the old Vulkan device can still be read.
+pub const GET_CONTROLLED_DESTROY: u32 = 0x4f42_0003;
+
 pub const GET_PREFERRED_HW_RENDER: c_uint = 56;
 pub const SET_HW_RENDER: c_uint = 14;
 pub const GET_HW_RENDER_INTERFACE: c_uint = 41 | EXPERIMENTAL;

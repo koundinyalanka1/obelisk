@@ -30,6 +30,8 @@ pub(super) struct Context {
     env: EnvironmentFn,
     profile: bool,
     generation: u64,
+    controlled_destroy: bool,
+    checkpoint_failed: bool,
     active: Option<Active>,
 }
 
@@ -45,10 +47,26 @@ impl Drop for Context {
 
 pub(super) fn request(env: EnvironmentFn, profile: bool) -> Option<Shared> {
     let epoch = crate::runtime().epoch;
+    // Opt in only when the frontend guarantees a live destroy callback before
+    // replacing a device in a continuing session. Other v5 hosts may lose it.
+    let mut version = 0u32;
+    let controlled_destroy = cfg!(feature = "geometry-timing")
+        && unsafe {
+            env(
+                obelisk_abi::vulkan::GET_CONTROLLED_DESTROY,
+                (&raw mut version).cast(),
+            )
+        }
+        && version == 1;
+    if !super::playstation::probing(epoch) {
+        return None;
+    }
     let session = Arc::new(Mutex::new(Context {
         env,
         profile,
         generation: 0,
+        controlled_destroy,
+        checkpoint_failed: false,
         active: None,
     }));
     *lock(&CURRENT) = Arc::downgrade(&session);
@@ -84,8 +102,20 @@ unsafe extern "C" fn reset() {
     let (env, generation) = {
         let mut ctx = lock(&session);
         // No destroy callback means the previous device may already be gone.
+        if ctx.controlled_destroy && ctx.active.is_some() {
+            ctx.checkpoint_failed = true;
+        }
         ctx.active = None;
         ctx.generation = ctx.generation.wrapping_add(1);
+        if ctx.checkpoint_failed {
+            let env = ctx.env;
+            drop(ctx);
+            super::playstation::message(
+                env,
+                c"Obelisk lost the Vulkan device before VRAM could be saved. Reload the session.",
+            );
+            return;
+        }
         (ctx.env, ctx.generation)
     };
     let mut base: *const InterfaceHeader = ptr::null();
@@ -112,10 +142,18 @@ unsafe extern "C" fn destroy() {
     let Some(session) = lock(&CURRENT).upgrade() else {
         return;
     };
-    let active = {
+    let controlled = lock(&session).controlled_destroy;
+    let detach = |valid: bool| {
         let mut ctx = lock(&session);
+        ctx.checkpoint_failed |= !valid;
         ctx.generation = ctx.generation.wrapping_add(1);
         ctx.active.take()
+    };
+    let owner = crate::runtime().ps1.clone();
+    let active = if controlled && let Some(owner) = owner {
+        owner.before_vulkan_destroy(&session, detach)
+    } else {
+        detach(true)
     };
     if let Some(active) = active {
         unsafe {
@@ -135,11 +173,9 @@ impl Context {
     pub(super) fn ready(&self) -> bool {
         self.active.is_some()
     }
-    pub(super) fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> u64 {
-        if let Some(active) = &mut self.active {
-            active.renderer.stage(vram, uploads);
-        }
-        self.generation
+    pub(super) fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> Option<u64> {
+        self.active.as_mut()?.renderer.stage(vram, uploads).ok()?;
+        Some(self.generation)
     }
 }
 
@@ -152,7 +188,9 @@ impl Rasterizer for Context {
     }
 
     fn vram_visibility(&self) -> gpu_hal::raster::VramVisibility {
-        if gpu_hal::raster::RESIDENT_VRAM {
+        if self.controlled_destroy && gpu_hal::raster::RESIDENT_VRAM {
+            gpu_hal::raster::VramVisibility::OnContextDestroy
+        } else if gpu_hal::raster::RESIDENT_VRAM {
             gpu_hal::raster::VramVisibility::BeforeFrontend
         } else {
             gpu_hal::raster::VramVisibility::Immediate

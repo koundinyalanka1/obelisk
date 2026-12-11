@@ -164,7 +164,7 @@ impl Window {
                 u8::from(halted)
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={} timing_commands={} largest_timing_list={}",
+                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanout_wait_host_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={} timing_commands={} largest_timing_list={}",
                 gpu.draws,
                 gpu.fills,
                 gpu.copies,
@@ -177,6 +177,7 @@ impl Window {
                 gpu.draw_ns,
                 gpu.timed_draws,
                 gpu.scanout_ns,
+                gpu.scanout_wait_host_ns,
                 gpu.timed_scanouts,
                 machine.gpu_status(),
                 display[0],

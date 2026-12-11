@@ -417,8 +417,12 @@ impl Machine {
         self.bus.gpu.status()
     }
 
+    pub(crate) fn checkpoint_vram(&mut self) -> bool {
+        self.bus.gpu.checkpoint_vram().is_ok()
+    }
+
     pub(crate) fn scanout_source(&mut self) -> (&[u16], [u32; 4]) {
-        self.bus.gpu.publish_vram();
+        self.checkpoint_vram();
         self.bus.gpu.scanout_source(self.field, self.blank)
     }
 

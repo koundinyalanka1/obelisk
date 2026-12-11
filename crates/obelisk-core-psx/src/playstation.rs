@@ -125,6 +125,20 @@ impl Session {
         })
     }
 
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn before_vulkan_destroy<T>(
+        &self,
+        context: &Arc<Mutex<super::playstation_vulkan::Context>>,
+        detach: impl FnOnce(bool) -> T,
+    ) -> T {
+        let mut guest = self.guest();
+        let owns_context =
+            matches!(&guest.output, Output::Vulkan(active) if Arc::ptr_eq(active, context));
+        let valid = !owns_context || guest.machine.checkpoint_vram();
+        // Detach before releasing the guest so no new draw can slip in.
+        detach(valid)
+    }
+
     fn guest(&self) -> MutexGuard<'_, Guest> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }

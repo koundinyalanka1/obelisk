@@ -468,6 +468,7 @@ pub struct DrawStats {
     pub enclosing_bytes: u64,
     pub stage_bytes: u64,
     pub scanout_ns: u64,
+    pub scanout_wait_host_ns: u64,
     pub timed_scanouts: u64,
 }
 
@@ -531,6 +532,8 @@ pub enum VramVisibility {
     /// Preserve guest VRAM across an unannounced frontend Vulkan context loss.
     BeforeFrontend,
     OnCpuRead,
+    /// Queue-ordered scanout, with a live checkpoint on controlled teardown.
+    OnContextDestroy,
 }
 
 pub trait Rasterizer: Send {

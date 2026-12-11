@@ -1224,7 +1224,11 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         }
     }
 
-    for policy in [VramVisibility::OnCpuRead, VramVisibility::BeforeFrontend] {
+    for policy in [
+        VramVisibility::OnCpuRead,
+        VramVisibility::BeforeFrontend,
+        VramVisibility::OnContextDestroy,
+    ] {
         let mut gpu = Gpu::new().unwrap();
         gpu.set_renderer(Box::new(NativeFill(policy, vec![0; 1024 * 512])));
         fill(&mut gpu, 0xff, 0, xy(16, 1));
@@ -1244,5 +1248,8 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         fill(&mut gpu, 0xff0000, xy(32, 0), xy(16, 1));
         image(&mut gpu, 0xc000_0000, 0, xy(2, 1));
         assert_eq!(gpu.read_gp0(), Ok(0x001f_03e0));
+        fill(&mut gpu, 0xff, xy(64, 0), xy(16, 1));
+        gpu.checkpoint_vram().unwrap();
+        assert_eq!(gpu.vram[64], 31);
     }
 }

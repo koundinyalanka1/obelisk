@@ -20,7 +20,7 @@ pub(super) enum Frame {
     #[cfg(not(target_os = "ios"))]
     Vulkan(
         Arc<Mutex<super::playstation_vulkan::Context>>,
-        u64,
+        Option<u64>,
         [u32; 4],
     ),
     #[cfg(test)]
@@ -145,7 +145,9 @@ impl Frame {
                 }
             }
             #[cfg(not(target_os = "ios"))]
-            Self::Vulkan(vk, generation, display) => super::playstation_vulkan::present(
+            Self::Vulkan(_, None, _) => {}
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk, Some(generation), display) => super::playstation_vulkan::present(
                 &vk,
                 generation,
                 [picture.width as u32, picture.height as u32],

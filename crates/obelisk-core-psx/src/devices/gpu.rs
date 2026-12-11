@@ -743,15 +743,34 @@ impl Gpu {
         self.render.publish(&mut self.vram);
     }
 
-    pub(crate) fn frontend_boundary(&mut self) -> Result<(), BusFault> {
+    pub(crate) fn checkpoint_vram(&mut self) -> Result<(), BusFault> {
         self.finish_draws()?;
-        if self.render.visibility == raster::VramVisibility::BeforeFrontend {
-            self.publish_vram();
-        }
+        self.publish_vram();
         if self.render.failed {
             Err(BusFault::Unsupported)
         } else {
             Ok(())
+        }
+    }
+
+    pub(crate) fn frontend_boundary(&mut self) -> Result<(), BusFault> {
+        #[cfg(feature = "geometry-timing")]
+        if self.render.visibility == raster::VramVisibility::OnContextDestroy {
+            // Submit in guest order. Scanout reads the same buffer on the same
+            // queue. CPU observations and controlled teardown still finish it.
+            self.render.finish_preview(&mut self.vram);
+            self.render.finish_group(&mut self.vram);
+            self.render.drain(&mut self.vram);
+            return if self.render.failed {
+                Err(BusFault::Unsupported)
+            } else {
+                Ok(())
+            };
+        }
+        if self.render.visibility == raster::VramVisibility::BeforeFrontend {
+            self.checkpoint_vram()
+        } else {
+            self.finish_draws()
         }
     }
 
@@ -1505,6 +1524,12 @@ emu_common::state_fields!(
 
 impl emu_common::state::State for Gpu {
     fn state(&mut self, stream: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        // A field may already have been published while native draws are still
+        // running. Both serialization and restore need exclusive guest state.
+        if self.render.visibility == raster::VramVisibility::OnContextDestroy {
+            self.finish_draws()
+                .map_err(|_| emu_common::state::InvalidState)?;
+        }
         #[cfg(feature = "gpu-timing")]
         if self.render.preview.as_ref().is_some_and(|p| p.has_work()) {
             return Err(emu_common::state::InvalidState);
