@@ -13,6 +13,7 @@ name = "obelisk_psx_libretro"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+counted-ram-loops = ["cpu-r3000a/counted-ram-loops"]
 geometry-timing = ["gpu-timing", "resident-vram", "gpu-hal/geometry-timing"]
 resident-vram = ["gpu-hal/resident-vram"]
 firmware-probe = []

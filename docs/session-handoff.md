@@ -59,7 +59,7 @@ The primitive regressions cover sprites/rectangles, lines, indexed and direct-co
 
 ## CPU, DMA and field scheduling
 
-The interpreter can retire ordinary instructions in batches. RAM fast paths preserve address behavior, load delays, exception handling and pending device deadlines. MMIO, DMA ownership, COP2 dependencies and interrupts may require individual retirement. Busy loops, GPU throughput and host wait counts measure different sources of elapsed field time. The experimental counted-loop patch used by 14 scenes is available for comparison. [CPU implementation](../crates/cpu-r3000a/src) · [Scheduler comparisons](measurements/ps1-scheduler-replays.csv) · [Experimental loop data](measurements/ps1-counted-ram-loops.zip)
+The interpreter can retire ordinary instructions in batches. RAM fast paths preserve address behavior, load delays, exception handling and pending device deadlines. MMIO, DMA ownership, COP2 dependencies and interrupts may require individual retirement. Busy loops, GPU throughput and host wait counts measure different sources of elapsed field time. The optional `counted-ram-loops` feature summarizes whole iterations when one fixed RAM word changes by one, the other guest registers return to their starting values and execution stays within the next device deadline. Fourteen archived scenes exercised this path. [CPU implementation](../crates/cpu-r3000a/src) · [Scheduler comparisons](measurements/ps1-scheduler-replays.csv) · [Experimental loop data](measurements/ps1-counted-ram-loops.zip)
 
 ## Remaining PS1 delivery contracts
 

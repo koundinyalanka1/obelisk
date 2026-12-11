@@ -10,6 +10,13 @@ python3 tests/bench-suite/check_core.py --help
 
 The Linux host output is `target/release/libobelisk_psx_libretro.so`. macOS produces a dylib. A plain `scripts/build.sh release` builds the standalone default configuration. Keep the feature set, toolchain and revision in any comparison between binaries.
 
+To compare the experimental counted RAM loop interpreter, build the two libraries into separate directories. Keep the Rust toolchain and host configuration the same for the pair. The Android and iOS recipes select their features in RetroPal.
+
+```sh
+cargo build --release --locked --offline -p obelisk-core-psx --features geometry-timing --target-dir target/control
+cargo build --release --locked --offline -p obelisk-core-psx --features geometry-timing,counted-ram-loops --target-dir target/counted
+```
+
 ## Verification stages
 
 | Command | Scope and prerequisites |

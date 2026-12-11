@@ -1,12 +1,16 @@
 use cpu_r3000a::{Bus, BusFault, PlainMemory, Width};
 
 pub(crate) struct Ram {
+    pub(crate) fetches: core::cell::Cell<usize>,
     pub(crate) bytes: [u8; 512],
 }
 
 impl Ram {
     pub(crate) fn with_words(offset: usize, words: &[u32]) -> Self {
-        let mut ram = Self { bytes: [0; 512] };
+        let mut ram = Self {
+            bytes: [0; 512],
+            fetches: core::cell::Cell::new(0),
+        };
         ram.put_words(offset, words);
         ram
     }
@@ -43,11 +47,16 @@ impl Ram {
 
 impl PlainMemory for Ram {
     fn instruction(&self, pc: u32) -> Option<u32> {
+        self.fetches.set(self.fetches.get() + 1);
         Some(u32::from_le_bytes(self.load(pc).ok()?))
     }
 
     fn ram_word_mut(&mut self, address: u32) -> Option<&mut [u8; 4]> {
         self.dest(address).ok()
+    }
+
+    fn ram_word_id(&self, address: u32) -> Option<usize> {
+        self.is_ram(address).then_some(Self::offset(address))
     }
 
     fn is_ram(&self, address: u32) -> bool {

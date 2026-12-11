@@ -202,3 +202,94 @@ fn benchmark_instruction_pairs() {
         );
     }
 }
+
+#[test]
+fn counted_ram_loops_match_scalar_at_guard_wrap_and_interrupt_boundaries() {
+    for (increment, initial, stop) in [
+        (1, 0xffff_fff8, 9),
+        (0xffff, 5, 0xffff_fff2),
+        (1, 80, 10_000),
+    ] {
+        let program = [
+            0x408a_6000, // mtc0 r10, Status
+            0x8c27_0000,
+            0,                       // lw r7, 0(r1) and its delay
+            0x24e7_0000 | increment, // addiu r7,r7,step
+            0xac47_0000,             // sw via another alias
+            0x10e3_0004,
+            0,           // beq r7,r3,exit
+            0x2407_0000, // discard the transient value
+            0x1000_fff8,
+            0, // return to the load
+            0x1000_ffff,
+            0, // exit
+        ];
+        let machine = || {
+            let mut ram = Ram::with_words(0, &program);
+            ram.put_words(256, &[initial]);
+            let mut cpu = Cpu::new(0);
+            cpu.set_reg(1, 0x100);
+            cpu.set_reg(2, 0xa000_0100);
+            cpu.set_reg(3, stop);
+            cpu.set_reg(10, 0x401);
+            assert_eq!(cpu.step(&mut ram), Step::Retired);
+            (cpu, ram)
+        };
+        for budget in 0..=320 {
+            let (mut batch, mut mem) = machine();
+            let (mut scalar, mut reference) = machine();
+            assert_eq!(batch.run_plain(&mut mem, budget), budget);
+            for _ in 0..budget {
+                assert_eq!(scalar.step(&mut reference), Step::Retired);
+            }
+            if cfg!(feature = "counted-ram-loops") && budget == 320 && stop == 10_000 {
+                assert!(
+                    mem.fetches.get() < 80,
+                    "expected to summarize a changing RAM loop"
+                );
+            }
+            assert_eq!(snapshot(&mut batch), snapshot(&mut scalar));
+            assert_eq!(mem.bytes, reference.bytes);
+            batch.set_external_irq(true);
+            scalar.set_external_irq(true);
+            assert_eq!(batch.step(&mut mem), Step::Exception(0));
+            assert_eq!(scalar.step(&mut reference), Step::Exception(0));
+            assert_eq!(snapshot(&mut batch), snapshot(&mut scalar));
+        }
+    }
+}
+
+#[test]
+fn a_store_through_a_ram_mirror_can_change_the_loop_instruction() {
+    let program = [
+        0x8c27_0000,
+        0,           // load the instruction at offset 16
+        0x24e7_0001, // increment its immediate
+        0xac47_0000, // store through a different RAM alias
+        0x2406_0001, // addiu r6,zero,1 (rewritten each lap)
+        0x10c3_0005,
+        0, // exit when the modified immediate reaches r3
+        0x2406_0000,
+        0x2407_0000,
+        0x1000_fff6,
+        0, // back to the load
+        0x1000_ffff,
+        0,
+    ];
+    let machine = || {
+        let mut cpu = Cpu::new(0);
+        cpu.set_reg(1, 16);
+        cpu.set_reg(2, 0x8000_0010);
+        cpu.set_reg(3, 8);
+        (cpu, Ram::with_words(0, &program))
+    };
+    let (mut batch, mut mem) = machine();
+    let (mut scalar, mut reference) = machine();
+    assert_eq!(batch.run_plain(&mut mem, 300), 300);
+    for _ in 0..300 {
+        assert_eq!(scalar.step(&mut reference), Step::Retired);
+    }
+    assert_eq!(batch.reg(6), 8);
+    assert_eq!(mem.bytes, reference.bytes);
+    assert_eq!(snapshot(&mut batch), snapshot(&mut scalar));
+}

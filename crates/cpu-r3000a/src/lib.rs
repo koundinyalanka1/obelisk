@@ -2,6 +2,7 @@
 
 mod cop0;
 mod cop2;
+mod counted_loop;
 mod execute;
 mod memory;
 
@@ -38,6 +39,12 @@ pub fn direct_ram_offset<const CAPACITY: u32>(address: u32, window: u32) -> Opti
 pub trait PlainMemory: Bus {
     fn instruction(&self, pc: u32) -> Option<u32>;
     fn is_ram(&self, address: u32) -> bool;
+
+    /// Physical word identity in direct executable RAM, shared by all mirrors.
+    /// Lending this word and fetching its instruction must see the same bytes.
+    fn ram_word_id(&self, _address: u32) -> Option<usize> {
+        None
+    }
 
     /// A side-effect-free load whose value cannot change before the board's
     /// deadline for this uninterrupted CPU slice. Unknown registers use step.
@@ -225,14 +232,23 @@ impl Cpu {
         } else {
             0
         };
+        let mut may_probe = cfg!(feature = "counted-ram-loops");
         while retired < budget && self.check_address(self.pc, 3, false).is_ok() {
             let Some(word) = bus.instruction(self.pc) else {
                 break;
             };
             // SLL r0,r0,0 still consumes a tick and retires a load or branch delay.
             if word == 0 {
+                let back_edge = may_probe
+                    && budget - retired > 64
+                    && self.delay_slot.is_some()
+                    && self.next_pc < self.pc;
                 self.retire(Effect::Next);
                 retired += 1;
+                if back_edge {
+                    may_probe = false;
+                    retired += self.counted_loop(bus, budget - retired).unwrap_or(0);
+                }
                 continue;
             }
             let op = word >> 26;
