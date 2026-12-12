@@ -203,10 +203,10 @@ impl Machine {
 
     #[cfg(test)]
     pub(crate) fn step_devices(&mut self) -> u64 {
-        self.step_counted::<false>(&mut CpuWork::default())
+        self.step_counted::<false>(&mut CpuWork::default(), None)
     }
 
-    fn step_counted<const COUNT: bool>(&mut self, work: &mut CpuWork) -> u64 {
+    fn step_counted<const COUNT: bool>(&mut self, work: &mut CpuWork, fetched: Option<u32>) -> u64 {
         let pc = self.cpu.pc();
         // A blocked read/command has not retired or touched its destination.
         // Resume it before arbitrating DMA or sampling a *new* IRQ boundary.
@@ -227,7 +227,10 @@ impl Machine {
                 Ok(None) => {}
             }
             self.cpu.set_external_irq(self.bus.io.timing.irq_level());
-            self.cpu.step_with_cop2(&mut self.bus, &mut self.gte)
+            // Only the no-DMA, no-retry path may reuse an ordinary RAM/ROM
+            // fetch. Every other outcome drops it at the end of this step.
+            self.cpu
+                .step_after_plain(&mut self.bus, &mut self.gte, fetched)
         };
         if COUNT {
             work.scalar_retired += u64::from(matches!(step, Step::Retired));
@@ -314,10 +317,12 @@ impl Machine {
                 .cpu_budget(&self.bus.gpu)
                 .min(self.bus.gpu.ticks_to_event())
                 .min(*left as u32);
+            let mut fetched = None;
             if budget > 1 && !self.gte.retry_pending() {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
                 let start = sample.then(std::time::Instant::now);
-                let ran = self.cpu.run_plain(&mut self.bus, budget);
+                let (ran, word) = self.cpu.run_plain_until_scalar(&mut self.bus, budget);
+                fetched = word;
                 if COUNT {
                     work.plain.record(start);
                     work.ordinary += u64::from(ran);
@@ -339,7 +344,7 @@ impl Machine {
                 }
             }
             let start = sample.then(std::time::Instant::now);
-            let cost = self.step_counted::<COUNT>(work);
+            let cost = self.step_counted::<COUNT>(work, fetched);
             if COUNT {
                 work.scalar.record(start);
             }

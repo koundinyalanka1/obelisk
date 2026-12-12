@@ -84,7 +84,7 @@ void main() {
 // share a line can publish their boundary ordinals for the same min/max.
 const uint NO_SAMPLE = 512u;
 shared uint lineKeys[32];
-uint prepareTexel(uint ord) {
+uint prepareTexel(uint ord, out uvec2 snapshot) {
     if (ord >= draw.window)
         return NO_SAMPLE;
     uint group = gl_WorkGroupID.x, anchors = header(draw.clut);
@@ -92,23 +92,23 @@ uint prepareTexel(uint ord) {
     // can cross several rows within one workgroup.
     uint row = prepared.info[anchors + group];
     uint upper = (group + 1u) * 32u < draw.window ? prepared.info[anchors + group + 1u] + 1u : draw.count;
-    if (ord >= (prepared.info[row] & 32767u) + draw.rows[row].width) {
+    if (ord >= (prepared.info[row] & (TEXEL_LIMIT - 1u)) + draw.rows[row].width) {
         while (row + 1u < upper) {
             uint m = row + (upper - row) / 2u;
-            if ((prepared.info[m] & 32767u) <= ord)
+            if ((prepared.info[m] & (TEXEL_LIMIT - 1u)) <= ord)
                 row = m;
             else
                 upper = m;
         }
     }
-    uint meta = prepared.info[row], cmd = meta >> 15, at = header(cmd);
+    uint meta = prepared.info[row], cmd = meta >> ORDINAL_BITS, at = header(cmd);
     uint flags = prepared.info[at + 5u], mode = prepared.info[at + 1u], win = prepared.info[at + 3u];
     if ((flags & 1u) == 0u)
         return NO_SAMPLE;
     uint depth = min((mode >> 7) & 3u, 2u), epoch = prepared.info[at + 2u] >> 16;
     uint mx = (win & 31u) << 3, my = ((win >> 5) & 31u) << 3;
     {
-        uint i = ord - (meta & 32767u);
+        uint i = ord - (meta & (TEXEL_LIMIT - 1u));
         uint u = (uint(draw.rows[row].base[3]) + i * uint(draw.rows[row].step[3])) >> 12;
         uint v = (uint(draw.rows[row].base[4]) + i * uint(draw.rows[row].step[4])) >> 12;
         if ((flags & 16u) != 0u && (mode & 4096u) == 0u && (((flags >> 5) ^ i) & 1u) != 0u &&
@@ -123,8 +123,7 @@ uint prepareTexel(uint ord) {
         // Capture the live and incoming cache words before the shade pass writes VRAM.
         uint pos = entry & 0x7ffffu, pair = (pos & ~3u) >> 1;
         uint lo = words[pair], hi = words[pair + 1u];
-        scratch.data[CACHE_WORDS + 2u * ord] = lo;
-        scratch.data[CACHE_WORDS + 2u * ord + 1u] = hi;
+        snapshot = uvec2(lo, hi);
         uint word = (((pos & 2u) == 0u ? lo : hi) >> ((pos & 1u) * 16u)) & 65535u;
         uint prior = scratch.data[SEED + 4u * line + (x & 3u)];
         if (depth != 2u) {
@@ -143,7 +142,8 @@ uint prepareTexel(uint ord) {
 void main() {
     uint laneId = gl_LocalInvocationID.x;
     uint ord = gl_GlobalInvocationID.x;
-    uint key = prepareTexel(ord);
+    uvec2 snapshot;
+    uint key = prepareTexel(ord, snapshot);
     lineKeys[laneId] = key;
     barrier();
     if (key == NO_SAMPLE)
@@ -153,8 +153,13 @@ void main() {
         atomicMin(scratch.data[FIRST_MISS + line], ord);
     // Ignore the miss bit when deciding which sample ends a run. A missing
     // neighbor must terminate line zero as well.
-    if (laneId == 31u || (lineKeys[(laneId + 1u) & 31u] & ~256u) != line)
+    if (laneId == 31u || (lineKeys[(laneId + 1u) & 31u] & ~256u) != line) {
+        // Only a run's last lane can win LAST_SAMPLE. Capture its four
+        // source pixels before any shade invocation can overwrite VRAM.
+        scratch.data[CACHE_WORDS + 2u * ord] = snapshot.x;
+        scratch.data[CACHE_WORDS + 2u * ord + 1u] = snapshot.y;
         atomicMax(scratch.data[LAST_SAMPLE + line], ord + 1u);
+    }
 }
 
 #elif defined(TIMING_SHADE)
@@ -189,7 +194,7 @@ void main() {
     }
     uint link = draw.heads[gl_WorkGroupID.x];
     while (link != 0u) {
-        uint r = link - 1u, meta = prepared.info[r], at = header(meta >> 15);
+        uint r = link - 1u, meta = prepared.info[r], at = header(meta >> ORDINAL_BITS);
         Style style = Style(prepared.info[at + 1u], prepared.info[at + 2u], prepared.info[at + 3u],
                             prepared.info[at + 5u]);
         bool textured = (style.flags & 1u) != 0u;
@@ -208,9 +213,12 @@ void main() {
             if (writeLo && writeHi && (style.mask & 2u) == 0u && !blendLo && !blendHi) {
                 uint setMask = (style.mask & 1u) * 0x80008000u;
                 words[word] = lo | (hi << 16u) | setMask;
-            } else {
-                if (writeLo) storeColor(x, lo, blendLo, style);
-                if (writeHi) storeColor(x + 1u, hi, blendHi, style);
+            } else if (writeLo || writeHi) {
+                // Both mask tests and blends see their own original half.
+                uint dst = words[word], a = dst & 65535u, b = dst >> 16u;
+                if (writeLo) a = composeColor(a, lo, blendLo, style);
+                if (writeHi) b = composeColor(b, hi, blendHi, style);
+                words[word] = a | (b << 16u);
             }
         }
         link = draw.rows[r].transparent;

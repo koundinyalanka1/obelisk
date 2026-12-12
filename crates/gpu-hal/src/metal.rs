@@ -3,7 +3,7 @@ use core::{
     ffi::{c_char, c_void},
     ptr::NonNull,
 };
-use obelisk_abi::retropal_metal::Render;
+use obelisk_abi::retropal_metal::{Render, Submit};
 use std::ffi::CString;
 
 unsafe extern "C" {
@@ -18,16 +18,15 @@ unsafe extern "C" {
         timing: *const *const c_char,
         scratch_bytes: usize,
     ) -> *mut c_void;
+    fn ob_metal_queue(objects: *mut c_void) -> *mut c_void;
     fn ob_metal_destroy(objects: *mut c_void);
     fn ob_metal_draw(
         objects: *mut c_void,
-        vram: *const u16,
         batch: *const crate::raster::Batch,
         slot: u32,
         seed_cache: bool,
         cache_gap: *const usize,
         parts: *const [usize; 2],
-        ranges: *const usize,
         transfer_rows: u32,
         copy: bool,
         draw_groups: u32,
@@ -53,11 +52,18 @@ unsafe extern "C" {
     fn ob_metal_finished_duration(command: *mut c_void) -> f64;
 }
 
+pub enum Presenter {
+    Synchronous(Render),
+    Queued(Submit),
+}
+
 pub struct Scanout {
     stats: Option<DrawStats>,
     cache_live: bool,
     objects: NonNull<c_void>,
-    render: Render,
+    presenter: Presenter,
+    scans: [Option<NonNull<c_void>>; 2],
+    scan_cursor: usize,
     pending: [Option<NonNull<c_void>>; crate::raster::DRAW_SLOTS],
     cursor: usize,
 }
@@ -68,8 +74,8 @@ unsafe impl Send for Scanout {}
 
 impl Scanout {
     /// # Safety
-    /// The frontend must implement the synchronous RetroPal Metal v1 contract.
-    pub unsafe fn new(render: Render, profile: bool) -> Option<Self> {
+    /// The frontend must implement the negotiated RetroPal Metal contract.
+    pub unsafe fn new(presenter: Presenter, profile: bool) -> Option<Self> {
         let shader = CString::new(concat!(
             include_str!("metal/fullscreen.metal"),
             "\n",
@@ -125,7 +131,9 @@ impl Scanout {
                     scratch_bytes,
                 )
             })?,
-            render,
+            presenter,
+            scans: [None; 2],
+            scan_cursor: 0,
             stats: profile.then(DrawStats::default),
             pending: [None; crate::raster::DRAW_SLOTS],
             cursor: 0,
@@ -141,23 +149,58 @@ impl Scanout {
             return;
         }
         assert_eq!(vram.len(), 1024 * 512);
-        let upload = uploads.take_upload();
-        if upload.is_empty() {
-            return;
-        }
-        let offset = upload.start * size_of::<u16>();
-        let changed = &vram[upload];
+        let bytes = self.upload_vram(vram, uploads);
         if let Some(stats) = &mut self.stats {
-            stats.stage_bytes += size_of_val(changed) as u64;
+            stats.stage_bytes += bytes as u64;
         }
-        unsafe {
-            ob_metal_stage(
-                self.objects.as_ptr(),
-                changed.as_ptr(),
-                offset,
-                size_of_val(changed),
-            )
+    }
+
+    fn record_scan(&mut self, seconds: f64) {
+        if let Some(stats) = &mut self.stats
+            && seconds > 0.0
+        {
+            stats.timed_scanouts += 1;
+            stats.scanout_ns += (seconds * 1e9) as u64;
         }
+    }
+
+    fn retire_scan(&mut self, slot: usize) -> bool {
+        let Some(command) = self.scans[slot].take() else {
+            return true;
+        };
+        let mut seconds = 0.0;
+        // Only successful V2 submissions enter this ring. Waiting also
+        // releases the +1 command reference returned by ob_metal_encode.
+        let ok =
+            unsafe { ob_metal_wait(command.as_ptr(), &raw mut seconds, core::ptr::null_mut()) };
+        self.record_scan(seconds);
+        ok
+    }
+
+    fn drain_scans(&mut self) {
+        for slot in 0..self.scans.len() {
+            // Even a failed scanout has retired and stopped reading VRAM.
+            self.retire_scan(slot);
+        }
+    }
+
+    fn upload_vram(&mut self, vram: &[u16], batch: &mut crate::raster::Batch) -> usize {
+        if !batch.has_upload() {
+            return 0;
+        }
+        // The shared CPU mapping is outside Metal's queue ordering.
+        self.drain_scans();
+        batch.drain_uploads(|range| {
+            let changed = &vram[range.clone()];
+            unsafe {
+                ob_metal_stage(
+                    self.objects.as_ptr(),
+                    changed.as_ptr(),
+                    range.start * 2,
+                    size_of_val(changed),
+                );
+            }
+        })
     }
 
     pub fn present(&mut self, width: u32, height: u32, display: [u32; 4]) -> bool {
@@ -185,25 +228,43 @@ impl Scanout {
                 )
             }
         }
+        let queued = matches!(self.presenter, Presenter::Queued(_));
+        if queued && !self.retire_scan(self.scan_cursor) {
+            return false;
+        }
         let mut command = core::ptr::null_mut();
         let mut frame = Frame {
             objects: self.objects,
             display,
-            timing_command: if self.stats.is_some() {
+            timing_command: if queued || self.stats.is_some() {
                 &raw mut command
             } else {
                 core::ptr::null_mut()
             },
         };
-        let ok = unsafe { (self.render)(width, height, encode, (&raw mut frame).cast()) };
-        if !command.is_null() {
-            let seconds = unsafe { ob_metal_finished_duration(command) };
-            if let Some(stats) = &mut self.stats
-                && seconds > 0.0
-            {
-                stats.timed_scanouts += 1;
-                stats.scanout_ns += (seconds * 1e9) as u64;
+        let context = (&raw mut frame).cast();
+        let ok = unsafe {
+            match self.presenter {
+                Presenter::Synchronous(render) => render(width, height, encode, context),
+                Presenter::Queued(submit) => submit(
+                    width,
+                    height,
+                    ob_metal_queue(self.objects.as_ptr()),
+                    encode,
+                    context,
+                ),
             }
+        };
+        if queued && ok {
+            let Some(cb) = NonNull::new(command) else {
+                return false;
+            };
+            self.scans[self.scan_cursor] = Some(cb);
+            self.scan_cursor = (self.scan_cursor + 1) % self.scans.len();
+        } else if !command.is_null() {
+            // An encode may succeed just before backgrounding cancels a
+            // submit. Release without waiting on an uncommitted command.
+            self.record_scan(unsafe { ob_metal_finished_duration(command) });
         }
         ok
     }
@@ -211,6 +272,7 @@ impl Scanout {
 
 impl Drop for Scanout {
     fn drop(&mut self) {
+        self.drain_scans();
         for cb in self.pending.iter_mut().filter_map(Option::take) {
             unsafe {
                 ob_metal_wait(cb.as_ptr(), core::ptr::null_mut(), core::ptr::null_mut());
@@ -231,23 +293,21 @@ impl Scanout {
         }
         let start = self.stats.as_ref().map(|_| std::time::Instant::now());
         let written = batch.written()?;
-        let upload = batch.take_upload();
-        let ranges = [upload.start * 2, upload.len() * 2];
         let passes = batch.timing_groups();
         let parts = batch.uploads();
         let slot = self.cursor;
         self.cursor = (slot + 1) % self.pending.len();
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
-        if (seed || !upload.is_empty()) && !self.drain_slots() {
+        if (seed || batch.has_upload()) && !self.drain_slots() {
             return None;
         }
         if !self.wait_slot(slot) {
             return None;
         }
+        let uploaded = self.upload_vram(vram, batch);
         self.pending[slot] = NonNull::new(unsafe {
             ob_metal_draw(
                 self.objects.as_ptr(),
-                vram.as_ptr(),
                 batch,
                 slot as u32,
                 seed,
@@ -261,7 +321,6 @@ impl Scanout {
                 }
                 .as_ptr(),
                 parts.as_ptr(),
-                ranges.as_ptr(),
                 batch.parallel_transfer_rows(),
                 batch.kind == crate::raster::COPY,
                 batch.draw_groups,
@@ -274,7 +333,7 @@ impl Scanout {
             && let (Some(start), Some(stats)) = (start, &mut self.stats)
         {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
-            stats.submitted(batch, ranges[1], parts);
+            stats.submitted(batch, uploaded, parts);
         }
         self.pending[slot].map(|_| written)
     }

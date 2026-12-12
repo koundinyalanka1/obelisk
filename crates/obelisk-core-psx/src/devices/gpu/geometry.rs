@@ -52,7 +52,7 @@ impl Submission {
     }
     fn execute_list(&mut self, vram: &mut [u16]) {
         let list = &mut self.preview.as_mut().unwrap().draws;
-        list.batch.take_upload();
+        list.batch.clear_upload();
         list.batch.take_upload_from(&mut self.batch);
         // A frontend may have recreated the native device since the last submit.
         // Give the backend the last published cache to seed its first command.
@@ -66,7 +66,6 @@ impl Submission {
             .unwrap()
             .enqueue(vram, &mut list.batch)
         {
-            self.native_writes = true;
             self.dirty.merge(&writes);
             self.in_flight = Some((raster::VramTiles::default(), range));
         } else {

@@ -195,7 +195,7 @@ impl Gpu {
         // A newly recreated native context can request all VRAM even when
         // the guest hasn't written anything. Always upload from the canonical
         // image; the speculative image is exclusively a readback destination.
-        batch.take_upload();
+        batch.clear_upload();
         batch.take_upload_from(&mut render.batch);
         preview.pending = render
             .renderer
@@ -282,7 +282,7 @@ impl Submission {
                 Receipt::Serial
             };
             list.batch.copy_cache_from(&self.batch);
-            list.batch.take_upload();
+            list.batch.clear_upload();
             list.batch.take_upload_from(&mut self.batch);
             if next == self.batch.count as usize {
                 p.pending = self
@@ -578,7 +578,10 @@ mod tests {
             true
         }
         fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
-            assert_eq!(batch.take_upload(), 0..1024 * 512);
+            assert_eq!(
+                batch.drain_uploads(|range| assert_eq!(range, 0..1024 * 512)),
+                2 * 1024 * 512
+            );
             assert_eq!(vram[480 * 1024], 0x4321);
             for span in &batch.rows[..batch.count as usize] {
                 assert_eq!(vram[span.address as usize], 0);
@@ -594,7 +597,7 @@ mod tests {
         ) -> Option<core::ops::Range<usize>> {
             // Context recreation can need the entire image even when the
             // core's tracker has no dirty rows. The speculative buffer is empty.
-            assert!(batch.take_upload().is_empty());
+            assert!(!batch.has_upload());
             assert_eq!(source[480 * 1024], 0x4321);
             self.submissions += 1;
             batch.written()
@@ -620,7 +623,7 @@ mod tests {
         gpu.set_renderer(Box::new(Arc::clone(&context)));
         gpu.regs.drawing.bottom_right = 10;
         gpu.vram[480 * 1024] = 0x4321;
-        gpu.render.batch.take_upload();
+        gpu.render.batch.clear_upload();
         let stream = [0x6800_0080, 1, 0x6800_0080, 2];
         gpu.preview_dma_words(stream.into_iter());
         let mut bytes = [0x12; 8];
@@ -645,7 +648,12 @@ mod tests {
         gpu.preview_dma_words([0x6800_0080, 4, 0x6800_0080, 5].into_iter());
         gpu.finish_draws().unwrap();
         assert_eq!(gpu.vram[4..6], [0, 0]);
-        assert_eq!(gpu.render.batch.take_upload(), 0..1024 * 512);
+        assert_eq!(
+            gpu.render
+                .batch
+                .drain_uploads(|range| assert_eq!(range, 0..1024 * 512)),
+            2 * 1024 * 512
+        );
 
         // A writer changed the second DMA destination after the preview.
         // Replay only the first draw; the real second draw enters the usual queue.

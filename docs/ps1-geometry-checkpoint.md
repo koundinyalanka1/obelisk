@@ -17,11 +17,23 @@ The texture lookup pass records the first cache miss and last sample of each cac
 
 The ordered shade pass assigns both 16-bit halves of each destination word to one invocation. When both pixels survive coverage and texture transparency, neither needs blending, and the destination mask check is disabled, the invocation writes the packed word directly. The forced mask bit applies to each half. Clipped edges, zero source texels, blending and destination mask checks keep their per-pixel behavior. Texture sampling, dithering and guest GPU timing follow the existing paths. [Shade pass](../crates/gpu-hal/shaders/ps1_geometry.glsl)
 
+The geometry variant uses a 16-bit sample index. The largest list holds 65,535 sampled texels. One row anchor per 32 samples locates the start of each lookup workgroup. Only the final sample of an adjacent run on the same cache line stores its two source words. Every lane still reaches the workgroup barrier, including unused lanes in the partial final group. The last ordinal across groups selects the outgoing line. The separate cache-timing variant retains 15-bit indices and its timing masks.
+
+For a partial, blended or mask-tested pair, the owner loads the destination word once and evaluates each half against its original destination. A transparent or protected half keeps its old bits. A pair with no surviving source leaves the word untouched.
+
+## CPU uploads
+
+Each physical row has a 64-bit map of 16-pixel runs to stage. A wrapped upload can touch the last and first runs without copying the intervening pixels. Contiguous complete rows still use one transfer. Before a partial CPU edit, the resident geometry path seals earlier draws and reads back intersecting dirty 16×16 tiles to preserve neighbors and destination masks. Other tiles remain GPU-owned. Writing mapped VRAM still waits for outstanding draw writers and conflicting scanout readers. Narrower CPU observation does not remove the need to synchronize the host write.
+
 ## Android Vulkan scanout and context lifetime
 
 The geometry build draws into a persistent packed VRAM buffer. It prefers a coherent, host-visible, device-local memory type when one is compatible. Two independent scanout command buffers read that VRAM and write frontend-indexed output images. A GPU barrier orders scanout before later draws on the same queue. A mapped CPU upload waits for outstanding scanouts that read the affected rows, including a display that wraps from row 511 to row 0. Reusing a scanout command or output image also requires its previous users to finish. The trace separates scanout GPU duration (`scanout_gpu_ns`) from the host wait for scanout commands (`scanout_wait_host_ns`). [Vulkan implementation](../crates/gpu-hal/src/vulkan/ps1.rs)
 
 RetroPal on Android answers the optional `GET_CONTROLLED_DESTROY` query with version 1. A continuing session gets a destroy callback while the old device is readable. On this path Obelisk can submit outstanding geometry and scan out without draining the draw ring at each field. Guest reads, uploads that need previous pixels, state operations and controlled context teardown still synchronize. Teardown checkpoints dirty VRAM and the guest texture cache before releasing the device. Actual device loss stops the RetroPal frame loop. Other Vulkan frontends retain the pre-callback checkpoint for unannounced context replacement. This contract leaves the guest GPU clock and GPUSTAT calculation intact. [Lifecycle negotiation](../crates/obelisk-core-psx/src/playstation_vulkan.rs) · [Guest memory checkpoints](../crates/obelisk-core-psx/src/devices/gpu.rs)
+
+## Metal scanout lifetime
+
+[Metal V1](../crates/obelisk-abi/src/retropal_metal.rs) completes synchronously. A frontend advertising V2 can borrow the draw queue and commit the scanout before returning. The encoder context expires on return. The frontend retains the output surface until completion, and [the core](../crates/gpu-hal/src/metal.rs) retains at most two submitted commands. It retires each command before slot reuse and drains both before a mapped upload or teardown. Later compute work uses the same queue. The existing Metal field boundary still finishes draw work. RetroPal keeps V2 opt-in pending device validation.
 
 ## Testing a rendering change
 

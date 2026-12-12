@@ -353,16 +353,23 @@ impl Spu {
         for n in 0..24 {
             let half = n / 16;
             let bit = 1 << (n % 16);
-            let modulation = (n != 0 && self.regs[0x190 / 2 + half] & bit != 0).then_some(previous);
-            let noise = (self.regs[0x194 / 2 + half] & bit != 0).then_some(self.noise as i16);
-            let regs = &mut self.regs[8 * n..8 * n + 8];
             let voice = &mut self.voices[n];
             if key_off & (1 << n) != 0 {
                 voice.key_off();
             }
             if key_on & (1 << n) != 0 {
-                voice.key_on(regs);
+                voice.key_on(&mut self.regs[8 * n..8 * n + 8]);
             }
+            // Off voices have no fetch, ENDX or reverb contribution. Volume
+            // sweeps clock separately and capture starts cleared per sample.
+            // An inactive predecessor must still zero pitch modulation.
+            if voice.inactive() {
+                previous = 0;
+                continue;
+            }
+            let modulation = (n != 0 && self.regs[0x190 / 2 + half] & bit != 0).then_some(previous);
+            let noise = (self.regs[0x194 / 2 + half] & bit != 0).then_some(self.noise as i16);
+            let regs = &mut self.regs[8 * n..8 * n + 8];
             let (sample, end, fetched) = voice.render(&self.ram, regs, modulation, noise);
             previous = sample;
             if end {

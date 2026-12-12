@@ -45,15 +45,25 @@ impl Output {
 
     #[cfg(target_os = "ios")]
     pub(super) fn negotiate(env: EnvironmentFn, profile: bool) -> Option<Self> {
-        use obelisk_abi::retropal_metal::{GET_METAL_V1, Interface};
-        let mut iface = Interface {
-            version: 1,
-            render: None,
+        use gpu_hal::metal::{Presenter, Scanout};
+        use obelisk_abi::retropal_metal::{GET_METAL_V1, GET_METAL_V2, Interface, InterfaceV2};
+        let mut v2 = InterfaceV2 {
+            version: 2,
+            submit: None,
         };
-        if !unsafe { env(GET_METAL_V1, (&raw mut iface).cast()) } || iface.version != 1 {
-            return None;
-        }
-        let scanout = unsafe { gpu_hal::metal::Scanout::new(iface.render?, profile) }?;
+        let presenter = if unsafe { env(GET_METAL_V2, (&raw mut v2).cast()) } && v2.version == 2 {
+            Presenter::Queued(v2.submit?)
+        } else {
+            let mut iface = Interface {
+                version: 1,
+                render: None,
+            };
+            if !unsafe { env(GET_METAL_V1, (&raw mut iface).cast()) } || iface.version != 1 {
+                return None;
+            }
+            Presenter::Synchronous(iface.render?)
+        };
+        let scanout = unsafe { Scanout::new(presenter, profile) }?;
         Some(Self::Metal(Arc::new(Mutex::new(scanout))))
     }
 

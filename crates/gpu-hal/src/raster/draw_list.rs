@@ -80,7 +80,21 @@ impl VramTiles {
         self.sources(next, |tiles, mask| *tiles & mask != 0)
     }
 
-    fn columns(x: u32, width: u32) -> u64 {
+    // A host upload stages 16-pixel runs. Preserve the other pixels in
+    // each touched tile, including the opposite edge on a wrapped upload.
+    pub fn take_upload_tiles(&mut self, row: usize, x: usize, len: usize) -> Option<Self> {
+        let band = row / (16 * 1024);
+        let affected = self.0[band] & Self::columns(x as u32, len as u32);
+        if affected == 0 {
+            return None;
+        }
+        self.0[band] &= !affected;
+        let mut result = Self::default();
+        result.0[band] = affected;
+        Some(result)
+    }
+
+    pub(super) fn columns(x: u32, width: u32) -> u64 {
         if width == 0 {
             return 0;
         }

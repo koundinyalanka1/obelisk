@@ -27,6 +27,10 @@ pub(super) struct Voice {
 }
 
 impl Voice {
+    pub(super) fn inactive(&self) -> bool {
+        self.phase == Phase::Off
+    }
+
     pub(super) fn key_on(&mut self, regs: &mut [u16]) {
         *self = Self {
             phase: Phase::Attack,
@@ -111,9 +115,7 @@ impl Voice {
         modulation: Option<i16>,
         noise: Option<i16>,
     ) -> (i16, bool, Option<usize>) {
-        if self.phase == Phase::Off {
-            return (0, false, None);
-        }
+        debug_assert!(!self.inactive());
         let fetched = self.need_block.then_some(self.address);
         if self.need_block {
             self.decode(ram, regs);

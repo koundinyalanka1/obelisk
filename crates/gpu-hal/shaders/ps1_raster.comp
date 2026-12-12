@@ -44,7 +44,13 @@ layout(std430, binding = 4) buffer Scratch { uint data[]; } scratch;
 #endif
 layout(std430, binding = 3) buffer RowInfo { uint info[]; } prepared;
 
+#ifdef GEOMETRY_TIMING
+const uint ORDINAL_BITS = 16u;
+const uint TEXEL_LIMIT = 1u << ORDINAL_BITS;
+const uint PALETTES = 0u, PALETTE_OFFSETS = 2048u*256u, INPUTS = PALETTE_OFFSETS + 2048u, COLORS = INPUTS + TEXEL_LIMIT, MASKS = COLORS + TEXEL_LIMIT;
+#else
 const uint PALETTES = 0u, PALETTE_OFFSETS = 2048u*256u, INPUTS = PALETTE_OFFSETS + 2048u, COLORS = INPUTS + 32768u, MASKS = COLORS + 32768u;
+#endif
 #endif
 
 uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
@@ -115,9 +121,14 @@ uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
 #endif
 }
 
+#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
+uint composeColor(uint dst, uint value, bool blend, Style style) {
+    if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return dst;
+#else
 void storeColor(uint at, uint value, bool blend, Style style) {
     uint dst = loadPixel(at);
     if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return;
+#endif
     if (blend) {
         uint mixed = value & 32768u;
         uint mode = (style.mode >> 5) & 3u;
@@ -129,7 +140,11 @@ void storeColor(uint at, uint value, bool blend, Style style) {
         }
         value = mixed;
     }
+#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
+    return value | ((style.mask & 1u) << 15);
+#else
     writePixel(at,value | ((style.mask & 1u) << 15));
+#endif
 }
 
 #if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
@@ -150,7 +165,7 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
             (((style.flags >> 5) ^ i) & 1u) != 0u &&
             (u & (15u >> min(depth,2u))) == 0u) --u;
 #if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-        texel = resolved((prepared.info[r] & 32767u) + i, depth);
+        texel = resolved((prepared.info[r] & (TEXEL_LIMIT - 1u)) + i, depth);
 #elif defined(TIMING_SHADE)
         texel = scratch.data[COLORS + (prepared.info[r] & 32767u) + i];
 #else

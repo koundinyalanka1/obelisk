@@ -173,9 +173,14 @@ impl IopDevices {
     /// A stalled DMA channel can resume at its chopping deadline or when a
     /// device raises its request. MMIO accesses still end an interpreter burst.
     pub(crate) fn cpu_budget(&self, gpu: &impl GpuPort) -> u32 {
+        let dma = self.dma.cpu_budget(gpu, &self.spu, &self.cdrom, &self.mdec);
+        // DMA owns this tick or arbitration requires an individual CPU step.
+        if dma == 0 {
+            return 0;
+        }
         self.timing
             .ticks_to_event()
-            .min(self.dma.cpu_budget(gpu, &self.spu, &self.cdrom, &self.mdec))
+            .min(dma)
             .min(self.sio.ticks_to_event())
             .min(self.spu.ticks_to_event())
             .min(self.cdrom.ticks_to_event())

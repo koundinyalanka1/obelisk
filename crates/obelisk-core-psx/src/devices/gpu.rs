@@ -252,8 +252,6 @@ struct Submission {
     cache_seed: bool,
     #[cfg(feature = "geometry-timing")]
     pending_clear: u8,
-    #[cfg(feature = "geometry-timing")]
-    native_writes: bool,
     triangle_setup_ns: Option<u64>,
     visibility: raster::VramVisibility,
     dirty: raster::VramTiles,
@@ -277,8 +275,6 @@ impl Submission {
             cache_seed: true,
             #[cfg(feature = "geometry-timing")]
             pending_clear: 0,
-            #[cfg(feature = "geometry-timing")]
-            native_writes: false,
             visibility: raster::VramVisibility::Immediate,
             dirty: raster::VramTiles::default(),
             renderer,
@@ -496,7 +492,6 @@ impl Submission {
     #[cfg(feature = "geometry-timing")]
     fn enqueue_transfer(&mut self, vram: &mut [u16]) {
         self.batch.seed_cache = core::mem::take(&mut self.cache_seed);
-        self.native_writes = true;
         self.dirty.mark(&self.batch);
         if let Some(range) = self
             .renderer
@@ -716,9 +711,9 @@ impl Gpu {
         if resident {
             // Only the machine batch owns CPU uploads. A new scratch batch's
             // initial full upload would overwrite newer native pixels.
-            queued.take_upload();
+            queued.clear_upload();
             if let Some(list) = &mut self.render.pending {
-                list.batch.take_upload();
+                list.batch.clear_upload();
             }
         }
         self.render.batch.upload_all();
@@ -782,7 +777,6 @@ impl Gpu {
         {
             self.render.cache_seed = true;
             self.render.pending_clear = 0;
-            self.render.native_writes = false;
         }
         self.render.dirty = raster::VramTiles::default();
         self.render.failed = false;
@@ -1234,27 +1228,32 @@ impl Gpu {
     }
 
     fn flush_upload(&mut self) {
+        if self.upload.len == 0 {
+            return;
+        }
         #[cfg(feature = "geometry-timing")]
-        if self.render.preview.is_none()
-            || self.render.native_writes
-            || self
-                .render
-                .preview
-                .as_ref()
-                .is_some_and(|p| !p.draws.is_empty())
         {
-            self.render.flush(&mut self.vram);
-            if self.render.resident() {
-                let tiles = core::mem::take(&mut self.render.dirty);
-                self.render.read_dirty(&mut self.vram, tiles);
-                self.render.native_writes = false;
+            if self.render.preview.is_some() && self.render.resident() {
+                // Native geometry marks destinations at submission. Seal
+                // preceding commands but wait only for an actual overlap.
+                self.render.finish_preview(&mut self.vram);
+                let u = &self.upload;
+                if let Some(tiles) = self.render.dirty.take_upload_tiles(u.row, u.x, u.len) {
+                    self.render.resolve(&mut self.vram);
+                    self.render.read_dirty(&mut self.vram, tiles);
+                }
+            } else {
+                self.render.flush(&mut self.vram);
+                if self.render.resident() {
+                    let tiles = core::mem::take(&mut self.render.dirty);
+                    self.render.read_dirty(&mut self.vram, tiles);
+                }
             }
         }
         #[cfg(not(feature = "geometry-timing"))]
         {
             self.render.flush(&mut self.vram);
-            // Upload ranges can enclose untouched rows. Preserve GPU writes in
-            // those rows before editing the CPU mirror or testing destination masks.
+            // The reference path can still observe the full CPU mirror.
             self.publish_vram();
         }
         let UploadBuffer {
@@ -1264,7 +1263,7 @@ impl Gpu {
             pixels,
         } = self.upload;
         self.upload.len = 0;
-        self.render.batch.upload_row(row);
+        self.render.batch.upload_span(row, x, len);
         let pixels = &pixels[..len];
         if self.regs.mask_bits == 0 && x + len <= VRAM_WIDTH {
             self.vram[row + x..row + x + len].copy_from_slice(pixels);
@@ -1547,7 +1546,6 @@ impl emu_common::state::State for Gpu {
             {
                 self.render.cache_seed = true;
                 self.render.pending_clear = 0;
-                self.render.native_writes = false;
             }
             self.render.dirty = raster::VramTiles::default();
         } else {

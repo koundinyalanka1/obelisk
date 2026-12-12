@@ -209,14 +209,26 @@ impl Cpu {
 
     /// Step without a COP2 unit. CU2 clear traps; CU2 set still refuses COP2.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Step {
-        self.step_inner(bus, None)
+        self.step_inner(bus, None, None)
     }
 
     /// Step with a machine-owned COP2. The CPU retains no reference to the unit.
     /// CU2 changes apply at instruction boundaries. An interrupt taken at a
     /// GTE command first executes the command, as below.
     pub fn step_with_cop2<B: Bus>(&mut self, bus: &mut B, cop2: &mut impl Cop2) -> Step {
-        self.step_inner(bus, Some(cop2))
+        self.step_inner(bus, Some(cop2), None)
+    }
+
+    /// Complete the scalar step immediately following run_plain_until_scalar.
+    /// Discard the word on any intervening DMA, callback, PC or RAM change.
+    /// In particular, interrupt handling still performs its own GTE fetch.
+    pub fn step_after_plain<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        cop2: &mut impl Cop2,
+        word: Option<u32>,
+    ) -> Step {
+        self.step_inner(bus, Some(cop2), word)
     }
 
     /// Retire ordinary integer instructions before the board's next event.
@@ -224,8 +236,18 @@ impl Cpu {
     /// traps, MMIO and coprocessor instructions at their original PC so that
     /// the normal instruction path services them at the exact boundary.
     pub fn run_plain(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
+        self.run_plain_until_scalar(bus, budget).0
+    }
+
+    /// Return a side-effect-free fetch only when ordinary execution stopped
+    /// at that instruction. The board may reuse it within this device budget.
+    pub fn run_plain_until_scalar(
+        &mut self,
+        bus: &mut impl PlainMemory,
+        budget: u32,
+    ) -> (u32, Option<u32>) {
         if self.interrupt_pending() {
-            return 0;
+            return (0, None);
         }
         let mut retired = if budget >= 48 {
             self.read_only_period(bus, budget)
@@ -260,12 +282,12 @@ impl Cpu {
                 self.plain_memory(bus, word, op)
             };
             let Ok(effect) = effect else {
-                break;
+                return (retired, Some(word));
             };
             self.retire(effect);
             retired += 1;
         }
-        retired
+        (retired, None)
     }
 
     /// Repeat a complete period only if ordinary, read-only instructions
@@ -308,14 +330,22 @@ impl Cpu {
         16
     }
 
-    fn step_inner<B: Bus>(&mut self, bus: &mut B, cop2: Option<&mut dyn Cop2>) -> Step {
+    fn step_inner<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        cop2: Option<&mut dyn Cop2>,
+        fetched: Option<u32>,
+    ) -> Step {
         if self.interrupt_pending() {
             return self.interrupt(bus, cop2);
         }
         let result = self.check_address(self.pc, 3, false).and_then(|()| {
-            let word = bus
-                .fetch32(self.pc)
-                .map_err(|fault| fault.at(Fault::InstructionBus))?;
+            let word = match fetched {
+                Some(word) => word,
+                None => bus
+                    .fetch32(self.pc)
+                    .map_err(|fault| fault.at(Fault::InstructionBus))?,
+            };
             self.execute(bus, word, cop2)
         });
         match result {

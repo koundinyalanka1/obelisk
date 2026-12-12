@@ -8,14 +8,29 @@ use super::{Batch, DRAW, Span, TEXTURED, VramTiles};
 
 pub(super) const PARALLEL_ORDERED: u32 = 3;
 const ROW_LIMIT: usize = 4096;
+// The geometry kernel needs no per-line timing masks. Use the free scratch
+// space for a wider texel ordinal while retaining the timing kernel layout.
+const ORDINAL_BITS: u32 = if cfg!(feature = "geometry-timing") {
+    16
+} else {
+    15
+};
+const TEXEL_LIMIT: u32 = 1 << ORDINAL_BITS;
+const ANCHORS: usize = TEXEL_LIMIT as usize / 32;
 #[cfg(any(feature = "vulkan", target_os = "ios"))]
-pub(crate) const SCRATCH_BYTES: usize =
-    (MAX_DRAWS * 257 + 65536 + 1024 * 256 + 64 * 256 + 1280) * 4;
+pub(crate) const SCRATCH_BYTES: usize = if cfg!(feature = "geometry-timing") {
+    // Palette entries and offsets, inputs, colors, two snapshot words per
+    // texel, first/last ordinals and the incoming cache seed.
+    (MAX_DRAWS * 257 + 4 * TEXEL_LIMIT as usize + 2 * 256 + 1024) * 4
+} else {
+    (MAX_DRAWS * 257 + 65536 + 1024 * 256 + 64 * 256 + 1280) * 4
+};
 const MAX_DRAWS: usize = 2048;
 const CLEAR_TEXELS: u32 = 1 << 30;
 const CLEAR_PALETTE: u32 = 1 << 31;
 pub(super) type Command = [u32; 16];
-const _: () = assert!(MAX_DRAWS * size_of::<Command>() <= size_of::<[super::Material; 256]>());
+const _: () =
+    assert!(MAX_DRAWS * size_of::<Command>() + ANCHORS * 4 <= size_of::<[super::Material; 256]>());
 
 impl super::DrawMaterials {
     fn commands(&self) -> &[Command] {
@@ -83,7 +98,7 @@ impl OrderedDraws {
                 .map(|r| r.length)
                 .sum()
         };
-        if self.pixels + pixels >= 32768
+        if self.pixels + pixels >= TEXEL_LIMIT
             || (draw.flags & TEXTURED != 0
                 && (draw.writes_texture_source() || self.writes.overlaps_source(draw)))
         {
@@ -119,7 +134,7 @@ impl OrderedDraws {
         let mut pixels = 0;
         let mut end = first;
         for row in draw.rows[first..draw.count as usize].iter().take(ROW_LIMIT) {
-            if pixels + row.length >= 32768 {
+            if pixels + row.length >= TEXEL_LIMIT {
                 break;
             }
             pixels += row.length;
@@ -227,7 +242,7 @@ impl OrderedDraws {
         let mut prior_selector = None;
         let mut palette_head = 0u32;
         let mut representative = 0usize;
-        let mut anchors = [0u32; 1024];
+        let mut anchors = [0u32; ANCHORS];
         for command in 0..self.count {
             if cfg!(feature = "geometry-timing") {
                 let header = self.batch.materials.commands()[command];
@@ -263,7 +278,7 @@ impl OrderedDraws {
                 .zip(&mut self.batch.rows[first..end])
                 .enumerate()
             {
-                *index = ordinal | ((command as u32) << 15);
+                *index = ordinal | ((command as u32) << ORDINAL_BITS);
                 if textured {
                     let limit = ordinal + row.length;
                     if cfg!(feature = "geometry-timing") {
@@ -350,6 +365,35 @@ mod tests {
     use crate::raster::Span;
 
     #[test]
+    fn ordered_texels_fit_their_indices_and_last_anchor() {
+        let mut list = OrderedDraws::default();
+        let mut draw = Batch::new();
+        draw.begin(DRAW, 0, 0);
+        draw.flags = TEXTURED;
+        draw.push(Span::new(400 * 1024, 1024));
+        for _ in 1..TEXEL_LIMIT / 1024 {
+            assert!(list.append(&draw));
+        }
+        assert!(!list.append(&draw));
+        draw.rows[0].length = 1023;
+        assert!(list.append(&draw));
+        draw.rows[0].length = 1;
+        assert!(!list.append(&draw));
+        list.prepare();
+        assert_eq!(list.batch.window, TEXEL_LIMIT - 1);
+        let last = list.len() - 1;
+        let meta = list.batch.materials.indices[last];
+        assert_eq!(meta >> ORDINAL_BITS, last as u32);
+        assert_eq!(meta & (TEXEL_LIMIT - 1), TEXEL_LIMIT - 1024);
+        if cfg!(feature = "geometry-timing") {
+            assert_eq!(
+                list.batch.materials.entries.as_flattened()[list.len() * 16 + ANCHORS - 1],
+                last as u32
+            );
+        }
+    }
+
+    #[test]
     fn receipts_require_matching_draws_and_preserve_cache_clear_order() {
         let mut list = OrderedDraws::default();
         let mut draw = Batch::new();
@@ -397,7 +441,10 @@ mod tests {
         assert!(!list.append(&draw));
         list.prepare();
         for i in 0..MAX_DRAWS {
-            assert_eq!(list.batch.materials.indices[i], (i | i << 15) as u32);
+            assert_eq!(
+                list.batch.materials.indices[i],
+                (i | i << ORDINAL_BITS) as u32
+            );
             assert_eq!(
                 list.batch.rows[i].transparent,
                 if i + 1 == MAX_DRAWS { 0 } else { i as u32 + 2 }
@@ -509,12 +556,17 @@ mod tests {
         }
         let mut list = OrderedDraws::default();
         let mut start = 0;
-        for end in [31, 62, 70] {
+        let capacity = (TEXEL_LIMIT as usize - 1) / 1024;
+        while start < draw.count as usize {
+            let end = (start + capacity).min(draw.count as usize);
             assert_eq!(list.single_chunk(&draw, start), end);
             assert_eq!(list.batch.window as usize, (end - start) * 1024);
             for (i, row) in list.batch.rows[..end - start].iter().enumerate() {
                 assert_eq!(row.address, draw.rows[start + i].address);
-                assert_eq!(list.batch.materials.indices[i] & 0x7fff, (i * 1024) as u32);
+                assert_eq!(
+                    list.batch.materials.indices[i] & (TEXEL_LIMIT - 1),
+                    (i * 1024) as u32
+                );
             }
             start = end;
         }

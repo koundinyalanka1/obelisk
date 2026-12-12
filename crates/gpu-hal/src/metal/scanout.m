@@ -51,6 +51,12 @@ void *ob_metal_create(const char *source, const char *raster, const char *fill, 
     }
 }
 
+// Borrow the same queue as the VRAM compute passes until submit returns.
+void *ob_metal_queue(void *objects) {
+    NSArray *resources = (__bridge NSArray *)objects;
+    return (__bridge void *)resources[3];
+}
+
 void ob_metal_destroy(void *objects) { (void)CFBridgingRelease(objects); }
 
 void ob_metal_stage(void *objects, const uint16_t *changed, size_t offset, size_t bytes) {
@@ -90,12 +96,11 @@ double ob_metal_finished_duration(void *command) {
         ? cb.GPUEndTime - cb.GPUStartTime : 0;
 }
 
-void *ob_metal_draw(void *objects, const uint16_t *vram, const void *batch, unsigned slot, bool seedCache, const size_t cacheGap[2], const size_t parts[3][2], const size_t ranges[2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset, const uint32_t *timingGroups) {
+void *ob_metal_draw(void *objects, const void *batch, unsigned slot, bool seedCache, const size_t cacheGap[2], const size_t parts[3][2], uint32_t transferRows, bool copy, uint32_t drawGroups, size_t materialOffset, const uint32_t *timingGroups) {
     @autoreleasepool {
         NSArray *resources = (__bridge NSArray *)objects;
         id<MTLBuffer> pixels = resources[1], spans = resources[4][slot];
         id<MTLCommandQueue> queue = resources[3];
-        memcpy((uint8_t *)pixels.contents + ranges[0], (uint8_t *)vram + ranges[0], ranges[1]);
         if (seedCache) {
             id<MTLBuffer> scratch = resources[12];
             memcpy(scratch.contents, (const uint8_t *)batch + cacheGap[0], cacheGap[1]-cacheGap[0]);

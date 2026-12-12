@@ -1203,14 +1203,22 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
 
     struct NativeFill(VramVisibility, Vec<u16>);
     impl Rasterizer for NativeFill {
+        #[cfg(feature = "geometry-timing")]
+        fn supports_texture_timing(&self) -> bool {
+            true
+        }
+
+        fn uses_batch_cache(&self) -> bool {
+            cfg!(feature = "geometry-timing")
+        }
+
         fn vram_visibility(&self) -> VramVisibility {
             self.0
         }
 
         fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
             assert_eq!(batch.kind, raster::FILL);
-            let upload = batch.take_upload();
-            self.1[upload.clone()].copy_from_slice(&vram[upload]);
+            batch.drain_uploads(|upload| self.1[upload.clone()].copy_from_slice(&vram[upload]));
             for span in &batch.rows[..batch.count as usize] {
                 let first = span.address as usize;
                 self.1[first..first + span.length as usize].fill(batch.color as u16);
@@ -1241,8 +1249,12 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         };
         assert_eq!(gpu.vram[1], checkpoint);
 
-        // The CPU upload is only one pixel. Its later row-sized upload
-        // must preserve the fifteen neighboring native fill pixels.
+        // A disjoint CPU edit must leave the first tile on the GPU. A
+        // second, overlapping edit has to preserve its fifteen neighbors.
+        image(&mut gpu, 0xa000_0000, xy(48, 0), xy(1, 1));
+        gpu.write_now(0x1234).unwrap();
+        #[cfg(feature = "geometry-timing")]
+        assert_eq!(gpu.vram[1], checkpoint);
         image(&mut gpu, 0xa000_0000, 0, xy(1, 1));
         gpu.write_now(0x03e0).unwrap();
         fill(&mut gpu, 0xff0000, xy(32, 0), xy(16, 1));
@@ -1251,5 +1263,6 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         fill(&mut gpu, 0xff, xy(64, 0), xy(16, 1));
         gpu.checkpoint_vram().unwrap();
         assert_eq!(gpu.vram[64], 31);
+        assert_eq!(gpu.vram[48], 0x1234);
     }
 }

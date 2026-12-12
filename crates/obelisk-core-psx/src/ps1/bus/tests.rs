@@ -261,9 +261,14 @@ fn batched_load_stops_before_a_read_clear_timer_register() {
     bus.write(0x1f80_1108, Word, 2).unwrap(); // timer 0 target
     bus.io.advance(3).unwrap();
 
-    assert_eq!(cpu.run_plain(&mut bus, 3), 1);
+    let (retired, word) = cpu.run_plain_until_scalar(&mut bus, 3);
+    assert_eq!((retired, word), (1, Some(0x8c43_1104)));
     assert_eq!(cpu.pc(), 4);
-    assert_eq!(cpu.step(&mut bus), Step::Retired);
+    let mut gte = crate::devices::gte::GtePort::default();
+    assert_eq!(
+        cpu.step_after_plain(&mut bus, &mut gte, word),
+        Step::Retired
+    );
     assert_eq!(cpu.reg(3), 0);
     assert_eq!(cpu.step(&mut bus), Step::Retired);
     assert_ne!(cpu.reg(3) & (1 << 11), 0);
@@ -281,7 +286,7 @@ fn batched_store_with_isolated_cache_leaves_the_ram_word_intact() {
     bus.write(0x100, Word, 0xdead_beef).unwrap();
     cpu.set_reg(1, 1 << 16);
     assert_eq!(cpu.step(&mut bus), Step::Retired);
-    assert_eq!(cpu.run_plain(&mut bus, 1), 1);
+    assert_eq!(cpu.run_plain_until_scalar(&mut bus, 1), (1, None));
     assert_eq!(bus.read(0x100, Word), Ok(0xdead_beef));
 }
 

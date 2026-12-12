@@ -594,35 +594,46 @@ impl Renderer {
         Ok(())
     }
 
+    fn upload_vram(&mut self, vram: &[u16], batch: &mut Batch) -> VkResult<usize> {
+        let mut result = Ok(());
+        let bytes = batch.drain_uploads(|range| {
+            if result.is_err() {
+                return;
+            }
+            result = self.before_vram_upload(&range);
+            if result.is_ok() {
+                let changed = &vram[range.clone()];
+                // Draw writers and any scanout reading these rows have retired.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        changed.as_ptr().cast(),
+                        self.vram.mapped.add(2 * range.start),
+                        size_of_val(changed),
+                    );
+                }
+            }
+        });
+        if result.is_err() {
+            batch.upload_all();
+        }
+        result.map(|()| bytes)
+    }
+
     pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> VkResult<()> {
         assert_eq!(size_of_val(vram), VRAM_BYTES);
         if self.needs_vram {
             uploads.upload_all();
             self.needs_vram = false;
         }
-        let upload = uploads.take_upload();
-        if upload.is_empty() {
+        if !uploads.has_upload() {
             return Ok(());
         }
         if !self.wait_for_draws(DrawWait::All) {
-            uploads.upload_all();
             return Err(vk::Result::ERROR_DEVICE_LOST);
         }
-        if let Err(err) = self.before_vram_upload(&upload) {
-            uploads.upload_all();
-            return Err(err);
-        }
-        let offset = upload.start * size_of::<u16>();
-        let changed = &vram[upload];
+        let bytes = self.upload_vram(vram, uploads)?;
         if let Some(stats) = &mut self.stats {
-            stats.stage_bytes += size_of_val(changed) as u64;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(
-                changed.as_ptr().cast(),
-                self.vram.mapped.add(offset),
-                size_of_val(changed),
-            );
+            stats.stage_bytes += bytes as u64;
         }
         Ok(())
     }
@@ -853,10 +864,8 @@ impl Renderer {
             batch.upload_all();
             self.needs_vram = false;
         }
-        let upload = batch.take_upload();
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
-        self.before_vram_upload(&upload).ok()?;
-        if (seed || !upload.is_empty()) && !self.wait_for_draws(DrawWait::All) {
+        if (seed || batch.has_upload()) && !self.wait_for_draws(DrawWait::All) {
             return None;
         }
         if self.draw_pending {
@@ -875,15 +884,7 @@ impl Renderer {
                 );
             }
         }
-        let bytes_to_upload = &vram[upload.clone()];
-        unsafe {
-            ptr::copy_nonoverlapping(
-                bytes_to_upload.as_ptr().cast(),
-                self.vram.mapped.add(2 * upload.start),
-                size_of_val(bytes_to_upload),
-            );
-        }
-
+        let uploaded = self.upload_vram(vram, batch).ok()?;
         let parts = batch.uploads();
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
@@ -972,7 +973,7 @@ impl Renderer {
         }
         if let (Some(start), Some(stats)) = (start, &mut self.stats) {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
-            stats.submitted(batch, size_of_val(bytes_to_upload), parts);
+            stats.submitted(batch, uploaded, parts);
         }
         self.cache_live = true;
         self.draw_pending = true;

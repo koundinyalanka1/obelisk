@@ -63,6 +63,9 @@ pub struct Batch {
     // Host-only, excluded from byte_len(). CPU uploads and resets change VRAM
     // independently of GPU writes. Track their extent across GP0 commands.
     pub seed_cache: bool,
+    // One bit per 16-pixel run on a physical scanline. CPU edits to
+    // disjoint columns and rows must never stage stale pixels in the gap.
+    upload_columns: [u64; 512],
     upload_start: u32,
     upload_end: u32,
     pub(crate) draw_groups: u32,
@@ -123,32 +126,75 @@ impl Batch {
     }
 
     pub fn upload_all(&mut self) {
+        self.upload_columns.fill(u64::MAX);
         self.upload_start = 0;
-        self.upload_end = 1024 * 512;
+        self.upload_end = 512;
     }
 
-    pub fn upload_row(&mut self, row_start: usize) {
+    pub fn upload_span(&mut self, row_start: usize, x: usize, len: usize) {
         assert!(row_start < 1024 * 512 && row_start.is_multiple_of(1024));
-        let base = row_start as u32;
-        self.upload_start = self.upload_start.min(base);
-        self.upload_end = self.upload_end.max(base + 1024);
+        assert!(x < 1024 && (1..=1024).contains(&len));
+        let y = row_start / 1024;
+        self.upload_columns[y] |= VramTiles::columns(x as u32, len as u32);
+        self.upload_start = self.upload_start.min(y as u32);
+        self.upload_end = self.upload_end.max(y as u32 + 1);
     }
 
-    pub fn take_upload(&mut self) -> core::ops::Range<usize> {
-        let end = self.upload_end as usize;
-        let start = (self.upload_start as usize).min(end);
-        self.upload_start = 1024 * 512;
+    pub fn has_upload(&self) -> bool {
+        self.upload_start < self.upload_end
+    }
+
+    pub fn clear_upload(&mut self) {
+        if self.has_upload() {
+            self.upload_columns[self.upload_start as usize..self.upload_end as usize].fill(0);
+        }
+        self.upload_start = 512;
         self.upload_end = 0;
-        start..end
     }
 
-    /// Transfer pending CPU uploads to the next GPU submission. The canonical
-    /// batch retains responsibility for guest cache invalidations.
+    // Coalesce consecutive full rows (including boot and restore) into one
+    // copy. A partial upload never crosses an unmodified 16-pixel run.
+    pub fn drain_uploads(&mut self, mut copy: impl FnMut(core::ops::Range<usize>)) -> usize {
+        let mut y = self.upload_start as usize;
+        let mut pixels = 0;
+        while y < self.upload_end as usize {
+            let base = y * 1024;
+            let mut bits = core::mem::take(&mut self.upload_columns[y]);
+            y += 1;
+            if bits == u64::MAX {
+                while y < self.upload_end as usize && self.upload_columns[y] == u64::MAX {
+                    self.upload_columns[y] = 0;
+                    y += 1;
+                }
+                pixels += y * 1024 - base;
+                copy(base..y * 1024);
+                continue;
+            }
+            while bits != 0 {
+                let x = bits.trailing_zeros();
+                let width = (bits >> x).trailing_ones();
+                let start = base + x as usize * 16;
+                let len = width as usize * 16;
+                copy(start..start + len);
+                pixels += len;
+                bits &= !(((1u64 << width) - 1) << x);
+            }
+        }
+        self.upload_start = 512;
+        self.upload_end = 0;
+        pixels * size_of::<u16>()
+    }
+
+    /// Transfer pending CPU uploads to the next GPU submission.
     pub fn take_upload_from(&mut self, source: &mut Self) {
-        let changed = source.take_upload();
-        if !changed.is_empty() {
-            self.upload_start = self.upload_start.min(changed.start as u32);
-            self.upload_end = self.upload_end.max(changed.end as u32);
+        if source.has_upload() {
+            for y in source.upload_start as usize..source.upload_end as usize {
+                self.upload_columns[y] |= core::mem::take(&mut source.upload_columns[y]);
+            }
+            self.upload_start = self.upload_start.min(source.upload_start);
+            self.upload_end = self.upload_end.max(source.upload_end);
+            source.upload_start = 512;
+            source.upload_end = 0;
         }
         #[cfg(any(test, feature = "reference"))]
         {
@@ -695,6 +741,42 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_keeps_wrapped_runs_disjoint_and_coalesces_full_rows() {
+        let mut batch = Batch::new();
+        let mut other = Batch::new();
+        let mut ranges = Vec::new();
+        assert_eq!(batch.drain_uploads(|r| ranges.push(r)), 1024 * 512 * 2);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..1024 * 512);
+        ranges.clear();
+        other.clear_upload();
+        batch.upload_span(0, 1020, 12);
+        batch.upload_span(0, 0, 1);
+        other.upload_span(3 * 1024, 64, 17);
+        other.take_upload_from(&mut batch);
+        assert!(!batch.has_upload());
+        assert_eq!(other.drain_uploads(|r| ranges.push(r)), 128);
+        assert_eq!(ranges, [0..16, 1008..1024, 3136..3168]);
+        assert!(!other.has_upload());
+    }
+
+    #[test]
+    fn wrapped_upload_takes_only_intersecting_dirty_tiles() {
+        let mut tiles = VramTiles::default();
+        let mut batch = Batch::new();
+        batch.begin(FILL, 0, 0);
+        batch.push(Span::new(1008, 32));
+        batch.push(Span::new(64, 16));
+        tiles.mark(&batch);
+        assert!(tiles.take_upload_tiles(16 * 1024, 0, 1).is_none());
+        let mut overlap = tiles.take_upload_tiles(1024, 1020, 12).unwrap();
+        assert!(overlap.take_upload_tiles(0, 1008, 1).is_some());
+        assert!(overlap.take_upload_tiles(0, 15, 1).is_some());
+        assert!(tiles.take_upload_tiles(0, 0, 16).is_none());
+        assert!(tiles.take_upload_tiles(0, 64, 1).is_some());
+    }
 
     #[test]
     fn parallel_fills_require_unique_rows_and_whole_pixel_pairs() {
