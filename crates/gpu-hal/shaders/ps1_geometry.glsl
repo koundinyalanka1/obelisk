@@ -80,10 +80,13 @@ void main() {
 }
 
 #elif defined(TIMING_PREFIX)
-void main() {
-    uint ord = gl_GlobalInvocationID.x;
+// Each workgroup owns 32 consecutive ordinals. Adjacent invocations that
+// share a line can publish their boundary ordinals for the same min/max.
+const uint NO_SAMPLE = 512u;
+shared uint lineKeys[32];
+uint prepareTexel(uint ord) {
     if (ord >= draw.window)
-        return;
+        return NO_SAMPLE;
     uint group = gl_WorkGroupID.x, anchors = header(draw.clut);
     // Each group starts on the row containing its first ordinal. Tiny spans
     // can cross several rows within one workgroup.
@@ -101,7 +104,7 @@ void main() {
     uint meta = prepared.info[row], cmd = meta >> 15, at = header(cmd);
     uint flags = prepared.info[at + 5u], mode = prepared.info[at + 1u], win = prepared.info[at + 3u];
     if ((flags & 1u) == 0u)
-        return;
+        return NO_SAMPLE;
     uint depth = min((mode >> 7) & 3u, 2u), epoch = prepared.info[at + 2u] >> 16;
     uint mx = (win & 31u) << 3, my = ((win >> 5) & 31u) << 3;
     {
@@ -132,10 +135,26 @@ void main() {
             prior = scratch.data[palette + ((prior >> shift) & mask)];
         }
         scratch.data[COLORS + ord] = word | (prior << 16u);
-        if (epoch != 0u || cacheTag(entry) != CACHE.tags[line])
-            atomicMin(scratch.data[FIRST_MISS + line], ord);
-        atomicMax(scratch.data[LAST_SAMPLE + line], ord + 1u);
+        bool miss = epoch != 0u || cacheTag(entry) != CACHE.tags[line];
+        return line | (miss ? 256u : 0u);
     }
+}
+
+void main() {
+    uint laneId = gl_LocalInvocationID.x;
+    uint ord = gl_GlobalInvocationID.x;
+    uint key = prepareTexel(ord);
+    lineKeys[laneId] = key;
+    barrier();
+    if (key == NO_SAMPLE)
+        return;
+    uint line = key & 255u;
+    if ((key & 256u) != 0u && (laneId == 0u || lineKeys[(laneId + 31u) & 31u] != key))
+        atomicMin(scratch.data[FIRST_MISS + line], ord);
+    // Ignore the miss bit when deciding which sample ends a run. A missing
+    // neighbor must terminate line zero as well.
+    if (laneId == 31u || (lineKeys[(laneId + 1u) & 31u] & ~256u) != line)
+        atomicMax(scratch.data[LAST_SAMPLE + line], ord + 1u);
 }
 
 #elif defined(TIMING_SHADE)
