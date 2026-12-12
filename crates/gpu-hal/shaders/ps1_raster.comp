@@ -134,8 +134,12 @@ void storeColor(uint at, uint value, bool blend, Style style) {
 
 #if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
 uint resolved(uint ordinal, uint depth);
-#endif
+// The ordered kernel shades both halves before deciding how to store the word.
+bool shadeSource(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material,
+                 out uint source, out bool sourceBlends) {
+#else
 bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material) {
+#endif
     bool blend = (style.flags & 4u) != 0u;
     int attrs[5];
     for (int k=0; k<5; ++k) attrs[k] = int(uint(draw.rows[r].base[k]) + i*uint(draw.rows[r].step[k])) >> 12;
@@ -165,7 +169,12 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
             value |= uint(clamp(c+bias,0,255) >> 3) << (k*5);
         }
     }
+#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
+    source = value;
+    sourceBlends = blend;
+#else
     storeColor(at, value, blend, style);
+#endif
     return true;
 }
 

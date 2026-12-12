@@ -199,10 +199,19 @@ void main() {
         uint depth = min((style.mode >> 7u) & 3u, 2u);
         for (; word < (end + 1u) / 2u; word += 32u) {
             uint x = word * 2u;
-            if (x >= start)
-                shade(r, x - start, x, depth, textured, style, 0u);
-            if (x + 1u < end)
-                shade(r, x + 1u - start, x + 1u, depth, textured, style, 0u);
+            uint lo, hi;
+            bool blendLo, blendHi;
+            bool writeLo = x >= start && shadeSource(r, x - start, x, depth, textured, style, 0u, lo, blendLo);
+            bool writeHi = x + 1u < end && shadeSource(r, x + 1u - start, x + 1u, depth, textured, style, 0u, hi, blendHi);
+            // This invocation owns both halves. Opaque covered pairs can replace
+            // the word directly when the guest has disabled destination mask tests.
+            if (writeLo && writeHi && (style.mask & 2u) == 0u && !blendLo && !blendHi) {
+                uint setMask = (style.mask & 1u) * 0x80008000u;
+                words[word] = lo | (hi << 16u) | setMask;
+            } else {
+                if (writeLo) storeColor(x, lo, blendLo, style);
+                if (writeHi) storeColor(x + 1u, hi, blendHi, style);
+            }
         }
         link = draw.rows[r].transparent;
     }
