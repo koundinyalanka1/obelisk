@@ -17,6 +17,29 @@ impl Value {
     }
 }
 
+// Keep values packed so the proof can copy and compare the CPU register
+// file directly. Bit n marks register n as dependent on the RAM counter.
+struct Registers {
+    bits: [u32; 32],
+    varying: u32,
+}
+
+impl Registers {
+    fn read(&self, index: usize) -> Value {
+        Value {
+            bits: self.bits[index],
+            varying: self.varying & (1 << index) != 0,
+        }
+    }
+
+    fn write(&mut self, index: usize, value: Value) {
+        if index != 0 {
+            self.bits[index] = value.bits;
+            self.varying = (self.varying & !(1 << index)) | (u32::from(value.varying) << index);
+        }
+    }
+}
+
 impl Cpu {
     pub(super) fn counted_loop(&self, bus: &mut impl PlainMemory, budget: u32) -> Option<u32> {
         if self.pending != Load::default()
@@ -40,7 +63,10 @@ impl Cpu {
             bits: initial,
             varying: true,
         };
-        let mut regs = self.regs.map(Value::fixed);
+        let mut regs = Registers {
+            bits: self.regs,
+            varying: 0,
+        };
         let mut pc = self.pc;
         let mut ticks = 0;
         // First iteration at which an equality guard would change, for either
@@ -52,8 +78,8 @@ impl Cpu {
             let op = word >> 26;
             let rs = ((word >> 21) & 31) as usize;
             let rt = ((word >> 16) & 31) as usize;
-            let a = regs[rs];
-            let b = regs[rt];
+            let a = regs.read(rs);
+            let b = regs.read(rt);
             let imm = i32::from(word as i16);
             pc = pc.wrapping_add(4);
             ticks += 1;
@@ -65,15 +91,18 @@ impl Cpu {
                     } else {
                         a.bits < b.bits
                     };
-                    regs[((word >> 11) & 31) as usize] = Value::fixed(u32::from(less));
+                    regs.write(((word >> 11) & 31) as usize, Value::fixed(u32::from(less)));
                 }
                 0x09 => {
-                    regs[rt] = Value {
-                        bits: a.bits.wrapping_add_signed(imm),
-                        ..a
-                    }
+                    regs.write(
+                        rt,
+                        Value {
+                            bits: a.bits.wrapping_add_signed(imm),
+                            ..a
+                        },
+                    );
                 }
-                0x0f => regs[rt] = Value::fixed(word << 16),
+                0x0f => regs.write(rt, Value::fixed(word << 16)),
                 0x23 | 0x2b if !a.varying => {
                     let addr = a.bits.wrapping_add_signed(imm);
                     self.check_data_address(addr, 3, op == 0x2b).ok()?;
@@ -93,11 +122,14 @@ impl Cpu {
                         pc = pc.wrapping_add(4);
                         ticks += 1;
                         let bytes = bus.ram_word_mut(addr)?;
-                        regs[rt] = if id == counter_id {
-                            counter
-                        } else {
-                            Value::fixed(u32::from_le_bytes(*bytes))
-                        };
+                        regs.write(
+                            rt,
+                            if id == counter_id {
+                                counter
+                            } else {
+                                Value::fixed(u32::from_le_bytes(*bytes))
+                            },
+                        );
                     }
                 }
                 0x04 | 0x05 => {
@@ -126,14 +158,8 @@ impl Cpu {
                 }
                 _ => return None,
             }
-            regs[0] = Value::fixed(0);
             if pc == self.pc {
-                if !counter.varying
-                    || !regs
-                        .iter()
-                        .zip(self.regs)
-                        .all(|(r, v)| !r.varying && r.bits == v)
-                {
+                if !counter.varying || regs.varying != 0 || regs.bits != self.regs {
                     return None;
                 }
                 let delta = counter.bits.wrapping_sub(initial);

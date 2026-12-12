@@ -232,7 +232,9 @@ impl Cpu {
         } else {
             0
         };
-        let mut may_probe = cfg!(feature = "counted-ram-loops");
+        // Probe at most one backward branch per device budget. A failed
+        // proof leaves memory and pipeline state exactly as they were.
+        let mut may_probe = true;
         while retired < budget && self.check_address(self.pc, 3, false).is_ok() {
             let Some(word) = bus.instruction(self.pc) else {
                 break;

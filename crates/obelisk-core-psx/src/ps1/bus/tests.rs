@@ -980,3 +980,68 @@ fn batched_memory_matches_scalar_byte_half_and_unaligned_transfers() {
         }
     }
 }
+
+#[test]
+fn counted_poll_rechecks_dma_writes_at_the_next_device_budget() {
+    use cpu_r3000a::{Cpu, Step};
+    use emu_common::state::{State, Stream};
+
+    // Increment through a RAM mirror, then poll a different word. DMA6
+    // terminates an ordering table at the polled word between CPU budgets.
+    let machine = || {
+        let mut bus = Ps1Bus::new().unwrap();
+        for (i, word) in [
+            0x8c3f_0000,
+            0,           // lw r31,0(r1)
+            0x27ff_0001, // addiu r31,r31,1
+            0xac5f_0000, // sw r31,0(r2)
+            0x27e0_0000, // addiu zero,r31,0
+            0x8c3f_0004,
+            0, // lw r31,4(r1)
+            0x13e0_fff8,
+            0, // beq r31,zero,loop
+            0x1000_ffff,
+            0, // spin at exit
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bus.write(i as u32 * 4, Word, word).unwrap();
+        }
+        let mut cpu = Cpu::new(0);
+        cpu.set_reg(1, 0x8000_0100);
+        cpu.set_reg(2, 0xa020_0100);
+        (cpu, bus)
+    };
+    let (mut fast, mut bus) = machine();
+    let (mut scalar, mut reference) = machine();
+    for budget in [288, 1, 300] {
+        assert_eq!(fast.run_plain(&mut bus, budget), budget);
+        for _ in 0..budget {
+            assert_eq!(scalar.step(&mut reference), Step::Retired);
+        }
+        let saved = |cpu: &mut Cpu| {
+            let mut state = [0; 256];
+            cpu.state(&mut Stream::Write(&mut state)).unwrap();
+            state
+        };
+        assert_eq!(saved(&mut fast), saved(&mut scalar));
+        assert_eq!(bus.ram(), reference.ram());
+        if budget == 288 {
+            assert_eq!(bus.read(0x100, Word), Ok(32));
+            for b in [&mut bus, &mut reference] {
+                for (addr, value) in [
+                    (0x1f80_10f0, 0x0f65_4321),
+                    (0x1f80_10e0, 0x104),
+                    (0x1f80_10e4, 1),
+                    (0x1f80_10e8, 0x1100_0002),
+                ] {
+                    b.write(addr, Word, value).unwrap();
+                }
+                assert_eq!(b.step_dma(), Ok(Some(1)));
+            }
+        }
+    }
+    assert_eq!(bus.read(0x100, Word), Ok(33));
+    assert_eq!(fast.reg(31), 0x00ff_ffff);
+}

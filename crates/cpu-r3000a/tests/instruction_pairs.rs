@@ -242,7 +242,7 @@ fn counted_ram_loops_match_scalar_at_guard_wrap_and_interrupt_boundaries() {
             for _ in 0..budget {
                 assert_eq!(scalar.step(&mut reference), Step::Retired);
             }
-            if cfg!(feature = "counted-ram-loops") && budget == 320 && stop == 10_000 {
+            if budget == 320 && stop == 10_000 {
                 assert!(
                     mem.fetches.get() < 80,
                     "expected to summarize a changing RAM loop"
