@@ -310,6 +310,16 @@ impl GtePort {
     }
 }
 
+impl cpu_r3000a::TimedCop2 for GtePort {
+    fn advance(&mut self, ticks: u32) {
+        GtePort::advance(self, ticks);
+    }
+
+    fn busy(&self) -> bool {
+        self.now < self.ready
+    }
+}
+
 impl Cop2 for GtePort {
     fn ready_for_read(&mut self, instruction: u32) -> bool {
         self.retry = (self.now < self.ready).then_some(instruction);

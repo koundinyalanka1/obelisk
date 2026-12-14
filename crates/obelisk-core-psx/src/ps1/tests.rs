@@ -790,6 +790,57 @@ mod dma {
     }
 
     #[test]
+    fn arbitration_matches_single_steps_at_bus_handoffs_and_chop_deadlines() {
+        use emu_common::state::{State, Stream};
+        // GP1 enables a stalled request in the middle of a CPU budget.
+        // The following loop updates RAM while transfers yield the bus.
+        let program = [
+            0x3c08_1f80,
+            0x3c09_0400,
+            0x3529_0002,
+            0xad09_1814,
+            0x254a_0001,
+            0xac0a_0400,
+            0x1000_fffd,
+            0,
+        ];
+        for (block, control) in [(0x0004_0002, 0x0100_0201), (8, 0x0121_0101)] {
+            let setup = || {
+                let mut m = Machine::load(&mut File::program(&program)).unwrap();
+                m.bus.write(DPCR, Word, 1 << 11).unwrap();
+                m.bus.write(GPU_MADR, Word, 0x2000).unwrap();
+                m.bus.write(GPU_MADR + 4, Word, block).unwrap();
+                m.bus.write(GPU_CHCR, Word, control).unwrap();
+                m.bus.write(0x1f80_10f4, Word, 0x0084_0000).unwrap();
+                m
+            };
+            let (mut batched, mut scalar) = (setup(), setup());
+            let mut work = super::super::CpuWork::default();
+            for cycles in [3, 3, 1, 4, 2, 1, 5, 2, 12, 51] {
+                let mut left = cycles;
+                assert_eq!(batched.run_counted::<true>(&mut left, &mut work), None);
+                assert_eq!(left, 0);
+                for _ in 0..cycles {
+                    assert_eq!(scalar.step_devices(), 1);
+                    scalar.advance_time(1);
+                }
+                let snapshot = |m: &mut Machine| {
+                    let mut bytes = [0; 256];
+                    m.cpu.state(&mut Stream::Write(&mut bytes)).unwrap();
+                    let regs = [GPU_MADR, GPU_MADR + 4, GPU_CHCR, 0x1f80_10f4, 0x1f80_1070]
+                        .map(|addr| m.bus.read(addr, Word).unwrap());
+                    (bytes, regs, m.bus.io.cpu_turn())
+                };
+                assert_eq!(snapshot(&mut batched), snapshot(&mut scalar));
+                assert_eq!(batched.ram(), scalar.ram());
+            }
+            assert_eq!(work.dma_steps, 8);
+            assert_eq!(batched.bus.read(GPU_CHCR, Word).unwrap() & BUSY, 0);
+            assert_ne!(batched.bus.read(0x1f80_1070, Word).unwrap() & 8, 0);
+        }
+    }
+
+    #[test]
     fn two_pad_bytes_raise_successive_irqs_while_dma_walks_an_empty_ordering_table() {
         use cpu_r3000a::Width::Byte;
         const SIO: u32 = 0x1f80_1040;

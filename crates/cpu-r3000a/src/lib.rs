@@ -6,7 +6,7 @@ mod counted_loop;
 mod execute;
 mod memory;
 
-pub use cop2::Cop2;
+pub use cop2::{Cop2, TimedCop2};
 
 #[cfg(test)]
 mod tests;
@@ -246,6 +246,15 @@ impl Cpu {
         bus: &mut impl PlainMemory,
         budget: u32,
     ) -> (u32, Option<u32>) {
+        self.run_burst(bus, budget, |_, _, _, _| Err(Fault::Unsupported))
+    }
+
+    fn run_burst<B: PlainMemory>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        mut cop2: impl FnMut(&Self, &mut B, u32, u32) -> Result<Effect, Fault>,
+    ) -> (u32, Option<u32>) {
         if self.interrupt_pending() {
             return (0, None);
         }
@@ -278,6 +287,8 @@ impl Cpu {
             let op = word >> 26;
             let effect = if op < 0x10 {
                 self.execute(bus, word, None)
+            } else if matches!(op, 0x12 | 0x32 | 0x3a) {
+                cop2(self, bus, word, retired)
             } else {
                 self.plain_memory(bus, word, op)
             };

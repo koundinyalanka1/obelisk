@@ -43,6 +43,38 @@ fn run(b: &mut Ps1Bus, base: u32, limit: u32) -> u32 {
 }
 
 #[test]
+fn a_revisited_instruction_observes_gpu_dma_and_aliased_cpu_writes() {
+    use cpu_r3000a::Cpu;
+    let mut b = Ps1Bus::new().unwrap();
+    let mut cpu = Cpu::new(0x8000_0400);
+    write(&mut b, 0x400, 0x2402_0001); // addiu r2,zero,1
+    write(&mut b, 0x404, 0x0800_0100); // j 0x80000400
+    write(&mut b, 0x408, 0);
+    let lap = |cpu: &mut Cpu, b: &mut Ps1Bus| {
+        assert_eq!(cpu.run_plain_until_scalar(b, 3), (3, None));
+        assert_eq!(cpu.pc(), 0x8000_0400);
+    };
+    lap(&mut cpu, &mut b);
+    assert_eq!(cpu.reg(2), 1);
+
+    // A VRAM download replaces the first instruction without a CPU store.
+    let replacement = 0x3443_002a; // ori r3,r2,42
+    gp0(&mut b, &[0xa000_0000, 0, 0x0001_0002, replacement]);
+    gp0(&mut b, &[0xc000_0000, 0, 0x0001_0002]);
+    write(&mut b, GP1, 0x0400_0003);
+    write(&mut b, DPCR, 1 << 11);
+    arm(&mut b, GPU, 0x400, 1, 0x0100_0000);
+    assert_eq!(run(&mut b, GPU, 2), 1);
+    assert_eq!(read(&mut b, 0x400), replacement);
+    lap(&mut cpu, &mut b);
+    assert_eq!(cpu.reg(3), 43);
+
+    write(&mut b, 0xa060_0400, 0x0062_2023); // subu r4,r3,r2
+    lap(&mut cpu, &mut b);
+    assert_eq!(cpu.reg(4), 42);
+}
+
+#[test]
 fn otc_waits_for_both_start_bits_and_dpcr_and_writes_only_the_table() {
     let mut b = Ps1Bus::new().unwrap();
     b.ram_mut()[0x101c..0x1034].fill(0xa5);
@@ -125,8 +157,8 @@ fn slices_release_the_cpu_can_be_stopped_and_latch_flags_without_master() {
     write(&mut b, DPCR, 0x800);
     write(&mut b, DICR, 0x0004_0000);
     arm(&mut b, GPU, 0x1f_fffe, 0x0003_0001, 0x0100_0201);
-    assert!(b.io.cpu_budget(&b.gpu) > 1);
     assert_eq!(b.step_dma(), Ok(None));
+    assert!(b.io.idle_budget() > 1);
     write(&mut b, GP1, 0x0400_0002);
     assert_eq!(b.step_dma(), Ok(Some(1)));
     assert_eq!(read(&mut b, GPU), 0x20_0000);
@@ -382,7 +414,7 @@ fn chopped_burst_updates_visible_counts_and_releases_cpu_for_its_window() {
     write(&mut b, DPCR, 0x800);
     write(&mut b, GP1, 0x0400_0002);
     arm(&mut b, GPU, 0x2000, 0x3456_0003, 0x1121_0101);
-    assert_eq!(b.io.cpu_budget(&b.gpu), 0);
+    assert!(b.io.dma_armed());
     for word in 1..=2 {
         assert_eq!(b.step_dma(), Ok(Some(1)));
         b.io.advance(1).unwrap();
@@ -390,8 +422,8 @@ fn chopped_burst_updates_visible_counts_and_releases_cpu_for_its_window() {
         assert_eq!(read(&mut b, GPU + 4), 0x3456_0003 - word);
     }
     for left in (1..=4).rev() {
-        assert_eq!(b.io.cpu_budget(&b.gpu), left);
         assert_eq!(b.step_dma(), Ok(None));
+        assert_eq!(b.io.idle_budget(), left);
         b.io.advance(1).unwrap();
     }
     assert_eq!(b.step_dma(), Ok(Some(1)));

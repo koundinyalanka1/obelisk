@@ -310,7 +310,8 @@ impl Batch {
                     if self.mode == 0 { 8 } else { 9 },
                     self.window.div_ceil(32),
                     0,
-                    self.mask + 8,
+                    // Four row lists per group, followed by the eight cache groups.
+                    self.mask.div_ceil(4) + 8,
                 ]);
             }
             return Some([

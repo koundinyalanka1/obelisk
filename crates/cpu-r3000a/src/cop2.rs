@@ -1,4 +1,4 @@
-use crate::{Bus, Cpu, Effect, Fault, Width};
+use crate::{Bus, Cpu, Effect, Fault, PlainMemory, Width};
 
 /// A machine-owned coprocessor 2, accessed at instruction boundaries.
 ///
@@ -25,7 +25,68 @@ pub trait Cop2 {
     fn command(&mut self, imm25: u32) -> bool;
 }
 
+/// A coprocessor with a private clock and no asynchronous bus or IRQ effects.
+/// The board must service outstanding retries before starting a burst.
+pub trait TimedCop2: Cop2 {
+    fn advance(&mut self, ticks: u32);
+    /// Test the interlock without claiming a retry for the scalar executor.
+    fn busy(&self) -> bool;
+}
+
 impl Cpu {
+    /// Like run_plain_until_scalar, but advance COP2 by exactly the retired
+    /// ticks. The caller advances the remaining devices separately. Stop
+    /// before interlocks, MMIO, traps and any unhandled instruction.
+    pub fn run_with_cop2(
+        &mut self,
+        bus: &mut impl PlainMemory,
+        budget: u32,
+        port: &mut impl TimedCop2,
+    ) -> (u32, Option<u32>) {
+        let mut elapsed = 0;
+        let result = self.run_burst(bus, budget, |cpu, bus, word, retired| {
+            // Commit delayed transfers and results up to the issue tick.
+            port.advance(retired - elapsed);
+            elapsed = retired;
+            cpu.burst_cop2(bus, word, port)
+        });
+        port.advance(result.0 - elapsed);
+        result
+    }
+
+    fn burst_cop2(
+        &self,
+        bus: &mut impl PlainMemory,
+        word: u32,
+        port: &mut impl TimedCop2,
+    ) -> Result<Effect, Fault> {
+        let op = word >> 26;
+        let rs = ((word >> 21) & 31) as u8;
+        // Transfers into COP2 may issue during a command. A blocked read
+        // or command must enter the scalar path before it records a retry.
+        if op == 0x12 {
+            if !matches!(rs, 4 | 6) && port.busy() {
+                return Err(Fault::Unsupported);
+            }
+            return self.execute_cop2(bus, word, Some(port));
+        }
+        debug_assert!(matches!(op, 0x32 | 0x3a));
+        let store = op == 0x3a;
+        if !self.coprocessor_enabled(2) || self.isolated() || (store && port.busy()) {
+            return Err(Fault::Unsupported);
+        }
+        let addr = self.reg(rs).wrapping_add_signed(i32::from(word as i16));
+        self.check_data_address(addr, 3, store)?;
+        let bytes = bus.ram_word_mut(addr).ok_or(Fault::Unsupported)?;
+        let rt = ((word >> 16) & 31) as u8;
+        if store {
+            *bytes = port.read_data(rt).to_le_bytes();
+        } else {
+            port.write_data(rt, u32::from_le_bytes(*bytes));
+        }
+        Ok(Effect::Next)
+    }
+
     pub(super) fn execute_cop2<B: Bus>(
         &self,
         bus: &mut B,

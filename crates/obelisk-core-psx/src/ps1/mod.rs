@@ -191,6 +191,10 @@ impl Machine {
 
     pub(crate) fn advance_time(&mut self, elapsed: u32) {
         self.gte.advance(elapsed);
+        self.advance_peripherals(elapsed);
+    }
+
+    fn advance_peripherals(&mut self, elapsed: u32) {
         let peripherals = self.bus.io.advance(elapsed);
         let graphics = self.bus.advance_gpu(elapsed);
         if peripherals.and(graphics).is_err() {
@@ -203,7 +207,32 @@ impl Machine {
 
     #[cfg(test)]
     pub(crate) fn step_devices(&mut self) -> u64 {
-        self.step_counted::<false>(&mut CpuWork::default(), None)
+        let work = &mut CpuWork::default();
+        if !self.gte.retry_pending()
+            && let Some(cost) = self.try_dma::<false>(work)
+        {
+            return cost;
+        }
+        self.step_counted::<false>(work, None)
+    }
+
+    fn try_dma<const COUNT: bool>(&mut self, work: &mut CpuWork) -> Option<u64> {
+        match self.bus.step_dma() {
+            Ok(Some(ticks)) => {
+                if COUNT {
+                    work.dma_steps += 1;
+                }
+                Some(u64::from(ticks))
+            }
+            Err(_) => {
+                self.halted = Some(Halt::Unsupported {
+                    pc: self.cpu.pc(),
+                    access: None,
+                });
+                Some(1)
+            }
+            Ok(None) => None,
+        }
     }
 
     fn step_counted<const COUNT: bool>(&mut self, work: &mut CpuWork, fetched: Option<u32>) -> u64 {
@@ -213,19 +242,6 @@ impl Machine {
         let step = if let Some(step) = self.gte.resume(&mut self.cpu, &mut self.bus) {
             step
         } else {
-            match self.bus.step_dma() {
-                Ok(Some(ticks)) => {
-                    if COUNT {
-                        work.dma_steps += 1;
-                    }
-                    return u64::from(ticks);
-                }
-                Err(_) => {
-                    self.halted = Some(Halt::Unsupported { pc, access: None });
-                    return 1;
-                }
-                Ok(None) => {}
-            }
             self.cpu.set_external_irq(self.bus.io.timing.irq_level());
             // Only the no-DMA, no-retry path may reuse an ordinary RAM/ROM
             // fetch. Every other outcome drops it at the end of this step.
@@ -311,17 +327,36 @@ impl Machine {
             }
 
             let sample = COUNT && work.sample_turn();
-            let budget = self
-                .bus
-                .io
-                .cpu_budget(&self.bus.gpu)
-                .min(self.bus.gpu.ticks_to_event())
-                .min(*left as u32);
+            // A blocked GTE access resumes before even consuming the CPU
+            // turn between DMA units. An explicit CPU turn allows one step.
+            let retry = self.gte.retry_pending();
+            let mut single = retry;
+            if !retry && self.bus.io.dma_armed() {
+                single = self.bus.io.cpu_turn();
+                let start = sample.then(std::time::Instant::now);
+                if let Some(cost) = self.try_dma::<COUNT>(work) {
+                    if COUNT {
+                        work.scalar.record(start);
+                    }
+                    self.charge(left, cost);
+                    continue;
+                }
+            }
+            let budget = if single {
+                1
+            } else {
+                self.bus
+                    .io
+                    .idle_budget()
+                    .min(self.bus.gpu.ticks_to_event())
+                    .min(*left as u32)
+            };
             let mut fetched = None;
-            if budget > 1 && !self.gte.retry_pending() {
+            if budget > 1 {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
                 let start = sample.then(std::time::Instant::now);
-                let (ran, word) = self.cpu.run_plain_until_scalar(&mut self.bus, budget);
+                // The GTE runs on its own instruction clock within the burst.
+                let (ran, word) = self.cpu.run_with_cop2(&mut self.bus, budget, &mut self.gte);
                 fetched = word;
                 if COUNT {
                     work.plain.record(start);
@@ -330,28 +365,27 @@ impl Machine {
                 *left -= u64::from(ran);
                 if ran == budget {
                     // Deliver coincident events in scalar order at the deadline.
-                    self.advance_time(ran - 1);
-                    self.advance_time(1);
+                    self.advance_peripherals(ran - 1);
+                    self.advance_peripherals(1);
                     continue;
                 }
                 if ran != 0 {
                     // The next instruction needs a scalar step, and we stopped
                     // strictly before the earliest device or field deadline.
-                    self.advance_time(ran);
+                    self.advance_peripherals(ran);
                     if self.halted.is_some() {
                         break;
                     }
                 }
             }
             let start = sample.then(std::time::Instant::now);
+            // No device deadline passed and the burst can only access
+            // ordinary memory. Arbitration is still valid for this tick.
             let cost = self.step_counted::<COUNT>(work, fetched);
             if COUNT {
                 work.scalar.record(start);
             }
-            let elapsed = (*left).min(cost);
-            self.advance_time(elapsed as u32);
-            self.overrun = cost - elapsed;
-            *left -= elapsed;
+            self.charge(left, cost);
         }
         #[cfg(feature = "gpu-timing")]
         let finished = self.bus.gpu.finish_field_draws();
@@ -364,6 +398,13 @@ impl Machine {
             });
         }
         None
+    }
+
+    fn charge(&mut self, left: &mut u64, cost: u64) {
+        let elapsed = (*left).min(cost);
+        self.advance_time(elapsed as u32);
+        self.overrun = cost - elapsed;
+        *left -= elapsed;
     }
 
     pub fn firmware_region(&self) -> Option<Region> {

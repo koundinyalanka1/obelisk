@@ -20,8 +20,8 @@ const ANCHORS: usize = TEXEL_LIMIT as usize / 32;
 #[cfg(any(feature = "vulkan", target_os = "ios"))]
 pub(crate) const SCRATCH_BYTES: usize = if cfg!(feature = "geometry-timing") {
     // Palette entries and offsets, inputs, colors, two snapshot words per
-    // texel, first/last ordinals and the incoming cache seed.
-    (MAX_DRAWS * 257 + 4 * TEXEL_LIMIT as usize + 2 * 256 + 1024) * 4
+    // texel and the first/last ordinals. The live cache holds the seed.
+    (MAX_DRAWS * 257 + 4 * TEXEL_LIMIT as usize + 2 * 256) * 4
 } else {
     (MAX_DRAWS * 257 + 65536 + 1024 * 256 + 64 * 256 + 1280) * 4
 };
@@ -363,6 +363,40 @@ impl Batch {
 mod tests {
     use super::*;
     use crate::raster::Span;
+
+    #[cfg(all(
+        feature = "geometry-timing",
+        any(feature = "vulkan", target_os = "ios")
+    ))]
+    #[test]
+    fn shade_groups_cover_partial_rows_and_reserve_the_cache_tail() {
+        let mut list = OrderedDraws::default();
+        let mut draw = Batch::new();
+        for rows in [0usize, 1, 3, 4, 5, 511, 512] {
+            list.reset();
+            draw.begin(DRAW, 0, 0);
+            if rows == 0 {
+                assert!(list.append_clear(false));
+            } else {
+                for y in 0..rows {
+                    draw.push(Span::new(y * 1024 + 1, 31));
+                    draw.push(Span::new(y * 1024 + 2, 1));
+                }
+                assert!(list.append(&draw));
+            }
+            list.prepare();
+            let groups = list.batch.timing_groups().unwrap();
+            assert_eq!(groups[3], (rows as u32).div_ceil(4) + 8);
+            assert_eq!(list.batch.mask, rows as u32);
+            for y in 0..rows {
+                let first = (list.batch.heads[y] - 1) as usize;
+                let second = (list.batch.rows[first].transparent - 1) as usize;
+                assert_eq!(list.batch.rows[first].address as usize, y * 1024 + 1);
+                assert_eq!(list.batch.rows[second].address as usize, y * 1024 + 2);
+                assert_eq!(list.batch.rows[second].transparent, 0);
+            }
+        }
+    }
 
     #[test]
     fn ordered_texels_fit_their_indices_and_last_anchor() {

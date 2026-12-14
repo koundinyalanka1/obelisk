@@ -257,14 +257,14 @@ impl Dma {
         self.armed
     }
 
-    /// CPU time available while every channel is paused or lacks a request.
-    /// The caller also stops at each device event that can raise a request.
-    pub(crate) fn cpu_budget(&self, gpu: &impl GpuPort, spu: &Spu, cd: &Cdrom, mdec: &Mdec) -> u32 {
+    pub(crate) fn cpu_turn(&self) -> bool {
+        self.cpu_turn
+    }
+
+    /// Called after this tick's arbitration found no channel requesting the bus.
+    pub(crate) fn ticks_to_resume(&self) -> u32 {
         if !self.armed {
             return u32::MAX;
-        }
-        if self.cpu_turn || self.select(gpu, spu, cd, mdec).is_some() {
-            return 0;
         }
         self.channels
             .iter()

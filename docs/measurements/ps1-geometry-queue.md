@@ -41,6 +41,53 @@ The experimental interpreter folds complete iterations of a recognized counted R
 
 The `107e197` experiment shades up to two covered 16-bit pixels from one local 32-bit destination word and writes it once. Its eligibility depends on raster work. All 25 restored Linux outputs matched. In the first Linux pairs, 11 of 25 means improved. Eight means and three P95s met 16.00 ms, compared with eight and four for the control. On the cloud Android AVD, the median paired-build means went from 268.12 to 240.48 ms for Tekken 3 and from 239.39 to 269.64 ms for Spider-Man. The results do not justify a single performance claim across games. The patch is separate from the selected mobile commit. [Raw fields, output checks, variants and patch](ps1-packed-pixel-pairs.zip)
 
+## Cloud comparison on the shared development source
+
+The stable-only comparison uses Rust 1.100.1. All five builds start at Obelisk `0b509d5` and use the same guest geometry clock. The control runs the standard interpreter. The counted variant folds complete RAM loop iterations before the next device deadline. Each shader variant starts with that counted interpreter and changes one operation in the ordered texture-cache path.
+
+| Build | Change under test |
+|---|---|
+| Stock | Mobile geometry and standard R3000A interpreter |
+| Counted | Summarize a loop only when its guest instructions prove a fixed RAM address, a unit counter change, stable register state and a safe branch limit |
+| Direct writeback | Reload a sampled cache line from VRAM when no draw in the batch can overwrite its source |
+| Direct read | Read incoming texture-cache entries from their persistent buffer during the prefix dispatch |
+| Line reduction | Combine adjacent samples for the same cache line before updating the first missed and last sampled positions |
+
+The operator restores a checksum-verified state and applies the same controller timeline in two 180-field audio callback passes. It checks all 360 Vulkan frames, rolling video CRC32, the final RGB image, complete PCM and the ending state. The timed call includes synchronous image readback and one context recreation per process. Twelve games use later checkpoints than the original corpus. The later routes include a FIFA match, a Tarzan level and arcade combat in Marvel vs. Capcom. Harry Potter is at language selection. [Per-disc scene descriptions](ps1-25-game-replays.md) · [Counted-loop implementation](../../crates/cpu-r3000a/src/counted_loop.rs)
+
+### Linux software Vulkan
+
+Each build ran twice on each scene. The first build rotated by title and the second order reversed the first. All 250 processes and 90,000 field samples passed the video, audio, image and state checks. The table gives the equal-weight average of the 25 scene means and scene P95s. The last two columns require a scene to pass in both orders. [Per-process and per-field data](ps1-cloud-field-budget.zip)
+
+| Build | Mean (ms) | P95 (ms) | Scenes with mean ≤16 ms | Scenes with P95 ≤16 ms |
+|---|---:|---:|---:|---:|
+| Stock | 18.02 | 29.84 | 10/25 | 1/25 |
+| Counted | 18.04 | 30.46 | 10/25 | 2/25 |
+| Counted with direct writeback | 16.88 | 28.12 | 13/25 | 2/25 |
+| Counted with direct read | 16.93 | 27.77 | 9/25 | 2/25 |
+| Counted with line reduction | 16.52 | 27.19 | 12/25 | 3/25 |
+
+Against the counted build, line reduction lowered mean field time in both orders for ten scenes and raised it in both for four. The other eleven changed direction between runs. Across the two GTA runs its mean was 7.72 ms and average P95 was 12.12 ms. Tekken 3 averaged 21.76 and 30.50 ms respectively. A more favorable average across games still leaves most scenes over budget at P95. [Individual results and GPU patches](ps1-cloud-field-budget.zip)
+
+### Android software virtual devices
+
+The two Android 15 AVDs ran serially with QEMU software CPU emulation and SwiftShader. Each ran stock and counted once per scene and alternated the first build by title. There were 9,000 field calls per build and profile. Neither build met the 16 ms mean or P95 target in any of the 25 scenes on either profile. All four outputs matched the references in all 100 processes. [Per-title Android results](ps1-cloud-android-25.csv) · [Raw fields and configurations](ps1-cloud-field-budget.zip)
+
+| Profile | Build | Average scene mean (ms) | Average scene P95 (ms) | Fields over 16 ms |
+|---|---|---:|---:|---:|
+| 2 vCPUs, 4 GiB | Stock | 168.18 | 266.70 | 8,988/9,000 |
+| 2 vCPUs, 4 GiB | Counted | 160.02 | 283.98 | 8,986/9,000 |
+| 4 vCPUs, 6 GiB | Stock | 171.19 | 283.74 | 8,997/9,000 |
+| 4 vCPUs, 6 GiB | Counted | 164.35 | 298.46 | 8,999/9,000 |
+
+Counted loops lowered the mean on both profiles in eleven scenes. P95 fell on both in seven, rose on both in nine and changed direction between profiles in nine. The FIFA 98 match had a higher counted P95 on both. In GTA, counted loops lowered the mean and raised P95 on both. [Individual scene rows](ps1-cloud-android-25.csv)
+
+The focused Android series ran all five builds twice on GTA and Tekken 3, reversing the order on each profile. In four-core GTA, direct writeback lowered P95 from 260.33 to 113.72 ms and from 166.18 to 82.18 ms against counted loops alone. On two cores the GTA P95 rose from 93.47 to 95.26 ms in the first order and fell from 122.03 to 113.17 ms in reverse. In four-core Tekken, line reduction averaged 387.62 ms P95 against 369.12 ms for counted. On two cores the same change lowered Tekken's average P95 from 316.62 to 277.20 ms. All 14,400 focused Android field calls exceeded 16 ms. The mobile recipes select the stock geometry path. [Raw field calls and experimental patches](ps1-cloud-field-budget.zip)
+
+### Queued Metal prototype
+
+RetroPal's experimental Metal handoff supports two submissions in flight. Obelisk snapshots 1 MiB of VRAM before the guest can modify it. The host publishes completed output and discards stale completions after lifecycle changes. Linux tests exercised the native callback contract and Swift completion bookkeeping. Both arm64 iOS Rust targets type-checked. Apple SDK linking, GPU execution and the cost of the snapshot on an iPhone require an Apple runner. [Prototype, tests and exact qualifications](ps1-cloud-field-budget.zip)
+
 ## Interpreting the next comparison
 
 Record the content and firmware hashes, region, clock, feature set, input, window, observer and device. Run both build orders serially per host. Report mean, nearest-rank P95 and missed field budgets per scene. Check guest instruction/DMA counts when the scene diverges. Put trace counters, CPU time, GPU timestamps and host fence time alongside elapsed field time. Wait and GPU time can overlap. Physical qualification requires active gameplay, successful display publication, audio and sustained device conditions. [Scene coverage](ps1-25-game-replays.md) · [Qualification status](../session-handoff.md)

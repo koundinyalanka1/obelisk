@@ -29,6 +29,66 @@ fn all_twelve_ram_windows_share_little_endian_storage_and_code() {
 }
 
 #[test]
+fn a_burst_observes_an_instruction_replaced_through_another_ram_mirror() {
+    use cpu_r3000a::Cpu;
+
+    let mut bus = Ps1Bus::new().unwrap();
+    bus.install_bios(vec![0; 512 * 1024].into_boxed_slice(), false);
+    for start in [0x100, 0x8020_0100, 0xa060_0100, 0x801f_fffc] {
+        let mut cpu = Cpu::new(start);
+        // Replace the very next word, including across a 2 MiB boundary.
+        bus.write(start, Word, 0xac82_0004).unwrap(); // sw r2,4(r4)
+        bus.write(start + 4, Word, 0x2405_0001).unwrap(); // addiu r5,zero,1
+        cpu.set_reg(4, 0xa040_0000 | (start & 0x001f_ffff));
+        cpu.set_reg(2, 0x2405_002a); // addiu r5,zero,42
+        assert_eq!(cpu.run_plain_until_scalar(&mut bus, 2), (2, None));
+        assert_eq!(cpu.reg(5), 42);
+        assert_eq!(cpu.pc(), start + 8);
+    }
+}
+
+#[test]
+fn instruction_words_stay_live_across_dram_modes_vectors_and_aliases() {
+    let mut bus = Ps1Bus::new().unwrap();
+    for (mode, bytes) in [(1 << 11, 2 << 20), (1 << 9, 4 << 20), (0xa00, 8 << 20)] {
+        bus.write(DRAM_CTRL, Word, mode).unwrap();
+        for offset in [0x9c, 0xa0, 0xb0, 0xc0, 0xc4, 0x0001_0000, 0x001f_fffc] {
+            let word = 0x1234_0000 ^ offset;
+            bus.write(0xa000_0000 | offset, Word, word).unwrap();
+            let direct = !matches!(offset, 0xa0 | 0xb0 | 0xc0);
+            for segment in [0, 0x8000_0000, 0xa000_0000] {
+                for mirror in 0..4 {
+                    let address = mirror * 0x20_0000 + offset;
+                    let pc = segment | address;
+                    let expected = (direct && address < bytes).then_some(word);
+                    assert_eq!(bus.instruction(pc), expected);
+                    assert_eq!(bus.instruction(pc + 1), None);
+                }
+            }
+            for segment in [
+                0x2000_0000,
+                0x4000_0000,
+                0x6000_0000,
+                0xc000_0000,
+                0xe000_0000,
+            ] {
+                assert_eq!(bus.instruction(segment | offset), None);
+            }
+        }
+        // No block or prefetched instruction may survive a mirrored write.
+        bus.write(0xc4, Word, 0x1020_3040).unwrap();
+        assert_eq!(bus.instruction(0x8000_00c4), Some(0x1020_3040));
+        bus.write(0xa000_00c6, Half, 0x5566).unwrap();
+        assert_eq!(bus.instruction(0xc4), Some(0x5566_3040));
+    }
+    bus.install_bios(vec![0; 512 * 1024].into_boxed_slice(), false);
+    for vector in [0xa0, 0xb0, 0xc0] {
+        bus.write(vector, Word, 0x1234_5678).unwrap();
+        assert_eq!(bus.instruction(0x8000_0000 | vector), Some(0x1234_5678));
+    }
+}
+
+#[test]
 fn scratch_is_data_only_and_has_no_uncached_or_out_of_bounds_alias() {
     let mut bus = Ps1Bus::new().unwrap();
     bus.write(0x9f80_0000, Word, 0x1042_7698).unwrap();

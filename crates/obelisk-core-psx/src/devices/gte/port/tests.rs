@@ -747,3 +747,176 @@ fn reset_with_unfinished_work_clears_the_hold_queue_and_operand_latches() {
     m.advance_time(100);
     assert_eq!((m.gte.read_control(5), m.gte.read_data(9)), (0, 0));
 }
+
+fn cpu_gte_snapshot(m: &mut Machine) -> [u8; 2048] {
+    use emu_common::state::{State, Stream};
+
+    let mut bytes = [0; 2048];
+    let mut out = Stream::Write(&mut bytes);
+    m.cpu.state(&mut out).unwrap();
+    m.gte.state(&mut out).unwrap();
+    bytes
+}
+
+#[test]
+fn bursts_match_single_steps_at_each_cop2_transfer_and_interlock() {
+    let code = [
+        mem(false, 9),
+        mov(4, 2, 10),
+        mov(6, 3, 4),
+        cmd(0x28),
+        mov(4, 3, 11), // transfer while SQR runs
+        mov(0, 4, 25), // interlocked result
+        mov(4, 4, 12), // consumes the old r4 in the load delay slot
+        mov(2, 5, 4),
+        mem(true, 25),
+        cmd(0x01),
+        0x1000_0002,
+        mem(true, 9), // blocked store in the branch delay slot
+        0x0000_000d,
+        0,
+        0,
+        0,
+    ];
+    let make = || {
+        let mut m = machine(&code);
+        m.cpu.set_reg(2, 5);
+        m.cpu.set_reg(3, 7);
+        m.cpu.set_reg(4, 11);
+        m.bus.write(0x100, Width::Word, 3).unwrap();
+        m
+    };
+    let mut reference = make();
+    let mut elapsed = 0;
+    for _ in 0..code.len() - 1 {
+        let cost = reference.step_devices();
+        reference.advance_time(cost as u32);
+        elapsed += cost;
+        let mut batched = make();
+        let mut left = elapsed;
+        assert_eq!(batched.run_budget(&mut left), None);
+        assert_eq!(left, 0);
+        assert_eq!(batched.halt(), None);
+        assert_eq!(batched.overrun, 0);
+        assert_eq!(
+            cpu_gte_snapshot(&mut batched),
+            cpu_gte_snapshot(&mut reference),
+            "tick {elapsed}"
+        );
+        assert_eq!(
+            batched.bus.read(0x104, Width::Word),
+            reference.bus.read(0x104, Width::Word)
+        );
+    }
+}
+
+#[test]
+fn polling_after_a_timer_read_keeps_the_gte_clock_and_load_pipeline_in_step() {
+    let make = || {
+        let mut m = machine(&[
+            cmd(0x28),   // SQR remains in flight across the timer access
+            0x8c84_1100, // lw r4,0x1100(r4) requires a scalar timer read
+            0x8c02_0100, // poll: lw r2,0x100(zero)
+            0,
+            0x1440_fffd, // bne r2,zero,poll
+            0x2403_0017, // addiu r3,zero,23 in the branch delay slot
+            mov(0, 5, 25),
+            0,
+            mem(true, 25),
+        ]);
+        m.gte.regs.write_data(9, 7);
+        m.cpu.set_reg(4, 0x1f80_0000);
+        m.bus.write(0x100, Width::Word, 1).unwrap();
+        m
+    };
+
+    // Stop in each phase, including the load and branch delay slots. Change
+    // RAM at the boundary, then compare the exit with single-step execution.
+    for ticks in [6, 7, 8, 9, 126, 127, 128, 129, 1022, 1023, 1024, 1025] {
+        let (mut reference, mut batched) = (make(), make());
+        for budget in [ticks, 12] {
+            for _ in 0..budget {
+                assert_eq!(instruction(&mut reference), 1);
+            }
+            let mut left = budget;
+            assert_eq!(batched.run_budget(&mut left), None);
+            assert_eq!((batched.halt(), left, batched.overrun), (None, 0, 0));
+            assert_eq!(
+                cpu_gte_snapshot(&mut batched),
+                cpu_gte_snapshot(&mut reference),
+                "{ticks}"
+            );
+            for m in [&mut reference, &mut batched] {
+                m.bus.write(0x100, Width::Word, 0).unwrap();
+            }
+        }
+        assert_eq!(batched.cpu.reg(2), 0);
+        assert_eq!(batched.cpu.reg(3), 23);
+        assert_eq!(batched.cpu.reg(5), 49);
+        assert_eq!(
+            batched.bus.read(0x104, Width::Word),
+            reference.bus.read(0x104, Width::Word)
+        );
+    }
+}
+
+#[test]
+fn cop2_burst_stops_before_mmio_faults_and_busy_reads_without_creating_a_retry() {
+    for boundary in [
+        0xc846_1100, // lwc2 into register 6 from the timer port
+        0xe846_1100, // swc2 to the timer port
+        0xc806_0101, // misaligned load
+        0xe806_0101, // misaligned store
+        0x4804_4801, // invalid mfc2
+    ] {
+        let mut m = machine(&[mov(4, 3, 9), mov(6, 3, 4), mem(false, 10), boundary]);
+        m.cpu.set_reg(2, 0x1f80_0000);
+        m.cpu.set_reg(3, 27);
+        let now = m.gte.now;
+        assert_eq!(
+            m.cpu.run_with_cop2(&mut m.bus, 8, &mut m.gte),
+            (3, Some(boundary))
+        );
+        assert_eq!(m.gte.now, now + 3);
+        assert_eq!(m.gte.read_data(9), 27);
+        assert_eq!(m.cpu.pc(), ENTRY + 16);
+        assert!(!m.gte.retry_pending());
+    }
+    for blocked in [mov(0, 4, 9), mov(2, 4, 4), mem(true, 9), cmd(0x01)] {
+        let mut m = machine(&[cmd(0x16), mov(4, 3, 9), blocked]);
+        assert_eq!(
+            m.cpu.run_with_cop2(&mut m.bus, 8, &mut m.gte),
+            (2, Some(blocked))
+        );
+        assert!(!m.gte.retry_pending());
+        assert_eq!(m.step_devices(), 43);
+        assert!(m.gte.retry_pending());
+    }
+}
+
+#[test]
+fn burst_refetches_code_written_by_swc2_and_respects_cu2_and_cache_isolation() {
+    // The cached and uncached aliases point at the same next instruction.
+    let mut m = machine(&[0xe842_0008, 0x0000_000d]);
+    m.cpu.set_reg(2, ENTRY | 0x2000_0000);
+    m.gte.regs.write_data(2, 0x2403_007b); // addiu r3,zero,123
+    assert_eq!(m.cpu.run_with_cop2(&mut m.bus, 2, &mut m.gte), (2, None));
+    assert_eq!(m.cpu.reg(3), 123);
+
+    for sr in [0, (1 << 30) | (1 << 16)] {
+        for word in [mem(true, 9), mem(false, 9)] {
+            let mut m = machine(&[0x4082_6000, word]);
+            m.cpu.set_reg(2, sr);
+            m.gte.regs.write_data(9, 42);
+            instruction(&mut m);
+            let now = m.gte.now;
+            assert_eq!(
+                m.cpu.run_with_cop2(&mut m.bus, 3, &mut m.gte),
+                (0, Some(word))
+            );
+            assert_eq!(m.gte.now, now);
+            assert_eq!(m.gte.len, 0);
+            assert_eq!(m.bus.read(0x104, Width::Word), Ok(0));
+        }
+    }
+}

@@ -32,14 +32,17 @@ cargo test --locked --offline -p cpu-r3000a -p obelisk-core-psx --features geome
 
 Stages accept multiple names in order. `all` expands to `check msrv bench vulkan`. For current arguments, target lists and tool locations inspect the scripts. [Stage definitions](../scripts/build.sh) · [Device frontend](../tests/bench-suite/check_device.py)
 
-### Rust 1.88 toolchain
+<a id="rust-188-toolchain"></a>
 
-Install the staging toolchain expected by the MSRV gate under the workspace. An existing newer system installation can still build the normal targets.
+### Cloud Rust toolchain
+
+The RetroPal cloud environment uses a single stable Rust installation for development, measurement and packaging. Activate the environment in each shell. Record the compiler and Cargo versions with each measurement.
 
 ```sh
-RUSTUP_HOME="$PWD/.tools/rustup-msrv" rustup toolchain install 1.88.0 --profile minimal \
-  --target aarch64-linux-android --target aarch64-apple-ios
-scripts/build.sh msrv
+. /workspace/.retropal-tools/activate.sh
+rustc -Vv
+cargo -V
+rustup target list --installed
 ```
 
 ### Vulkan SDK

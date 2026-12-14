@@ -204,6 +204,124 @@ fn benchmark_instruction_pairs() {
 }
 
 #[test]
+fn restoring_a_warm_cpu_uses_the_current_word_for_every_integer_opcode() {
+    let mut burst = Cpu::new(0);
+    burst.set_reg(1, 0x8000_001f);
+    burst.set_reg(2, 3);
+    let start = snapshot(&mut burst);
+    let mut mem = Ram::with_words(0, &[]);
+    let operands = (1 << 21) | (2 << 16) | (3 << 11);
+    // Restore over the same CPU repeatedly. The visible guest state and
+    // the instruction bytes are the only inputs, even for a faulting word.
+    for word in (0..64)
+        .map(|function| operands | function)
+        .chain((1..16).map(|op| (op << 26) | operands | 0x8001))
+        .chain([0, 0x2402_0001, 0x2402_0002, 0x2422_0002, 0x2423_0002])
+    {
+        mem.put_words(0, &[word]);
+        for _ in 0..2 {
+            let mut scalar = Cpu::new(0);
+            for cpu in [&mut burst, &mut scalar] {
+                cpu.state(&mut Stream::Read(&start)).unwrap();
+            }
+            let reference = scalar.step(&mut mem);
+            let (ran, fetched) = burst.run_plain_until_scalar(&mut mem, 1);
+            if reference == Step::Retired {
+                assert_eq!((ran, fetched), (1, None));
+            } else {
+                assert_eq!((ran, fetched), (0, Some(word)));
+                assert_eq!(snapshot(&mut burst), start);
+                assert_eq!(burst.step(&mut mem), reference);
+            }
+            assert_eq!(snapshot(&mut burst), snapshot(&mut scalar), "{word:#010x}");
+        }
+    }
+}
+
+#[test]
+fn jump_after_a_long_prefix_checks_target_alignment_and_privilege() {
+    for user in [false, true] {
+        for target in [0x100, 0x102, 0x8000_0100, 0xa000_0100, 0x8000_0101] {
+            let make = || {
+                let mut mem = Ram::with_words(0, &[0x4081_6000]); // mtc0 r1,Status
+                // Reach the jump after the optional 16-instruction period check.
+                mem.put_words(0x44, &[0x0060_0008, 0x8c02_00f0]); // jr r3; lw r2,0xf0(zero)
+                mem.put_words(0xf0, &[23]);
+                mem.put_words(0x100, &[0x2444_0001]); // addiu r4,r2,1 in the load delay
+                let mut cpu = Cpu::new(0);
+                cpu.set_reg(1, u32::from(user) << 1);
+                cpu.set_reg(3, target);
+                assert_eq!(cpu.step(&mut mem), Step::Retired);
+                (cpu, mem)
+            };
+            for budget in [21, 64] {
+                let (mut burst, mut bus) = make();
+                let (mut scalar, mut reference) = make();
+                let fault = target & 3 != 0 || (user && target >= 0x8000_0000);
+                let retired = if fault { 18 } else { budget };
+                assert_eq!(
+                    burst.run_plain_until_scalar(&mut bus, budget),
+                    (retired, None)
+                );
+                for _ in 0..retired {
+                    assert_eq!(scalar.step(&mut reference), Step::Retired);
+                }
+                assert_eq!(snapshot(&mut burst), snapshot(&mut scalar));
+                if fault {
+                    assert_eq!(burst.pc(), target);
+                    assert_eq!(burst.step(&mut bus), Step::Exception(4));
+                    assert_eq!(scalar.step(&mut reference), Step::Exception(4));
+                    assert_eq!(snapshot(&mut burst), snapshot(&mut scalar));
+                } else {
+                    assert_eq!(burst.reg(4), 1);
+                    assert_eq!(burst.reg(2), 23);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn read_only_loop_with_a_useful_delay_slot_respects_every_deadline() {
+    let poll = [
+        0x8c02_0100, // lw r2,0x100(zero)
+        0,
+        0x1440_fffd, // bne r2,zero,poll
+        0x2403_0017, // addiu r3,zero,23 in the branch delay slot
+    ];
+    compare_prefixes(&poll, 192);
+    // Repeating the PC alone is insufficient if a register is changing.
+    let mut changing = poll;
+    changing[3] = 0x2463_0001; // addiu r3,r3,1
+    compare_prefixes(&changing, 192);
+
+    for phase in 0..4 {
+        let mut cpu = Cpu::new(0);
+        let mut mem = Ram::with_words(0, &poll);
+        mem.put_words(0x100, &[1]);
+        for _ in 0..4 + phase {
+            assert_eq!(cpu.step(&mut mem), Step::Retired);
+        }
+        mem.fetches.set(0);
+        assert_eq!(cpu.run_plain(&mut mem, 320), 320);
+        assert_eq!(cpu.pc(), phase * 4);
+        assert_eq!(cpu.reg(3), 23);
+        assert!(mem.fetches.get() < 32, "missed a stable polling loop");
+
+        // The next grant must observe new RAM, including a load already in flight.
+        mem.put_words(0x100, &[0]);
+        for _ in 0..8 {
+            if cpu.pc() == 16 {
+                break;
+            }
+            assert_eq!(cpu.run_plain(&mut mem, 1), 1);
+        }
+        assert_eq!(cpu.pc(), 16);
+        assert_eq!(cpu.reg(2), 0);
+    }
+}
+
+#[test]
 fn counted_ram_loops_match_scalar_at_guard_wrap_and_interrupt_boundaries() {
     for (increment, initial, stop) in [
         (1, 0xffff_fff8, 9),

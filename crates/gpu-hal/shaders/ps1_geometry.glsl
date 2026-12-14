@@ -4,18 +4,11 @@
 // A slot therefore reads its incoming cached word up to its first miss,
 // then reads VRAM for the rest of the batch. Its last sample supplies the
 // outgoing four-word cache line.
-const uint FIRST_MISS = MASKS, LAST_SAMPLE = FIRST_MISS + 256u, SEED = LAST_SAMPLE + 256u;
+const uint FIRST_MISS = MASKS, LAST_SAMPLE = FIRST_MISS + 256u;
 
-const uint CACHE_WORDS = SEED + 1024u;
+const uint CACHE_WORDS = LAST_SAMPLE + 256u;
 
 uint header(uint cmd) { return 4096u + 16u * cmd; }
-uint depthOf(uint entry) { return min((prepared.info[header(entry >> 21) + 1u] >> 7) & 3u, 2u); }
-
-uint cacheTag(uint entry) {
-    uint x = entry & 1023u, y = (entry >> 10) & 511u;
-    return depthOf(entry) == 0u ? ((y >> 6) * 64u + (x >> 4)) : ((y >> 5) * 32u + (x >> 5));
-}
-
 #ifdef TIMING_BIN
 // Lane zero snapshots both selectors before the group updates the palette.
 shared uint tileState[258];
@@ -75,8 +68,6 @@ void main() {
     }
     scratch.data[FIRST_MISS + id] = 0xffffffffu;
     scratch.data[LAST_SAMPLE + id] = 0u;
-    for (uint k = 0u; k < 4u; k++)
-        scratch.data[SEED + 4u * id + k] = CACHE.texels[4u * id + k];
 }
 
 #elif defined(TIMING_PREFIX)
@@ -118,14 +109,18 @@ uint prepareTexel(uint ord, out uvec2 snapshot) {
         v = ((v & ~my) | ((win >> 12) & my)) & 255u;
         uint x = (((mode & 15u) * 64u) + (u >> (2u - depth))) & 1023u, y = ((mode & 16u) * 16u + v) & 511u;
         uint line = depth == 0u ? ((y & 63u) * 4u + ((x & 15u) >> 2)) : ((y & 31u) * 8u + ((x & 31u) >> 2));
-        uint entry = y * 1024u + x | ((u & 3u) << 19) | (cmd << 21);
-        scratch.data[INPUTS + ord] = entry;
+        // Resolve addressing once. The low byte identifies the line for
+        // shading. Its high bits hold the outgoing tag, or all ones if
+        // a later command invalidates this sample before the batch ends.
+        uint tag = depth == 0u ? ((y >> 6) * 64u + (x >> 4)) : ((y >> 5) * 32u + (x >> 5));
+        scratch.data[INPUTS + ord] = line | (epoch == draw.color ? tag << 8 : 0xffffff00u);
         // Capture the live and incoming cache words before the shade pass writes VRAM.
-        uint pos = entry & 0x7ffffu, pair = (pos & ~3u) >> 1;
+        uint pos = y * 1024u + x, pair = (pos & ~3u) >> 1;
         uint lo = words[pair], hi = words[pair + 1u];
         snapshot = uvec2(lo, hi);
         uint word = (((pos & 2u) == 0u ? lo : hi) >> ((pos & 1u) * 16u)) & 65535u;
-        uint prior = scratch.data[SEED + 4u * line + (x & 3u)];
+        // The incoming cache stays read-only until the shade dispatch.
+        uint prior = CACHE.texels[4u * line + (x & 3u)];
         if (depth != 2u) {
             uint shift = (depth == 0u ? (u & 3u) * 4u : (u & 1u) * 8u);
             uint mask = depth == 0u ? 15u : 255u,
@@ -134,7 +129,7 @@ uint prepareTexel(uint ord, out uvec2 snapshot) {
             prior = scratch.data[palette + ((prior >> shift) & mask)];
         }
         scratch.data[COLORS + ord] = word | (prior << 16u);
-        bool miss = epoch != 0u || cacheTag(entry) != CACHE.tags[line];
+        bool miss = epoch != 0u || tag != CACHE.tags[line];
         return line | (miss ? 256u : 0u);
     }
 }
@@ -178,21 +173,27 @@ void finalCache(uint line) {
         CACHE.texels[4u * line + 2u] = hi & 65535u;
         CACHE.texels[4u * line + 3u] = hi >> 16u;
     }
-    CACHE.tags[line] =
-        prepared.info[header(entry >> 21) + 2u] >> 16u == draw.color ? cacheTag(entry) : 0xffffffffu;
+    CACHE.tags[line] = entry >= 0xffffff00u ? 0xffffffffu : (entry >> 8);
 }
-uint resolved(uint ord, uint depth) {
-    uint entry = scratch.data[INPUTS + ord], x = entry & 1023u, y = (entry >> 10) & 511u;
-    uint line = depth == 0u ? ((y & 63u) * 4u + ((x & 15u) >> 2)) : ((y & 31u) * 8u + ((x & 31u) >> 2));
+uint resolved(uint ord) {
+    uint line = scratch.data[INPUTS + ord] & 255u;
     uint pair = scratch.data[COLORS + ord];
     return (ord < scratch.data[FIRST_MISS + line] ? pair >> 16u : pair) & 65535u;
 }
 void main() {
-    if (gl_WorkGroupID.x >= draw.mask) {
-        finalCache((gl_WorkGroupID.x - draw.mask) * 32u + gl_LocalInvocationID.x);
+    // Each row stays in one lane group for its entire linked list.
+    // Short spans can share the invocation group without sharing a word.
+    const uint ROWS_PER_GROUP = 4u;
+    const uint LANES = 32u / ROWS_PER_GROUP;
+    uint groups = (draw.mask + ROWS_PER_GROUP - 1u) / ROWS_PER_GROUP;
+    if (gl_WorkGroupID.x >= groups) {
+        finalCache((gl_WorkGroupID.x - groups) * 32u + gl_LocalInvocationID.x);
         return;
     }
-    uint link = draw.heads[gl_WorkGroupID.x];
+    uint row = gl_WorkGroupID.x * ROWS_PER_GROUP + gl_LocalInvocationID.x / LANES;
+    if (row >= draw.mask)
+        return;
+    uint link = draw.heads[row];
     while (link != 0u) {
         uint r = link - 1u, meta = prepared.info[r], at = header(meta >> ORDINAL_BITS);
         Style style = Style(prepared.info[at + 1u], prepared.info[at + 2u], prepared.info[at + 3u],
@@ -200,9 +201,9 @@ void main() {
         bool textured = (style.flags & 1u) != 0u;
         uint start = draw.rows[r].address, end = start + draw.rows[r].width;
         uint first = start >> 1;
-        uint word = first + ((gl_LocalInvocationID.x - first) & 31u);
+        uint word = first + ((gl_LocalInvocationID.x - first) & (LANES - 1u));
         uint depth = min((style.mode >> 7u) & 3u, 2u);
-        for (; word < (end + 1u) / 2u; word += 32u) {
+        for (; word < (end + 1u) / 2u; word += LANES) {
             uint x = word * 2u;
             uint lo, hi;
             bool blendLo, blendHi;

@@ -24,6 +24,18 @@ Obelisk is a Rust Libretro core with a JIT-less PlayStation interpreter. A front
 
 Main RAM is 2 MiB, scratchpad is 1 KiB, firmware is 512 KiB and sound RAM is 512 KiB. GPU VRAM holds 1,024 × 512 16-bit words. A PS1 save state uses a fixed 4 MiB envelope at a field boundary, with a version, checksum and session identity covering the machine, mounted media and controller configuration. The reader checks compatibility before applying the state and can roll back a failed decode. The core advertises its achievement opt-out to the frontend. [Machine](crates/obelisk-core-psx/src/ps1/mod.rs) · [State format](crates/obelisk-core-psx/src/playstation/state.rs) · [ABI registration](crates/obelisk-core-psx/src/lib.rs)
 
+### Geometry instructions inside a CPU burst
+
+The board gives the interpreter a budget that ends at the next observable device event or field boundary. The interpreter can issue COP2 commands, transfer registers and access ordinary memory within that budget. It advances the GTE to each instruction's issue tick, then advances it through any remaining retired ticks. The board advances the other devices separately, so the GTE never receives those ticks twice.
+
+A busy read or command stops the burst before it claims a retry. The single-instruction path handles the wait and interrupt sampling. The board arbitrates DMA before granting a new CPU turn. Memory-mapped I/O, cache isolation and faults also return to that path. A store into executable RAM changes the next fetch even through a different address mirror. [CPU execution](crates/cpu-r3000a/src/cop2.rs) · [GTE timing](crates/obelisk-core-psx/src/devices/gte/port.rs) · [Single-step comparisons](crates/obelisk-core-psx/src/devices/gte/port/tests.rs)
+
+### CPU and DMA scheduling
+
+At the start of each scheduler turn, the board resumes a held geometry access first. Otherwise the DMA controller selects a requesting channel once and immediately performs its transfer. A CPU turn between DMA units still permits exactly one instruction. When all channels are idle or stalled, the CPU can run until the earliest channel resumption, peripheral event, GPU deadline or field end.
+
+An instruction that leaves the burst early for I/O uses the remaining bus grant for that tick. The next turn checks requests again, including those enabled by the I/O. No grant survives a device deadline, callback or state restoration. [Board scheduler](crates/obelisk-core-psx/src/ps1/mod.rs) · [DMA requests](crates/obelisk-core-psx/src/devices/dma.rs) · [Comparison with individual steps](crates/obelisk-core-psx/src/ps1/tests.rs)
+
 ## Memory and media boundaries
 
 Guest addresses go through the board bus. It resolves RAM mirrors, the scratchpad at physical `0x1f800000`, I/O registers and firmware. DMA uses the same guest memory and device state. GP0 at `0x1f801810` carries drawing commands and transfer data. GP1 at `0x1f801814` controls display and reports status on reads. A CPU fast path must give up when an access can observe a device change, fault or depend on a pending load. [Address map](crates/obelisk-core-psx/src/ps1/bus.rs) · [CPU memory operations](crates/cpu-r3000a/src/memory.rs) · [DMA channels](crates/obelisk-core-psx/src/devices/dma.rs)

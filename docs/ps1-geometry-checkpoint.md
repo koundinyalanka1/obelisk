@@ -21,6 +21,12 @@ The geometry variant uses a 16-bit sample index. The largest list holds 65,535 s
 
 For a partial, blended or mask-tested pair, the owner loads the destination word once and evaluates each half against its original destination. A transparent or protected half keeps its old bits. A pair with no surviving source leaves the word untouched.
 
+### Sharing a workgroup across rows
+
+The geometry shader uses eight lanes per active VRAM row, with four row lists in a group of 32 lanes. The same lane owns each packed word for the entire list. This preserves guest order when consecutive spans overlap. A final incomplete group ignores unused rows. The eight groups after the row lists finalize the 256 texture-cache lines. Vulkan and Metal obtain their dispatch counts from the same [batch layout](../crates/gpu-hal/src/raster.rs).
+
+The lookup pass stores the cache line in the low byte of each sample's metadata. The upper bits hold its outgoing tag or an invalid marker if a later command clears the cache. Shading reads the line directly. The last sample for each line supplies the final tag. The incoming cached texels stay read-only through lookup, so the shader can read them in place. That removes a 4 KiB copy per ordered submission and saves 4 KiB of scratch storage. The geometry shader still snapshots source words before overlapping writes to VRAM.
+
 ## CPU uploads
 
 Each physical row has a 64-bit map of 16-pixel runs to stage. A wrapped upload can touch the last and first runs without copying the intervening pixels. Contiguous complete rows still use one transfer. Before a partial CPU edit, the resident geometry path seals earlier draws and reads back intersecting dirty 16×16 tiles to preserve neighbors and destination masks. Other tiles remain GPU-owned. Writing mapped VRAM still waits for outstanding draw writers and conflicting scanout readers. Narrower CPU observation does not remove the need to synchronize the host write.

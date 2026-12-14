@@ -148,7 +148,7 @@ void storeColor(uint at, uint value, bool blend, Style style) {
 }
 
 #if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-uint resolved(uint ordinal, uint depth);
+uint resolved(uint ordinal);
 // The ordered kernel shades both halves before deciding how to store the word.
 bool shadeSource(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material,
                  out uint source, out bool sourceBlends) {
@@ -165,7 +165,7 @@ bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint
             (((style.flags >> 5) ^ i) & 1u) != 0u &&
             (u & (15u >> min(depth,2u))) == 0u) --u;
 #if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-        texel = resolved((prepared.info[r] & (TEXEL_LIMIT - 1u)) + i, depth);
+        texel = resolved((prepared.info[r] & (TEXEL_LIMIT - 1u)) + i);
 #elif defined(TIMING_SHADE)
         texel = scratch.data[COLORS + (prepared.info[r] & 32767u) + i];
 #else
