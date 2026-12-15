@@ -1,5 +1,37 @@
 use crate::{Bus, Cop2, Cpu, Effect, Fault};
 
+/// Pure decode information. PC-relative targets and register values are
+/// always evaluated at execution time.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Integer {
+    word: u32,
+    op: u8,
+    rs: u8,
+    rt: u8,
+    rd: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<Integer>() == 8);
+
+impl Integer {
+    #[inline(always)]
+    fn decode(word: u32) -> Self {
+        let primary = (word >> 26) as u8;
+        Self {
+            word,
+            op: if primary == 0 {
+                64 | (word as u8 & 63)
+            } else {
+                primary
+            },
+            rs: ((word >> 21) & 31) as u8,
+            rt: ((word >> 16) & 31) as u8,
+            rd: ((word >> 11) & 31) as u8,
+        }
+    }
+}
+
 impl Cpu {
     #[inline(always)]
     pub(super) fn execute<B: Bus>(
@@ -9,15 +41,72 @@ impl Cpu {
         cop2: Option<&mut dyn Cop2>,
     ) -> Result<Effect, Fault> {
         let op = word >> 26;
+        if op < 0x10 {
+            return self.execute_integer(Integer::decode(word));
+        }
         let rs = ((word >> 21) & 31) as u8;
         let rt = ((word >> 16) & 31) as u8;
         let rd = ((word >> 11) & 31) as u8;
         let s = self.reg(rs);
         let t = self.reg(rt);
+        let signed = word as i16 as i32;
+        match op {
+            0x10 => self.execute_cop0(word, rs, rt, rd, t),
+            0x12 | 0x32 | 0x3a => self.execute_cop2(bus, word, cop2),
+            0x11 | 0x13 | 0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => {
+                let num = (op & 3) as u8;
+                Err(if num == 0 || !self.coprocessor_enabled(num) {
+                    Fault::Coprocessor(num)
+                } else {
+                    Fault::Unsupported
+                })
+            }
+            0x20..=0x26 | 0x28..=0x2b | 0x2e => {
+                self.access_memory(bus, op, s.wrapping_add_signed(signed), rt, t)
+            }
+            _ => Err(Fault::Reserved),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn burst_integer(&mut self, word: u32) -> Result<Effect, Fault> {
+        // Fetch before lookup, including after DMA or a state load. A changed
+        // word invalidates only the entry being consumed. A zero word is
+        // handled by the caller as a no-op.
+        debug_assert_ne!(word, 0);
+        // An unsigned add or a fixed shift only needs fields from the live
+        // word. Caching these common instructions evicts less frequent
+        // operations in larger loops. Use the same ALU and retirement path.
+        if word >> 26 != 0 || matches!(word & 63, 0x00 | 0x02 | 0x03 | 0x21) {
+            return self.execute_integer(Integer::decode(word));
+        }
+        // Reuse identical instruction words across call sites. Fold the
+        // register and function fields into the index. Check the entire live
+        // word below even if another instruction used the same slot.
+        let key = word ^ (word >> 9) ^ (word >> 17);
+        let index = key as usize & (self.decoded.len() - 1);
+        let slot = &mut self.decoded[index];
+        if slot.word != word {
+            *slot = Integer::decode(word);
+        }
+        let decoded = *slot;
+        self.execute_integer(decoded)
+    }
+
+    #[inline(always)]
+    fn execute_integer(&mut self, decoded: Integer) -> Result<Effect, Fault> {
+        let Integer {
+            word,
+            op,
+            rs,
+            rt,
+            rd,
+        } = decoded;
+        let s = self.regs[usize::from(rs & 31)];
+        let t = self.regs[usize::from(rt & 31)];
         let imm = word & 0xffff;
         let signed = word as i16 as i32;
         let effect = match op {
-            0x00 => return self.special(word, rd, s, t),
             0x01 => {
                 let taken = if rt & 1 == 0 {
                     (s as i32) < 0
@@ -46,20 +135,7 @@ impl Cpu {
             0x0d => Effect::Write(rt, s | imm),
             0x0e => Effect::Write(rt, s ^ imm),
             0x0f => Effect::Write(rt, imm << 16),
-            0x10 => return self.execute_cop0(word, rs, rt, rd, t),
-            0x12 | 0x32 | 0x3a => return self.execute_cop2(bus, word, cop2),
-            0x11 | 0x13 | 0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => {
-                let num = (op & 3) as u8;
-                return Err(if num == 0 || !self.coprocessor_enabled(num) {
-                    Fault::Coprocessor(num)
-                } else {
-                    Fault::Unsupported
-                });
-            }
-            0x20..=0x26 | 0x28..=0x2b | 0x2e => {
-                return self.access_memory(bus, op, s.wrapping_add_signed(signed), rt, t);
-            }
-            _ => return Err(Fault::Reserved),
+            _ => return self.special(word, rd, s, t, op & 63),
         };
         Ok(effect)
     }
@@ -72,9 +148,16 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn special(&mut self, word: u32, rd: u8, s: u32, t: u32) -> Result<Effect, Fault> {
+    fn special(
+        &mut self,
+        word: u32,
+        rd: u8,
+        s: u32,
+        t: u32,
+        function: u8,
+    ) -> Result<Effect, Fault> {
         let shift = (word >> 6) & 31;
-        let value = match word & 0x3f {
+        let value = match function {
             0x00 => t << shift,
             0x02 => t >> shift,
             0x03 => ((t as i32) >> shift) as u32,

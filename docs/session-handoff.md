@@ -15,7 +15,7 @@ Develop against `main`. RetroPal's submodule and its Android and iOS recipes sel
 
 ## Retail PS1 disc results
 
-Twenty-five archived windows reproduce races, fights, streets, menus, pauses and transition screens. Extra routes go farther in some games, including scored play in Bust-A-Groove. Harry Potter's language selector remains a reproduction target. Sustained active play for every title on physical mid-tier Android and iOS devices remains unverified. A probe time under 16 ms and 60 successful app publications per second require separate measurements. [Per-disc scene table](measurements/ps1-25-game-replays.md) · [Additional routes](measurements/ps1-mobile-untextured-trial.zip)
+Twenty-five archived windows reproduce races, fights, streets, menus, pauses and transition screens. Extra routes go farther in some games, including scored play in Bust-A-Groove. With main RAM read waits enabled, a new SCPH-5501 boot accepted the language selection and continued past the memory-card prompt. The historical language-selector measurement uses the previous CPU timing. Sustained active play for every title on physical mid-tier Android and iOS devices remains unverified. A probe time under 16 ms and 60 successful app publications per second require separate measurements. [Per-disc scene table](measurements/ps1-25-game-replays.md) · [Additional routes](measurements/ps1-mobile-untextured-trial.zip)
 
 <a id="ps1-disc-boot"></a>
 <a id="phase-1j-checkpoint-on-macos-arm64"></a>
@@ -61,6 +61,10 @@ The primitive regressions cover sprites/rectangles, lines, indexed and direct-co
 ## CPU, DMA and field scheduling
 
 The interpreter can retire ordinary instructions in batches. RAM fast paths preserve address behavior, load delays, exception handling and pending device deadlines. MMIO, DMA ownership, COP2 dependencies and interrupts may require individual retirement. Busy loops, GPU throughput and host wait counts measure different sources of elapsed field time. At a backward branch the interpreter can summarize complete laps of a RAM polling loop. It checks the instructions, RAM aliases and branch conditions using live memory. One RAM word must change by +1 or −1, registers and pipeline state must repeat, and the next device deadline limits the work. No proof survives the budget. The earlier experiment found qualifying loops in 14 archived scenes. [CPU implementation](../crates/cpu-r3000a/src) · [Scheduler comparisons](measurements/ps1-scheduler-replays.csv) · [Experimental loop data](measurements/ps1-counted-ram-loops.zip)
+
+A successful PS1 CPU data load from main RAM takes six guest ticks, including one issue tick. This uses the [PSX-SPX main RAM access example](https://github.com/psx-spx/psx-spx.github.io/blob/6d7d1bc106a7e0b616b0330fe58401ab1ba57f0f/docs/cpuspecifications.md#L318-L321) as a fixed timing model. It applies to mirrored addresses, all load widths, unaligned word merges, discarded loads and LWC2. The five extra ticks do not apply to stores, instruction fetches, DMA, faults, scratchpad, ROM or device reads. Instruction-cache misses, bus contention and device-specific read delays still need separate modeling.
+
+LWC2 queues its transfer after the bus delay. The GTE continues advancing during that interval, and the three-tick register transfer pipeline begins when data arrives. Bursts stop before an access that cannot fit. The scalar scheduler issues that instruction once and carries any unpaid ticks over a field boundary. A loop proof includes the wait for every load in every repeated lap. The CPU trace separates retired instructions, `ram_wait_ticks`, GTE stalls and DMA service. Host time uses separate counters. Compare speed at the same guest clock and compare output to scalar execution before using a new timing baseline.
 
 ## Remaining PS1 delivery contracts
 

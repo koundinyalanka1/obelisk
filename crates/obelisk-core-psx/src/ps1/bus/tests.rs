@@ -167,6 +167,38 @@ fn masked_writes_enable_exactly_the_selected_bytes_and_fail_atomically() {
     }
 }
 
+#[cfg(feature = "geometry-timing")]
+#[test]
+fn gpustat_fast_reads_follow_the_beam_and_busy_deadline() {
+    let mut bus = Ps1Bus::new().unwrap();
+    assert_eq!(bus.stable_load(GP1, Word), None);
+    let start = bus.io.timing.ticks_to_event();
+    bus.io.timing.advance(start);
+    for addr in [GP1, 0x9f80_1814, 0xbf80_1814] {
+        assert_eq!(bus.stable_load(addr, Word), Some(0x1480_2000));
+        assert_eq!(bus.stable_load(addr, Half), None);
+        assert_eq!(bus.stable_load(addr, Byte), None);
+    }
+    for addr in [GP0, GP1 + 2, 0x3f80_1814, 0xdf80_1814] {
+        assert_eq!(bus.stable_load(addr, Word), None);
+    }
+    bus.write(GP1, Word, 0x0300_0000).unwrap();
+    for value in [0x0200_00ff, 0, 0x0002_0011] {
+        bus.write(GP0, Word, value).unwrap();
+    }
+    let cost = bus.gpu.ticks_to_event();
+    assert_eq!(cost, 14);
+    let ready = 1 << 26;
+    assert_eq!(bus.stable_load(GP1, Word).unwrap() & ready, 0);
+    bus.advance_gpu(cost - 1).unwrap();
+    assert_eq!(bus.stable_load(GP1, Word).unwrap() & ready, 0);
+    bus.advance_gpu(1).unwrap();
+    assert_eq!(bus.stable_load(GP1, Word), Some(0x1400_2000));
+    let end = bus.io.timing.ticks_to_event();
+    bus.io.timing.advance(end);
+    assert_eq!(bus.stable_load(GP1, Word), None);
+}
+
 #[test]
 fn gpu_ports_only_accept_whole_words_and_bad_accesses_do_not_advance_a_packet() {
     let mut bus = Ps1Bus::new().unwrap();
@@ -934,7 +966,12 @@ fn ps2_compatibility_io_matches_the_ps1_bus_and_dma_memory_writes() {
     }
     for _ in 0..3 {
         assert_eq!(ps1.step_dma(), Ok(Some(1)));
-        assert_eq!(iop.step_dma(&mut ram, &mut graphics, false), Ok(Some(1)));
+        assert_eq!(
+            iop.step_dma(&mut ram, &mut graphics, false, 1)
+                .unwrap()
+                .map(|s| s.ticks),
+            Some(1)
+        );
     }
     assert_eq!(&ram[0x100..0x10c], &ps1.ram()[0x100..0x10c]);
     assert_eq!(&ram[0x100..0x104], &0x00ff_ffffu32.to_le_bytes());
@@ -985,11 +1022,16 @@ fn event_bounded_periods_preserve_load_and_branch_delays() {
         for cpu in [&mut actual, &mut reference] {
             cpu.set_reg(2, 0x400);
         }
-        for budget in [1, 52, 373, 48, 49, 50] {
-            assert_eq!(actual.run_plain(&mut bus, budget), budget);
-            for _ in 0..budget {
-                assert_eq!(reference.step(&mut reference_bus), Step::Retired);
+        let mut port = crate::devices::gte::GtePort::default();
+        for count in [1, 52, 373, 48, 49, 50] {
+            let mut budget = 0;
+            for _ in 0..count {
+                let (step, wait) =
+                    reference.step_after_plain_timed(&mut reference_bus, &mut port, None);
+                assert_eq!(step, Step::Retired);
+                budget += 1 + wait;
             }
+            assert_eq!(actual.run_plain(&mut bus, budget), budget);
             let saved = |cpu: &mut Cpu| {
                 let mut state = [0; 256];
                 cpu.state(&mut Stream::Write(&mut state)).unwrap();
@@ -1031,7 +1073,9 @@ fn batched_memory_matches_scalar_byte_half_and_unaligned_transfers() {
                     cpu.set_reg(2, base);
                     cpu.set_reg(3, 0x7132_8536);
                     if index == 0 {
-                        assert_eq!(cpu.run_plain(bus, 3), 3);
+                        let wait = if base == SCRATCH_BASE { 0 } else { 5 };
+                        let ticks = 3 + wait * (1 + u32::from(op < 0x28));
+                        assert_eq!(cpu.run_plain(bus, ticks), ticks);
                     } else {
                         for _ in 0..3 {
                             assert_eq!(cpu.step(bus), Step::Retired);
@@ -1080,11 +1124,18 @@ fn counted_poll_rechecks_dma_writes_at_the_next_device_budget() {
     };
     let (mut fast, mut bus) = machine();
     let (mut scalar, mut reference) = machine();
-    for budget in [288, 1, 300] {
-        assert_eq!(fast.run_plain(&mut bus, budget), budget);
-        for _ in 0..budget {
-            assert_eq!(scalar.step(&mut reference), Step::Retired);
+    let mut port = crate::devices::gte::GtePort::default();
+    for count in [288, 1, 300] {
+        let mut budget = 0;
+        for _ in 0..count {
+            let (step, wait) = scalar.step_after_plain_timed(&mut reference, &mut port, None);
+            assert_eq!(step, Step::Retired);
+            budget += 1 + wait;
         }
+        if count == 288 {
+            assert_eq!(budget, 32 * (9 + 2 * 5));
+        }
+        assert_eq!(fast.run_plain(&mut bus, budget), budget);
         let saved = |cpu: &mut Cpu| {
             let mut state = [0; 256];
             cpu.state(&mut Stream::Write(&mut state)).unwrap();
@@ -1092,7 +1143,7 @@ fn counted_poll_rechecks_dma_writes_at_the_next_device_budget() {
         };
         assert_eq!(saved(&mut fast), saved(&mut scalar));
         assert_eq!(bus.ram(), reference.ram());
-        if budget == 288 {
+        if count == 288 {
             assert_eq!(bus.read(0x100, Word), Ok(32));
             for b in [&mut bus, &mut reference] {
                 for (addr, value) in [
@@ -1109,4 +1160,37 @@ fn counted_poll_rechecks_dma_writes_at_the_next_device_budget() {
     }
     assert_eq!(bus.read(0x100, Word), Ok(33));
     assert_eq!(fast.reg(31), 0x00ff_ffff);
+}
+
+#[test]
+fn data_timing_depends_on_the_physical_target_and_successful_access() {
+    use cpu_r3000a::{Cpu, Step};
+    let mut bus = Ps1Bus::new().unwrap();
+    let mut port = crate::devices::gte::GtePort::default();
+    for address in [0x400, 0x8020_0400, 0xa060_0400, SCRATCH_BASE, 0x1f80_1100] {
+        let wait = if matches!(address, SCRATCH_BASE | 0x1f80_1100) {
+            0
+        } else {
+            5
+        };
+        for reg in [0, 1, 2] {
+            let word = 0x8c40_0000 | reg << 16;
+            bus.write(0, Word, word).unwrap();
+            let mut cpu = Cpu::new(0);
+            cpu.set_reg(2, address);
+            if wait != 0 {
+                assert_eq!(cpu.run_plain_until_scalar(&mut bus, 5), (0, Some(word)));
+                assert_eq!(cpu.pc(), 0);
+            }
+            assert_eq!(
+                cpu.step_after_plain_timed(&mut bus, &mut port, None),
+                (Step::Retired, wait)
+            );
+        }
+    }
+    bus.write(0, Word, 0x8c00_0401).unwrap();
+    assert_eq!(
+        Cpu::new(0).step_after_plain_timed(&mut bus, &mut port, None),
+        (Step::Exception(4), 0)
+    );
 }

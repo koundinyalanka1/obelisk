@@ -38,6 +38,16 @@ pub fn direct_ram_offset<const CAPACITY: u32>(address: u32, window: u32) -> Opti
 /// side effects. Failed RAM writes must leave memory unchanged.
 pub trait PlainMemory: Bus {
     fn instruction(&self, pc: u32) -> Option<u32>;
+
+    /// Build an instruction reader for an uninterrupted, ordinary-memory burst.
+    /// Address translation is stable until the next device access. Fetch from
+    /// live memory on each call so in-burst stores can replace instructions.
+    fn burst_reader(&self, _pc: u32) -> impl Fn(&Self, u32) -> Option<u32> + use<Self>
+    where
+        Self: Sized,
+    {
+        Self::instruction
+    }
     fn is_ram(&self, address: u32) -> bool;
 
     /// Physical word identity in direct executable RAM, shared by all mirrors.
@@ -58,9 +68,22 @@ pub trait PlainMemory: Bus {
     fn ram_word_mut(&mut self, _address: u32) -> Option<&mut [u8; 4]> {
         None
     }
+
+    /// Same word and load timing as independent lookups, with one address
+    /// translation on boards that can distinguish RAM and scratch in one pass.
+    fn timed_word(&mut self, address: u32) -> Option<(&mut [u8; 4], u32)> {
+        let wait = self.load_wait(address);
+        self.ram_word_mut(address).map(|bytes| (bytes, wait))
+    }
 }
 
 pub trait Bus {
+    /// Extra ticks after issuing a successful CPU data load. Instruction
+    /// fetches, DMA, and stores do not use the CPU read timing.
+    fn load_wait(&self, _addr: u32) -> u32 {
+        0
+    }
+
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault>;
     fn read(&mut self, addr: u32, width: Width) -> Result<u32, BusFault>;
     fn write(&mut self, addr: u32, width: Width, value: u32) -> Result<(), BusFault>;
@@ -150,6 +173,8 @@ pub struct Cpu {
     pending: Load,
     delay_slot: Option<DelaySlot>,
     cop0: [u32; 16],
+    // Derived from instruction bytes only. Excluded from serialized state.
+    decoded: [execute::Integer; 256],
 }
 
 impl Cpu {
@@ -165,6 +190,7 @@ impl Cpu {
             pending: Load::default(),
             delay_slot: None,
             cop0,
+            decoded: [execute::Integer::default(); 256],
         }
     }
 
@@ -209,14 +235,14 @@ impl Cpu {
 
     /// Step without a COP2 unit. CU2 clear traps; CU2 set still refuses COP2.
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Step {
-        self.step_inner(bus, None, None)
+        self.step_inner(bus, None, None, &mut 0)
     }
 
     /// Step with a machine-owned COP2. The CPU retains no reference to the unit.
     /// CU2 changes apply at instruction boundaries. An interrupt taken at a
     /// GTE command first executes the command, as below.
     pub fn step_with_cop2<B: Bus>(&mut self, bus: &mut B, cop2: &mut impl Cop2) -> Step {
-        self.step_inner(bus, Some(cop2), None)
+        self.step_inner(bus, Some(cop2), None, &mut 0)
     }
 
     /// Complete the scalar step immediately following run_plain_until_scalar.
@@ -228,10 +254,23 @@ impl Cpu {
         cop2: &mut impl Cop2,
         word: Option<u32>,
     ) -> Step {
-        self.step_inner(bus, Some(cop2), word)
+        self.step_inner(bus, Some(cop2), word, &mut 0)
     }
 
-    /// Retire ordinary integer instructions before the board's next event.
+    /// As step_after_plain, also reporting the data bus wait separately
+    /// from the issue tick. An exception or refused operation has no wait.
+    pub fn step_after_plain_timed<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        cop2: &mut impl Cop2,
+        word: Option<u32>,
+    ) -> (Step, u32) {
+        let mut wait = 0;
+        let step = self.step_inner(bus, Some(cop2), word, &mut wait);
+        (step, wait)
+    }
+
+    /// Return elapsed ticks (including waits) before the board's next event.
     /// Fetch each word from live memory, including after a guest store. Leave
     /// traps, MMIO and coprocessor instructions at their original PC so that
     /// the normal instruction path services them at the exact boundary.
@@ -246,99 +285,204 @@ impl Cpu {
         bus: &mut impl PlainMemory,
         budget: u32,
     ) -> (u32, Option<u32>) {
-        self.run_burst(bus, budget, |_, _, _, _| Err(Fault::Unsupported))
+        self.run_burst::<false, _>(bus, budget, true, &mut 0, |_, _, _, _, _| {
+            Err(Fault::Unsupported)
+        })
     }
 
-    fn run_burst<B: PlainMemory>(
+    #[inline(always)]
+    fn load_wait(&self, bus: &impl Bus, word: u32) -> u32 {
+        let base = self.regs[((word >> 21) & 31) as usize];
+        bus.load_wait(base.wrapping_add_signed(i32::from(word as i16)))
+    }
+
+    fn run_burst<const COUNT: bool, B: PlainMemory>(
         &mut self,
         bus: &mut B,
         budget: u32,
-        mut cop2: impl FnMut(&Self, &mut B, u32, u32) -> Result<Effect, Fault>,
+        probe_period: bool,
+        waits: &mut u32,
+        mut cop2: impl FnMut(&Self, &mut B, u32, u32, u32) -> Result<Effect, Fault>,
     ) -> (u32, Option<u32>) {
         if self.interrupt_pending() {
             return (0, None);
         }
-        let mut retired = if budget >= 48 {
-            self.read_only_period(bus, budget)
+        // Avoid copying every register on the short turns between MMIO reads.
+        // A taken back edge gives a second chance to prove a period below.
+        let tried_period = probe_period && budget >= 192;
+        let mut elapsed = if tried_period {
+            self.read_only_period::<COUNT>(bus, budget, waits)
         } else {
             0
         };
         // Probe at most one backward branch per device budget. A failed
         // proof leaves memory and pipeline state exactly as they were.
         let mut may_probe = true;
-        while retired < budget && self.check_address(self.pc, 3, false).is_ok() {
-            let Some(word) = bus.instruction(self.pc) else {
+        let fetch = bus.burst_reader(self.pc);
+        // A burst exits before COP0 changes privilege or handles an exception.
+        // Check alignment and the user address range with the same mask.
+        let forbidden = if self.user_mode() { 0x8000_0003 } else { 3 };
+        while elapsed < budget && self.pc & forbidden == 0 {
+            let Some(mut word) = fetch(bus, self.pc) else {
                 break;
             };
             // SLL r0,r0,0 still consumes a tick and retires a load or branch delay.
             if word == 0 {
                 let back_edge = may_probe
-                    && budget - retired > 64
+                    && budget - elapsed > 64
                     && self.delay_slot.is_some()
                     && self.next_pc < self.pc;
                 self.retire(Effect::Next);
-                retired += 1;
-                if back_edge {
-                    may_probe = false;
-                    retired += self.counted_loop(bus, budget - retired).unwrap_or(0);
+                elapsed += 1;
+                if !back_edge || self.pc & forbidden != 0 {
+                    continue;
                 }
-                continue;
+                may_probe = false;
+                // Reuse the *live* first fetch whether the loop proof succeeds
+                // or fails. No stores, callbacks or remaps intervene here.
+                let Some(first) = fetch(bus, self.pc) else {
+                    break;
+                };
+                let left = budget - elapsed;
+                if first >> 26 == 0x23
+                    && let Some(ticks) = self.counted_loop::<COUNT>(bus, left, first, waits)
+                {
+                    elapsed += ticks;
+                    continue;
+                }
+                if !tried_period {
+                    elapsed += self.read_only_period::<COUNT>(bus, left, waits);
+                    continue;
+                }
+                if first == 0 {
+                    continue;
+                }
+                word = first;
             }
             let op = word >> 26;
-            let effect = if op < 0x10 {
-                self.execute(bus, word, None)
+            // Retire effects at the individual decode sites so that the
+            // compiler can eliminate outcomes impossible for that opcode.
+            if op < 0x10 {
+                let Ok(effect) = self.burst_integer(word) else {
+                    return (elapsed, Some(word));
+                };
+                let branch = matches!(effect, Effect::Branch { .. });
+                self.retire(effect);
+                // An empty forward delay slot can retire here. Keep backward
+                // branches in the loop above so they still get their proof.
+                if branch
+                    && self.next_pc >= self.pc
+                    && budget - elapsed >= 2
+                    && self.pc & forbidden == 0
+                    && fetch(bus, self.pc) == Some(0)
+                {
+                    self.retire(Effect::Next);
+                    elapsed += 1;
+                }
             } else if matches!(op, 0x12 | 0x32 | 0x3a) {
-                cop2(self, bus, word, retired)
+                let wait = if op == 0x32 {
+                    self.load_wait(bus, word)
+                } else {
+                    0
+                };
+                // LWC2 queues a transfer at issue. Check the deadline
+                // before the port can accept it.
+                if wait >= budget - elapsed {
+                    return (elapsed, Some(word));
+                }
+                let Ok(effect) = cop2(self, bus, word, elapsed, wait) else {
+                    return (elapsed, Some(word));
+                };
+                self.retire(effect);
+                elapsed += wait;
+                if COUNT {
+                    *waits += wait;
+                }
             } else {
-                self.plain_memory(bus, word, op)
-            };
-            let Ok(effect) = effect else {
-                return (retired, Some(word));
-            };
-            self.retire(effect);
-            retired += 1;
+                let mut wait = 0;
+                let Ok(effect) = self.plain_memory(bus, word, op, &mut wait) else {
+                    return (elapsed, Some(word));
+                };
+                // Plain loads have no side effects. Stores always have zero
+                // read wait, so they can never be replayed by this exit.
+                if wait >= budget - elapsed {
+                    return (elapsed, Some(word));
+                }
+                self.retire(effect);
+                elapsed += wait;
+                if COUNT {
+                    *waits += wait;
+                }
+            }
+            elapsed += 1;
         }
-        (retired, None)
+        (elapsed, None)
     }
 
     /// Repeat a complete period only if ordinary, read-only instructions
     /// reproduce every CPU register and pipeline latch before the next event.
     /// Stores, MMIO, exceptions and coprocessor operations end the attempt.
-    fn read_only_period(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
+    #[inline(never)]
+    fn read_only_period<const COUNT: bool>(
+        &mut self,
+        bus: &mut impl PlainMemory,
+        budget: u32,
+        waits: &mut u32,
+    ) -> u32 {
         let (pc, next_pc) = (self.pc, self.next_pc);
         let registers = self.regs;
         let pending = self.pending;
         let delay = self.delay_slot;
         let hi_lo = (self.hi, self.lo);
-        for retired in 0..16 {
-            if self.check_address(self.pc, 3, false).is_err() {
-                return retired;
+        let mut elapsed = 0;
+        let mut period_wait = 0;
+        for _ in 0..16 {
+            if elapsed == budget || self.check_address(self.pc, 3, false).is_err() {
+                return elapsed;
             }
             let Some(word) = bus.instruction(self.pc) else {
-                return retired;
+                return elapsed;
             };
             let effect = match word >> 26 {
                 0..=0x0f => self.execute(bus, word, None),
-                op @ 0x20..=0x26 => self.plain_memory(bus, word, op),
-                _ => return retired,
+                op @ 0x20..=0x26 => {
+                    let mut wait = 0;
+                    let Ok(effect) = self.plain_memory(bus, word, op, &mut wait) else {
+                        return elapsed;
+                    };
+                    if wait >= budget - elapsed {
+                        return elapsed;
+                    }
+                    if COUNT {
+                        period_wait += wait;
+                        *waits += wait;
+                    }
+                    elapsed += wait;
+                    Ok(effect)
+                }
+                _ => return elapsed,
             };
             let Ok(effect) = effect else {
-                return retired;
+                return elapsed;
             };
             self.retire(effect);
+            elapsed += 1;
             if (self.pc, self.next_pc) == (pc, next_pc) {
-                let period = retired + 1;
                 if self.pending == pending
                     && self.delay_slot == delay
                     && (self.hi, self.lo) == hi_lo
                     && self.regs == registers
                 {
-                    return budget - budget % period;
+                    let laps = budget / elapsed;
+                    if COUNT {
+                        *waits += (laps - 1) * period_wait;
+                    }
+                    return laps * elapsed;
                 }
-                return period;
+                return elapsed;
             }
         }
-        16
+        elapsed
     }
 
     fn step_inner<B: Bus>(
@@ -346,6 +490,7 @@ impl Cpu {
         bus: &mut B,
         cop2: Option<&mut dyn Cop2>,
         fetched: Option<u32>,
+        wait: &mut u32,
     ) -> Step {
         if self.interrupt_pending() {
             return self.interrupt(bus, cop2);
@@ -357,7 +502,11 @@ impl Cpu {
                     .fetch32(self.pc)
                     .map_err(|fault| fault.at(Fault::InstructionBus))?,
             };
-            self.execute(bus, word, cop2)
+            let effect = self.execute(bus, word, cop2)?;
+            if matches!(word >> 26, 0x20..=0x26 | 0x32) {
+                *wait = self.load_wait(bus, word);
+            }
+            Ok(effect)
         });
         match result {
             Ok(effect) => {
@@ -406,7 +555,8 @@ impl Cpu {
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         self.delay_slot = None;
-        let previous = core::mem::take(&mut self.pending);
+        let previous = self.pending;
+        let mut pending = Load::default();
         let destination = match effect {
             Effect::Next => 0,
             Effect::Write(reg, value) => {
@@ -416,7 +566,7 @@ impl Cpu {
                 reg
             }
             Effect::Load(reg, value) => {
-                self.pending = Load { reg, value };
+                pending = Load { reg, value };
                 reg
             }
             Effect::Branch { target, link } => {
@@ -433,6 +583,7 @@ impl Cpu {
                 link
             }
         };
+        self.pending = pending;
         if previous.reg != 0 && previous.reg != destination {
             self.regs[usize::from(previous.reg & 31)] = previous.value;
         }

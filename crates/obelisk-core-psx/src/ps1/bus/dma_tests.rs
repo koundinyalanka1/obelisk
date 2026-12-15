@@ -1,3 +1,4 @@
+use crate::devices::dma::Service;
 use crate::ps1::bus::Ps1Bus;
 use cpu_r3000a::{Bus, BusFault, Width};
 
@@ -362,11 +363,71 @@ fn unsupported_gpu_modes_and_commands_do_not_report_success() {
     }
 }
 
+fn transfer_words(b: &mut Ps1Bus, deadline: u32, words: u32) {
+    assert_eq!(
+        b.step_dma_until(deadline),
+        Ok(Some(Service {
+            ticks: words,
+            steps: words
+        }))
+    );
+    b.io.advance(words).unwrap();
+    b.advance_gpu(words).unwrap();
+}
+
 #[test]
-fn mdec_dma_receives_tables_and_writes_four_tiles_into_interleaved_rows() {
-    const MDEC: u32 = 0x1f80_1820;
-    const INPUT: u32 = 0x1f80_1080;
-    const OUTPUT: u32 = INPUT + 0x10;
+fn otc_stops_before_deadlines_and_raises_irq_only_on_the_terminator() {
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 1 << 27);
+    write(&mut b, DICR, 0x00c0_0000);
+    arm(&mut b, OTC, 0x400, 16, 0x1100_0002);
+    transfer_words(&mut b, 5, 4);
+    assert_eq!(read(&mut b, 0x3f4), 0x3f0);
+    assert_eq!(read(&mut b, 0x3f0), 0);
+    transfer_words(&mut b, u32::MAX, 11);
+    assert_eq!(read(&mut b, DICR), 0x00c0_0000);
+    assert_eq!(read(&mut b, STAT) & 8, 0);
+    transfer_words(&mut b, u32::MAX, 1);
+    assert_eq!(read(&mut b, 0x3c4), 0xff_ffff);
+    assert_eq!(read(&mut b, DICR), 0xc0c0_0000);
+    assert_eq!(read(&mut b, STAT) & 8, 8);
+}
+
+#[test]
+fn otc_address_wrap_fault_occurs_on_the_first_invalid_tick() {
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 1 << 27);
+    arm(&mut b, OTC, 4, 4, 0x1100_0002);
+    transfer_words(&mut b, u32::MAX, 2);
+    assert_eq!(read(&mut b, 0), 0xff_fffc);
+    assert_eq!(read(&mut b, DICR), 0);
+    transfer_words(&mut b, u32::MAX, 1);
+    assert_eq!(read(&mut b, DICR), 0x8000_8000);
+    assert_eq!(read(&mut b, OTC + 8) & (1 << 24), 0);
+}
+
+#[test]
+fn otc_yields_as_soon_as_a_higher_priority_chopped_channel_resumes() {
+    let mut b = Ps1Bus::new().unwrap();
+    write(&mut b, DPCR, 0x0900_0800);
+    write(&mut b, GP1, 0x0400_0002);
+    arm(&mut b, GPU, 0x2000, 3, 0x1121_0101);
+    arm(&mut b, OTC, 0x400, 16, 0x1100_0002);
+    for words in [1, 1, 3, 1] {
+        transfer_words(&mut b, u32::MAX, words);
+    }
+    assert_eq!(read(&mut b, GPU), 0x2008);
+    transfer_words(&mut b, u32::MAX, 1);
+    assert_eq!(read(&mut b, GPU), 0x200c);
+    assert_eq!(read(&mut b, 0x3f4), 0x3f0);
+    assert_eq!(read(&mut b, 0x3f0), 0);
+}
+
+const MDEC: u32 = 0x1f80_1820;
+const INPUT: u32 = 0x1f80_1080;
+const OUTPUT: u32 = INPUT + 0x10;
+
+fn interleaved_mdec_transfer() -> Ps1Bus {
     let mut b = Ps1Bus::new().unwrap();
     write(&mut b, DPCR, 0x88);
     write(&mut b, DICR, 0x0083_0000);
@@ -394,6 +455,50 @@ fn mdec_dma_receives_tables_and_writes_four_tiles_into_interleaved_rows() {
     }
     write(&mut b, MDEC, 0x3800_0006);
     arm(&mut b, INPUT, 0x1000, 0x0001_0006, 0x0100_0201);
+    b
+}
+
+#[test]
+fn grouped_mdec_output_matches_single_steps_through_each_slice() {
+    let mut grouped = interleaved_mdec_transfer();
+    let mut scalar = interleaved_mdec_transfer();
+    let mut batches = 0;
+    let mut ticks = 0;
+    while read(&mut grouped, OUTPUT + 8) & (1 << 24) != 0 {
+        assert!(ticks < 160);
+        let count = match grouped.step_dma_until(19).unwrap() {
+            Some(Service { ticks, steps }) => {
+                assert_eq!(steps, ticks);
+                assert!(ticks < 19);
+                batches += usize::from(ticks > 1);
+                for _ in 0..steps {
+                    assert_eq!(scalar.step_dma(), Ok(Some(1)));
+                    scalar.io.advance(1).unwrap();
+                }
+                ticks
+            }
+            None => {
+                assert_eq!(scalar.step_dma(), Ok(None));
+                scalar.io.advance(1).unwrap();
+                1
+            }
+        };
+        ticks += count;
+        grouped.io.advance(count).unwrap();
+        for addr in [OUTPUT, OUTPUT + 4, OUTPUT + 8, MDEC + 4, DICR, STAT] {
+            assert_eq!(read(&mut grouped, addr), read(&mut scalar, addr));
+        }
+        assert_eq!(
+            &grouped.ram()[0x2ffc..0x3204],
+            &scalar.ram()[0x2ffc..0x3204]
+        );
+    }
+    assert!(batches >= 4);
+}
+
+#[test]
+fn mdec_dma_receives_tables_and_writes_four_tiles_into_interleaved_rows() {
+    let mut b = interleaved_mdec_transfer();
     run(&mut b, OUTPUT, 160);
     for y in 0..16 {
         for x in 0..16 {

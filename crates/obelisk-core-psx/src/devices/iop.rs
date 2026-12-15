@@ -1,7 +1,7 @@
 //! PS1-compatible I/O registers and peripherals on the R3000 bus.
 //! Console boards supply address translation, memory, and the DMA graphics endpoint.
 use super::cdrom::{Cdrom, Tray};
-use super::dma::{Dma, GpuPort, Register as DmaRegister};
+use super::dma::{Dma, GpuPort, Register as DmaRegister, Service, Window};
 use super::mdec::Mdec;
 use super::raster::Video;
 use super::sio::{LinkPort, Sio0};
@@ -180,12 +180,16 @@ impl IopDevices {
     /// Only valid after DMA yielded the bus. No request can become ready
     /// before a channel resumes, a peripheral event occurs or the CPU does I/O.
     pub(crate) fn idle_budget(&self) -> u32 {
-        self.timing
-            .ticks_to_event()
+        Self::peripheral_budget(&self.timing, &self.sio, &self.spu, &self.cdrom)
             .min(self.dma.ticks_to_resume())
-            .min(self.sio.ticks_to_event())
-            .min(self.spu.ticks_to_event())
-            .min(self.cdrom.ticks_to_event())
+    }
+
+    fn peripheral_budget(timing: &Timing, sio: &Sio0, spu: &Spu, cd: &Cdrom) -> u32 {
+        timing
+            .ticks_to_event()
+            .min(sio.ticks_to_event())
+            .min(spu.ticks_to_event())
+            .min(cd.ticks_to_event())
     }
 
     pub(crate) fn advance_spu(&mut self, ticks: u32) {
@@ -242,21 +246,30 @@ impl IopDevices {
         &mut self,
         ram: &mut [u8],
         gpu: &mut impl GpuPort,
-        stable_read: bool,
-    ) -> Result<Option<u32>, BusFault> {
+        stable_spu_read: bool,
+        deadline: u32,
+    ) -> Result<Option<Service>, BusFault> {
         if !self.dma.armed() {
             return Ok(None);
         }
-        let ticks = self.dma.step(
+        let service = self.dma.step_until(
             ram,
             gpu,
             &mut self.spu,
             &mut self.cdrom,
             &mut self.mdec,
-            stable_read,
+            Window {
+                stable_spu_read,
+                deadline: |spu: &Spu, cd: &Cdrom| {
+                    if deadline <= 2 {
+                        return deadline;
+                    }
+                    deadline.min(Self::peripheral_budget(&self.timing, &self.sio, spu, cd))
+                },
+            },
         )?;
         self.latch_dma_irq();
-        Ok(ticks)
+        Ok(service)
     }
     pub(crate) fn write_dma(&mut self, reg: DmaRegister, value: u32, mask: u32) {
         self.dma.write(reg, value, mask);

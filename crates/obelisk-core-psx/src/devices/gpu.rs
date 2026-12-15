@@ -888,6 +888,10 @@ impl Gpu {
         if self.fifo.is_empty() && matches!(self.regs.packet, Packet::Command) {
             self.observe_if_uncertain(lookahead::Boundary::Status);
         }
+        self.status_for_beam(beam)
+    }
+
+    pub(crate) fn status_for_beam(&self, beam: Beam) -> u32 {
         let odd = beam
             .row
             .is_some_and(|row| row ^ (self.regs.display_y & 1 != 0));

@@ -23,7 +23,7 @@ pub use pad::{Controller, Rumble, STICKS_CENTERED};
 /// byte takes 1,088.
 pub(crate) const ACK_DELAY: u32 = 1_500 - 1_088;
 /// /ACK stays low for the protocol minimum, 2 µs (psx-spx). Console pads
-/// hold it for about 100 clocks, but the model's CPU has no RAM or I/O wait
+/// hold it for about 100 clocks, but the CPU does not yet model I/O wait
 /// states, so the kernel acknowledges sooner than on a console and would
 /// catch a 100-clock pulse still low; SR bit 9 would then stay set and the
 /// next byte raise no IRQ7.

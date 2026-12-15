@@ -260,11 +260,11 @@ fn cached_gap_and_who_interlock_classes() {
             (cmd(6), wait),
             (mov(4, 4, 0), 0),
             (mov(6, 4, 29), 0),
-            (mem(false, 0), 0),
+            (mem(false, 0), 5),
         ] {
             let mut m = machine(&[cmd(op), next]);
             instruction(&mut m);
-            // LWC2 has no *GTE* wait. WHO's ~6-cycle RAM access is not modeled.
+            // WHO: LWC2 has a six-cycle RAM access but no GTE interlock.
             assert_eq!(instruction(&mut m) - 1, extra, "op={op:x} next={next:x}");
         }
     }
@@ -658,9 +658,9 @@ fn neither_a_wait_nor_a_retry_retires_a_gpr_load_twice() {
     m.cpu.set_reg(5, 0x6789);
     m.bus.write(0x100, Width::Word, 0x1234).unwrap();
     instruction(&mut m);
-    instruction(&mut m); // LW r5 pending
+    assert_eq!(instruction(&mut m), 6); // LW r5 pending
     let cost = m.step_devices() as u32;
-    assert_eq!(cost, 43);
+    assert_eq!(cost, 44 - 6);
     m.advance_time(cost);
     assert_eq!(m.cpu.reg(5), 0x6789);
     assert_eq!(instruction(&mut m), 1); // held MFC2 supersedes the LW
@@ -834,11 +834,11 @@ fn polling_after_a_timer_read_keeps_the_gte_clock_and_load_pipeline_in_step() {
     // RAM at the boundary, then compare the exit with single-step execution.
     for ticks in [6, 7, 8, 9, 126, 127, 128, 129, 1022, 1023, 1024, 1025] {
         let (mut reference, mut batched) = (make(), make());
-        for budget in [ticks, 12] {
-            for _ in 0..budget {
-                assert_eq!(instruction(&mut reference), 1);
+        for count in [ticks, 12] {
+            let mut left = 0;
+            for _ in 0..count {
+                left += u64::from(instruction(&mut reference));
             }
-            let mut left = budget;
             assert_eq!(batched.run_budget(&mut left), None);
             assert_eq!((batched.halt(), left, batched.overrun), (None, 0, 0));
             assert_eq!(
@@ -874,10 +874,10 @@ fn cop2_burst_stops_before_mmio_faults_and_busy_reads_without_creating_a_retry()
         m.cpu.set_reg(3, 27);
         let now = m.gte.now;
         assert_eq!(
-            m.cpu.run_with_cop2(&mut m.bus, 8, &mut m.gte),
-            (3, Some(boundary))
+            m.cpu.run_with_cop2(&mut m.bus, 14, &mut m.gte),
+            (8, Some(boundary))
         );
-        assert_eq!(m.gte.now, now + 3);
+        assert_eq!(m.gte.now, now + 8);
         assert_eq!(m.gte.read_data(9), 27);
         assert_eq!(m.cpu.pc(), ENTRY + 16);
         assert!(!m.gte.retry_pending());
@@ -918,5 +918,32 @@ fn burst_refetches_code_written_by_swc2_and_respects_cu2_and_cache_isolation() {
             assert_eq!(m.gte.len, 0);
             assert_eq!(m.bus.read(0x104, Width::Word), Ok(0));
         }
+    }
+}
+
+#[test]
+fn lwc2_cannot_issue_early_or_bypass_the_transfer_pipeline_at_a_deadline() {
+    let word = mem(false, 9);
+    for budget in 1..=5 {
+        let mut m = machine(&[word, 0, 0]);
+        m.bus.write(0x100, Width::Word, 13).unwrap();
+        let now = m.gte.now;
+        assert_eq!(
+            m.cpu.run_with_cop2(&mut m.bus, budget, &mut m.gte),
+            (0, Some(word))
+        );
+        assert_eq!((m.gte.now, m.gte.len), (now, 0));
+        let mut left = u64::from(budget);
+        m.run_budget(&mut left);
+        assert_eq!((left, m.overrun), (0, 6 - u64::from(budget)));
+        assert_eq!(m.gte.len, 1);
+        assert_eq!(m.gte.read_data(9), 0);
+        m.begin_field().unwrap();
+        assert_eq!(m.gte.now, now + 6);
+        assert_eq!(m.overrun, 0);
+        assert_eq!(instruction(&mut m), 1);
+        assert_eq!(m.gte.read_data(9), 0);
+        assert_eq!(instruction(&mut m), 1);
+        assert_eq!(m.gte.read_data(9), 13);
     }
 }

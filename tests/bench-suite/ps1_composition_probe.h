@@ -65,6 +65,24 @@ static uint16_t composition_pixel(unsigned x, unsigned y)
         if (x >= 40 && x < 44)
             return 2;
     }
+    if (x >= 48 && x < 64 && y >= 64 && y < 68) {
+        if (x < 49 || x >= 57)
+            return 0x4210; /* untouched halves and background */
+        unsigned i = x - 49;
+        if (y < 66) {
+            /* Raw zero preserves gray. STP black must overwrite it. */
+            static const uint16_t raw[] = { 0xc210, 0x4210, 0x8000, 0x1cf3, 0xd695, 0x7fff, 1, 0x8021 };
+            return raw[i];
+        }
+        return (28 - 3 * i) | ((4 + 2 * i) << 5) | (i << 10);
+    }
+    if (y == 72 && x >= 32 && x < 40) {
+        /* Includes both untouched sibling words after a backing VRAM fill. */
+        static const uint16_t cached[] = {
+            0x1236, 0x1247, 0x179c, 0x18ad, 0x1358, 0x1469, 0x157a, 0x168b
+        };
+        return cached[x - 32];
+    }
     /* Physical VRAM, not folded into the visible window. Check both ends of
        the read, the packed source, the direct texels and the CLUT itself. */
     if (y == 0 && x < 2)

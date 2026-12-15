@@ -694,6 +694,29 @@ def _composition_exe():
             y = 48 + abr
             stream.extend((0xE1000400 | (abr << 5), 0x2A808080,
                            _xy(x, y), _xy(x + 4, y), _xy(x, y + 1), _xy(x + 4, y + 1)))
+    # Both spans start on the high half of a word and end on the low half.
+    # The first uses raw indexed texels (including 0000 and 8000) with a
+    # deliberately black vertex color. The second has a negative red slope.
+    stream.extend((
+        0xE6000000, 0xE1000400, 0x02808080, _xy(48, 64), _xy(16, 4),
+        0x2D000000, _xy(49, 64), 0x4B3F0000, _xy(57, 64), 0x001F0008,
+        _xy(49, 66), 0, _xy(57, 66), 8,
+        0x380020E0, _xy(49, 66), 0x40A020, _xy(57, 66),
+        0x0020E0, _xy(49, 68), 0x40A020, _xy(57, 68),
+    ))
+
+    # The last sample in the first direct-color cache line is in its low
+    # word, the next in its high word. Overwrite the backing VRAM with a
+    # black fill, then fetch both *other* words from the still-live cache.
+    stream.extend((
+        0xE1000515, 0xA0000000, _xy(352, 260), _xy(8, 1),
+        0x12471236, 0x14691358, 0x168B157A, 0x18AD179C, 0x01000000,
+        0x65000000, _xy(32, 72), 0x0420, _xy(2, 1),
+        0x65000000, _xy(34, 72), 0x0426, _xy(2, 1),
+        0x02000000, _xy(352, 260), _xy(16, 1),
+        0x65000000, _xy(36, 72), 0x0422, _xy(4, 1),
+    ))
+
     # The DTH red-2 swatch dithers with neutral modulation, but not raw.
     stream.extend((0xE6000000, 0xE1000600))
     for x, command in ((32, 0x2C808080), (40, 0x2D707070)):

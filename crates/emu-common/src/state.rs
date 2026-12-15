@@ -137,7 +137,7 @@ impl<A: State, B: State> State for (A, B) {
     }
 }
 
-impl State for crate::PageRam {
+impl<const SIZE: usize> State for crate::PageRam<SIZE> {
     fn state(&mut self, stream: &mut Stream<'_>) -> Result {
         stream.bytes(self.as_mut_slice())
     }

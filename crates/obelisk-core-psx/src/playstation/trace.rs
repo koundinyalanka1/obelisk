@@ -103,10 +103,12 @@ impl Window {
         self.samples.0[self.count] = elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
         self.count += 1;
         let sum = &mut self.totals;
+        sum.cpu.ram_wait_ticks += work.cpu.ram_wait_ticks;
         sum.cpu.ordinary += work.cpu.ordinary;
         sum.cpu.scalar_retired += work.cpu.scalar_retired;
         sum.cpu.exceptions += work.cpu.exceptions;
         sum.cpu.dma_steps += work.cpu.dma_steps;
+        sum.cpu.dma_grouped_steps += work.cpu.dma_grouped_steps;
         sum.cpu.gte_wait_ticks += work.cpu.gte_wait_ticks;
         sum.cpu.plain.add(work.cpu.plain);
         sum.cpu.scalar.add(work.cpu.scalar);
@@ -148,11 +150,13 @@ impl Window {
         let firmware = identify(&machine.identity).map_or("direct-exe", |f| f.name);
         let lines = [
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=cpu ordinary={} scalar_retired={} exceptions={} dma_steps={} gte_wait_ticks={} board_us={} present_call_us={} field_p50_us={} field_p95_us={} field_p99_us={} field_max_us={} pc={:08x} halted={}",
+                "field={field} gen={generation} n={n} kind=cpu ordinary={} ram_wait_ticks={} scalar_retired={} exceptions={} dma_steps={} dma_grouped_steps={} gte_wait_ticks={} board_us={} present_call_us={} field_p50_us={} field_p95_us={} field_p99_us={} field_max_us={} pc={:08x} halted={}",
                 sum.cpu.ordinary,
+                sum.cpu.ram_wait_ticks,
                 sum.cpu.scalar_retired,
                 sum.cpu.exceptions,
                 sum.cpu.dma_steps,
+                sum.cpu.dma_grouped_steps,
                 sum.cpu.gte_wait_ticks,
                 sum.board_us,
                 sum.present_us,

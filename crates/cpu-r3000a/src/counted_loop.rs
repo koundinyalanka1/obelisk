@@ -41,7 +41,14 @@ impl Registers {
 }
 
 impl Cpu {
-    pub(super) fn counted_loop(&self, bus: &mut impl PlainMemory, budget: u32) -> Option<u32> {
+    #[inline(never)]
+    pub(super) fn counted_loop<const COUNT: bool>(
+        &self,
+        bus: &mut impl PlainMemory,
+        budget: u32,
+        first: u32,
+        waits: &mut u32,
+    ) -> Option<u32> {
         if self.pending != Load::default()
             || self.delay_slot.is_some()
             || self.next_pc != self.pc.wrapping_add(4)
@@ -50,10 +57,7 @@ impl Cpu {
         {
             return None;
         }
-        let first = bus.instruction(self.pc)?;
-        if first >> 26 != 0x23 {
-            return None;
-        }
+        debug_assert_eq!(first >> 26, 0x23);
         let address =
             self.regs[((first >> 21) & 31) as usize].wrapping_add_signed(i32::from(first as i16));
         self.check_data_address(address, 3, false).ok()?;
@@ -68,11 +72,12 @@ impl Cpu {
             varying: 0,
         };
         let mut pc = self.pc;
-        let mut ticks = 0;
+        let mut instructions = 0;
+        let mut wait = 0;
         // First iteration at which an equality guard would change, for either
         // direction. One complete lap below establishes the actual direction.
         let (mut up, mut down) = (u32::MAX, u32::MAX);
-        while ticks < 32 {
+        while instructions < 32 {
             let fetch = |bus: &_, pc| self.loop_instruction(bus, pc, counter_id);
             let word = fetch(bus, pc)?;
             let op = word >> 26;
@@ -82,7 +87,7 @@ impl Cpu {
             let b = regs.read(rt);
             let imm = i32::from(word as i16);
             pc = pc.wrapping_add(4);
-            ticks += 1;
+            instructions += 1;
             match op {
                 0 if word == 0 => {}
                 0 if matches!(word & 63, 0x2a | 0x2b) && !a.varying && !b.varying => {
@@ -120,7 +125,8 @@ impl Cpu {
                             return None;
                         }
                         pc = pc.wrapping_add(4);
-                        ticks += 1;
+                        instructions += 1;
+                        wait += bus.load_wait(addr);
                         let bytes = bus.ram_word_mut(addr)?;
                         regs.write(
                             rt,
@@ -154,7 +160,7 @@ impl Cpu {
                     } else {
                         pc.wrapping_add(4)
                     };
-                    ticks += 1;
+                    instructions += 1;
                 }
                 _ => return None,
             }
@@ -168,12 +174,16 @@ impl Cpu {
                     u32::MAX => down,
                     _ => return None,
                 };
+                let ticks = instructions + wait;
                 let laps = limit.min(budget / ticks);
                 if laps < 2 {
                     return None;
                 }
                 *bus.ram_word_mut(address)? =
                     initial.wrapping_add(delta.wrapping_mul(laps)).to_le_bytes();
+                if COUNT {
+                    *waits += wait * laps;
+                }
                 return Some(ticks * laps);
             }
         }

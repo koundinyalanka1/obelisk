@@ -1089,8 +1089,8 @@ mod diagnostic_tests {
         let i = |op: u32, rs: u32, rt: u32, imm: i32| {
             (op << 26) | (rs << 21) | (rt << 16) | (imm as u32 & 0xffff)
         };
-        let (lui, ori, addiu, andi, xori, beq, bne, lhu, lbu, lw, sb, sh, sw) = (
-            0x0f, 0x0d, 0x09, 0x0c, 0x0e, 0x04, 0x05, 0x25, 0x24, 0x23, 0x28, 0x29, 0x2b,
+        let (lui, ori, addiu, andi, beq, bne, lhu, lbu, lw, sb, sh, sw) = (
+            0x0f, 0x0d, 0x09, 0x0c, 0x04, 0x05, 0x25, 0x24, 0x23, 0x28, 0x29, 0x2b,
         );
         let (io, ram, motor, t0, t1, t2, t3) = (16, 17, 18, 8, 9, 10, 11);
         let mut p = vec![
@@ -1105,17 +1105,10 @@ mod diagnostic_tests {
         ];
         let top = p.len();
         let back_to = |p: &Vec<u32>, target: usize| target as i32 - p.len() as i32 - 1;
-        // Each VBlank flips the motor byte between 0 and 1.
-        p.extend([
-            i(lhu, io, t1, 0x070),
-            0,
-            i(andi, t1, t1, 1),
-            i(beq, t1, 0, 4),
-            0,
-            i(xori, motor, motor, 1),
-            i(addiu, 0, t1, !1),
-            i(sh, io, t1, 0x070),
-        ]);
+        // Sample a field-stable motor request. A serial transaction can
+        // straddle VBlank, so toggling in the guest's IRQ polling loop can
+        // otherwise miss the frontend's end-of-field sample.
+        p.extend([i(lw, ram, motor, 0x118), 0]);
         // 42h with 40h and the motor byte: the one-motor method.
         p.extend([i(addiu, 0, t0, 0x1003), i(sh, io, t0, 0x04a)]);
         for k in 0..9 {
@@ -1188,12 +1181,14 @@ mod diagnostic_tests {
         };
         let ports = Ports([device_subclass(DEVICE_ANALOG, 1), DEVICE_JOYPAD]);
         let token = session.generation();
-        for _ in 0..4 {
+        for motor in [1u8, 0, 1, 0] {
+            unsafe { ram.add(0x118).write(motor) };
             session.run(cb, ports, token);
         }
         let (polls, queries, rumbles) = (word(0x114), QUERIES.load(Relaxed), RUMBLES.load(Relaxed));
         ALLOCATIONS.set(Some(0));
-        for _ in 0..4 {
+        for motor in [1u8, 0, 1, 0] {
+            unsafe { ram.add(0x118).write(motor) };
             session.run(cb, ports, token);
         }
         assert_eq!(ALLOCATIONS.replace(None), Some(0));

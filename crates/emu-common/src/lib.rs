@@ -9,21 +9,22 @@ use std::slice;
 
 const RAM_ALIGNMENT: usize = 64 * 1024;
 
-pub struct PageRam {
+/// Page-aligned, fixed-size guest storage. The allocator may refuse the
+/// request, but the size of a successful allocation cannot change.
+pub struct PageRam<const SIZE: usize> {
     base: NonNull<u8>,
-    layout: Layout,
 }
 
-unsafe impl Send for PageRam {}
+unsafe impl<const SIZE: usize> Send for PageRam<SIZE> {}
 
-impl PageRam {
-    pub fn new(len: usize) -> Option<Self> {
-        if len == 0 {
+impl<const SIZE: usize> PageRam<SIZE> {
+    pub fn new() -> Option<Self> {
+        if SIZE == 0 {
             return None;
         }
-        let layout = Layout::from_size_align(len, RAM_ALIGNMENT).ok()?;
+        let layout = Layout::from_size_align(SIZE, RAM_ALIGNMENT).ok()?;
         let base = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(Self { base, layout })
+        Some(Self { base })
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
@@ -31,18 +32,20 @@ impl PageRam {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.layout.size()) }
+        unsafe { slice::from_raw_parts(self.base.as_ptr(), SIZE) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.layout.size()) }
+        unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), SIZE) }
     }
 }
 
-impl Drop for PageRam {
+impl<const SIZE: usize> Drop for PageRam<SIZE> {
     fn drop(&mut self) {
+        // Construction checked this exact layout before allocating.
+        let layout = Layout::from_size_align(SIZE, RAM_ALIGNMENT).expect("valid RAM layout");
         unsafe {
-            dealloc(self.base.as_ptr(), self.layout);
+            dealloc(self.base.as_ptr(), layout);
         }
     }
 }
@@ -53,7 +56,7 @@ mod tests {
 
     #[test]
     fn ram_is_contiguous_zeroed_and_stays_aligned_when_moved() {
-        let ram = PageRam::new(2 << 20).unwrap();
+        let ram = PageRam::<{ 2 << 20 }>::new().unwrap();
         let ptr = ram.as_slice().as_ptr();
         assert_eq!(ptr.align_offset(RAM_ALIGNMENT), 0);
         assert!(ram.as_slice().iter().all(|&b| b == 0));
@@ -62,6 +65,7 @@ mod tests {
         assert_eq!(moved.as_slice().as_ptr(), ptr);
         assert_eq!(moved.as_slice().len(), 2 << 20);
         assert_eq!(moved.as_slice().last(), Some(&7));
-        assert!(PageRam::new(usize::MAX).is_none());
+        assert!(PageRam::<0>::new().is_none());
+        assert!(PageRam::<{ usize::MAX }>::new().is_none());
     }
 }

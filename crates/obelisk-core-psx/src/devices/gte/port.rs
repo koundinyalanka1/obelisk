@@ -1,7 +1,7 @@
 //! Cached-instruction GTE interlocks in guest system ticks, not host time.
-//! CPU writes land three ticks after issue. Reads and subsequent commands
+//! CPU transfers land three ticks after the data is available. Reads and subsequent commands
 //! wait for the command, not the transfer queue. Ordinary CPU/DMA clocks can
-//! therefore cover a wait. No instruction-cache fill or memory-bus timing.
+//! therefore cover a wait. LWC2 includes the CPU bus wait.
 
 use super::{FLAG, Gte, flags};
 use cpu_r3000a::{Bus, BusFault, Cop2, Cpu, Step, Width};
@@ -172,11 +172,11 @@ impl<B: Bus> Bus for Fetched<'_, B> {
 }
 
 impl GtePort {
-    fn enqueue(&mut self, reg: u8, value: u32) {
-        // At most one transfer instruction can issue per system tick. The
-        // oldest transfer commits before another instruction issues at t+3.
+    fn enqueue(&mut self, reg: u8, value: u32, wait: u32) {
+        // A memory wait also delays the next CPU issue, so at most one
+        // transfer enters the three-stage pipeline per tick, in order.
         debug_assert!(self.len < WRITE_DELAY);
-        let at = self.now + WRITE_DELAY as u64;
+        let at = self.now + u64::from(wait) + WRITE_DELAY as u64;
         self.writes[(self.head + self.len) % WRITE_DELAY] = Transfer { at, reg, value };
         self.len += 1;
         self.next = self.next.min(at);
@@ -331,7 +331,11 @@ impl Cop2 for GtePort {
     }
 
     fn write_data(&mut self, index: u8, value: u32) {
-        self.enqueue(index, value);
+        self.enqueue(index, value, 0);
+    }
+
+    fn load_data(&mut self, index: u8, value: u32, wait: u32) {
+        self.enqueue(index, value, wait);
     }
 
     fn read_control(&self, index: u8) -> u32 {
@@ -339,7 +343,7 @@ impl Cop2 for GtePort {
     }
 
     fn write_control(&mut self, index: u8, value: u32) {
-        self.enqueue(32 + index, value);
+        self.enqueue(32 + index, value, 0);
     }
 
     fn command(&mut self, word: u32) -> bool {

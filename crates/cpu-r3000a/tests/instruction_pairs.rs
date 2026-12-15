@@ -411,3 +411,80 @@ fn a_store_through_a_ram_mirror_can_change_the_loop_instruction() {
     assert_eq!(mem.bytes, reference.bytes);
     assert_eq!(snapshot(&mut batch), snapshot(&mut scalar));
 }
+
+#[test]
+fn special_decode_observes_an_in_burst_store_and_a_changed_delay_slot() {
+    // Initially OR r3,r1,r2. A guest store replaces that word with SUBU
+    // and another store replaces the branch delay slot with a NOP.
+    let program = [
+        0x0022_1825, // or r3,r1,r2
+        0xac04_0000, // sw r4,0(zero)
+        0x14a0_fffd, // bne r5,zero,0
+        0x24a5_ffff, // addiu r5,r5,-1
+        0xac00_000c, // sw zero,12(zero)
+        0x1000_fffa, // b 0
+        0,
+    ];
+    for budget in [
+        1, 3, 4, 5, 8, 11, 12, 17, 47, 48, 65, 96, 191, 192, 193, 384,
+    ] {
+        let machine = || {
+            let mut cpu = Cpu::new(0);
+            cpu.set_reg(1, 15);
+            cpu.set_reg(2, 4);
+            cpu.set_reg(4, 0x0022_1823);
+            cpu.set_reg(5, 1);
+            (cpu, Ram::with_words(0, &program))
+        };
+        let (mut batched, mut ram) = machine();
+        let (mut scalar, mut reference) = machine();
+        assert_eq!(batched.run_plain(&mut ram, budget), budget);
+        for _ in 0..budget {
+            assert_eq!(scalar.step(&mut reference), Step::Retired);
+        }
+        assert_eq!(batched.reg(3), if budget >= 5 { 11 } else { 15 });
+        assert_eq!(ram.bytes, reference.bytes);
+        assert_eq!(snapshot(&mut batched), snapshot(&mut scalar), "{budget}");
+    }
+}
+
+#[test]
+fn colliding_special_words_use_their_own_registers_and_function() {
+    // Both SPECIAL words fold to index 142. Each must replace the other.
+    compare_prefixes(
+        &[
+            0x2402_0123, // addiu r2,zero,0x123
+            0x2403_0005, // addiu r3,zero,5
+            0x2407_0001, // addiu r7,zero,1
+            0x0063_3823, // subu r7,r3,r3
+            0x0043_1027, // nor r2,r2,r3
+            0x0063_3823, // subu r7,r3,r3
+        ],
+        6,
+    );
+}
+
+#[test]
+fn direct_and_cached_register_ops_preserve_load_and_branch_delays() {
+    for rd in [0, 2, 3, 31] {
+        for shift in [0, 1, 31] {
+            for function in [0x00, 0x02, 0x03, 0x21, 0x23, 0x25] {
+                let fields = if function < 4 { shift << 6 } else { 3 << 21 };
+                let op = fields | (2 << 16) | (rd << 11) | function;
+                compare_prefixes(
+                    &[
+                        0x2402_8001, // seed negative r2
+                        0x2403_0007, // seed r3
+                        0x8c02_0100, // load into a source, possibly the destination
+                        op,
+                        0x1000_0002, // take the branch with the same op in its delay slot
+                        op,
+                        0x0000_000d,
+                        0x0043_2021, // addu r4,r2,r3
+                    ],
+                    6,
+                );
+            }
+        }
+    }
+}

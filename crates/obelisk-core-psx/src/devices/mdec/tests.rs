@@ -72,6 +72,44 @@ fn all_depths_and_signed_colour_with_programmed_dc_gain() {
 }
 
 #[test]
+fn dma_prefix_matches_individual_reads_in_every_depth() {
+    for command in [0x2000_0001, 0x2c00_0001, 0x3000_0006, 0x3e00_0006] {
+        let setup = || {
+            let mut mdec = Mdec::new();
+            tables(&mut mdec, |i| if i < 8 { 0x4000 } else { 0 });
+            mdec.control(0x6000_0000);
+            mdec.write(command).unwrap();
+            for value in [16, -16, 0, 16, 32, -32]
+                .into_iter()
+                .take((command & 0xffff) as usize)
+            {
+                mdec.write(dc(value)).unwrap();
+            }
+            mdec
+        };
+        let mut scalar = setup();
+        let mut grouped = setup();
+        let mut batches = 0;
+        while grouped.dma_out() {
+            let moved = grouped.drain_dma(11, |offset, value| {
+                assert_eq!(scalar.dma_offset(), offset);
+                assert_eq!(scalar.read(), Ok(value));
+                true
+            });
+            if moved == 0 {
+                assert_eq!(grouped.read(), scalar.read());
+            } else {
+                batches += 1;
+                assert!((2..=11).contains(&moved));
+            }
+            assert_eq!(grouped.status(), scalar.status());
+        }
+        assert!(batches > 0);
+        assert!(!scalar.dma_out());
+    }
+}
+
+#[test]
 fn signed_ac_skips_use_scan_order_and_qzero_uses_linear_order() {
     let mut mdec = Mdec::new();
     // This matrix scales the coefficient plane by 1/16 and leaves its axes intact.

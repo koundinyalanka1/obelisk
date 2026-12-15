@@ -17,6 +17,10 @@ pub trait Cop2 {
 
     fn read_data(&self, index: u8) -> u32;
     fn write_data(&mut self, index: u8, value: u32);
+    /// LWC2 starts the register transfer when its bus data arrives.
+    fn load_data(&mut self, index: u8, value: u32, _wait: u32) {
+        self.write_data(index, value);
+    }
     fn read_control(&self, index: u8) -> u32;
     fn write_control(&mut self, index: u8, value: u32);
 
@@ -34,7 +38,7 @@ pub trait TimedCop2: Cop2 {
 }
 
 impl Cpu {
-    /// Like run_plain_until_scalar, but advance COP2 by exactly the retired
+    /// Like run_plain_until_scalar, but advance COP2 by exactly the elapsed
     /// ticks. The caller advances the remaining devices separately. Stop
     /// before interlocks, MMIO, traps and any unhandled instruction.
     pub fn run_with_cop2(
@@ -43,13 +47,34 @@ impl Cpu {
         budget: u32,
         port: &mut impl TimedCop2,
     ) -> (u32, Option<u32>) {
+        self.run_with_cop2_probe::<false>(bus, budget, port, true, &mut 0)
+    }
+
+    /// The board may omit a speculative read-only period check when a
+    /// scalar instruction just interrupted the instruction stream.
+    /// With COUNT enabled, add memory stall ticks to waits so the board
+    /// can report the instruction count independently of elapsed time.
+    pub fn run_with_cop2_probe<const COUNT: bool>(
+        &mut self,
+        bus: &mut impl PlainMemory,
+        budget: u32,
+        port: &mut impl TimedCop2,
+        probe_period: bool,
+        waits: &mut u32,
+    ) -> (u32, Option<u32>) {
         let mut elapsed = 0;
-        let result = self.run_burst(bus, budget, |cpu, bus, word, retired| {
-            // Commit delayed transfers and results up to the issue tick.
-            port.advance(retired - elapsed);
-            elapsed = retired;
-            cpu.burst_cop2(bus, word, port)
-        });
+        let result = self.run_burst::<COUNT, _>(
+            bus,
+            budget,
+            probe_period,
+            waits,
+            |cpu, bus, word, issued_at, wait| {
+                // Commit delayed transfers and results up to the issue tick.
+                port.advance(issued_at - elapsed);
+                elapsed = issued_at;
+                cpu.burst_cop2(bus, word, port, wait)
+            },
+        );
         port.advance(result.0 - elapsed);
         result
     }
@@ -59,6 +84,7 @@ impl Cpu {
         bus: &mut impl PlainMemory,
         word: u32,
         port: &mut impl TimedCop2,
+        wait: u32,
     ) -> Result<Effect, Fault> {
         let op = word >> 26;
         let rs = ((word >> 21) & 31) as u8;
@@ -82,7 +108,8 @@ impl Cpu {
         if store {
             *bytes = port.read_data(rt).to_le_bytes();
         } else {
-            port.write_data(rt, u32::from_le_bytes(*bytes));
+            let value = u32::from_le_bytes(*bytes);
+            port.load_data(rt, value, wait);
         }
         Ok(Effect::Next)
     }
@@ -114,7 +141,7 @@ impl Cpu {
                 }
             } else {
                 let value = bus.read(addr, Width::Word)?;
-                cop2.write_data(rt, value);
+                cop2.load_data(rt, value, bus.load_wait(addr));
             }
             return Ok(Effect::Next);
         }

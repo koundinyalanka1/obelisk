@@ -14,6 +14,9 @@ mod dma_tests;
 #[cfg(test)]
 mod tests;
 
+// PSX-SPX CPU specifications, multiply scheduling example: a main RAM
+// read takes six cycles. The CPU already charges the issue tick.
+const RAM_LOAD_WAIT: u32 = 6 - 1;
 pub(crate) const SCRATCH_BASE: u32 = 0x1f80_0000;
 pub(crate) const SCRATCH_SIZE: usize = 1024;
 const GP0: u32 = 0x1f80_1810;
@@ -92,7 +95,7 @@ fn read_le(data: &[u8], offset: usize, len: usize) -> Result<u32, BusFault> {
 }
 
 pub(crate) struct Ps1Bus {
-    ram: PageRam,
+    ram: PageRam<RAM_SIZE>,
     scratch: Box<[u8; SCRATCH_SIZE]>,
     /// The firmware ROM of a firmware boot; a direct boot has none.
     bios: Option<Box<[u8]>>,
@@ -112,7 +115,7 @@ pub(crate) struct Ps1Bus {
 impl Ps1Bus {
     pub(crate) fn new() -> Option<Self> {
         Some(Self {
-            ram: PageRam::new(RAM_SIZE)?,
+            ram: PageRam::<RAM_SIZE>::new()?,
             scratch: Box::new([0; SCRATCH_SIZE]),
             bios: None,
             reset_video: Video::RESET,
@@ -292,13 +295,25 @@ impl Ps1Bus {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn step_dma(&mut self) -> Result<Option<u32>, BusFault> {
+        Ok(self.step_dma_until(1)?.map(|s| s.ticks))
+    }
+
+    pub(super) fn step_dma_until(
+        &mut self,
+        left: u32,
+    ) -> Result<Option<crate::devices::dma::Service>, BusFault> {
         let stable_read = self.control[5] & 0x0f00_0000 != 0;
-        let ticks = self
-            .io
-            .step_dma(self.ram.as_mut_slice(), &mut self.gpu, stable_read)?;
+        let deadline = left.min(self.gpu.ticks_to_event());
+        let service = self.io.step_dma(
+            self.ram.as_mut_slice(),
+            &mut self.gpu,
+            stable_read,
+            deadline,
+        )?;
         self.latch_gpu_irq();
-        Ok(ticks)
+        Ok(service)
     }
 
     fn memory_mut(&mut self, target: Target, len: usize) -> Result<&mut [u8], BusFault> {
@@ -419,46 +434,96 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
         if pc & 3 != 0 {
             return None;
         }
+        // Every supported DRAM configuration maps the first RAM_SIZE
+        // bytes in KUSEG and KSEG0. Leave the low exception and A0/B0/C0
+        // call vectors to the decoder, including when there is no BIOS.
+        let direct = pc & 0x7fff_ffff;
+        if (0xc4..RAM_SIZE as u32).contains(&direct) {
+            let (words, _) = self.ram().as_chunks::<4>();
+            return Some(u32::from_le_bytes(words[direct as usize >> 2]));
+        }
         let address = pc & 0x1fff_ffff;
         // KUSEG's direct window and the KSEG0/KSEG1 aliases are executable.
         if pc >= 0x2000_0000 && !(0x8000_0000..0xc000_0000).contains(&pc) {
             return None;
         }
-        let (bytes, offset) = if address < self.ram_window {
+        if address < self.ram_window {
             let offset = (address as usize) & (RAM_SIZE - 1);
             // A direct boot has no BIOS handler behind the three call vectors.
-            if self.bios.is_none() && matches!(offset, 0xa0 | 0xb0 | 0xc0) {
+            if matches!(offset, 0xa0 | 0xb0 | 0xc0) && self.bios.is_none() {
                 return None;
             }
-            (self.ram(), offset)
-        } else if (BIOS_BASE..BIOS_BASE + 512 * 1024).contains(&address) {
-            (self.bios.as_deref()?, (address - BIOS_BASE) as usize)
-        } else {
+            // An aligned guest PC names one complete little-endian word.
+            // Read live RAM so guest stores through another alias take effect.
+            let (words, _) = self.ram().as_chunks::<4>();
+            return Some(u32::from_le_bytes(words[offset >> 2]));
+        }
+        if !(BIOS_BASE..BIOS_BASE + 512 * 1024).contains(&address) {
             return None;
-        };
+        }
+        let offset = (address - BIOS_BASE) as usize;
+        let rom = self.bios.as_deref()?;
         Some(u32::from_le_bytes(
-            bytes.get(offset..offset + 4)?.try_into().ok()?,
+            rom.get(offset..offset + 4)?.try_into().ok()?,
         ))
     }
 
     #[inline]
+    fn burst_reader(&self, pc: u32) -> impl Fn(&Self, u32) -> Option<u32> + use<> {
+        // Every mapped RAM bank consists of complete 2 MiB mirrors. The
+        // title may overwrite instructions, but cannot remap DRAM in a burst.
+        // A boot without firmware must preserve the three BIOS call traps.
+        const MASK: u32 = !(RAM_SIZE as u32 - 1);
+        let tag = if self.bios.is_some() && self.ram_offset(pc).is_some() {
+            pc & MASK
+        } else {
+            u32::MAX
+        };
+        move |bus, addr| {
+            if addr & (MASK | 3) == tag {
+                let offset = addr as usize & (RAM_SIZE - 1);
+                let bytes = bus.ram().get(offset..)?.first_chunk()?;
+                Some(u32::from_le_bytes(*bytes))
+            } else {
+                cpu_r3000a::PlainMemory::instruction(bus, addr)
+            }
+        }
+    }
+
+    #[inline]
     fn ram_word_mut(&mut self, address: u32) -> Option<&mut [u8; 4]> {
+        self.timed_word(address).map(|(bytes, _)| bytes)
+    }
+
+    #[inline]
+    fn timed_word(&mut self, address: u32) -> Option<(&mut [u8; 4], u32)> {
         if let Some(offset) = self.ram_offset(address) {
-            return self.ram_mut().get_mut(offset..)?.first_chunk_mut();
+            return Some((
+                self.ram_mut().get_mut(offset..)?.first_chunk_mut()?,
+                RAM_LOAD_WAIT,
+            ));
         }
         let offset = (address & !0x8000_0000).wrapping_sub(SCRATCH_BASE) as usize;
         if offset < SCRATCH_SIZE && self.cache_control & SCRATCH_ENABLE == SCRATCH_ENABLE {
-            return self.scratch.get_mut(offset..)?.first_chunk_mut();
+            return Some((self.scratch.get_mut(offset..)?.first_chunk_mut()?, 0));
         }
         None
     }
 
-    #[inline]
+    #[inline(never)]
     fn stable_load(&self, address: u32, width: Width) -> Option<u32> {
         if !matches!(address >> 29, 0 | 4 | 5) {
             return None;
         }
-        self.io.stable_load(address & 0x1fff_ffff, width)
+        let physical = address & 0x1fff_ffff;
+        // The geometry clock fixes readiness until the GPU deadline. A
+        // command write, DMA or display edge ends the burst first. Exact
+        // texture timing can require an observation and stays scalar.
+        #[cfg(feature = "geometry-timing")]
+        if physical == GP1 && width == Width::Word {
+            return Some(self.gpu.status_for_beam(self.io.timing.stable_beam()?));
+        }
+        self.io.stable_load(physical, width)
     }
 
     #[inline]
@@ -473,6 +538,15 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
 }
 
 impl Bus for Ps1Bus {
+    #[inline]
+    fn load_wait(&self, addr: u32) -> u32 {
+        if self.ram_offset(addr).is_some() {
+            RAM_LOAD_WAIT
+        } else {
+            0
+        }
+    }
+
     fn fetch32(&mut self, addr: u32) -> Result<u32, BusFault> {
         if let Some(word) = cpu_r3000a::PlainMemory::instruction(self, addr) {
             return Ok(word);

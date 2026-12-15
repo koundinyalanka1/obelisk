@@ -154,6 +154,14 @@ impl Timing {
         self.raster.beam()
     }
 
+    /// The next timing deadline is at or before the next horizontal edge.
+    /// Only the active interval is guaranteed to stay on one line: HBlank
+    /// can wrap the line origin without producing another blanking event.
+    #[cfg(feature = "geometry-timing")]
+    pub(crate) fn stable_beam(&self) -> Option<Beam> {
+        (!self.raster.hblank()).then(|| self.raster.beam())
+    }
+
     /// Hands GP1(06h)-(08h) to the raster for the next field. The time
     /// already elapsed must cross any field start under the old settings.
     pub(crate) fn set_video(&mut self, video: Video) {
@@ -209,6 +217,47 @@ mod tests {
 
     fn at_line(line: u64) -> u32 {
         (line * 6_825 * 225_792).div_ceil(715_909) as u32
+    }
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn stable_beam_expires_before_any_change_of_row_or_field() {
+        let mut t = Timing::new(Video::RESET);
+        let mut eager = Timing::new(Video::RESET);
+        let mut active = 0;
+        let mut blank = 0;
+        for mode in [0x20, 0x24, 0x2c, 0x08, 0] {
+            let video = Video {
+                mode,
+                ..Video::RESET
+            };
+            t.set_video(video);
+            eager.set_video(video);
+            for _ in 0..1800 {
+                let duration = t.ticks_to_event();
+                let start = t.stable_beam();
+                if start.is_some() {
+                    active += 1;
+                } else {
+                    blank += 1;
+                }
+                // A later burst can start with ticks still queued. Compare
+                // both sides of a split against an eagerly flushed raster.
+                for step in [duration / 2, (duration - 1) / 2] {
+                    t.advance(step);
+                    eager.advance(step);
+                    assert_eq!(t.stable_beam(), start);
+                    let current = eager.beam();
+                    if let Some(beam) = start {
+                        assert_eq!(beam, current);
+                    }
+                }
+                t.advance(1);
+                eager.advance(1);
+                assert_eq!(t.beam(), eager.beam());
+            }
+        }
+        assert!(blank > 1000 && active > 1000);
     }
 
     #[test]

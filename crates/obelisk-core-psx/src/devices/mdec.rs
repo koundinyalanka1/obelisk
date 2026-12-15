@@ -221,6 +221,22 @@ impl Mdec {
         ((row as i32 - 7 * right as i32) * row_words as i32) * 4
     }
 
+    /// Consume only buffered output. The last read runs the decoder and
+    /// can change both request lines, so it belongs to the scalar path.
+    /// A rejected destination must leave the next word unconsumed.
+    pub(super) fn drain_dma(&mut self, limit: u32, mut write: impl FnMut(i32, u32) -> bool) -> u32 {
+        let count = limit.min(self.words.saturating_sub(self.cursor + 1) as u32);
+        if count < 2 {
+            return 0;
+        }
+        let mut moved = 0;
+        while moved < count && write(self.dma_offset(), self.output[self.cursor]) {
+            self.cursor += 1;
+            moved += 1;
+        }
+        moved
+    }
+
     pub(crate) fn read(&mut self) -> Result<u32, BusFault> {
         if !self.output_ready() {
             return Err(BusFault::Unsupported);

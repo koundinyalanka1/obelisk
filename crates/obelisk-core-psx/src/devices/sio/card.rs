@@ -32,7 +32,7 @@ const END_BAD_CHECKSUM: u8 = 0x4e;
 const END_BAD_SECTOR: u8 = 0xff;
 
 pub(crate) struct Card {
-    image: PageRam,
+    image: PageRam<CARD_SIZE>,
     flag: u8,
     /// Bytes exchanged since /CS fell; `None` while the card is silent.
     step: Option<u8>,
@@ -50,7 +50,7 @@ pub(crate) struct Card {
 impl Card {
     /// A freshly inserted, formatted, empty card.
     pub(crate) fn new() -> Option<Self> {
-        let mut image = PageRam::new(CARD_SIZE)?;
+        let mut image = PageRam::<CARD_SIZE>::new()?;
         format(image.as_mut_slice());
         Some(Self {
             image,

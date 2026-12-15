@@ -113,6 +113,50 @@ impl Channel {
         self.chcr & 1 != 0
     }
 
+    fn mdec_address(&self, offset: i32) -> u32 {
+        self.addr
+            .wrapping_add_signed(if self.chcr & 2 != 0 { -offset } else { offset })
+            & ADDRESS_MASK
+    }
+
+    fn next_address(&self) -> u32 {
+        self.addr
+            .wrapping_add_signed(if self.chcr & 2 != 0 { -4 } else { 4 })
+            & ADDRESS_MASK
+    }
+
+    /// Only OTC and decoded output can write RAM without changing a request.
+    /// Leave the last word before refill, completion or an event to the
+    /// single-word path. An invalid address faults on its own tick.
+    fn write_prefix(&mut self, ram: &mut [u8], port: Port, mdec: &mut Mdec, limit: u32) -> u32 {
+        let count = (limit - 1).min(self.remaining - 1);
+        let moved = match port {
+            Port::Otc => {
+                let mut moved = 0;
+                while moved < count {
+                    let Some(word) = ram_word(ram, self.addr) else {
+                        break;
+                    };
+                    self.addr = self.next_address();
+                    *word = self.addr.to_le_bytes();
+                    moved += 1;
+                }
+                moved
+            }
+            Port::MdecOut => mdec.drain_dma(count, |offset, value| {
+                let Some(word) = ram_word(ram, self.mdec_address(offset)) else {
+                    return false;
+                };
+                *word = value.to_le_bytes();
+                self.addr = self.next_address();
+                true
+            }),
+            _ => unreachable!(),
+        };
+        self.remaining -= moved;
+        moved
+    }
+
     fn mode(&self) -> Result<Mode, BusFault> {
         if self.chcr & (1 << 29) != 0 || (self.chcr & (1 << 8) != 0 && self.chcr & 0x600 != 0) {
             return Err(BusFault::Unsupported);
@@ -124,6 +168,25 @@ impl Channel {
             _ => Err(BusFault::Unsupported),
         }
     }
+}
+
+/// Most service turns move one word. A list header can take several
+/// ticks, and a run of RAM writes performs one step per tick.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Service {
+    pub(crate) ticks: u32,
+    pub(crate) steps: u32,
+}
+
+impl Service {
+    fn single(ticks: u32) -> Self {
+        Self { ticks, steps: 1 }
+    }
+}
+
+pub(crate) struct Window<F> {
+    pub(crate) stable_spu_read: bool,
+    pub(crate) deadline: F,
 }
 
 pub(crate) struct Dma {
@@ -216,6 +279,22 @@ impl Dma {
 
     fn enabled(&self, port: Port) -> bool {
         self.dpcr & (8 << (4 * port.number())) != 0 && self.channels[port as usize].chcr & BUSY != 0
+    }
+
+    // Only the channel that won arbitration may consume more than one
+    // bus tick. Avoid polling every peripheral on CPU grants, blocked
+    // requests, list nodes and ordinary single-word DMA.
+    fn write_limit(&self, port: Port, deadline: impl FnOnce() -> u32) -> u32 {
+        let channel = &self.channels[port as usize];
+        if (port == Port::Otc || (port == Port::MdecOut && channel.remaining >= 3))
+            && channel.chcr & (1 << 8) == 0
+        {
+            let left = deadline();
+            if left > 2 {
+                return left.min(self.ticks_to_resume());
+            }
+        }
+        0
     }
 
     fn update_armed(&mut self) {
@@ -339,6 +418,7 @@ impl Dma {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         ram: &mut [u8],
@@ -348,12 +428,30 @@ impl Dma {
         mdec: &mut Mdec,
         stable_spu_read: bool,
     ) -> Result<Option<u32>, BusFault> {
+        let window = Window {
+            stable_spu_read,
+            deadline: |_: &Spu, _: &Cdrom| 1,
+        };
+        self.step_until(ram, gpu, spu, cd, mdec, window)
+            .map(|s| s.map(|v| v.ticks))
+    }
+
+    pub(crate) fn step_until(
+        &mut self,
+        ram: &mut [u8],
+        gpu: &mut impl GpuPort,
+        spu: &mut Spu,
+        cd: &mut Cdrom,
+        mdec: &mut Mdec,
+        window: Window<impl FnOnce(&Spu, &Cdrom) -> u32>,
+    ) -> Result<Option<Service>, BusFault> {
         if core::mem::take(&mut self.cpu_turn) {
             return Ok(None);
         }
         let Some(port) = self.select(gpu, spu, cd, mdec) else {
             return Ok(None);
         };
+        let limit = self.write_limit(port, || (window.deadline)(spu, cd));
         let ch = &mut self.channels[port as usize];
         let mode = ch.mode()?;
         if matches!(port, Port::MdecIn | Port::MdecOut)
@@ -364,7 +462,8 @@ impl Dma {
         if port == Port::Cd && (ch.reads_ram() || mode == Mode::List) {
             return Err(BusFault::Unsupported);
         }
-        if port == Port::Spu && (mode == Mode::List || (!ch.reads_ram() && !stable_spu_read)) {
+        if port == Port::Spu && (mode == Mode::List || (!ch.reads_ram() && !window.stable_spu_read))
+        {
             return Err(BusFault::Unsupported);
         }
         if ch.remaining == 0 {
@@ -373,14 +472,14 @@ impl Dma {
             if mode == Mode::List {
                 let Some(word) = ram_word(ram, ch.addr) else {
                     self.bus_error(port);
-                    return Ok(Some(1));
+                    return Ok(Some(Service::single(1)));
                 };
                 let header = u32::from_le_bytes(*word);
                 ch.next_node = header & ADDRESS_MASK;
                 ch.remaining = header >> 24;
                 ch.addr = (ch.addr + 4) & ADDRESS_MASK;
                 if ch.remaining != 0 {
-                    return Ok(Some(LIST_HEADER_TICKS));
+                    return Ok(Some(Service::single(LIST_HEADER_TICKS)));
                 }
                 let ticks = if ch.next_node == ADDRESS_MASK {
                     LIST_HEADER_TICKS
@@ -389,7 +488,7 @@ impl Dma {
                     EMPTY_NODE_PERIOD - EMPTY_NODE_CPU_TICKS
                 };
                 self.end_unit(port, mode);
-                return Ok(Some(ticks));
+                return Ok(Some(Service::single(ticks)));
             }
             ch.remaining = u32::from((ch.bcr as u16).wrapping_sub(1)) + 1;
         }
@@ -399,23 +498,26 @@ impl Dma {
             preview_words(ram, ch, mode, gpu);
         }
 
+        if limit > 2 {
+            let moved = ch.write_prefix(ram, port, mdec, limit);
+            if moved != 0 {
+                return Ok(Some(Service {
+                    ticks: moved,
+                    steps: moved,
+                }));
+            }
+        }
+
         let addr = if port == Port::MdecOut {
-            let offset = mdec.dma_offset();
-            ch.addr
-                .wrapping_add_signed(if ch.chcr & 2 != 0 { -offset } else { offset })
-                & ADDRESS_MASK
+            ch.mdec_address(mdec.dma_offset())
         } else {
             ch.addr
         };
         let Some(word) = ram_word(ram, addr) else {
             self.bus_error(port);
-            return Ok(Some(1));
+            return Ok(Some(Service::single(1)));
         };
-        let next = (if ch.chcr & 2 != 0 {
-            ch.addr.wrapping_sub(4)
-        } else {
-            ch.addr + 4
-        }) & ADDRESS_MASK;
+        let next = ch.next_address();
         match port {
             Port::MdecIn => mdec.write(u32::from_le_bytes(*word))?,
             Port::MdecOut => *word = mdec.read()?.to_le_bytes(),
@@ -459,7 +561,7 @@ impl Dma {
         if ch.remaining == 0 {
             self.end_unit(port, mode);
         }
-        Ok(Some(1))
+        Ok(Some(Service::single(1)))
     }
 }
 
@@ -539,6 +641,22 @@ impl emu_common::state::State for Dma {
 mod arbitration_tests {
     use super::*;
     use emu_common::state::{State, Stream};
+
+    #[test]
+    fn single_word_transfers_do_not_query_the_group_deadline() {
+        let mut dma = Dma::new();
+        for port in [Port::Gpu, Port::Cd, Port::Spu, Port::MdecIn, Port::MdecOut] {
+            assert_eq!(dma.write_limit(port, || panic!("unexpected deadline")), 0);
+        }
+        let index = Port::MdecOut as usize;
+        dma.channels[index].remaining = 2;
+        assert_eq!(dma.write_limit(Port::MdecOut, || panic!()), 0);
+        dma.channels[index].remaining = 3;
+        assert_eq!(dma.write_limit(Port::MdecOut, || 8), 8);
+        assert_eq!(dma.write_limit(Port::MdecOut, || 2), 0);
+        dma.channels[index].chcr |= 1 << 8;
+        assert_eq!(dma.write_limit(Port::MdecOut, || panic!()), 0);
+    }
 
     #[test]
     fn channel_order_follows_priority_enable_and_state_restore() {

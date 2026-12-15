@@ -81,9 +81,12 @@ impl SampledTime {
 #[derive(Default)]
 pub(crate) struct CpuWork {
     pub ordinary: u64,
+    pub ram_wait_ticks: u64,
     pub scalar_retired: u64,
     pub exceptions: u64,
     pub dma_steps: u64,
+    /// DMA service turns avoided by grouping adjacent one-tick writes.
+    pub dma_grouped_steps: u64,
     pub gte_wait_ticks: u64,
     pub plain: SampledTime,
     pub scalar: SampledTime,
@@ -209,20 +212,21 @@ impl Machine {
     pub(crate) fn step_devices(&mut self) -> u64 {
         let work = &mut CpuWork::default();
         if !self.gte.retry_pending()
-            && let Some(cost) = self.try_dma::<false>(work)
+            && let Some(cost) = self.try_dma::<false>(work, 1)
         {
             return cost;
         }
         self.step_counted::<false>(work, None)
     }
 
-    fn try_dma<const COUNT: bool>(&mut self, work: &mut CpuWork) -> Option<u64> {
-        match self.bus.step_dma() {
-            Ok(Some(ticks)) => {
+    fn try_dma<const COUNT: bool>(&mut self, work: &mut CpuWork, left: u32) -> Option<u64> {
+        match self.bus.step_dma_until(left) {
+            Ok(Some(service)) => {
                 if COUNT {
-                    work.dma_steps += 1;
+                    work.dma_steps += u64::from(service.steps);
+                    work.dma_grouped_steps += u64::from(service.steps - 1);
                 }
-                Some(u64::from(ticks))
+                Some(u64::from(service.ticks))
             }
             Err(_) => {
                 self.halted = Some(Halt::Unsupported {
@@ -239,16 +243,17 @@ impl Machine {
         let pc = self.cpu.pc();
         // A blocked read/command has not retired or touched its destination.
         // Resume it before arbitrating DMA or sampling a *new* IRQ boundary.
-        let step = if let Some(step) = self.gte.resume(&mut self.cpu, &mut self.bus) {
-            step
+        let (step, wait) = if let Some(step) = self.gte.resume(&mut self.cpu, &mut self.bus) {
+            (step, 0)
         } else {
             self.cpu.set_external_irq(self.bus.io.timing.irq_level());
             // Only the no-DMA, no-retry path may reuse an ordinary RAM/ROM
             // fetch. Every other outcome drops it at the end of this step.
             self.cpu
-                .step_after_plain(&mut self.bus, &mut self.gte, fetched)
+                .step_after_plain_timed(&mut self.bus, &mut self.gte, fetched)
         };
         if COUNT {
+            work.ram_wait_ticks += u64::from(wait);
             work.scalar_retired += u64::from(matches!(step, Step::Retired));
             work.exceptions += u64::from(matches!(step, Step::Exception(_)));
         }
@@ -270,7 +275,7 @@ impl Machine {
                 self.halted = Some(Halt::Unsupported { pc, access });
             }
         }
-        1
+        1 + u64::from(wait)
     }
 
     pub fn run_frame(&mut self) -> Option<Halt> {
@@ -317,6 +322,9 @@ impl Machine {
         left: &mut u64,
         work: &mut CpuWork,
     ) -> Option<u32> {
+        // A read-only loop can straddle a peripheral deadline. A scalar
+        // fallback interrupts it, so interpret until the next full burst.
+        let mut probe_period = true;
         while *left != 0 && self.halted.is_none() {
             if let Some(request) = self.bus.io.cdrom.sector_request() {
                 // The frontend VFS callback can replace the graphics context.
@@ -334,7 +342,7 @@ impl Machine {
             if !retry && self.bus.io.dma_armed() {
                 single = self.bus.io.cpu_turn();
                 let start = sample.then(std::time::Instant::now);
-                if let Some(cost) = self.try_dma::<COUNT>(work) {
+                if let Some(cost) = self.try_dma::<COUNT>(work, *left as u32) {
                     if COUNT {
                         work.scalar.record(start);
                     }
@@ -356,11 +364,20 @@ impl Machine {
                 self.cpu.set_external_irq(self.bus.io.timing.irq_level());
                 let start = sample.then(std::time::Instant::now);
                 // The GTE runs on its own instruction clock within the burst.
-                let (ran, word) = self.cpu.run_with_cop2(&mut self.bus, budget, &mut self.gte);
+                let mut waits = 0;
+                let (ran, word) = self.cpu.run_with_cop2_probe::<COUNT>(
+                    &mut self.bus,
+                    budget,
+                    &mut self.gte,
+                    probe_period,
+                    &mut waits,
+                );
+                probe_period = ran == budget;
                 fetched = word;
                 if COUNT {
                     work.plain.record(start);
-                    work.ordinary += u64::from(ran);
+                    work.ordinary += u64::from(ran - waits);
+                    work.ram_wait_ticks += u64::from(waits);
                 }
                 *left -= u64::from(ran);
                 if ran == budget {

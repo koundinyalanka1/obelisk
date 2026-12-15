@@ -76,6 +76,46 @@ fn reject_fields(fields: &[(usize, u32)], expected: LoadError) {
 }
 
 #[test]
+fn dma_batches_preserve_step_counts_and_ram_at_each_budget_boundary() {
+    use cpu_r3000a::{Bus, Width::Word};
+    let setup = || {
+        let mut machine = Machine::load(&mut File::program(&[0; 16])).unwrap();
+        for (addr, value) in [
+            (0x1f80_10f0, 1 << 27),
+            (0x1f80_10e0, 0x3ffc),
+            (0x1f80_10e4, 1024),
+            (0x1f80_10e8, 0x1100_0002),
+        ] {
+            machine.bus.write(addr, Word, value).unwrap();
+        }
+        machine
+    };
+    let mut grouped = setup();
+    let mut scalar = setup();
+    let mut work = super::CpuWork::default();
+    let mut elapsed = 0;
+    for cycles in [3, 1, 760, 257, 2, 1, 4] {
+        let mut budget = cycles;
+        assert_eq!(grouped.run_counted::<true>(&mut budget, &mut work), None);
+        assert_eq!(budget, 0);
+        for _ in 0..cycles {
+            assert_eq!(scalar.step_devices(), 1);
+            scalar.advance_time(1);
+        }
+        elapsed += cycles;
+        assert_eq!(work.dma_steps, elapsed.min(1024));
+        assert_eq!(grouped.cpu.pc(), scalar.cpu.pc());
+        assert_eq!(grouped.ram(), scalar.ram());
+        assert_eq!(
+            grouped.bus.io.timing.ticks_to_field_end(),
+            scalar.bus.io.timing.ticks_to_field_end()
+        );
+    }
+    assert!(work.dma_grouped_steps > 0);
+    assert!(work.dma_grouped_steps < work.dma_steps);
+}
+
+#[test]
 fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
     use emu_common::state::{State, Stream};
 
@@ -100,7 +140,15 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
     let mut scalar = Machine::load(&mut File::program(&program)).unwrap();
     let mut traced = Machine::load(&mut File::program(&program)).unwrap();
     let mut work = super::CpuWork::default();
-    for cycles in [1, 4, 11, 756, 1, 2048, 37] {
+    let mut elapsed = 0;
+    for count in [1, 4, 11, 756, 1, 2048, 37] {
+        let mut cycles = 0;
+        for _ in 0..count {
+            let ticks = scalar.step_devices();
+            scalar.advance_time(ticks as u32);
+            cycles += ticks;
+        }
+        elapsed += cycles;
         let mut traced_budget = cycles;
         assert_eq!(
             traced.run_counted::<true>(&mut traced_budget, &mut work),
@@ -110,10 +158,10 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
         let mut budget = cycles;
         assert_eq!(batched.run_budget(&mut budget), None);
         assert_eq!(budget, 0);
-        for _ in 0..cycles {
-            assert_eq!(scalar.step_devices(), 1);
-            scalar.advance_time(1);
-        }
+        assert_eq!(
+            work.ordinary + work.scalar_retired + work.ram_wait_ticks,
+            elapsed
+        );
         assert_eq!(batched.halt(), None);
         let cpu_state = |machine: &mut Machine| {
             let mut bytes = [0; 256];
@@ -128,6 +176,34 @@ fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
     assert!(work.plain.timed > 0 && work.plain.timed < work.plain.calls);
     assert!(work.scalar.timed > 0 && work.scalar.timed < work.scalar.calls);
     assert!(batched.cpu.reg(8) > 5);
+}
+
+#[cfg(feature = "geometry-timing")]
+#[test]
+fn gpustat_polling_matches_single_steps_through_active_rows() {
+    let program = [
+        0x3c08_bf80, // lui t0,0xbf80
+        0x8d09_1814, // lw t1,GPUSTAT
+        0x0000_0000,
+        0x1000_fffd, // repeat the read
+        0x0149_5026, // xor t2,t2,t1 in the branch delay slot
+    ];
+    let mut batched = Machine::load(&mut File::program(&program)).unwrap();
+    let mut scalar = Machine::load(&mut File::program(&program)).unwrap();
+    let mut work = super::CpuWork::default();
+    for cycles in [1, 2, 17, 40_000, 412, 2021, 505, 1, 3200, 7] {
+        let mut budget = cycles;
+        assert_eq!(batched.run_counted::<true>(&mut budget, &mut work), None);
+        assert_eq!(budget, 0);
+        for _ in 0..cycles {
+            assert_eq!(scalar.step_devices(), 1);
+            scalar.advance_time(1);
+        }
+        assert_eq!(batched.pc(), scalar.pc());
+        assert_eq!(batched.cpu.reg(9), scalar.cpu.reg(9));
+        assert_eq!(batched.cpu.reg(10), scalar.cpu.reg(10));
+    }
+    assert!(work.scalar.calls < 6000);
 }
 
 #[test]

@@ -7,6 +7,7 @@ impl Cpu {
         bus: &mut impl PlainMemory,
         word: u32,
         op: u32,
+        wait: &mut u32,
     ) -> Result<Effect, Fault> {
         if !matches!(op, 0x20..=0x26 | 0x28..=0x2b | 0x2e) {
             return Err(Fault::Unsupported);
@@ -21,8 +22,27 @@ impl Cpu {
         };
         self.check_data_address(address, alignment, op >= 0x28)?;
         if !self.isolated()
-            && let Some(bytes) = bus.ram_word_mut(address & !3)
+            && let Some((bytes, read_wait)) = bus.timed_word(address & !3)
         {
+            if op < 0x28 {
+                *wait = read_wait;
+            }
+            // Aligned words cover every byte. Avoid subword lane selection
+            // and avoid reading a store destination to preserve zero bytes.
+            if op == 0x23 {
+                return Ok(Effect::Load(
+                    rt,
+                    if rt == 0 {
+                        0
+                    } else {
+                        u32::from_le_bytes(*bytes)
+                    },
+                ));
+            }
+            if op == 0x2b {
+                *bytes = self.regs[rt as usize].to_le_bytes();
+                return Ok(Effect::Next);
+            }
             let lane = (address & 3) * 8;
             let t = self.regs[rt as usize];
             let word = u32::from_le_bytes(*bytes);
@@ -30,7 +50,6 @@ impl Cpu {
             let value = match op {
                 0x20 => shifted as i8 as i32 as u32,
                 0x21 => shifted as i16 as i32 as u32,
-                0x23 => word,
                 0x24 => shifted & 255,
                 0x25 => shifted & 65535,
                 0x22 | 0x26 => {
@@ -52,7 +71,7 @@ impl Cpu {
                         0x29 => (t << lane, 65535 << lane),
                         0x2a => (t >> (24 - lane), u32::MAX >> (24 - lane)),
                         0x2e => (t << lane, u32::MAX << lane),
-                        _ => (t, u32::MAX),
+                        _ => unreachable!(),
                     };
                     *bytes = ((word & !mask) | (value & mask)).to_le_bytes();
                     return Ok(Effect::Next);
@@ -77,6 +96,9 @@ impl Cpu {
         }
         if !bus.is_ram(address) {
             return Err(Fault::Unsupported);
+        }
+        if op < 0x28 {
+            *wait = bus.load_wait(address);
         }
         self.access_memory(bus, op, address, rt, self.reg(rt))
     }
