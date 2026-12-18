@@ -6,9 +6,46 @@
 // outgoing four-word cache line.
 const uint FIRST_MISS = MASKS, LAST_SAMPLE = FIRST_MISS + 256u;
 
+#ifndef TIMING_BIN
+// LAST_SAMPLE stores one-based ordinal in the upper half. Keep the
+// physical tag even on invalidation, since save states include stale data.
+const uint TAG_MASK = 511u, INDEXED4 = 512u, SNAPSHOT = 1024u;
+// Word twelve of a geometry command supplies all four tag flags.
+const uint INVALID = 2048u, REFILL = 4096u;
+#endif
 const uint CACHE_WORDS = LAST_SAMPLE + 256u;
 
 uint header(uint cmd) { return 4096u + 16u * cmd; }
+#ifndef TIMING_BIN
+// Matches row_command in raster/ordered.rs. The five high bits carry
+// shade state and must never become part of the command address.
+uint rowHeader(uint meta) { return header((meta >> ORDINAL_BITS) & 2047u); }
+#endif
+// The prefix pass prepares textured colors in parallel. Untextured
+// spans interpolate during the ordered pass. Only blending and mask
+// checks depend on prior writes to the destination.
+const uint COVERED = 1u << 16u;
+uvec3 interpolate(uint r, uint i, out uvec3 stepRGB) {
+    // Preserve wrapping fixed-point interpolation, then shift as signed.
+    uvec3 base = uvec3(draw.rows[r].base[0], draw.rows[r].base[1], draw.rows[r].base[2]);
+    stepRGB = uvec3(draw.rows[r].step[0], draw.rows[r].step[1], draw.rows[r].step[2]);
+    return base + i * stepRGB;
+}
+int ditherBias(uint at, uint flags) {
+    // The 4x4 PS1 matrix, biased by four, has the bit pattern
+    // (x0 xor y0, y0, x1 xor y1). No per-lane table lookup.
+    uint y = at >> 10u, xy = at ^ y;
+    uint value = ((xy & 1u) << 2u) | ((y & 1u) << 1u) | ((xy >> 1u) & 1u);
+    return (flags & 8u) == 0u ? 0 : int(value) - 4;
+}
+uint packColor(ivec3 rgb5) {
+    uvec3 channels = uvec3(clamp(rgb5, 0, 31));
+    return channels.r | (channels.g << 5) | (channels.b << 10);
+}
+uint quantize(ivec3 rgb, uint at, uint flags) {
+    return packColor((rgb + ditherBias(at, flags)) >> 3);
+}
+
 #ifdef TIMING_BIN
 // Lane zero snapshots both selectors before the group updates the palette.
 shared uint tileState[258];
@@ -74,16 +111,42 @@ void main() {
 // Each workgroup owns 32 consecutive ordinals. Adjacent invocations that
 // share a line can publish their boundary ordinals for the same min/max.
 const uint NO_SAMPLE = 512u;
+#ifndef PREFIX_SHUFFLE
 shared uint lineKeys[32];
+#endif
+uint texturedColor(uint texel, uint row, uint i, uint flags) {
+    // A nontransparent source can modulate to black. Preserve its
+    // coverage independently of both the quantized color and STP.
+    if (texel == 0u) return 0u;
+    if ((flags & 2u) != 0u) return COVERED | texel;
+    ivec3 color = ivec3(uvec3(texel, texel >> 5, texel >> 10) & 31u);
+    ivec3 vertex;
+    if ((flags & 64u) != 0u) {
+        vertex = ivec3(uvec3(flags >> 8u, flags >> 16u, flags >> 24u) & 255u);
+    } else {
+        uvec3 stepRGB;
+        vertex = ivec3(interpolate(row, i, stepRGB)) >> 12;
+    }
+    // Incorporate the integer dither at 4-bit fractional precision.
+    // The product needs at most 25 signed bits, including extreme gradients.
+    int bias = ditherBias(draw.rows[row].address + i, flags);
+    ivec3 rgb5 = (color * vertex + bias * 16) >> 7;
+    return COVERED | (texel & 32768u) | packColor(rgb5);
+}
 uint prepareTexel(uint ord, out uvec2 snapshot, out uint outgoingTag) {
     if (ord >= draw.window)
         return NO_SAMPLE;
-    uint group = gl_WorkGroupID.x, anchors = header(draw.clut);
-    // Each group starts on the row containing its first ordinal. Tiny spans
-    // can cross several rows within one workgroup.
-    uint row = prepared.info[anchors + group];
-    uint upper = (group + 1u) * 32u < draw.window ? prepared.info[anchors + group + 1u] + 1u : draw.count;
-    if (ord >= (prepared.info[row] & (TEXEL_LIMIT - 1u)) + draw.rows[row].width) {
+    // Consecutive textured rows need no binary search. Each bit after
+    // lane zero marks a span start. Count the starts through this lane.
+    uint group = gl_WorkGroupID.x, anchor = header(draw.clut) + 2u * group;
+    uint row = prepared.info[anchor], starts = prepared.info[anchor + 1u];
+    if ((starts & 1u) == 0u) {
+        uint throughLane = 0xffffffffu >> (31u - gl_LocalInvocationID.x);
+        row += uint(bitCount(starts & throughLane));
+    } else {
+        // A gap (e.g. untextured shading) breaks the direct mapping.
+        // Search only rows covered by this group, as in the serial lookup.
+        uint upper = (group + 1u) * 32u < draw.window ? prepared.info[anchor + 2u] + 1u : draw.count;
         while (row + 1u < upper) {
             uint m = row + (upper - row) / 2u;
             if ((prepared.info[m] & (TEXEL_LIMIT - 1u)) <= ord)
@@ -92,52 +155,62 @@ uint prepareTexel(uint ord, out uvec2 snapshot, out uint outgoingTag) {
                 upper = m;
         }
     }
-    uint meta = prepared.info[row], cmd = meta >> ORDINAL_BITS, at = header(cmd);
-    uint flags = prepared.info[at + 5u], mode = prepared.info[at + 1u], win = prepared.info[at + 3u];
+    uint meta = prepared.info[row], at = rowHeader(meta);
+    // Word ten holds prefix-only flags and an optional constant RGB.
+    // Word five remains the original command for palette and mask handling.
+    uint flags = prepared.info[at + 10u];
     if ((flags & 1u) == 0u)
         return NO_SAMPLE;
-    uint depth = min((mode >> 7) & 3u, 2u), epoch = prepared.info[at + 2u] >> 16;
-    uint mx = (win & 31u) << 3, my = ((win >> 5) & 31u) << 3;
+    uint ax = prepared.info[at + 11u], ay = prepared.info[at + 12u];
+    uint wordShift = (ax >> 10u) & 3u;
     {
         uint i = ord - (meta & (TEXEL_LIMIT - 1u));
         uint u = (uint(draw.rows[row].base[3]) + i * uint(draw.rows[row].step[3])) >> 12;
         uint v = (uint(draw.rows[row].base[4]) + i * uint(draw.rows[row].step[4])) >> 12;
-        if ((flags & 16u) != 0u && (mode & 4096u) == 0u && (((flags >> 5) ^ i) & 1u) != 0u &&
-            (u & (15u >> depth)) == 0u)
+        if ((flags & 16u) != 0u && (((flags >> 5) ^ i) & 1u) != 0u &&
+            (u & ((ax >> 12u) & 15u)) == 0u)
             --u;
-        u = ((u & ~mx) | ((win >> 7) & mx)) & 255u;
-        v = ((v & ~my) | ((win >> 12) & my)) & 255u;
-        uint x = (((mode & 15u) * 64u) + (u >> (2u - depth))) & 1023u, y = ((mode & 16u) * 16u + v) & 511u;
-        uint line = depth == 0u ? ((y & 63u) * 4u + ((x & 15u) >> 2)) : ((y & 31u) * 8u + ((x & 31u) >> 2));
+        // TexturePage::shader_address folds the replaced bits into the
+        // origin. The low three U bits always survive window replacement,
+        // so the corrected U also selects the index within a packed word.
+        uint x = (ax + ((u >> wordShift) & (ax >> 16u))) & 1023u;
+        uint y = (ay & 511u) | (v & (ay >> 24u));
+        uint line = wordShift == 2u ? ((y & 63u) * 4u + ((x & 15u) >> 2)) : ((y & 31u) * 8u + ((x & 31u) >> 2));
         // Before the first clear a line can still come from the incoming
         // cache. After it, sampling VRAM is sufficient until the batch ends.
-        uint tag = depth == 0u ? ((y >> 6) * 64u + (x >> 4)) : ((y >> 5) * 32u + (x >> 5));
-        // Bit 15 requests a refill even when the tag was invalidated by
-        // a later command. Save states include invalidated lines' contents.
-        outgoingTag = (epoch == draw.color ? tag : 0x7fffu) | (epoch != 0u ? 0x8000u : 0u);
-        bool beforeClear = epoch == 0u;
+        uint tag = wordShift == 2u ? ((y >> 6) * 64u + (x >> 4)) : ((y >> 5) * 32u + (x >> 5));
+        outgoingTag = tag | (ay & (INDEXED4 | SNAPSHOT | INVALID | REFILL));
+        bool beforeClear = (ay & REFILL) == 0u;
         // Every sample needs just the packed word containing its texel.
         // Keep that word and its index until the run boundary is known.
         uint pos = y * 1024u + x, index = pos >> 1u;
         uint packedWord = words[index];
         snapshot = uvec2(index, packedWord);
         uint word = (packedWord >> ((pos & 1u) * 16u)) & 65535u;
-        uint prior = 0u;
-        if (beforeClear) {
-            scratch.data[INPUTS + ord] = line;
+        // An incoming tag mismatch makes this ordinal a miss. It cannot
+        // select the incoming color, even if it is the first miss itself.
+        bool miss = beforeClear && tag != CACHE.tags[line];
+        uint prior = word;
+        if (beforeClear && !miss)
             prior = CACHE.texels[4u * line + (x & 3u)];
+        if (wordShift != 0u) {
+            uint shift = (wordShift == 2u ? (u & 3u) * 4u : (u & 1u) * 8u);
+            uint mask = wordShift == 2u ? 15u : 255u,
+                 palette = scratch.data[PALETTE_OFFSETS + ((ay >> 13u) & 2047u)];
+            uint freshIndex = (word >> shift) & mask;
+            uint cachedIndex = (prior >> shift) & mask;
+            word = scratch.data[palette + freshIndex];
+            prior = cachedIndex == freshIndex ? word : scratch.data[palette + cachedIndex];
         }
-        if (depth != 2u) {
-            uint shift = (depth == 0u ? (u & 3u) * 4u : (u & 1u) * 8u);
-            uint mask = depth == 0u ? 15u : 255u,
-                 palette = scratch.data[PALETTE_OFFSETS + prepared.info[at + 8u]];
-            word = scratch.data[palette + ((word >> shift) & mask)];
-            if (beforeClear)
-                prior = scratch.data[palette + ((prior >> shift) & mask)];
+        // Defer the choice only when the two PS1 colors differ. A zero
+        // selector must never read the previous list's scratch entry.
+        uint selector = 0u;
+        if (prior != word) {
+            selector = line + 1u;
+            scratch.data[INPUTS + ord] = texturedColor(prior, row, i, flags);
         }
-        scratch.data[COLORS + ord] = word | (prior << 16u);
-        // No earlier ordinal can depend on a miss after a clear.
-        return line | (beforeClear && tag != CACHE.tags[line] ? 256u : 0u);
+        scratch.data[COLORS + ord] = texturedColor(word, row, i, flags) | (selector << 17u);
+        return line | (miss ? 256u : 0u);
     }
 }
 
@@ -147,24 +220,50 @@ void main() {
     uvec2 snapshot;
     uint outgoingTag;
     uint key = prepareTexel(ord, snapshot, outgoingTag);
+#ifdef PREFIX_SHUFFLE
+    // Subgroup order need not match the 32 logical lanes. A missing,
+    // inactive or nonconsecutive neighbor always ends a run. Extra
+    // min/max candidates preserve the same first miss and last sample.
+    uint id = gl_SubgroupInvocationID;
+    uint left = id == 0u ? id : id - 1u;
+    uint right = id + 1u < gl_SubgroupSize ? id + 1u : id;
+    uvec4 live = subgroupBallot(true);
+    uint entry = (laneId << 10u) | key;
+    uint a = subgroupShuffle(entry, left);
+    uint b = subgroupShuffle(entry, right);
+    uint prev = subgroupBallotBitExtract(live, left) && (a >> 10u) + 1u == laneId
+        ? a & 1023u : NO_SAMPLE;
+    uint next = subgroupBallotBitExtract(live, right) && (b >> 10u) == laneId + 1u
+        ? b & 1023u : NO_SAMPLE;
+#else
     lineKeys[laneId] = key;
     barrier();
+#endif
     if (key == NO_SAMPLE)
         return;
     uint line = key & 255u;
+#ifdef PREFIX_SHUFFLE
+    if ((key & 256u) != 0u && prev != key)
+#else
     if ((key & 256u) != 0u && (laneId == 0u || lineKeys[(laneId + 31u) & 31u] != key))
+#endif
         atomicMin(scratch.data[FIRST_MISS + line], ord);
     // Ignore the miss bit when deciding which sample ends a run. A missing
     // neighbor must terminate line zero as well.
+#ifdef PREFIX_SHUFFLE
+    if ((next & ~256u) != line) {
+#else
     if (laneId == 31u || (lineKeys[(laneId + 1u) & 31u] & ~256u) != line) {
-        // Only the end of a run can win LAST_SAMPLE. Fetch its sibling
-        // before shading starts. Adjacent words form an aligned four-pixel
-        // line even when this sample is in its upper half.
-        uint sibling = words[snapshot.x ^ 1u];
-        uint slot = CACHE_WORDS + 2u * ord;
-        bool lower = (snapshot.x & 1u) == 0u;
-        scratch.data[slot] = lower ? snapshot.y : sibling;
-        scratch.data[slot + 1u] = lower ? sibling : snapshot.y;
+#endif
+        // Only pages that can be overwritten need a copy before shading.
+        // Each candidate uses its own slot until atomicMax picks the winner.
+        if ((outgoingTag & SNAPSHOT) != 0u) {
+            uint sibling = words[snapshot.x ^ 1u];
+            uint slot = CACHE_WORDS + 2u * ord;
+            bool lower = (snapshot.x & 1u) == 0u;
+            scratch.data[slot] = lower ? snapshot.y : sibling;
+            scratch.data[slot + 1u] = lower ? sibling : snapshot.y;
+        }
         // A batch has fewer than 65536 texels. Its one-based ordinals
         // fit in the high half, so the last sample wins with its own tag.
         atomicMax(scratch.data[LAST_SAMPLE + line], ((ord + 1u) << 16u) | outgoingTag);
@@ -172,6 +271,30 @@ void main() {
 }
 
 #elif defined(TIMING_SHADE)
+// Six independent 5-bit channels in a pair of RGB555 pixels. Keep each
+// top bit out of the addition so a carry cannot enter the next channel.
+const uint RGB = 0x7fff7fffu;
+uint addSaturated(uint a, uint b) {
+    const uint TOP = 0x42104210u;
+    uint low = (a & (RGB ^ TOP)) + (b & (RGB ^ TOP));
+    uint high = (a ^ b) & TOP;
+    uint overflow = (a & b & TOP) | (low & high);
+    // For each overflow, subtract bit 0 from bit 5 to set the whole lane.
+    uint saturated = (overflow << 1u) - (overflow >> 4u);
+    return (low ^ high) | saturated;
+}
+uint blendPair(uint dst, uint src, uint mode) {
+    if (mode == 0u) {
+        // Floor the average independently, dropping the low bit of each XOR.
+        return (src & dst & RGB) + (((src ^ dst) & 0x7bde7bdeu) >> 1u);
+    }
+    if (mode == 2u)
+        return RGB ^ addSaturated(~dst, src);
+    if (mode == 3u)
+        src = (src >> 2u) & 0x1ce71ce7u;
+    return addSaturated(dst, src);
+}
+
 void finalCache(uint line) {
     uint last = scratch.data[LAST_SAMPLE + line];
     if (last == 0u) {
@@ -179,54 +302,36 @@ void finalCache(uint line) {
             CACHE.tags[line] = 0xffffffffu;
         return;
     }
-    uint ord = (last >> 16u) - 1u, tag = last & 0x7fffu;
-    if ((last & 0x8000u) != 0u || ord >= scratch.data[FIRST_MISS + line]) {
-        uint lo = scratch.data[CACHE_WORDS + 2u * ord], hi = scratch.data[CACHE_WORDS + 2u * ord + 1u];
+    uint ord = (last >> 16u) - 1u, tag = last & TAG_MASK;
+    if ((last & REFILL) != 0u || ord >= scratch.data[FIRST_MISS + line]) {
+        uint lo, hi;
+        if ((last & SNAPSHOT) != 0u) {
+            lo = scratch.data[CACHE_WORDS + 2u * ord];
+            hi = scratch.data[CACHE_WORDS + 2u * ord + 1u];
+        } else {
+            // Undo the tag/line split for the winning sample. Each 4-pixel
+            // line lies wholly inside a page with no destination writes.
+            bool indexed4 = (last & INDEXED4) != 0u;
+            uint x = indexed4 ? (tag & 63u) * 8u + (line & 3u) * 2u
+                              : (tag & 31u) * 16u + (line & 7u) * 2u;
+            uint y = indexed4 ? (tag & ~63u) + (line >> 2u)
+                              : (tag & ~31u) + (line >> 3u);
+            uint base = y * 512u + x;
+            lo = words[base];
+            hi = words[base + 1u];
+        }
         CACHE.texels[4u * line] = lo & 65535u;
         CACHE.texels[4u * line + 1u] = lo >> 16u;
         CACHE.texels[4u * line + 2u] = hi & 65535u;
         CACHE.texels[4u * line + 3u] = hi >> 16u;
     }
-    CACHE.tags[line] = tag == 0x7fffu ? 0xffffffffu : tag;
+    CACHE.tags[line] = (last & INVALID) != 0u ? 0xffffffffu : tag;
 }
-uint resolved(uint ord, uint epoch) {
-    uint pair = scratch.data[COLORS + ord];
-    if (epoch == 0u) {
-        uint line = scratch.data[INPUTS + ord];
-        if (ord < scratch.data[FIRST_MISS + line])
-            return pair >> 16u;
-    }
-    return pair & 65535u;
-}
-// The prefix pass already applied the texture coordinates and window.
-// Only covered, modulated samples and untextured pixels need vertex RGB.
-bool shadeSource(uint r, uint i, uint at, uint ordinal, uint flags, uint epoch,
-                 out uint source, out bool sourceBlends) {
-    bool textured = (flags & 1u) != 0u;
-    uint texel = 0u;
-    sourceBlends = (flags & 4u) != 0u;
-    if (textured) {
-        texel = resolved(ordinal + i, epoch);
-        if (texel == 0u) return false;
-        sourceBlends = sourceBlends && (texel & 32768u) != 0u;
-        if ((flags & 2u) != 0u) {
-            source = texel;
-            return true;
-        }
-    }
-
-    // Preserve wrapping fixed-point interpolation, then shift as signed.
-    uvec3 base = uvec3(draw.rows[r].base[0], draw.rows[r].base[1], draw.rows[r].base[2]);
-    uvec3 stepRGB = uvec3(draw.rows[r].step[0], draw.rows[r].step[1], draw.rows[r].step[2]);
-    ivec3 rgb = ivec3(base + i * stepRGB) >> 12;
-    if (textured) {
-        ivec3 color = ivec3(uvec3(texel, texel >> 5, texel >> 10) & 31u);
-        rgb = (color * rgb) >> 4;
-    }
-    int bias = (flags & 8u) == 0u ? 0 : ditherGrid[((at >> 8) & 12u) | (at & 3u)];
-    uvec3 channels = uvec3(clamp(rgb + bias, 0, 255)) >> 3;
-    source = (texel & 32768u) | channels.r | (channels.g << 5) | (channels.b << 10);
-    return true;
+uint resolveAlternate(uint ord, uint entry) {
+    uint selector = entry >> 17u;
+    if (selector != 0u && ord < scratch.data[FIRST_MISS + selector - 1u])
+        return scratch.data[INPUTS + ord];
+    return entry;
 }
 void main() {
     // Each row stays in one lane group for its entire linked list.
@@ -243,30 +348,66 @@ void main() {
         return;
     uint link = draw.heads[row];
     while (link != 0u) {
-        uint r = link - 1u, meta = prepared.info[r], at = header(meta >> ORDINAL_BITS);
-        Style style = Style(prepared.info[at + 1u], prepared.info[at + 2u], 0u,
-                            prepared.info[at + 5u]);
-        uint ordinal = meta & (TEXEL_LIMIT - 1u), epoch = style.mask >> 16u;
+        uint r = link - 1u, meta = prepared.info[r];
+        // Mask, semi-transparency, dither and texture selection live in
+        // the row index. Opaque pixels need no dependent header loads.
+        uint shade = meta >> 27u;
+        uint ordinal = meta & (TEXEL_LIMIT - 1u);
         uint start = draw.rows[r].address, end = start + draw.rows[r].width;
         uint first = start >> 1;
         uint word = first + ((gl_LocalInvocationID.x - first) & (LANES - 1u));
+        bool textured = (shade & 16u) != 0u;
+        const uint BOTH = 0x00010001u;
+        uint semi = (shade & 4u) != 0u ? BOTH : 0u;
+        uint checkMask = (shade & 2u) != 0u ? BOTH : 0u;
+        uint forceMask = (shade & 1u) * 0x80008000u;
         for (; word < (end + 1u) / 2u; word += LANES) {
             uint x = word * 2u;
-            uint lo, hi;
-            bool blendLo, blendHi;
-            bool writeLo = x >= start && shadeSource(r, x - start, x, ordinal, style.flags, epoch, lo, blendLo);
-            bool writeHi = x + 1u < end && shadeSource(r, x + 1u - start, x + 1u, ordinal, style.flags, epoch, hi, blendHi);
-            // This invocation owns both halves. Opaque covered pairs can replace
-            // the word directly when the guest has disabled destination mask tests.
-            if (writeLo && writeHi && (style.mask & 2u) == 0u && !blendLo && !blendHi) {
-                uint setMask = (style.mask & 1u) * 0x80008000u;
-                words[word] = lo | (hi << 16u) | setMask;
-            } else if (writeLo || writeHi) {
-                // Both mask tests and blends see their own original half.
-                uint dst = words[word], a = dst & 65535u, b = dst >> 16u;
-                if (writeLo) a = composeColor(a, lo, blendLo, style);
-                if (writeHi) b = composeColor(b, hi, blendHi, style);
-                words[word] = a | (b << 16u);
+            uint src, coverage, blend;
+            bool writeLo = x >= start, writeHi = x + 1u < end;
+            if (textured) {
+                // Do not fetch an uncovered half from an adjacent span.
+                uint ord = ordinal + x - start;
+                uint a = writeLo ? scratch.data[COLORS + ord] : 0u;
+                uint b = writeHi ? scratch.data[COLORS + ord + 1u] : 0u;
+                if (((a | b) >> 17u) != 0u) {
+                    a = resolveAlternate(ord, a);
+                    b = resolveAlternate(ord + 1u, b);
+                }
+                // Bits 0 and 16 select each covered half. Source STP
+                // controls semi-transparency before forceMask is applied.
+                coverage = ((a >> 16u) & 1u) | (b & COVERED);
+                src = (a & 65535u) | (b << 16u);
+                blend = (src >> 15u) & semi;
+            } else {
+                // Unsigned arithmetic wraps. For an odd start, adding one
+                // step to the unused lower half recovers the first vertex.
+                uvec3 stepRGB;
+                uvec3 vertex = interpolate(r, x - start, stepRGB);
+                uint lo = quantize(ivec3(vertex) >> 12, x, shade);
+                uint hi = quantize(ivec3(vertex + stepRGB) >> 12, x + 1u, shade);
+                coverage = uint(writeLo) | (uint(writeHi) << 16u);
+                src = lo | (hi << 16u);
+                blend = semi;
+            }
+            // Adjacent lanes can have different coverage. Converge on one
+            // store, reading VRAM only for pairs that need the old word.
+            if (coverage != 0u) {
+                src |= forceMask;
+                if (coverage != BOTH || (blend | checkMask) != 0u) {
+                    uint dst = words[word];
+                    coverage &= ~((dst >> 15u) & checkMask);
+                    blend &= coverage;
+                    if (blend != 0u) {
+                        uint mode = prepared.info[rowHeader(meta) + 1u];
+                        uint mixed = blendPair(dst, src, (mode >> 5u) & 3u);
+                        uint channels = blend * 32767u;
+                        src = (src & ~channels) | (mixed & channels);
+                    }
+                    uint mask = coverage * 65535u;
+                    src = (src & mask) | (dst & ~mask);
+                }
+                words[word] = src;
             }
         }
         link = draw.rows[r].transparent;

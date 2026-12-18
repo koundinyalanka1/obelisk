@@ -1238,6 +1238,21 @@ impl Gpu {
         #[cfg(feature = "geometry-timing")]
         {
             if self.render.preview.is_some() && self.render.resident() {
+                // Keep narrow edits on the GPU when staging them would stall
+                // on a preceding writer. Bound expansion to at most 512
+                // pixels remaining and never split a wider row into draws.
+                if matches!(self.regs.packet, Packet::Upload(cursor)
+                    if usize::from(cursor.width) == self.upload.len
+                    && self.upload.len * usize::from(cursor.rows_left) <= 512)
+                    && self.render.try_ordered_upload(
+                        &mut self.vram,
+                        &self.upload,
+                        self.regs.mask_bits,
+                    )
+                {
+                    self.upload.len = 0;
+                    return;
+                }
                 // Native geometry marks destinations at submission. Seal
                 // preceding commands but wait only for an actual overlap.
                 self.render.finish_preview(&mut self.vram);

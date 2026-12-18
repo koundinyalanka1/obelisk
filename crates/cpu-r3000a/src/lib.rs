@@ -174,7 +174,7 @@ pub struct Cpu {
     delay_slot: Option<DelaySlot>,
     cop0: [u32; 16],
     // Derived from instruction bytes only. Excluded from serialized state.
-    decoded: [execute::Integer; 256],
+    decoded: [execute::Special; 256],
 }
 
 impl Cpu {
@@ -190,7 +190,7 @@ impl Cpu {
             pending: Load::default(),
             delay_slot: None,
             cop0,
-            decoded: [execute::Integer::default(); 256],
+            decoded: [execute::Special::default(); 256],
         }
     }
 
@@ -322,7 +322,7 @@ impl Cpu {
         // A burst exits before COP0 changes privilege or handles an exception.
         // Check alignment and the user address range with the same mask.
         let forbidden = if self.user_mode() { 0x8000_0003 } else { 3 };
-        while elapsed < budget && self.pc & forbidden == 0 {
+        'burst: while elapsed < budget && self.pc & forbidden == 0 {
             let Some(mut word) = fetch(bus, self.pc) else {
                 break;
             };
@@ -359,62 +359,97 @@ impl Cpu {
                 }
                 word = first;
             }
-            let op = word >> 26;
-            // Retire effects at the individual decode sites so that the
-            // compiler can eliminate outcomes impossible for that opcode.
-            if op < 0x10 {
-                let Ok(effect) = self.burst_integer(word) else {
-                    return (elapsed, Some(word));
+            // Consume one live delay-slot fetch for either a forward
+            // branch or a load. Keep backward edges on the loop-proof path.
+            // A filled slot uses the same decoder, including its normal
+            // scalar exit when the instruction touches a device.
+            loop {
+                let op = word >> 26;
+                if op < 0x10 {
+                    let Ok(effect) = self.burst_integer(word) else {
+                        return (elapsed, Some(word));
+                    };
+                    let branch = matches!(effect, Effect::Branch { .. });
+                    self.retire(effect);
+                    elapsed += 1;
+                    if !branch || self.next_pc < self.pc {
+                        continue 'burst;
+                    }
+                } else if matches!(op, 0x12 | 0x32 | 0x3a) {
+                    let wait = if op == 0x32 {
+                        self.load_wait(bus, word)
+                    } else {
+                        0
+                    };
+                    // LWC2 queues a transfer at issue. Check the deadline
+                    // before the port can accept it.
+                    if wait >= budget - elapsed {
+                        return (elapsed, Some(word));
+                    }
+                    let Ok(effect) = cop2(self, bus, word, elapsed, wait) else {
+                        return (elapsed, Some(word));
+                    };
+                    self.retire(effect);
+                    elapsed += wait;
+                    if COUNT {
+                        *waits += wait;
+                    }
+                    elapsed += 1;
+                    continue 'burst;
+                } else {
+                    let mut wait = 0;
+                    let Ok(effect) = self.plain_memory(bus, word, op, &mut wait) else {
+                        return (elapsed, Some(word));
+                    };
+                    // Stores have no read wait and must never be replayed.
+                    let Effect::Load(reg, value) = effect else {
+                        self.retire(effect);
+                        elapsed += 1;
+                        continue 'burst;
+                    };
+                    if wait >= budget - elapsed {
+                        return (elapsed, Some(word));
+                    }
+                    if COUNT {
+                        *waits += wait;
+                    }
+                    elapsed += wait + 1;
+                    // Only read the slot if it will issue in this budget. A
+                    // load in a branch delay slot can land at a nonadjacent PC.
+                    let slot = if elapsed < budget && self.next_pc & forbidden == 0 {
+                        fetch(bus, self.next_pc)
+                    } else {
+                        None
+                    };
+                    if slot == Some(0) {
+                        // No observer between the load and NOP. Retiring a
+                        // write handles cancellation of a prior load to the
+                        // same register, without spilling a new pending load.
+                        self.retire(Effect::Write(reg, value));
+                        self.pc = self.next_pc;
+                        self.next_pc = self.pc.wrapping_add(4);
+                        elapsed += 1;
+                        continue 'burst;
+                    }
+                    self.retire(Effect::Load(reg, value));
+                    let Some(next) = slot else { break 'burst };
+                    word = next;
+                    continue;
+                }
+                if elapsed == budget || self.pc & forbidden != 0 {
+                    break 'burst;
+                }
+                let Some(slot) = fetch(bus, self.pc) else {
+                    break 'burst;
                 };
-                let branch = matches!(effect, Effect::Branch { .. });
-                self.retire(effect);
-                // An empty forward delay slot can retire here. Keep backward
-                // branches in the loop above so they still get their proof.
-                if branch
-                    && self.next_pc >= self.pc
-                    && budget - elapsed >= 2
-                    && self.pc & forbidden == 0
-                    && fetch(bus, self.pc) == Some(0)
-                {
+                if slot == 0 {
+                    // A NOP commits a delayed load at the end of its own tick.
                     self.retire(Effect::Next);
                     elapsed += 1;
+                    continue 'burst;
                 }
-            } else if matches!(op, 0x12 | 0x32 | 0x3a) {
-                let wait = if op == 0x32 {
-                    self.load_wait(bus, word)
-                } else {
-                    0
-                };
-                // LWC2 queues a transfer at issue. Check the deadline
-                // before the port can accept it.
-                if wait >= budget - elapsed {
-                    return (elapsed, Some(word));
-                }
-                let Ok(effect) = cop2(self, bus, word, elapsed, wait) else {
-                    return (elapsed, Some(word));
-                };
-                self.retire(effect);
-                elapsed += wait;
-                if COUNT {
-                    *waits += wait;
-                }
-            } else {
-                let mut wait = 0;
-                let Ok(effect) = self.plain_memory(bus, word, op, &mut wait) else {
-                    return (elapsed, Some(word));
-                };
-                // Plain loads have no side effects. Stores always have zero
-                // read wait, so they can never be replayed by this exit.
-                if wait >= budget - elapsed {
-                    return (elapsed, Some(word));
-                }
-                self.retire(effect);
-                elapsed += wait;
-                if COUNT {
-                    *waits += wait;
-                }
+                word = slot;
             }
-            elapsed += 1;
         }
         (elapsed, None)
     }

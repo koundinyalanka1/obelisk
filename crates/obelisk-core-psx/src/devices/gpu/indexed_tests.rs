@@ -221,6 +221,48 @@ fn dma_keeps_the_clut_and_page_across_a_node_boundary_at_every_packet_word() {
 }
 
 #[test]
+fn odd_span_preserves_transparency_and_stp_when_cached_colors_modulate_to_black() {
+    for page in [PAGE4, PAGE8] {
+        let mut gpu = Gpu::new().unwrap();
+        open_area(&mut gpu);
+        let packed: &[u16] = if page == PAGE4 {
+            &[0x3210]
+        } else {
+            &[0x0100, 0x0302]
+        };
+        upload_row(&mut gpu, 768, 256, packed);
+        upload_row(&mut gpu, 512, 400, &[0, 0x1234, 0x8000, 0xfc00]);
+        for y in 4..=6 {
+            upload_row(&mut gpu, 2, y, &[0x4210; 6]);
+        }
+
+        let draw_black = |gpu: &mut Gpu, y| {
+            let mut words = packet(0x2c, page, CLUT_A, rect((3, y), (4, 1), (0, 0)));
+            words[0] = 0x2c00_0000;
+            for word in words {
+                gpu.write_now(word).unwrap();
+            }
+        };
+        draw_black(&mut gpu, 4);
+        // Fill changes VRAM without invalidating the incoming texture line.
+        fill(&mut gpu, 8, xy(768, 256), xy(16, 1));
+        draw_black(&mut gpu, 5);
+        // Displace that line with a different tag before sampling it again.
+        let alias_v = if page == PAGE4 { 64 } else { 32 };
+        draw_row(&mut gpu, page, CLUT_A, (16, 8), (0, alias_v), 1);
+        draw_black(&mut gpu, 6);
+
+        // A zero texel skips the destination. Nonzero colors still write
+        // black, carrying bit 15 and leaving both outside neighbors intact.
+        for y in [4, 5] {
+            assert_eq!(read_words(&mut gpu, 2, y), [BG, 0x8000_0000, 0x4210_8000]);
+        }
+        let tail = if page == PAGE4 { BG } else { 0x0000_4210 };
+        assert_eq!(read_words(&mut gpu, 2, 6), [0x0000_4210, tail, BG]);
+    }
+}
+
+#[test]
 fn e6_applies_to_the_palette_color_not_its_index() {
     for (page, _, _) in [FOUR, EIGHT] {
         let mut gpu = Gpu::new().unwrap();

@@ -1,10 +1,34 @@
-use crate::raster::{DrawStats, copy_vram};
+use crate::raster::{Batch, DrawStats, copy_vram};
 use core::{
     ffi::{c_char, c_void},
     ptr::NonNull,
 };
 use obelisk_abi::retropal_metal::{Render, Submit};
 use std::ffi::CString;
+
+// The Objective-C encoder consumes this descriptor synchronously. Only the
+// slot buffer and private command data remain in flight after encoding.
+#[repr(C)]
+struct MetalUpload {
+    source: *const u16,
+    count: usize,
+    regions: [[u32; 3]; Batch::MAX_UPLOAD_RUNS],
+}
+
+impl MetalUpload {
+    fn prepare(vram: &[u16], batch: &mut Batch) -> (Self, usize) {
+        let mut upload = Self {
+            source: vram.as_ptr(),
+            count: 0,
+            regions: [[0; 3]; Batch::MAX_UPLOAD_RUNS],
+        };
+        let bytes = batch.packed_uploads(|src, dst, size| {
+            upload.regions[upload.count] = [src as u32, dst as u32, size as u32];
+            upload.count += 1;
+        });
+        (upload, bytes)
+    }
+}
 
 unsafe extern "C" {
     fn ob_metal_create(
@@ -16,6 +40,7 @@ unsafe extern "C" {
         batch_bytes: usize,
         slot_count: u32,
         timing: *const *const c_char,
+        shuffle_prefix: *const c_char,
         scratch_bytes: usize,
     ) -> *mut c_void;
     fn ob_metal_queue(objects: *mut c_void) -> *mut c_void;
@@ -32,7 +57,9 @@ unsafe extern "C" {
         draw_groups: u32,
         material_offset: usize,
         timing_groups: *const u32,
+        upload: *const MetalUpload,
     ) -> *mut c_void;
+    fn ob_metal_upload(objects: *mut c_void, slot: u32, upload: *const MetalUpload) -> *mut c_void;
     fn ob_metal_wait(command: *mut c_void, gpu_seconds: *mut f64, unfinished: *mut bool) -> bool;
     fn ob_metal_readback(
         objects: *mut c_void,
@@ -108,6 +135,12 @@ impl Scanout {
         ];
         #[cfg(feature = "gpu-timing")]
         let sources = timing.each_ref().map(|s| s.as_ptr());
+        #[cfg(feature = "geometry-timing")]
+        let shuffle_prefix = concat!(include_str!("metal/geometry_prefix_shuffle.metal"), "\0")
+            .as_ptr()
+            .cast::<c_char>();
+        #[cfg(not(feature = "geometry-timing"))]
+        let shuffle_prefix = core::ptr::null();
         #[cfg(feature = "gpu-timing")]
         let (timing_ptr, scratch_bytes) = (
             sources.as_ptr(),
@@ -128,6 +161,7 @@ impl Scanout {
                     size_of::<crate::raster::Batch>(),
                     crate::raster::DRAW_SLOTS as u32,
                     timing_ptr,
+                    shuffle_prefix,
                     scratch_bytes,
                 )
             })?,
@@ -144,15 +178,49 @@ impl Scanout {
         self.stats.as_mut().map(core::mem::take).unwrap_or_default()
     }
 
-    pub fn stage(&mut self, vram: &[u16], uploads: &mut crate::raster::Batch) {
-        if self.pending.iter().any(Option::is_some) {
-            return;
-        }
+    fn can_queue_upload(&self, batch: &Batch) -> bool {
+        cfg!(feature = "geometry-timing")
+            && batch.has_upload()
+            && matches!(self.presenter, Presenter::Queued(_))
+            && self.pending.iter().any(Option::is_some)
+            && batch.queued_upload_runs().is_some()
+    }
+
+    pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> bool {
         assert_eq!(vram.len(), 1024 * 512);
-        let bytes = self.upload_vram(vram, uploads);
+        if !uploads.has_upload() {
+            return true;
+        }
+        let bytes = if self.can_queue_upload(uploads) {
+            // A pending writer is already tracked by the core. The same
+            // resolve will retire the edit, including a standalone stage.
+            let slot = self.cursor;
+            if !self.wait_slot(slot) {
+                return false;
+            }
+            let (upload, bytes) = MetalUpload::prepare(vram, uploads);
+            self.pending[slot] = NonNull::new(unsafe {
+                ob_metal_upload(self.objects.as_ptr(), slot as u32, &upload)
+            });
+            if self.pending[slot].is_none() {
+                return false;
+            }
+            self.cursor = (slot + 1) % self.pending.len();
+            if let Some(stats) = &mut self.stats {
+                stats.queued_uploads += 1;
+                stats.queued_upload_bytes += bytes as u64;
+            }
+            bytes
+        } else {
+            if !self.drain_slots() {
+                return false;
+            }
+            self.upload_vram(vram, uploads)
+        };
         if let Some(stats) = &mut self.stats {
             stats.stage_bytes += bytes as u64;
         }
+        true
     }
 
     fn record_scan(&mut self, seconds: f64) {
@@ -204,7 +272,10 @@ impl Scanout {
     }
 
     pub fn present(&mut self, width: u32, height: u32, display: [u32; 4]) -> bool {
-        if self.pending.iter().any(Option::is_some) {
+        // Only a V2 submit commits on our exact command queue before
+        // returning. A V1 callback may encode on an unrelated queue.
+        let queued = matches!(self.presenter, Presenter::Queued(_));
+        if !queued && self.pending.iter().any(Option::is_some) {
             return false;
         }
         struct Frame {
@@ -228,7 +299,6 @@ impl Scanout {
                 )
             }
         }
-        let queued = matches!(self.presenter, Presenter::Queued(_));
         if queued && !self.retire_scan(self.scan_cursor) {
             return false;
         }
@@ -298,13 +368,19 @@ impl Scanout {
         let slot = self.cursor;
         self.cursor = (slot + 1) % self.pending.len();
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
-        if (seed || batch.has_upload()) && !self.drain_slots() {
+        let queue_upload = !seed && self.can_queue_upload(batch);
+        if (seed || (batch.has_upload() && !queue_upload)) && !self.drain_slots() {
             return None;
         }
         if !self.wait_slot(slot) {
             return None;
         }
-        let uploaded = self.upload_vram(vram, batch);
+        let (edit, uploaded) = if queue_upload {
+            let (upload, bytes) = MetalUpload::prepare(vram, batch);
+            (Some(upload), bytes)
+        } else {
+            (None, self.upload_vram(vram, batch))
+        };
         self.pending[slot] = NonNull::new(unsafe {
             ob_metal_draw(
                 self.objects.as_ptr(),
@@ -326,6 +402,7 @@ impl Scanout {
                 batch.draw_groups,
                 crate::raster::Batch::MATERIAL_OFFSET,
                 passes.as_ref().map_or(core::ptr::null(), |p| p.as_ptr()),
+                edit.as_ref().map_or(core::ptr::null(), core::ptr::from_ref),
             )
         });
         self.cache_live |= self.pending[slot].is_some();
@@ -334,6 +411,10 @@ impl Scanout {
         {
             stats.enqueue_host_ns += start.elapsed().as_nanos() as u64;
             stats.submitted(batch, uploaded, parts);
+            if queue_upload {
+                stats.queued_uploads += 1;
+                stats.queued_upload_bytes += uploaded as u64;
+            }
         }
         self.pending[slot].map(|_| written)
     }
@@ -355,10 +436,15 @@ impl crate::raster::Rasterizer for Scanout {
     }
 
     fn vram_visibility(&self) -> crate::raster::VramVisibility {
-        if crate::raster::RESIDENT_VRAM {
-            crate::raster::VramVisibility::OnCpuRead
+        use crate::raster::VramVisibility;
+        if !crate::raster::RESIDENT_VRAM {
+            VramVisibility::Immediate
+        } else if cfg!(feature = "geometry-timing")
+            && matches!(self.presenter, Presenter::Queued(_))
+        {
+            VramVisibility::OnContextDestroy
         } else {
-            crate::raster::VramVisibility::Immediate
+            VramVisibility::OnCpuRead
         }
     }
 

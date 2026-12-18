@@ -205,6 +205,27 @@ impl TexturePage {
         }
     }
 
+    /// Geometry prefix command words 11 and 12. Fold the fixed window
+    /// bits into the page origin once per draw. They are disjoint from the
+    /// retained bits, so summing the two parts also works across an X wrap.
+    /// Leave bits 9..23 of the Y word for the list's cache and palette state.
+    #[cfg(feature = "geometry-timing")]
+    pub(super) fn shader_address(self) -> [u32; 2] {
+        let shift = match self.depth {
+            Depth::Four => 2,
+            Depth::Eight => 1,
+            Depth::Direct => 0,
+        };
+        let (x, y, _) = self.address(0, 0);
+        [
+            x as u32
+                | (shift << 10)
+                | (u32::from(self.last_texel_mask()) << 12)
+                | ((u32::from(self.keep[0]) >> shift) << 16),
+            y as u32 | (u32::from(self.keep[1]) << 24),
+        ]
+    }
+
     pub(super) fn select_palette(self, vram: &[u16], cache: &mut TextureCache) {
         cache.loads.clut_entries += cache.palette.select(vram, self.clut, self.depth);
     }
@@ -214,6 +235,18 @@ impl TexturePage {
         self.sample_word::<false>(vram, cache, u, v)
     }
 
+    /// Physical VRAM word coordinates and the windowed U for index selection.
+    pub(super) fn address(self, u: u8, v: u8) -> (usize, usize, usize) {
+        let u = usize::from((u & self.keep[0]) | self.replace[0]);
+        let y = (self.y + usize::from((v & self.keep[1]) | self.replace[1])) & Y_MASK;
+        let offset = match self.depth {
+            Depth::Four => u >> 2,
+            Depth::Eight => u >> 1,
+            Depth::Direct => u,
+        };
+        ((self.x + offset) & X_MASK, y, u)
+    }
+
     fn sample_word<const CHECK_VRAM: bool>(
         self,
         vram: &[u16],
@@ -221,21 +254,18 @@ impl TexturePage {
         u: u8,
         v: u8,
     ) -> u16 {
-        let u = usize::from((u & self.keep[0]) | self.replace[0]);
-        let y = (self.y + usize::from((v & self.keep[1]) | self.replace[1])) & Y_MASK;
+        let (x, y, u) = self.address(u, v);
         let index = match self.depth {
             Depth::Four => {
-                let word =
-                    cache.fetch_word::<true, CHECK_VRAM>(vram, (self.x + (u >> 2)) & X_MASK, y);
+                let word = cache.fetch_word::<true, CHECK_VRAM>(vram, x, y);
                 (word >> (4 * (u & 3))) & 15
             }
             Depth::Eight => {
-                let word =
-                    cache.fetch_word::<false, CHECK_VRAM>(vram, (self.x + (u >> 1)) & X_MASK, y);
+                let word = cache.fetch_word::<false, CHECK_VRAM>(vram, x, y);
                 (word >> (8 * (u & 1))) & 255
             }
             Depth::Direct => {
-                return cache.fetch_word::<false, CHECK_VRAM>(vram, (self.x + u) & X_MASK, y);
+                return cache.fetch_word::<false, CHECK_VRAM>(vram, x, y);
             }
         };
         cache.palette.colors[usize::from(index)]
@@ -311,6 +341,31 @@ impl TextureTiming {
 mod tests {
     use super::*;
     const VRAM_HEIGHT: usize = 512;
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn packed_window_matches_every_axis_mask_and_offset() {
+        // The window axes are independent. Cover every mask/offset pair
+        // and every coordinate on each, including two page origins.
+        for depth in 0..4 {
+            for base in [0, 31] {
+                for mask in 0..32 {
+                    for offset in 0..32 {
+                        let window = mask | (mask << 5) | (offset << 10) | (offset << 15);
+                        let page = TexturePage::new(base | (depth << 7), window, 0);
+                        let [a, b] = page.shader_address();
+                        let shift = (a >> 10) & 3;
+                        for t in 0..256u32 {
+                            let (x, y, u) = page.address(t as u8, t as u8);
+                            assert_eq!((a + ((t >> shift) & (a >> 16))) & 1023, x as u32);
+                            assert_eq!((b & 511) | (t & (b >> 24)), y as u32);
+                            assert_eq!(t & 3, u as u32 & 3);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_miss_latches_four_words_and_only_a_conflicting_line_replaces_them() {

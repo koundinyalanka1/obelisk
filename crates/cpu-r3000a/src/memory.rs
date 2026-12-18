@@ -16,20 +16,18 @@ impl Cpu {
         let address = base.wrapping_add_signed(i32::from(word as i16));
         let rt = ((word >> 16) & 31) as u8;
         let alignment = match op {
-            0x21 | 0x25 | 0x29 => 1,
             0x23 | 0x2b => 3,
+            0x21 | 0x25 | 0x29 => 1,
             _ => 0,
         };
         self.check_data_address(address, alignment, op >= 0x28)?;
         if !self.isolated()
             && let Some((bytes, read_wait)) = bus.timed_word(address & !3)
         {
-            if op < 0x28 {
-                *wait = read_wait;
-            }
             // Aligned words cover every byte. Avoid subword lane selection
             // and avoid reading a store destination to preserve zero bytes.
             if op == 0x23 {
+                *wait = read_wait;
                 return Ok(Effect::Load(
                     rt,
                     if rt == 0 {
@@ -43,6 +41,9 @@ impl Cpu {
                 *bytes = self.regs[rt as usize].to_le_bytes();
                 return Ok(Effect::Next);
             }
+            if op < 0x28 {
+                *wait = read_wait;
+            }
             let lane = (address & 3) * 8;
             let t = self.regs[rt as usize];
             let word = u32::from_le_bytes(*bytes);
@@ -52,19 +53,7 @@ impl Cpu {
                 0x21 => shifted as i16 as i32 as u32,
                 0x24 => shifted & 255,
                 0x25 => shifted & 65535,
-                0x22 | 0x26 => {
-                    let old = if rt != 0 && self.pending.reg == rt {
-                        self.pending.value
-                    } else {
-                        t
-                    };
-                    if op == 0x22 {
-                        let shift = 24 - lane;
-                        (word << shift) | (old & !(u32::MAX << shift))
-                    } else {
-                        (word >> lane) | (old & !(u32::MAX >> lane))
-                    }
-                }
+                0x22 | 0x26 => self.merge_word(op, lane, rt, t, word),
                 _ => {
                     let (value, mask) = match op {
                         0x28 => (t << lane, 255 << lane),
@@ -79,6 +68,38 @@ impl Cpu {
             };
             return Ok(Effect::Load(rt, if rt == 0 { 0 } else { value }));
         }
+        self.indirect_access(bus, op, address, rt, wait)
+    }
+
+    // Adjacent LWL/LWR instructions can merge into an uncommitted load.
+    // Keep the forwarding and masks in one place for bursts and steps.
+    #[inline(never)]
+    fn merge_word(&self, op: u32, lane: u32, rt: u8, current: u32, word: u32) -> u32 {
+        let old = if rt != 0 && self.pending.reg == rt {
+            self.pending.value
+        } else {
+            current
+        };
+        if op == 0x22 {
+            let shift = 24 - lane;
+            (word << shift) | (old & !(u32::MAX << shift))
+        } else {
+            (word >> lane) | (old & !(u32::MAX >> lane))
+        }
+    }
+
+    // A register or a board without a direct word mapping needs the full
+    // decoder. Share it between the LW and general paths to keep the
+    // instruction loop compact.
+    #[inline(never)]
+    fn indirect_access(
+        &self,
+        bus: &mut impl PlainMemory,
+        op: u32,
+        address: u32,
+        rt: u8,
+        wait: &mut u32,
+    ) -> Result<Effect, Fault> {
         if matches!(op, 0x20 | 0x21 | 0x23..=0x25) {
             let width = match op {
                 0x20 | 0x24 => Width::Byte,
@@ -162,19 +183,7 @@ impl Cpu {
             0x25 => bus.read(addr, Width::Half)? & 0xffff,
             0x22 | 0x26 => {
                 let word = bus.read(addr & !3, Width::Word)?;
-                let old = if rt != 0 && self.pending.reg == rt {
-                    self.pending.value
-                } else {
-                    t
-                };
-                let byte = addr & 3;
-                if op == 0x22 {
-                    let shift = (3 - byte) * 8;
-                    (word << shift) | (old & !(u32::MAX << shift))
-                } else {
-                    let shift = byte * 8;
-                    (word >> shift) | (old & !(u32::MAX >> shift))
-                }
+                self.merge_word(op, (addr & 3) * 8, rt, t, word)
             }
             0x28 | 0x29 | 0x2b => {
                 match op {

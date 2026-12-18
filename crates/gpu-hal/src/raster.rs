@@ -144,6 +144,49 @@ impl Batch {
         self.upload_start < self.upload_end
     }
 
+    // Pack CPU edits into the unused tail of the selected native slot.
+    // The slot must have retired, and no live row, material or anchor can
+    // overlap this range. Neither the Batch layout nor its bindings change.
+    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    const UPLOAD_BYTES: usize = 64 * 1024;
+    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    const UPLOAD_OFFSET: usize = size_of::<Self>() - Self::UPLOAD_BYTES;
+    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    pub(crate) const MAX_UPLOAD_RUNS: usize = 256;
+
+    /// Bound both the bytes and the region descriptors for a queued copy.
+    /// Count full rows separately here. Draining can coalesce them further.
+    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    pub(crate) fn queued_upload_runs(&self) -> Option<usize> {
+        if !self.has_upload() || self.byte_len() > Self::UPLOAD_OFFSET {
+            return None;
+        }
+        let mut blocks = 0;
+        let mut runs = 0;
+        for &row in &self.upload_columns[self.upload_start as usize..self.upload_end as usize] {
+            blocks += row.count_ones();
+            runs += (row & !(row << 1)).count_ones() as usize;
+            if blocks > Self::UPLOAD_BYTES as u32 / 32 || runs > Self::MAX_UPLOAD_RUNS {
+                return None;
+            }
+        }
+        Some(runs)
+    }
+
+    /// Emit (slot offset, VRAM offset, byte count) for each updated range.
+    /// Only the packed source is contiguous. Gaps may contain GPU-only data.
+    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    pub(crate) fn packed_uploads(&mut self, mut copy: impl FnMut(usize, usize, usize)) -> usize {
+        debug_assert!(self.queued_upload_runs().is_some());
+        let mut offset = Self::UPLOAD_OFFSET;
+        self.drain_uploads(|range| {
+            let bytes = range.len() * size_of::<u16>();
+            assert!(offset + bytes <= size_of::<Self>());
+            copy(offset, range.start * size_of::<u16>(), bytes);
+            offset += bytes;
+        })
+    }
+
     pub fn clear_upload(&mut self) {
         if self.has_upload() {
             self.upload_columns[self.upload_start as usize..self.upload_end as usize].fill(0);
@@ -233,21 +276,18 @@ impl Batch {
         self.draw_groups = groups as u32;
     }
 
+    fn texture_page(mode: u32) -> (u32, u32, u32) {
+        let depth = ((mode >> 7) & 3).min(2);
+        ((mode & 15) * 64, (mode & 16) * 16, 64 << depth)
+    }
+
     /// Pixel sources for the shader and the guest texture cache. Packed texture
     /// pages occupy 64, 128 or 256 halfwords per row and may wrap horizontally.
     fn sources(&self) -> [(u32, u32, u32, u32); 2] {
         let depth = (self.mode >> 7) & 3;
+        let (x, y, width) = Self::texture_page(self.mode);
         [
-            (
-                (self.mode & 15) * 64,
-                (self.mode & 16) * 16,
-                if self.count == 0 {
-                    0
-                } else {
-                    64 << depth.min(2)
-                },
-                256,
-            ),
+            (x, y, if self.count == 0 { 0 } else { width }, 256),
             (
                 (self.clut & 63) * 16,
                 (self.clut >> 6) & 511,
@@ -306,12 +346,19 @@ impl Batch {
         #[cfg(feature = "gpu-timing")]
         if self.kind == ordered::PARALLEL_ORDERED {
             if cfg!(feature = "geometry-timing") {
+                let shade = self.mask.div_ceil(4);
+                // A list with no covered texels, palette transitions or
+                // invalidations leaves the cache completely untouched. The
+                // row groups still handle ordering, blending and mask tests.
+                if shade != 0 && self.window == 0 && self.mode == 0 && self.color == 0 {
+                    return Some([0, 0, 0, shade]);
+                }
                 return Some([
                     if self.mode == 0 { 8 } else { 9 },
                     self.window.div_ceil(32),
                     0,
                     // Four row lists per group, followed by the eight cache groups.
-                    self.mask.div_ceil(4) + 8,
+                    shade + 8,
                 ]);
             }
             return Some([
@@ -353,7 +400,7 @@ impl Batch {
                 Self::MATERIAL_OFFSET + core::mem::offset_of!(DrawMaterials, entries),
                 self.clut as usize * size_of::<ordered::Command>()
                     + if cfg!(feature = "geometry-timing") {
-                        self.window.div_ceil(32) as usize * 4
+                        self.window.div_ceil(32) as usize * size_of::<ordered::Anchor>()
                     } else {
                         0
                     },
@@ -514,6 +561,9 @@ pub struct DrawStats {
     pub vram_copy_host_ns: u64,
     pub enclosing_bytes: u64,
     pub stage_bytes: u64,
+    pub queued_uploads: u64,
+    pub queued_upload_bytes: u64,
+    pub shade_only_lists: u64,
     pub scanout_ns: u64,
     pub scanout_wait_host_ns: u64,
     pub timed_scanouts: u64,
@@ -550,6 +600,10 @@ impl DrawStats {
         #[cfg(feature = "gpu-timing")]
         if batch.kind == ordered::PARALLEL_ORDERED {
             self.timing_lists += 1;
+            #[cfg(any(feature = "vulkan", target_os = "ios"))]
+            if batch.timing_groups().is_some_and(|groups| groups[0] == 0) {
+                self.shade_only_lists += 1;
+            }
             self.timing_commands += u64::from(batch.clut);
             self.largest_timing_list = self.largest_timing_list.max(batch.clut);
             self.timing_list_texels += u64::from(batch.window);
@@ -742,6 +796,65 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_edits_respect_capacity_slot_contents_and_wrapped_gaps() {
+        let mut batch = Batch::new();
+        batch.clear_upload();
+        // 128 wrapped rows, each with two 128-byte pieces. The untouched
+        // middle is GPU-owned, and must never be replaced by the CPU mirror.
+        for y in 384..512 {
+            batch.upload_span(y * 1024, 960, 128);
+        }
+        assert_eq!(batch.queued_upload_runs(), Some(256));
+        let source: Vec<_> = (0..1024 * 512 * 2).map(|i| (i % 251) as u8).collect();
+        let mut slot = vec![0xa5; size_of::<Batch>()];
+        let mut vram = vec![0xff; source.len()];
+        let mut regions = Vec::new();
+        let bytes = batch.packed_uploads(|src, dst, size| {
+            assert_eq!(src, Batch::UPLOAD_OFFSET + regions.len() * 128);
+            assert_eq!((src | dst | size) & 31, 0);
+            slot[src..src + size].copy_from_slice(&source[dst..dst + size]);
+            regions.push((src, dst, size));
+        });
+        assert_eq!(bytes, 32768);
+        assert_eq!(regions.len(), 256);
+        assert!(!batch.has_upload());
+        assert!(slot[..Batch::UPLOAD_OFFSET].iter().all(|&v| v == 0xa5));
+        for (src, dst, size) in regions {
+            vram[dst..dst + size].copy_from_slice(&slot[src..src + size]);
+        }
+        for (i, &actual) in vram.iter().enumerate() {
+            let touched = i / 2048 >= 384 && !(128..1920).contains(&(i % 2048));
+            assert_eq!(actual, if touched { source[i] } else { 0xff });
+        }
+    }
+
+    #[test]
+    fn queued_edits_leave_oversized_or_occupied_slots_for_the_fallback() {
+        let mut batch = Batch::new();
+        assert!(batch.queued_upload_runs().is_none());
+        batch.clear_upload();
+        for y in 0..257 {
+            batch.upload_span(y * 1024, 64, 1);
+        }
+        assert!(batch.queued_upload_runs().is_none());
+        assert_eq!(batch.drain_uploads(|_| {}), 257 * 32);
+        for y in 0..32 {
+            batch.upload_span(y * 1024, 0, 1024);
+        }
+        batch.material_count = 256;
+        assert!(batch.queued_upload_runs().is_none());
+        batch.material_count = 0;
+        assert_eq!(batch.queued_upload_runs(), Some(32));
+        assert_eq!(
+            batch.packed_uploads(|src, dst, size| {
+                assert_eq!(src + size, size_of::<Batch>());
+                assert_eq!((dst, size), (0, 65536));
+            }),
+            65536
+        );
+    }
 
     #[test]
     fn staging_keeps_wrapped_runs_disjoint_and_coalesces_full_rows() {

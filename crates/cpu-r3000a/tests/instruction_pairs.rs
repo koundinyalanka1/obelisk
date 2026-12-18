@@ -100,6 +100,77 @@ fn dependent_word_load_matches_single_steps_through_the_load_delay() {
 }
 
 #[test]
+fn forward_branches_consume_each_live_delay_slot_once() {
+    for branch in [0x1000_0002, 0x1400_0002] {
+        // beq / bne r0,r0
+        for slot in [0, 0x2403_0007, 0x8c03_0100, 0xac03_0104, 0x1000_0003] {
+            let program = [branch, slot, 0x2464_0001, 0x2465_0002, 0, 0, 0];
+            compare_prefixes(&program, 4);
+            for budget in 1..=3 {
+                let mut cpu = Cpu::new(0);
+                let mut ram = Ram::with_words(0, &program);
+                assert_eq!(cpu.run_plain(&mut ram, budget), budget);
+                assert_eq!(ram.fetches.get(), budget as usize);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_delay_slot_is_refetched_after_a_deadline_and_handed_to_scalar_on_fault() {
+    let mut cpu = Cpu::new(0);
+    let mut ram = Ram::with_words(0, &[0x1000_0002, 0x2403_0007]);
+    assert_eq!(cpu.run_plain(&mut ram, 1), 1);
+    assert_eq!(ram.fetches.get(), 1);
+    ram.put_words(4, &[0x0000_000d]); // break
+    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 2), (0, Some(13)));
+    assert_eq!(cpu.pc(), 4);
+    assert_eq!(ram.fetches.get(), 2);
+
+    let mut cpu = Cpu::new(0);
+    ram.fetches.set(0);
+    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 2), (1, Some(13)));
+    assert_eq!(ram.fetches.get(), 2);
+}
+
+#[test]
+fn load_slots_share_one_fetch_and_stop_before_faults_or_rewritten_code() {
+    for slot in [
+        0,           // nop
+        0x2464_0001, // addiu r4,r3,1 sees the old r3
+        0x8c03_0104, // another load into the same register
+        0xac03_0104, // store the old r3
+        0x1000_0002, // branch with its own delay slot
+    ] {
+        let program = [0x8c03_0100, slot, 0x2465_0002, 0, 0];
+        compare_prefixes(&program, 4);
+        let mut cpu = Cpu::new(0);
+        let mut ram = Ram::with_words(0, &program);
+        assert_eq!(cpu.run_plain(&mut ram, 2), 2);
+        assert_eq!(ram.fetches.get(), 2);
+    }
+
+    let mut ram = Ram::with_words(0, &[0x8c03_0100, 0, 0]);
+    ram.put_words(0x100, &[42]);
+    let mut cpu = Cpu::new(0);
+    assert_eq!(cpu.run_plain(&mut ram, 1), 1);
+    assert_eq!(cpu.reg(3), 0);
+    assert_eq!(ram.fetches.get(), 1);
+    ram.put_words(4, &[0x2464_0007]); // changed during the device turn
+    assert_eq!(cpu.run_plain(&mut ram, 1), 1);
+    assert_eq!((cpu.reg(3), cpu.reg(4)), (42, 7));
+
+    let mut cpu = Cpu::new(0);
+    ram.put_words(4, &[0x0000_000d]); // break in the load delay slot
+    ram.fetches.set(0);
+    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 2), (1, Some(13)));
+    assert_eq!(ram.fetches.get(), 2);
+    assert_eq!(cpu.reg(3), 0);
+    assert_eq!(cpu.step(&mut ram), Step::Exception(9));
+    assert_eq!(cpu.reg(3), 42);
+}
+
+#[test]
 fn word_stores_sample_the_register_before_the_delayed_load_retires() {
     compare_prefixes(
         &[
@@ -484,6 +555,119 @@ fn direct_and_cached_register_ops_preserve_load_and_branch_delays() {
                     ],
                     6,
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn consecutive_loads_and_empty_slots_match_each_interrupt_boundary() {
+    for first in [0, 2, 3] {
+        for second in [0, 2, 3] {
+            for opcode in [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26] {
+                compare_prefixes(
+                    &[
+                        0x8c00_0104 | (first << 16),
+                        (opcode << 26) | (second << 16) | 0x100,
+                        0,
+                        0x0043_2021, // addu r4,r2,r3
+                    ],
+                    4,
+                );
+            }
+        }
+    }
+    compare_prefixes(
+        &[
+            0x1000_0002, // taken branch
+            0x8c02_0100, // load in delay slot
+            0x0000_000d, // skipped break
+            0,           // NOP at branch target
+            0x2443_0001,
+        ],
+        4,
+    );
+}
+
+#[test]
+fn immediate_bits_never_select_a_special_destination_or_function() {
+    // In a SPECIAL word the upper five immediate bits would select rd and
+    // the lower six would select the function. Sweep both while alternating
+    // a cached XOR with signed and unsigned immediates on the same CPU.
+    let mut cpu = Cpu::new(0);
+    let mut ram = Ram::with_words(0, &[]);
+    let start = snapshot(&mut cpu);
+    let x = 0x8123_4567u32;
+    let y = 0x5176_0011u32;
+    for high in 0..32 {
+        for low in 0..64 {
+            let imm = (high << 11) | low;
+            ram.put_words(
+                0,
+                &[
+                    0x0022_1826,       // xor r3,r1,r2
+                    0x247f_0000 | imm, // addiu r31,r3,imm
+                    0x3464_0000 | imm, // ori r4,r3,imm
+                    0x3c05_0000 | imm, // lui r5,imm
+                ],
+            );
+            cpu.state(&mut Stream::Read(&start)).unwrap();
+            cpu.set_reg(1, x);
+            cpu.set_reg(2, y);
+            assert_eq!(cpu.run_plain(&mut ram, 4), 4);
+            let mut expected = [0; 32];
+            expected[1] = x;
+            expected[2] = y;
+            expected[3] = x ^ y;
+            expected[31] = (x ^ y).wrapping_add_signed(imm as i16 as i32);
+            expected[4] = (x ^ y) | imm;
+            expected[5] = imm << 16;
+            for (r, value) in expected.into_iter().enumerate() {
+                assert_eq!(cpu.reg(r as u8), value, "r{r} with immediate {imm:#06x}");
+            }
+            assert_eq!(cpu.pc(), 16);
+        }
+    }
+}
+
+#[test]
+fn direct_special_writes_use_the_old_operand_and_cancel_a_matching_load() {
+    // The scalar and burst decoders share this ALU. Check against expected
+    // register values, including all shift amounts and a wrapping ADDU.
+    let mut cpu = Cpu::new(0);
+    let start = snapshot(&mut cpu);
+    let mut ram = Ram::with_words(0, &[]);
+    let old = 0x8123_4567u32;
+    let addend = 0xfedc_ba98u32;
+    let loaded = 0x1234_5678;
+    ram.put_words(0x100, &[loaded]);
+    for shift in 0..32 {
+        for (operation, result) in [
+            (shift << 6, old << shift),
+            ((shift << 6) | 2, old >> shift),
+            ((shift << 6) | 3, ((old as i32) >> shift) as u32),
+            (
+                (1 << 21) | 0x21,
+                (u64::from(old) + u64::from(addend)) as u32,
+            ),
+        ] {
+            for rd in 0..32 {
+                let word = operation | (2 << 16) | (rd << 11);
+                ram.put_words(0, &[0x8c02_0100, word, 0]); // lw r2, op, nop
+                cpu.state(&mut Stream::Read(&start)).unwrap();
+                cpu.set_reg(1, addend);
+                cpu.set_reg(2, old);
+                assert_eq!(cpu.run_plain(&mut ram, 3), 3);
+                let mut expected = [0; 32];
+                expected[1] = addend;
+                expected[2] = loaded;
+                if rd != 0 {
+                    expected[rd as usize] = result;
+                }
+                for (r, value) in expected.into_iter().enumerate() {
+                    assert_eq!(cpu.reg(r as u8), value, "r{r}, word {word:#010x}");
+                }
+                assert_eq!(cpu.pc(), 12);
             }
         }
     }

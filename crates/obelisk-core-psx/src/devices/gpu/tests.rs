@@ -1217,8 +1217,23 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         }
 
         fn execute(&mut self, vram: &mut [u16], batch: &mut Batch) -> bool {
-            assert_eq!(batch.kind, raster::FILL);
             batch.drain_uploads(|upload| self.1[upload.clone()].copy_from_slice(&vram[upload]));
+            #[cfg(feature = "geometry-timing")]
+            if batch.kind != raster::FILL {
+                // This fixture issues exactly one opaque green pixel after
+                // the native fill. Its CPU mirror must still be stale here.
+                assert!(self.0 == VramVisibility::OnContextDestroy);
+                assert_eq!(vram[0], 0);
+                assert_eq!(batch.count, 1);
+                let span = batch.rows[0];
+                assert_eq!((span.address, span.length), (0, 1));
+                assert_eq!(span.base, [0, 31 << 15, 0, 0, 0]);
+                let mut draw = Batch::new();
+                draw.begin(raster::DRAW, 0, 0);
+                draw.push(span);
+                return raster::Reference::default().execute(&mut self.1, &mut draw);
+            }
+            assert_eq!(batch.kind, raster::FILL);
             for span in &batch.rows[..batch.count as usize] {
                 let first = span.address as usize;
                 self.1[first..first + span.length as usize].fill(batch.color as u16);
@@ -1242,6 +1257,11 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         fill(&mut gpu, 0xff, 0, xy(16, 1));
         assert_eq!(gpu.vram[1], 0);
         gpu.frontend_boundary().unwrap();
+        #[cfg(feature = "geometry-timing")]
+        assert_eq!(
+            gpu.render.in_flight.is_some(),
+            policy == VramVisibility::OnContextDestroy
+        );
         let checkpoint = if policy == VramVisibility::BeforeFrontend {
             31
         } else {
@@ -1257,6 +1277,12 @@ fn native_vram_survives_a_frontend_boundary_and_partial_cpu_upload() {
         assert_eq!(gpu.vram[1], checkpoint);
         image(&mut gpu, 0xa000_0000, 0, xy(1, 1));
         gpu.write_now(0x03e0).unwrap();
+        #[cfg(feature = "geometry-timing")]
+        if policy == VramVisibility::OnContextDestroy {
+            assert!(gpu.render.in_flight.is_some());
+            assert!(gpu.render.preview.as_ref().unwrap().has_work());
+            assert_eq!(gpu.vram[1], 0);
+        }
         fill(&mut gpu, 0xff0000, xy(32, 0), xy(16, 1));
         image(&mut gpu, 0xc000_0000, 0, xy(2, 1));
         assert_eq!(gpu.read_gp0(), Ok(0x001f_03e0));

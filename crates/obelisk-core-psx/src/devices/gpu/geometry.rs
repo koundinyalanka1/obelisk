@@ -1,4 +1,4 @@
-use super::{Gpu, Submission, raster};
+use super::{Gpu, Span, Submission, UploadBuffer, X_MASK, raster};
 pub(crate) const WAIT_COUNTERS: usize = 7;
 pub(super) struct Preview {
     pub(super) draws: raster::OrderedDraws,
@@ -21,7 +21,58 @@ impl Gpu {
         self.frontend_boundary()
     }
 }
+/// A pair of opaque pixels with the same output mask can use one span.
+/// Untextured RGB is 8.12 fixed point. Shifting the guest channels by
+/// 15 makes quantization exact, including zero and descending gradients.
+fn upload_span(address: usize, pixels: &[u16], mask: u32) -> (Span, u32) {
+    let style = |p: u16| mask | u32::from(p >> 15);
+    let first = pixels[0];
+    let flags = style(first);
+    let pair = address & X_MASK != X_MASK && pixels.len() > 1 && style(pixels[1]) == flags;
+    let mut span = Span::new(address, if pair { 2 } else { 1 });
+    for c in 0..3 {
+        let channel = |p: u16| i32::from((p >> (5 * c)) & 31) << 15;
+        span.base[c] = channel(first);
+        if pair {
+            span.step[c] = channel(pixels[1]) - span.base[c];
+        }
+    }
+    (span, flags)
+}
+
 impl Submission {
+    pub(super) fn try_ordered_upload(
+        &mut self,
+        vram: &mut [u16],
+        u: &UploadBuffer,
+        mask: u32,
+    ) -> bool {
+        let Some(p) = &self.preview else { return false };
+        let overlaps = |tiles: &raster::VramTiles| tiles.overlaps_upload(u.row, u.x, u.len);
+        if !(overlaps(p.draws.written_tiles()) || self.in_flight.is_some() && overlaps(&self.dirty))
+        {
+            return false;
+        }
+        // This is a backend encoding of an already charged GP0 transfer.
+        // Bypass primitive setup, clipping and timing. The normal row links
+        // order writes, and later texture reads see the destination hazard.
+        let mut i = 0;
+        while i < u.len {
+            let address = u.row | ((u.x + i) & X_MASK);
+            let (span, style) = upload_span(address, &u.pixels[i..u.len], mask);
+            if i == 0 || self.batch.mask != style {
+                if i != 0 {
+                    self.issue_draw(vram);
+                }
+                self.batch.begin(raster::DRAW, 0, style);
+            }
+            self.batch.push(span);
+            i += span.length as usize;
+        }
+        self.issue_draw(vram);
+        true
+    }
+
     pub(super) fn time_texture(
         &mut self,
         vram: &mut [u16],
@@ -58,15 +109,13 @@ impl Submission {
         // Give the backend the last published cache to seed its first command.
         list.batch.copy_cache_from(&self.batch);
         list.batch.seed_cache = core::mem::take(&mut self.cache_seed);
-        let mut writes = raster::VramTiles::default();
-        writes.mark(&list.batch);
         if let Some(range) = self
             .renderer
             .as_mut()
             .unwrap()
             .enqueue(vram, &mut list.batch)
         {
-            self.dirty.merge(&writes);
+            self.dirty.merge(list.written_tiles());
             self.in_flight = Some((raster::VramTiles::default(), range));
         } else {
             self.failed = true;
@@ -116,6 +165,55 @@ impl Submission {
         {
             p.draws.prepare();
             self.execute_list(vram);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raster::{Batch, Rasterizer, Reference};
+
+    #[test]
+    fn upload_spans_preserve_masked_pixels_wrapped_edges_and_pair_neighbors() {
+        let mut batch = Batch::new();
+        let mut reference = Reference::default();
+        let mut expected = vec![0u16; 1024 * 512];
+        let mut actual = expected.clone();
+        let base = 511 * 1024;
+        let pixels = [
+            0, 0x7fff, 0x001f, 0x83e0, 0xfc00, 0xffff, 0x8000, 0x1234, 0x4210, 1, 0, 0x7c00, 0x3e0,
+            0x801f, 0x7fff, 0x420,
+        ];
+        for mask in 0..4 {
+            for x in [0, 1, 14, 15, 1009, 1023] {
+                for n in 1..=pixels.len() {
+                    for (i, p) in expected[base..].iter_mut().enumerate() {
+                        *p = if i % 3 == 0 { 0x8123 } else { 0x4567 };
+                    }
+                    actual[base..].copy_from_slice(&expected[base..]);
+                    for (i, pixel) in pixels[..n].iter().enumerate() {
+                        let dest = &mut expected[base + ((x + i) & X_MASK)];
+                        if mask & 2 == 0 || *dest & 0x8000 == 0 {
+                            *dest = *pixel | ((mask as u16 & 1) << 15);
+                        }
+                    }
+                    let mut i = 0;
+                    while i < n {
+                        let (span, style) =
+                            upload_span(base + ((x + i) & X_MASK), &pixels[i..n], mask);
+                        batch.begin(raster::DRAW, 0, style);
+                        batch.push(span);
+                        assert!(reference.execute(&mut actual, &mut batch));
+                        i += span.length as usize;
+                    }
+                    assert_eq!(
+                        &expected[base..],
+                        &actual[base..],
+                        "x={x} n={n} mask={mask}"
+                    );
+                }
+            }
         }
     }
 }

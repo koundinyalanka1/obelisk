@@ -89,6 +89,9 @@ static void display_video(const void *data, unsigned width, unsigned height, siz
     } else if (f->notice == GEOMETRY_NOTICE) {
         check_display_geometry(&frame.geometry, f);
     }
+    /* GP1(05h) moves the source in the same field. Start on the high
+     * half of a word, then wrap to end on the low half of a lit word. */
+    unsigned origin = display_field < 5 ? DISP_X : (display_field == 5 ? 101 : 865);
     const uint8_t *ram = ps1_ram();
     for (unsigned i = 0; i < DISP_STEPS; ++i)
         expect_ram(ram, DISP_LOG + 4 * i, i <= display_field ? display_fields[i].gpustat : 0);
@@ -98,7 +101,7 @@ static void display_video(const void *data, unsigned width, unsigned height, siz
             uint32_t pixel, expected = 0;
             memcpy(&pixel, (const uint8_t *)data + y * pitch + x * sizeof(pixel), sizeof(pixel));
             if (f->shown)
-                expected = f->depth24 ? display_rgb24(x, y) : polygon_xrgb(display_vram(DISP_X + x, DISP_Y + y));
+                expected = f->depth24 ? display_rgb24(x, y) : polygon_xrgb(display_vram(origin + x, DISP_Y + y));
             expect_word("display XRGB", y * width + x, pixel & 0xffffff, expected);
         }
     }

@@ -188,13 +188,14 @@ impl Cdrom {
         self.mounted = Some(Box::new(Mounted::new(toc, region)));
     }
 
+    fn accepts_sector(&self, drive: &Mounted) -> bool {
+        drive.playing() || (self.flags & 7 == 0 && self.command.is_none() && self.second.is_none())
+    }
+
     /// The physical LBA that is ready for a host read.
     pub(crate) fn sector_request(&self) -> Option<u32> {
         let drive = self.mounted.as_ref()?;
-        ((drive.playing()
-            || (self.flags & 7 == 0 && self.command.is_none() && self.second.is_none()))
-            && drive.due())
-        .then(|| drive.next_lba())
+        (drive.due() && self.accepts_sector(drive)).then(|| drive.next_lba())
     }
 
     pub(crate) fn supply(&mut self, data: &CdSector, kind: Option<SectorFormat>) {
@@ -256,13 +257,24 @@ impl Cdrom {
     }
 
     pub(crate) fn ticks_to_event(&self) -> u32 {
-        if self.edge || self.play_response.is_some() {
+        if self.edge {
             return 1;
         }
+        // A blocked data sector cannot wake the CPU. Its countdown still
+        // saturates in advance(). CD register accesses end the CPU burst,
+        // so an IRQ acknowledgement rechecks an overdue sector immediately.
+        // CD-DA keeps its own deadline even with an outstanding interrupt.
         let mut ticks = self
             .mounted
-            .as_ref()
-            .map_or(u32::MAX, |d| d.ticks_to_sector());
+            .as_deref()
+            .filter(|drive| self.accepts_sector(drive))
+            .map_or(u32::MAX, Mounted::ticks_to_sector);
+        if self.flags & 7 != 0 {
+            return ticks;
+        }
+        if self.play_response.is_some() {
+            return 1;
+        }
         if self.command.is_some() {
             ticks = ticks.min(self.command_ticks.max(1));
         }
@@ -321,19 +333,20 @@ impl Cdrom {
         match (self.index, offset) {
             (_, 0) => self.index = value & 3,
             (0, 1) => {
-                // psx-spx: a command sent while busy is lost or hangs the
-                // controller.
                 // The firmware can issue Init again after INT3. Hardware
                 // drops the duplicate while the original INT2 is pending.
                 if self.second.is_some() && self.last_command == 0x0a && value == 0x0a {
                     return Ok(());
                 }
-                if self.busy() {
-                    return Err(Unsupported);
+                // The HC05 has one command latch. Until it services the write,
+                // a later opcode can replace it (PSX-SPX, BUSYSTS). Keep the
+                // pending service time and let execute drain the parameter FIFO
+                // once, after any outstanding interrupt has been acknowledged.
+                if !self.busy() {
+                    self.command_ticks = if value == 0x0a { ACK_INIT } else { ACK_STOPPED };
                 }
                 self.second = None;
                 self.command = Some(value);
-                self.command_ticks = if value == 0x0a { ACK_INIT } else { ACK_STOPPED };
             }
             (0, 2) => {
                 if self.param_len == 16 {

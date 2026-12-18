@@ -1,4 +1,8 @@
 #version 450
+#ifdef PREFIX_SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
 // Commands observe each other's VRAM writes, including overlap within one
 // primitive. The reference compute kernel processes spans in command order.
 #if defined(PARALLEL_FILL) || defined(PARALLEL_COPY)
@@ -121,26 +125,11 @@ uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
 #endif
 }
 
-#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-uint composeColor(uint dst, uint value, bool blend, Style style) {
-    if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return dst;
-#else
+#if !defined(TIMING_SHADE) || !defined(GEOMETRY_TIMING)
 void storeColor(uint at, uint value, bool blend, Style style) {
     uint dst = loadPixel(at);
     if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return;
-#endif
     if (blend) {
-#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-        // Extract both RGB triples once. Keep the source mask separate:
-        // it controls blending but must never participate in the sum.
-        uvec3 b = uvec3(dst, dst >> 5, dst >> 10) & 31u;
-        uvec3 f = uvec3(value, value >> 5, value >> 10) & 31u;
-        uint mode = (style.mode >> 5) & 3u;
-        uvec3 c = mode == 0u ? (b + f) >> 1 :
-                  mode == 2u ? b - min(b, f) :
-                  min(uvec3(31u), b + (mode == 3u ? f >> 2 : f));
-        value = (value & 32768u) | c.r | (c.g << 5) | (c.b << 10);
-#else
         uint mixed = value & 32768u;
         uint mode = (style.mode >> 5) & 3u;
         for (uint k=0; k<3; ++k) {
@@ -150,16 +139,10 @@ void storeColor(uint at, uint value, bool blend, Style style) {
             mixed |= c << (5*k);
         }
         value = mixed;
-#endif
     }
-#if defined(TIMING_SHADE) && defined(GEOMETRY_TIMING)
-    return value | ((style.mask & 1u) << 15);
-#else
     writePixel(at,value | ((style.mask & 1u) << 15));
-#endif
 }
 
-#if !defined(TIMING_SHADE) || !defined(GEOMETRY_TIMING)
 bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material) {
     bool blend = (style.flags & 4u) != 0u;
     int attrs[5];

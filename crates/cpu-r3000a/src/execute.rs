@@ -1,30 +1,26 @@
 use crate::{Bus, Cop2, Cpu, Effect, Fault};
 
-/// Pure decode information. PC-relative targets and register values are
-/// always evaluated at execution time.
+/// Decode fields for SPECIAL instructions. Register values and jump targets
+/// are always evaluated from the live registers.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(super) struct Integer {
+pub(super) struct Special {
     word: u32,
-    op: u8,
+    function: u8,
     rs: u8,
     rt: u8,
     rd: u8,
 }
 
-const _: () = assert!(core::mem::size_of::<Integer>() == 8);
+const _: () = assert!(core::mem::size_of::<Special>() == 8);
 
-impl Integer {
+impl Special {
     #[inline(always)]
     fn decode(word: u32) -> Self {
-        let primary = (word >> 26) as u8;
+        debug_assert_eq!(word >> 26, 0);
         Self {
             word,
-            op: if primary == 0 {
-                64 | (word as u8 & 63)
-            } else {
-                primary
-            },
+            function: word as u8 & 63,
             rs: ((word >> 21) & 31) as u8,
             rt: ((word >> 16) & 31) as u8,
             rd: ((word >> 11) & 31) as u8,
@@ -42,7 +38,11 @@ impl Cpu {
     ) -> Result<Effect, Fault> {
         let op = word >> 26;
         if op < 0x10 {
-            return self.execute_integer(Integer::decode(word));
+            return if op == 0 {
+                self.execute_special::<false>(word)
+            } else {
+                self.primary_integer(word, op)
+            };
         }
         let rs = ((word >> 21) & 31) as u8;
         let rt = ((word >> 16) & 31) as u8;
@@ -70,16 +70,42 @@ impl Cpu {
 
     #[inline(always)]
     pub(super) fn burst_integer(&mut self, word: u32) -> Result<Effect, Fault> {
-        // Fetch before lookup, including after DMA or a state load. A changed
-        // word invalidates only the entry being consumed. A zero word is
-        // handled by the caller as a no-op.
-        debug_assert_ne!(word, 0);
-        // An unsigned add or a fixed shift only needs fields from the live
-        // word. Caching these common instructions evicts less frequent
-        // operations in larger loops. Use the same ALU and retirement path.
-        if word >> 26 != 0 || matches!(word & 63, 0x00 | 0x02 | 0x03 | 0x21) {
-            return self.execute_integer(Integer::decode(word));
+        // Immediate and branch instructions have no rd field. Keep their
+        // operands separate from the cached SPECIAL representation.
+        let op = word >> 26;
+        if op != 0 {
+            return self.primary_integer(word, op);
         }
+        debug_assert_ne!(word, 0);
+        self.execute_special::<true>(word)
+    }
+
+    #[inline(always)]
+    fn execute_special<const CACHE: bool>(&mut self, word: u32) -> Result<Effect, Fault> {
+        // Route fixed shifts and ADDU directly to the ALU. They already
+        // bypass the decode cache and need no second function dispatch.
+        // Read the operands before retirement commits any delayed load.
+        let rt = ((word >> 16) & 31) as usize;
+        let shift = (word >> 6) & 31;
+        let value = match word & 63 {
+            0x00 => self.regs[rt] << shift,
+            0x02 => self.regs[rt] >> shift,
+            0x03 => ((self.regs[rt] as i32) >> shift) as u32,
+            0x21 => self.regs[((word >> 21) & 31) as usize].wrapping_add(self.regs[rt]),
+            _ => {
+                let decoded = if CACHE {
+                    self.cached_special(word)
+                } else {
+                    Special::decode(word)
+                };
+                return self.execute_other_special(decoded);
+            }
+        };
+        Ok(Effect::Write(((word >> 11) & 31) as u8, value))
+    }
+
+    #[inline(always)]
+    fn cached_special(&mut self, word: u32) -> Special {
         // Reuse identical instruction words across call sites. Fold the
         // register and function fields into the index. Check the entire live
         // word below even if another instruction used the same slot.
@@ -87,23 +113,17 @@ impl Cpu {
         let index = key as usize & (self.decoded.len() - 1);
         let slot = &mut self.decoded[index];
         if slot.word != word {
-            *slot = Integer::decode(word);
+            *slot = Special::decode(word);
         }
-        let decoded = *slot;
-        self.execute_integer(decoded)
+        *slot
     }
 
     #[inline(always)]
-    fn execute_integer(&mut self, decoded: Integer) -> Result<Effect, Fault> {
-        let Integer {
-            word,
-            op,
-            rs,
-            rt,
-            rd,
-        } = decoded;
-        let s = self.regs[usize::from(rs & 31)];
-        let t = self.regs[usize::from(rt & 31)];
+    fn primary_integer(&self, word: u32, op: u32) -> Result<Effect, Fault> {
+        debug_assert!((1..=0x0f).contains(&op));
+        let rs = ((word >> 21) & 31) as usize;
+        let rt = ((word >> 16) & 31) as u8;
+        let s = self.regs[rs];
         let imm = word & 0xffff;
         let signed = word as i16 as i32;
         let effect = match op {
@@ -120,8 +140,8 @@ impl Cpu {
                 target: Some((self.next_pc & 0xf000_0000) | ((word & 0x03ff_ffff) << 2)),
                 link: if op == 0x03 { 31 } else { 0 },
             },
-            0x04 => self.relative_branch(s == t, signed, 0),
-            0x05 => self.relative_branch(s != t, signed, 0),
+            0x04 => self.relative_branch(s == self.regs[rt as usize], signed, 0),
+            0x05 => self.relative_branch(s != self.regs[rt as usize], signed, 0),
             0x06 => self.relative_branch((s as i32) <= 0, signed, 0),
             0x07 => self.relative_branch((s as i32) > 0, signed, 0),
             0x08 => {
@@ -135,7 +155,7 @@ impl Cpu {
             0x0d => Effect::Write(rt, s | imm),
             0x0e => Effect::Write(rt, s ^ imm),
             0x0f => Effect::Write(rt, imm << 16),
-            _ => return self.special(word, rd, s, t, op & 63),
+            _ => return Err(Fault::Reserved),
         };
         Ok(effect)
     }
@@ -148,19 +168,17 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn special(
-        &mut self,
-        word: u32,
-        rd: u8,
-        s: u32,
-        t: u32,
-        function: u8,
-    ) -> Result<Effect, Fault> {
-        let shift = (word >> 6) & 31;
+    fn execute_other_special(&mut self, decoded: Special) -> Result<Effect, Fault> {
+        let Special {
+            word,
+            function,
+            rs,
+            rt,
+            rd,
+        } = decoded;
+        let s = self.regs[usize::from(rs & 31)];
+        let t = self.regs[usize::from(rt & 31)];
         let value = match function {
-            0x00 => t << shift,
-            0x02 => t >> shift,
-            0x03 => ((t as i32) >> shift) as u32,
             0x04 => t << (s & 31),
             0x06 => t >> (s & 31),
             0x07 => ((t as i32) >> (s & 31)) as u32,
@@ -192,24 +210,11 @@ impl Cpu {
                 self.lo = product as u32;
                 return Ok(Effect::Next);
             }
-            0x1a => {
-                let (n, d) = (s as i32, t as i32);
-                if d == 0 {
-                    self.hi = s;
-                    self.lo = if n < 0 { 1 } else { u32::MAX };
-                } else {
-                    self.hi = n.wrapping_rem(d) as u32;
-                    self.lo = n.wrapping_div(d) as u32;
-                }
-                return Ok(Effect::Next);
-            }
-            0x1b => {
-                self.hi = s.checked_rem(t).unwrap_or(s);
-                self.lo = s.checked_div(t).unwrap_or(u32::MAX);
+            0x1a | 0x1b => {
+                self.divide(s, t, function == 0x1a);
                 return Ok(Effect::Next);
             }
             0x20 => (s as i32).checked_add(t as i32).ok_or(Fault::Overflow)? as u32,
-            0x21 => s.wrapping_add(t),
             0x22 => (s as i32).checked_sub(t as i32).ok_or(Fault::Overflow)? as u32,
             0x23 => s.wrapping_sub(t),
             0x24 => s & t,
@@ -221,5 +226,26 @@ impl Cpu {
             _ => return Err(Fault::Reserved),
         };
         Ok(Effect::Write(rd, value))
+    }
+
+    // Division has separate zero and signed-overflow rules. Share the
+    // uncommon paths across the scalar, burst and period decoders.
+    #[inline(never)]
+    fn divide(&mut self, s: u32, t: u32, signed: bool) {
+        if t == 0 {
+            self.hi = s;
+            self.lo = if signed && (s as i32) < 0 {
+                1
+            } else {
+                u32::MAX
+            };
+        } else if signed {
+            let (n, d) = (s as i32, t as i32);
+            self.hi = n.wrapping_rem(d) as u32;
+            self.lo = n.wrapping_div(d) as u32;
+        } else {
+            self.hi = s % t;
+            self.lo = s / t;
+        }
     }
 }

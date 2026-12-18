@@ -482,8 +482,8 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
         move |bus, addr| {
             if addr & (MASK | 3) == tag {
                 let offset = addr as usize & (RAM_SIZE - 1);
-                let bytes = bus.ram().get(offset..)?.first_chunk()?;
-                Some(u32::from_le_bytes(*bytes))
+                let (words, _) = bus.ram().as_chunks::<4>();
+                Some(u32::from_le_bytes(words[offset >> 2]))
             } else {
                 cpu_r3000a::PlainMemory::instruction(bus, addr)
             }
@@ -497,11 +497,12 @@ impl cpu_r3000a::PlainMemory for Ps1Bus {
 
     #[inline]
     fn timed_word(&mut self, address: u32) -> Option<(&mut [u8; 4], u32)> {
+        // PlainMemory supplies the aligned word even for a subword
+        // transfer. Masking into a complete mirror guarantees a whole word.
+        debug_assert_eq!(address & 3, 0);
         if let Some(offset) = self.ram_offset(address) {
-            return Some((
-                self.ram_mut().get_mut(offset..)?.first_chunk_mut()?,
-                RAM_LOAD_WAIT,
-            ));
+            let (words, _) = self.ram_mut().as_chunks_mut::<4>();
+            return Some((&mut words[offset >> 2], RAM_LOAD_WAIT));
         }
         let offset = (address & !0x8000_0000).wrapping_sub(SCRATCH_BASE) as usize;
         if offset < SCRATCH_SIZE && self.cache_control & SCRATCH_ENABLE == SCRATCH_ENABLE {

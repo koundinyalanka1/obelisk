@@ -221,15 +221,112 @@ fn a_command_waits_for_the_previous_interrupt_to_be_acknowledged() {
     let mut cd = drive(Tray::Open);
     exchange(&mut cd, 0x01, &[], ACK_STOPPED);
     command(&mut cd, 0x19, &[0x20]);
+    assert_eq!(cd.ticks_to_event(), u32::MAX);
     cd.advance(ACK_STOPPED * 4).unwrap();
     // Still busy and still holding the Getstat interrupt.
     assert_eq!(cd.read(0).unwrap() & 0x80, 0x80);
     assert_eq!(flags(&mut cd) & 7, 3);
+    assert_eq!(cd.ticks_to_event(), u32::MAX);
     acknowledge(&mut cd, 0x07);
     assert!(!cd.take_irq_edge());
+    assert_eq!(cd.ticks_to_event(), 1);
     cd.advance(1).unwrap();
     assert!(cd.take_irq_edge());
     assert_eq!(response(&mut cd), [0x97, 0x01, 0x10, 0xc2]);
+}
+
+#[test]
+fn overdue_data_waits_for_ack_but_audio_keeps_its_sector_clock() {
+    for op in [0x06, 0x03] {
+        let mut cd = drive(Tray::Empty);
+        cd.mount(DiscToc::from_timeline(&[0], 0, 10).unwrap(), None);
+        command(&mut cd, op, &[]);
+        cd.advance(ACK_STOPPED).unwrap();
+        assert_eq!(cd.ticks_to_event(), 1); // the IRQ edge itself
+        assert!(cd.take_irq_edge());
+        let audio = op == 0x03;
+        let deadline = if audio { disc::SECTOR_TICKS } else { u32::MAX };
+        assert_eq!(cd.ticks_to_event(), deadline);
+        cd.advance(disc::SECTOR_TICKS).unwrap();
+        assert_eq!(cd.sector_request(), audio.then_some(0));
+        if !audio {
+            assert_eq!(cd.ticks_to_event(), u32::MAX);
+            cd.advance(1000).unwrap();
+            acknowledge(&mut cd, 1); // partial INT3 acknowledgement
+            assert_eq!(cd.sector_request(), None);
+            assert_eq!(cd.ticks_to_event(), u32::MAX);
+        }
+        acknowledge(&mut cd, 7);
+        assert_eq!(cd.ticks_to_event(), 1);
+        assert_eq!(cd.sector_request(), Some(0));
+    }
+}
+
+#[test]
+fn servicing_a_command_rechecks_a_blocked_sector_without_restarting_it() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(DiscToc::from_timeline(&[0], 0, 10).unwrap(), None);
+    exchange(&mut cd, 0x06, &[], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS - 2).unwrap();
+    assert_eq!(cd.ticks_to_event(), 2);
+    command(&mut cd, 0x01, &[]);
+    assert_eq!(cd.ticks_to_event(), ACK_STOPPED);
+    cd.advance(ACK_STOPPED).unwrap();
+    assert!(cd.take_irq_edge());
+    assert_eq!(cd.sector_request(), None);
+    acknowledge(&mut cd, 7);
+    assert_eq!(cd.sector_request(), Some(0));
+}
+
+#[test]
+fn replacing_unserviced_pause_uses_the_new_location_and_responds_once() {
+    let mut cd = drive(Tray::Empty);
+    cd.mount(
+        DiscToc::from_timeline(&[0], 0, 800).unwrap(),
+        Some(Region::NorthAmerica),
+    );
+    exchange(&mut cd, 0x06, &[], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    command(&mut cd, 0x09, &[]);
+    cd.advance(100).unwrap();
+    command(&mut cd, 0x02, &[0, 0x03, 0x12]);
+    cd.advance(ACK_STOPPED - 101).unwrap();
+    assert!(cd.busy());
+    assert!(!cd.take_irq_edge());
+    cd.advance(1).unwrap();
+    assert!(cd.take_irq_edge());
+    assert_eq!(flags(&mut cd) & 7, INT_ACKNOWLEDGE);
+    assert_eq!(response(&mut cd), [0x22]);
+    assert_eq!(cd.param_len, 0);
+    assert!(cd.second.is_none());
+    acknowledge(&mut cd, 7);
+    exchange(&mut cd, 0x06, &[], ACK_STOPPED);
+    acknowledge(&mut cd, 7);
+    cd.advance(disc::SECTOR_TICKS).unwrap();
+    assert_eq!(cd.sector_request(), Some(87));
+}
+
+#[test]
+fn overwriting_a_blocked_command_preserves_the_outstanding_response_and_fifo() {
+    let mut cd = drive(Tray::Empty);
+    command(&mut cd, 0x01, &[]);
+    cd.advance(ACK_STOPPED).unwrap();
+    assert!(cd.take_irq_edge());
+    command(&mut cd, 0x0e, &[0x20]);
+    cd.advance(ACK_STOPPED).unwrap();
+    command(&mut cd, 0x19, &[]);
+    cd.advance(1).unwrap();
+    assert!(cd.busy());
+    assert_eq!(response(&mut cd), [0]);
+    assert!(!cd.take_irq_edge());
+    acknowledge(&mut cd, 7);
+    cd.advance(1).unwrap();
+    assert!(cd.take_irq_edge());
+    assert_eq!(response(&mut cd), VERSION);
+    assert!(!cd.busy());
+    acknowledge(&mut cd, 7);
+    assert!(cd.idle());
 }
 
 #[test]
@@ -275,8 +372,6 @@ fn parameter_clear_refusals_volumes_and_reset() {
     // Undocumented empty-tray answers are refused, not invented.
     command(&mut cd, 0x1e, &[]);
     assert_eq!(cd.advance(ACK_STOPPED), Err(Unsupported));
-    command(&mut cd, 0x01, &[]);
-    assert_eq!(cd.write(1, 0x01), Err(Unsupported));
     // Volumes apply when ADPCTL bit 5 is written.
     select(&mut cd, 2);
     cd.write(2, 0x40).unwrap();

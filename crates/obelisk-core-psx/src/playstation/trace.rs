@@ -168,7 +168,7 @@ impl Window {
                 u8::from(halted)
             )),
             Line::new(format_args!(
-                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanout_wait_host_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={} timing_commands={} largest_timing_list={}",
+                "field={field} gen={generation} n={n} kind=gpu draws={} fills={} copies={} spans={} span_pixels={} batch_bytes={} upload_bytes={} download_bytes={} stage_bytes={} draw_gpu_ns={} draws_timed={} scanout_gpu_ns={} scanout_wait_host_ns={} scanouts_timed={} vram_sample={vram_signature:08x} gpustat={:08x} origin={},{} rgb24={} display_on={} timing_lists={} timing_list_texels={} serial_timing_texels={} timing_commands={} largest_timing_list={} queued_uploads={} queued_upload_bytes={} shade_only_lists={}",
                 gpu.draws,
                 gpu.fills,
                 gpu.copies,
@@ -192,7 +192,10 @@ impl Window {
                 gpu.timing_list_texels,
                 gpu.serial_timing_texels,
                 gpu.timing_commands,
-                gpu.largest_timing_list
+                gpu.largest_timing_list,
+                gpu.queued_uploads,
+                gpu.queued_upload_bytes,
+                gpu.shade_only_lists
             )),
             Line::new(format_args!(
                 "field={field} gen={generation} n={n} kind=work plain_calls={} plain_timed={} plain_sample_ns={} scalar_calls={} scalar_timed={} scalar_sample_ns={} triangle_setup_ns={} enqueue_host_ns={} resolve_host_ns={} wait_host_ns={} vram_copy_host_ns={} enclosing_bytes={} fence_calls={} timing_fifo={} timing_gp0={} timing_status={} timing_field={} timing_hazard={} timing_standalone={} timing_replay={} mid_pending={} field_pending={} mid_wait_ns={} field_wait_ns={} poll_unknown={}",

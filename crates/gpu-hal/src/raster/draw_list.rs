@@ -13,6 +13,14 @@ impl VramTiles {
         });
     }
 
+    /// A texture page covers the full height of one 256-row half of VRAM.
+    /// Collapse the complete list's destinations once for all page tests.
+    #[cfg(feature = "geometry-timing")]
+    pub(super) fn written_columns(&self) -> [u64; 2] {
+        let halves = self.0.as_chunks::<16>().0;
+        core::array::from_fn(|half| halves[half].iter().fold(0, |a, b| a | b))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.iter().all(|&row| row == 0)
     }
@@ -78,6 +86,43 @@ impl VramTiles {
 
     pub fn overlaps_source(&mut self, next: &Batch) -> bool {
         self.sources(next, |tiles, mask| *tiles & mask != 0)
+    }
+
+    /// Refine a possible page overlap only for the ordered geometry path.
+    /// Include the incoming command itself, since it can read its own writes.
+    /// The palette may be reloaded in full, independently of the selected UVs.
+    #[cfg(feature = "geometry-timing")]
+    pub(super) fn conflicts_with_samples(&self, batch: &Batch) -> bool {
+        let mut writes = Self(self.0);
+        writes.mark(batch);
+        let (x, y, width, _) = batch.sources()[1];
+        if writes.0[(y >> 4) as usize] & Self::columns(x, width) != 0 {
+            return true;
+        }
+
+        // Use the guest sampler's address calculation without fetching VRAM
+        // or touching cache state. Every aligned four-word refill is wholly
+        // inside its sample's 16x16 tile, even across a wrapped texture page.
+        let page = super::texture::TexturePage::new(batch.mode, batch.window, batch.clut as u16);
+        for row in &batch.rows[..batch.count as usize] {
+            let (mut u, mut v) = (row.base[3], row.base[4]);
+            for i in 0..row.length as usize {
+                let sx = page.span_u((u >> 12) as u8, batch.mode, batch.flags, i);
+                let (x, y, _) = page.address(sx, (v >> 12) as u8);
+                if writes.0[y >> 4] & (1 << (x >> 4)) != 0 {
+                    return true;
+                }
+                u = u.wrapping_add(row.step[3]);
+                v = v.wrapping_add(row.step[4]);
+            }
+        }
+        false
+    }
+
+    /// Does staging this CPU edit require preserving GPU-owned neighbors?
+    #[cfg(feature = "geometry-timing")]
+    pub fn overlaps_upload(&self, row: usize, x: usize, len: usize) -> bool {
+        self.0[row / (16 * 1024)] & Self::columns(x as u32, len as u32) != 0
     }
 
     // A host upload stages 16-pixel runs. Preserve the other pixels in
@@ -189,6 +234,65 @@ impl DrawList {
 #[cfg(test)]
 mod residency_tests {
     use super::*;
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn disjoint_samples_join_until_a_later_span_reads_a_written_tile() {
+        use crate::raster::{OrderedDraws, Span};
+
+        let mut list = OrderedDraws::default();
+        let mut draw = Batch::new();
+        draw.begin(DRAW, 0, 0);
+        draw.push(Span::new(32 * 1024 + 3, 1));
+        assert!(list.append(&draw));
+        assert!(list.append_clear(true));
+        draw.begin(DRAW, 1 << 8, 0);
+        draw.flags = TEXTURED;
+        draw.push(Span::new(400 * 1024, 2));
+        assert!(list.append(&draw));
+        // V goes from 48 to 47, U from 255 to 0. The last sample reads
+        // the tile containing the earlier write, even after the cache clear.
+        let mut row = Span::new(401 * 1024, 2);
+        row.base[3] = -4096;
+        row.step[3] = 4096;
+        row.base[4] = 48 << 12;
+        row.step[4] = -1;
+        draw.push(row);
+        assert!(!list.append(&draw));
+        draw.rows[1].length = 1;
+        assert!(list.append(&draw));
+    }
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn sample_tiles_include_sprite_correction_window_and_full_cache_lines() {
+        use crate::raster::{SPRITE, Span};
+
+        let mut draw = Batch::new();
+        for depth in 0..4 {
+            let shift = 2 - depth.min(2);
+            draw.begin(DRAW, depth << 7, 0);
+            draw.flags = TEXTURED | SPRITE | (1 << 5);
+            draw.clut = 500 << 6;
+            draw.window = 0;
+            let mut row = Span::new(32 * 1024 + 15, 1);
+            row.base[3] = (16 << shift) << 12;
+            row.base[4] = 32 << 12;
+            draw.push(row);
+            let writes = VramTiles::default();
+            // The odd sprite lane steps back from word 16 onto word 15.
+            assert!(writes.conflicts_with_samples(&draw));
+            draw.mode |= 1 << 12;
+            assert!(!writes.conflicts_with_samples(&draw));
+            // Replace U's tile bit, leaving the destination in the same
+            // refill line as the sampled word even though the words differ.
+            draw.window = (2 << shift) | (1 << 5) | (1 << 15);
+            draw.rows[0].address = 40 * 1024 + 3;
+            assert!(writes.conflicts_with_samples(&draw));
+            draw.rows[0].address = 48 * 1024;
+            assert!(!writes.conflicts_with_samples(&draw));
+        }
+    }
 
     #[test]
     fn texture_and_wrapped_palette_gather_only_dirty_tiles_once() {

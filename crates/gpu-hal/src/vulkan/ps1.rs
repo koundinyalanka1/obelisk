@@ -38,25 +38,46 @@ fn mapped_memory_type(types: &[vk::MemoryType], allowed: u32, prefer_local: bool
     candidates.next().map(|(index, _)| index)
 }
 
+#[derive(Clone, Copy)]
+enum BufferKind {
+    Vram,
+    Work,
+    #[cfg(feature = "gpu-timing")]
+    Scratch,
+}
+
 impl Buffer {
     unsafe fn allocate(
         &mut self,
         device: &Device,
         memory: &[vk::MemoryType],
         size: usize,
-        prefer_local: bool,
+        kind: BufferKind,
     ) -> VkResult<()> {
         unsafe {
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            if cfg!(feature = "geometry-timing") {
+                match kind {
+                    BufferKind::Vram => usage |= vk::BufferUsageFlags::TRANSFER_DST,
+                    BufferKind::Work => usage |= vk::BufferUsageFlags::TRANSFER_SRC,
+                    #[cfg(feature = "gpu-timing")]
+                    BufferKind::Scratch => {}
+                }
+            }
             self.buffer = device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size as u64)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?;
             let req = device.get_buffer_memory_requirements(self.buffer);
-            let ty = mapped_memory_type(memory, req.memory_type_bits, prefer_local)
-                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+            let ty = mapped_memory_type(
+                memory,
+                req.memory_type_bits,
+                matches!(kind, BufferKind::Vram),
+            )
+            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
             self.allocation = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -130,9 +151,44 @@ impl ScanoutSlot {
 
 const SCANOUT_SLOTS: usize = 2;
 
+/// Eight lanes produce two pixels each. Only RGB555 aligns its first
+/// lane to an earlier pixel when the source starts on a high halfword.
+fn scanout_groups_x(width: u32, display_x: u32, depth24: bool) -> u32 {
+    let skip = if depth24 { 0 } else { display_x & 1 };
+    (width + skip).div_ceil(16)
+}
+
 enum DrawWait {
     Current,
     All,
+}
+
+#[cfg(feature = "geometry-timing")]
+fn can_shuffle_prefix(properties: &vk::PhysicalDeviceSubgroupProperties<'_>) -> bool {
+    use vk::SubgroupFeatureFlags as Features;
+    properties.subgroup_size > 1
+        && properties
+            .supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+        && properties
+            .supported_operations
+            .contains(Features::BASIC | Features::SHUFFLE | Features::BALLOT)
+}
+
+// A borrowed 1.0 instance need not expose the 1.1 properties entry point,
+// even if the physical device itself supports Vulkan 1.1.
+#[cfg(feature = "geometry-timing")]
+unsafe fn shuffle_prefix_supported(instance: &ash::Instance, api: &VulkanInterface) -> bool {
+    let Some(get_proc) = api.get_instance_proc_addr else {
+        return false;
+    };
+    if unsafe { get_proc(api.instance, c"vkGetPhysicalDeviceProperties2".as_ptr()) }.is_none() {
+        return false;
+    }
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+    unsafe { instance.get_physical_device_properties2(api.gpu, &mut properties) };
+    can_shuffle_prefix(&subgroup)
 }
 
 pub struct Renderer {
@@ -230,14 +286,14 @@ impl Renderer {
             timestamp_bits: queues[api.queue_index as usize].timestamp_valid_bits,
             timestamp_period: properties.limits.timestamp_period,
         };
-        if let Err(error) = unsafe { renderer.initialize() } {
+        if let Err(error) = unsafe { renderer.initialize(&instance) } {
             unsafe { renderer.destroy() };
             return Err(error);
         }
         Ok(renderer)
     }
 
-    unsafe fn initialize(&mut self) -> VkResult<()> {
+    unsafe fn initialize(&mut self, _instance: &ash::Instance) -> VkResult<()> {
         let d = &self.device;
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
         let compute = vk::ShaderStageFlags::COMPUTE;
@@ -253,14 +309,15 @@ impl Renderer {
                     )
                     .unwrap_or_default();
             }
-            self.vram.allocate(d, types, VRAM_BYTES, true)?;
-            self.work.allocate(d, types, size_of::<Batch>(), false)?;
+            self.vram.allocate(d, types, VRAM_BYTES, BufferKind::Vram)?;
+            self.work
+                .allocate(d, types, size_of::<Batch>(), BufferKind::Work)?;
             #[cfg(feature = "gpu-timing")]
             self.scratch.allocate(
                 d,
                 types,
                 crate::raster::SCRATCH_BYTES + Batch::CACHE_END - Batch::CACHE_START,
-                false,
+                BufferKind::Scratch,
             )?;
             #[cfg(feature = "geometry-timing")]
             ptr::write_bytes(
@@ -362,7 +419,8 @@ impl Renderer {
             };
             bind(self.set, self.work.buffer);
             for slot in &mut self.parked {
-                slot.work.allocate(d, types, size_of::<Batch>(), false)?;
+                slot.work
+                    .allocate(d, types, size_of::<Batch>(), BufferKind::Work)?;
                 slot.cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(self.commands)
@@ -447,9 +505,22 @@ impl Renderer {
                 include_bytes!("../../shaders/ps1_timing_resolve.comp.spv").as_slice(),
                 include_bytes!("../../shaders/ps1_timing_shade.comp.spv").as_slice(),
             ];
+            // Select once at context creation. Keep the workgroup kernel
+            // available if a driver rejects the optional SIMD pipeline.
+            #[cfg(feature = "geometry-timing")]
+            if shuffle_prefix_supported(_instance, &self.api) {
+                let bytes = include_bytes!("../../shaders/ps1_geometry_prefix_shuffle.comp.spv");
+                match pipeline(bytes) {
+                    Ok(prefix) => self.timing[1] = prefix,
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        return Err(vk::Result::ERROR_DEVICE_LOST);
+                    }
+                    Err(_) => {}
+                }
+            }
             #[cfg(feature = "gpu-timing")]
             for (slot, shader) in self.timing.iter_mut().zip(shaders) {
-                if !shader.is_empty() {
+                if *slot == vk::Pipeline::null() && !shader.is_empty() {
                     *slot = pipeline(shader)?;
                 }
             }
@@ -619,6 +690,106 @@ impl Renderer {
         result.map(|()| bytes)
     }
 
+    // When there is already a writer in flight, place a bounded CPU
+    // edit on the same queue. Never overwrite a mapped buffer underneath
+    // a shader. Seeds and large or fragmented uploads keep the host path.
+    fn queued_runs(&self, batch: &Batch) -> Option<usize> {
+        if cfg!(feature = "geometry-timing") && self.draw_pending {
+            batch.queued_upload_runs()
+        } else {
+            None
+        }
+    }
+
+    fn record_packed_edit(&self, vram: &[u16], batch: &mut Batch) -> usize {
+        let mut regions = [vk::BufferCopy::default(); Batch::MAX_UPLOAD_RUNS];
+        let mut count = 0;
+        let bytes = batch.packed_uploads(|src, dst, size| {
+            // wait_for_draws(Current) retired every user of this slot.
+            // The coherent host writes become available at queue submission.
+            let data = &vram[dst / 2..(dst + size) / 2];
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    data.as_ptr().cast::<u8>(),
+                    self.work.mapped.add(src),
+                    size,
+                );
+            }
+            regions[count] = vk::BufferCopy {
+                src_offset: src as u64,
+                dst_offset: dst as u64,
+                size: size as u64,
+            };
+            count += 1;
+        });
+        unsafe {
+            self.device.cmd_copy_buffer(
+                self.cmd,
+                self.work.buffer,
+                self.vram.buffer,
+                &regions[..count],
+            );
+        }
+        bytes
+    }
+
+    fn record_edit(&mut self, vram: &[u16], batch: &mut Batch, runs: usize) -> usize {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let compute = Stage::COMPUTE_SHADER;
+        let transfer = Stage::TRANSFER;
+        let shaders = Access::SHADER_READ | Access::SHADER_WRITE;
+        let barrier = |from, to, src, dst| unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd,
+                from,
+                to,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)],
+                &[],
+                &[],
+            );
+        };
+        // Include earlier scanouts and consecutive uploads as well as draws.
+        barrier(
+            compute | transfer,
+            transfer,
+            shaders | Access::TRANSFER_WRITE,
+            Access::TRANSFER_WRITE,
+        );
+        // Keep the existing inline path for small command counts. A
+        // fragmented edit uses one copy command for all disjoint regions.
+        let bytes = if runs > 64 {
+            self.record_packed_edit(vram, batch)
+        } else {
+            batch.drain_uploads(|range| {
+                let changed = &vram[range.clone()];
+                unsafe {
+                    let data =
+                        core::slice::from_raw_parts(changed.as_ptr().cast(), size_of_val(changed));
+                    self.device.cmd_update_buffer(
+                        self.cmd,
+                        self.vram.buffer,
+                        (range.start * 2) as u64,
+                        data,
+                    );
+                }
+            })
+        };
+        barrier(
+            transfer,
+            compute | Stage::HOST,
+            Access::TRANSFER_WRITE,
+            shaders | Access::HOST_READ,
+        );
+        if let Some(stats) = &mut self.stats {
+            stats.queued_uploads += 1;
+            stats.queued_upload_bytes += bytes as u64;
+        }
+        bytes
+    }
+
     pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> VkResult<()> {
         assert_eq!(size_of_val(vram), VRAM_BYTES);
         if self.needs_vram {
@@ -628,10 +799,25 @@ impl Renderer {
         if !uploads.has_upload() {
             return Ok(());
         }
-        if !self.wait_for_draws(DrawWait::All) {
-            return Err(vk::Result::ERROR_DEVICE_LOST);
-        }
-        let bytes = self.upload_vram(vram, uploads)?;
+        let bytes = if let Some(runs) = self.queued_runs(uploads) {
+            // The previous in-flight draw is still tracked by the guest.
+            // Park it and let the same resolve retire this upload as well.
+            self.rotate();
+            if !self.wait_for_draws(DrawWait::Current) {
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+            let work = self.draw_commands();
+            self.record(work, self.draw)?;
+            let bytes = self.record_edit(vram, uploads, runs);
+            self.submit(work)?;
+            self.draw_pending = true;
+            bytes
+        } else {
+            if !self.wait_for_draws(DrawWait::All) {
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
+            self.upload_vram(vram, uploads)?
+        };
         if let Some(stats) = &mut self.stats {
             stats.stage_bytes += bytes as u64;
         }
@@ -724,7 +910,8 @@ impl Renderer {
                 0,
                 core::slice::from_raw_parts(display.as_ptr().cast(), 16),
             );
-            d.cmd_dispatch(work.cmd, width.div_ceil(8), height.div_ceil(8), 1);
+            let groups_x = scanout_groups_x(width, display[0], display[2] != 0);
+            d.cmd_dispatch(work.cmd, groups_x, height.div_ceil(8), 1);
             d.cmd_pipeline_barrier(
                 work.cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -865,7 +1052,9 @@ impl Renderer {
             self.needs_vram = false;
         }
         let seed = cfg!(feature = "geometry-timing") && (!self.cache_live || batch.seed_cache);
-        if (seed || batch.has_upload()) && !self.wait_for_draws(DrawWait::All) {
+        let queued = if seed { None } else { self.queued_runs(batch) };
+        if (seed || (batch.has_upload() && queued.is_none())) && !self.wait_for_draws(DrawWait::All)
+        {
             return None;
         }
         if self.draw_pending {
@@ -884,7 +1073,7 @@ impl Renderer {
                 );
             }
         }
-        let uploaded = self.upload_vram(vram, batch).ok()?;
+        let uploaded;
         let parts = batch.uploads();
         let data = ptr::from_mut(batch).cast::<u8>();
         unsafe {
@@ -915,18 +1104,29 @@ impl Renderer {
                 (pipeline, rows)
             };
             let passes = batch.timing_groups();
+            #[cfg(feature = "gpu-timing")]
+            let first = passes
+                .as_ref()
+                .and_then(|counts| counts.iter().position(|&n| n != 0));
+            #[cfg(feature = "gpu-timing")]
+            let pipeline = first.map_or(pipeline, |i| self.timing[i]);
+            self.record(self.draw_commands(), pipeline).ok()?;
+            uploaded = if let Some(runs) = queued {
+                self.record_edit(vram, batch, runs)
+            } else {
+                self.upload_vram(vram, batch).ok()?
+            };
             if passes.is_none() {
-                self.record(self.draw_commands(), pipeline).ok()?;
                 self.device.cmd_dispatch(self.cmd, groups.max(1), 1, 1);
             }
             #[cfg(feature = "gpu-timing")]
             if let Some(counts) = passes {
-                self.record(self.draw_commands(), self.timing[0]).ok()?;
-                for (i, count) in counts.into_iter().enumerate() {
+                let first = first?;
+                for (i, count) in counts.into_iter().enumerate().skip(first) {
                     if count == 0 {
                         continue;
                     }
-                    if i != 0 {
+                    if i != first {
                         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
                         self.device.cmd_pipeline_barrier(
                             self.cmd,
@@ -947,9 +1147,7 @@ impl Renderer {
                             self.timing[i],
                         );
                     }
-                    if count > 0 {
-                        self.device.cmd_dispatch(self.cmd, count, 1, 1);
-                    }
+                    self.device.cmd_dispatch(self.cmd, count, 1, 1);
                 }
             }
             self.device.cmd_pipeline_barrier(
@@ -1148,6 +1346,68 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanout_covers_each_visible_word_even_across_row_wrap() {
+        for x in [0, 1, 1022, 1023] {
+            for width in 1..=1024 {
+                let first = x / 2;
+                let last = (x + width - 1) / 2;
+                assert_eq!(
+                    scanout_groups_x(width, x, false),
+                    (last - first + 1).div_ceil(8)
+                );
+                assert_eq!(scanout_groups_x(width, x, true), width.div_ceil(16));
+            }
+        }
+    }
+
+    #[cfg(feature = "geometry-timing")]
+    #[test]
+    fn prefix_shuffle_requires_compute_ballot_and_shuffle() {
+        use vk::SubgroupFeatureFlags as F;
+        let needed = F::BASIC | F::BALLOT | F::SHUFFLE;
+        let mut p = vk::PhysicalDeviceSubgroupProperties::default()
+            .subgroup_size(4)
+            .supported_stages(vk::ShaderStageFlags::COMPUTE)
+            .supported_operations(needed);
+        for size in [1, 4, 8, 16, 32, 64, 128] {
+            p.subgroup_size = size;
+            assert_eq!(can_shuffle_prefix(&p), size > 1);
+        }
+        for missing in [F::BASIC, F::BALLOT, F::SHUFFLE] {
+            p.supported_operations = needed & !missing;
+            assert!(!can_shuffle_prefix(&p));
+        }
+        p.supported_operations = needed;
+        p.supported_stages = vk::ShaderStageFlags::FRAGMENT;
+        assert!(!can_shuffle_prefix(&p));
+    }
+
+    #[test]
+    fn bounded_queue_edits_keep_sparse_gaps_and_reject_oversize_transfers() {
+        let mut batch = Batch::new();
+        assert_eq!(batch.queued_upload_runs(), None);
+        batch.clear_upload();
+        assert_eq!(batch.queued_upload_runs(), None);
+        for y in 0..32 {
+            batch.upload_span(y * 1024, 0, 1024);
+        }
+        assert_eq!(batch.queued_upload_runs(), Some(32));
+        batch.upload_span(32 * 1024, 0, 1);
+        assert_eq!(batch.queued_upload_runs(), None);
+        batch.clear_upload();
+        for y in 0..32 {
+            batch.upload_span(y * 1024, 1023, 2);
+        }
+        assert_eq!(batch.queued_upload_runs(), Some(64));
+        batch.upload_span(0, 64, 1);
+        assert_eq!(batch.queued_upload_runs(), Some(65));
+        let mut runs = Vec::new();
+        assert_eq!(batch.drain_uploads(|range| runs.push(range)), 65 * 32);
+        assert_eq!(&runs[..3], &[0..16, 64..80, 1008..1024]);
+        assert_eq!(batch.queued_upload_runs(), None);
+    }
 
     #[test]
     fn scanout_upload_hazards_wrap_at_the_bottom_of_vram() {

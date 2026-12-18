@@ -13,18 +13,54 @@ layout(push_constant) uniform Display
 #endif
 { uvec4 display; };
 
+#ifdef METAL_FRAGMENT
 uint pixel(uint row, uint x) {
     uint at = row | (x & 1023u);
     return (words[at >> 1] >> ((at & 1u)*16u)) & 65535u;
 }
+#else
+// A 15-bit display starts on either half of an aligned VRAM word.
+// Clip the unseen halves at the edges, including after a row wrap.
+void scanoutPair(ivec2 lane, ivec2 size) {
+    bool rgb24 = display.z != 0u;
+    int skip = rgb24 ? 0 : int(display.x & 1u);
+    ivec2 p = ivec2(2 * lane.x - skip, lane.y);
+    if (p.x >= size.x || p.y >= size.y) return;
+
+    uvec3 left = uvec3(0), right = uvec3(0);
+    if (display.w != 0u) {
+        uint row = ((uint(p.y) + display.y) & 511u) * 512u;
+        uint x = display.x + uint(lane.x) * (rgb24 ? 3u : 2u);
+        uint column = (x >> 1) & 511u;
+        uint word = words[row + column];
+        if (rgb24) {
+            // Two RGB24 pixels cover three halfwords. An odd source X
+            // places the first two color bytes in the upper halfword.
+            uint next = words[row + ((column + 1u) & 511u)];
+            bool odd = (x & 1u) != 0u;
+            uint a = odd ? (word >> 16) | (next << 16) : word;
+            uint b = odd ? next >> 8 : (word >> 24) | (next << 8);
+            left = uvec3(a, a >> 8, a >> 16) & 255u;
+            right = uvec3(b, b >> 8, b >> 16) & 255u;
+        } else {
+            // Expand both RGB555 colors in parallel. Each channel lands
+            // in the low byte of its halfword. Drop both mask bits.
+            uvec3 rgb = uvec3(word, word >> 5, word >> 10) & 0x001f001fu;
+            rgb = (rgb << 3) | (rgb >> 2);
+            left = rgb & 255u;
+            right = rgb >> 16;
+        }
+    }
+    if (p.x >= 0)
+        imageStore(outputImage, p, vec4(vec3(left) / 255.0, 1.0));
+    if (p.x + 1 < size.x)
+        imageStore(outputImage, p + ivec2(1, 0), vec4(vec3(right) / 255.0, 1.0));
+}
+#endif
 
 void main() {
 #ifdef METAL_FRAGMENT
     ivec2 p = ivec2(gl_FragCoord.xy);
-#else
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p,imageSize(outputImage)))) return;
-#endif
     uint row = ((uint(p.y) + display.y) & 511u) * 1024u;
     uvec3 rgb = uvec3(0);
     if (display.w != 0u) {
@@ -41,9 +77,8 @@ void main() {
         }
     }
     vec4 color = vec4(vec3(rgb)/255.0,1.0);
-#ifdef METAL_FRAGMENT
     fragmentColor = color;
 #else
-    imageStore(outputImage,p,color);
+    scanoutPair(ivec2(gl_GlobalInvocationID.xy), imageSize(outputImage));
 #endif
 }

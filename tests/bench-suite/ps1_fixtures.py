@@ -499,8 +499,8 @@ DISPLAY_STEPS = (
     (0x08000008, 0x07000000 | (1000 << 10)),        # PAL 256, range past the field
     (0x08000009,),                                  # PAL 320: size change only
     (0x08000000, 0x07000000 | (256 << 10) | 16),    # back to NTSC 256x240
-    (),
-    (),
+    (0x05000000 | (48 << 10) | 101,),              # odd start inside the upload
+    (0x05000000 | (48 << 10) | 865,),              # wrap so the last pixel reads X=96
 )
 
 

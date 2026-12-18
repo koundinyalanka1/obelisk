@@ -116,6 +116,31 @@ fn dma_batches_preserve_step_counts_and_ram_at_each_budget_boundary() {
 }
 
 #[test]
+fn ram_waits_end_before_the_load_delay_slot_at_each_tick_boundary() {
+    let program = [
+        0x8c03_0200, // lw r3,0x200(zero)
+        0x8c04_0204, // lw r4,0x204(zero)
+        0,           // commit r4
+        0x0000_000d, // break
+    ];
+    for budget in 1..=14 {
+        let mut machine = Machine::load(&mut File::program(&program)).unwrap();
+        machine.bus.ram_mut()[0x200..0x208].copy_from_slice(&[11, 0, 0, 0, 22, 0, 0, 0]);
+        let (elapsed, fetched) = machine.cpu.run_plain_until_scalar(&mut machine.bus, budget);
+        let (ticks, retired, r3, r4) = match budget {
+            1..=5 => (0, 0, 0, 0),
+            6..=11 => (6, 1, 0, 0),
+            12 => (12, 2, 11, 0),
+            _ => (13, 3, 11, 22),
+        };
+        assert_eq!(elapsed, ticks);
+        assert_eq!(machine.pc(), ENTRY + retired * 4);
+        assert_eq!((machine.cpu.reg(3), machine.cpu.reg(4)), (r3, r4));
+        assert_eq!(fetched, (ticks < budget).then(|| program[retired as usize]));
+    }
+}
+
+#[test]
 fn batched_execution_matches_single_steps_across_live_code_and_timer_reads() {
     use emu_common::state::{State, Stream};
 

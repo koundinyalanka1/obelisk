@@ -26,7 +26,7 @@ pub(super) enum Frame {
     #[cfg(test)]
     Pixels(*const u32),
     #[cfg(target_os = "ios")]
-    Metal(Arc<Mutex<gpu_hal::metal::Scanout>>, [u32; 4]),
+    Metal(Arc<Mutex<gpu_hal::metal::Scanout>>, Option<[u32; 4]>),
 }
 
 impl Output {
@@ -128,11 +128,14 @@ impl Output {
             #[cfg(target_os = "ios")]
             Self::Metal(metal) => {
                 let (vram, display, uploads) = machine.scanout_staging();
-                metal
+                let staged = metal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .stage(vram, uploads);
-                (Frame::Metal(Arc::clone(metal), display), machine.picture())
+                (
+                    Frame::Metal(Arc::clone(metal), staged.then_some(display)),
+                    machine.picture(),
+                )
             }
         }
     }
@@ -165,7 +168,9 @@ impl Frame {
                 _video,
             ),
             #[cfg(target_os = "ios")]
-            Self::Metal(metal, display) => {
+            Self::Metal(_, None) => {}
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal, Some(display)) => {
                 metal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
