@@ -1,0 +1,44 @@
+[package]
+name = "obelisk-core-psx"
+description = "Unified Libretro core, console selection, machine wiring and shared I/O devices"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "obelisk_psx_libretro"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["geometry-timing"]
+geometry-timing = ["gpu-timing", "resident-vram", "gpu-hal/geometry-timing"]
+resident-vram = ["gpu-hal/resident-vram"]
+firmware-probe = []
+gpu-timing = ["gpu-hal/gpu-timing"]
+reference = ["gpu-hal/reference"]
+diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
+
+[dependencies]
+crc = "=3.4.0"
+audio-spu.workspace = true
+cpu-r3000a.workspace = true
+emu-common.workspace = true
+gpu-hal.workspace = true
+obelisk-abi.workspace = true
+obelisk-media.workspace = true
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+gpu-hal = { workspace = true, features = ["vulkan"] }
+obelisk-abi = { workspace = true, features = ["vulkan"] }
+
+[dev-dependencies]
+gpu-hal = { workspace = true, features = ["reference"] }
+
+[[example]]
+name = "firmware_bringup"
+required-features = ["reference"]
+
+[lints]
+workspace = true

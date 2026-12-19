@@ -1,0 +1,275 @@
+#version 450
+#ifdef PREFIX_SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+// Commands observe each other's VRAM writes, including overlap within one
+// primitive. The reference compute kernel processes spans in command order.
+#if defined(PARALLEL_FILL) || defined(PARALLEL_COPY)
+layout(local_size_x = 64) in;
+#elif defined(PARALLEL_DRAW) || defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+layout(local_size_x = 32) in;
+#else
+layout(local_size_x = 1) in;
+#endif
+layout(std430, binding = 0) buffer Vram { uint words[262144]; };
+struct Span {
+    uint address, width;
+    int base[5], step[5];
+    uint transparent;
+};
+struct Style { uint mode, mask, window, flags; };
+struct Material { Style style; uint palette[256]; };
+layout(std430, binding = 1) buffer Batch {
+    uint kind, mode, mask, window, clut, flags, color, count, misses, paletteEntries;
+    uint tags[256], texels[1024], palette[256], prefix, tail;
+    uint heads[512];
+    Span rows[4096];
+} draw;
+// Vulkan guarantees only four storage descriptors per compute stage.
+// Index the material region through a second view of the same Batch
+// descriptor, keeping all static member offsets below 64 KiB.
+#ifdef SHARED_BATCH
+layout(std430, binding = 1) readonly buffer MaterialView { uint info[]; } prepared;
+const uint MATERIAL_WORD = 55360u;
+#define INFO(i) prepared.info[MATERIAL_WORD + (i)]
+#elif defined(PARALLEL_DRAW)
+layout(std430, binding = 3) readonly buffer DrawMaterials {
+    uint materialIndex[4096];
+    Material materials[256];
+} table;
+#endif
+
+#if defined(GEOMETRY_TIMING)
+layout(std430, binding = 5) buffer GuestCache {
+    uint tags[256], texels[1024], palette[256], prefix, tail;
+} guestCache;
+#define CACHE guestCache
+#else
+#define CACHE draw
+#endif
+#if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+layout(std430, binding = 4) buffer Scratch { uint data[]; } scratch;
+#ifndef SHARED_BATCH
+layout(std430, binding = 3) buffer RowInfo { uint info[]; } prepared;
+#define INFO(i) prepared.info[i]
+#endif
+
+#ifdef GEOMETRY_TIMING
+const uint ORDINAL_BITS = 16u;
+const uint TEXEL_LIMIT = 1u << ORDINAL_BITS;
+const uint PALETTES = 0u, INPUTS = 8192u, COLORS = INPUTS + TEXEL_LIMIT, MASKS = COLORS + TEXEL_LIMIT;
+#else
+const uint PALETTES = 0u, PALETTE_OFFSETS = 2048u*256u, INPUTS = PALETTE_OFFSETS + 2048u, COLORS = INPUTS + 32768u, MASKS = COLORS + 32768u;
+#endif
+#endif
+
+uint lane(uint start, uint x) { return (start & ~1023u) | ((start + x) & 1023u); }
+#ifdef PARALLEL_FILL
+// GP0(02h) fills whole packed words. Each workgroup owns one physical VRAM row.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint start = draw.rows[row].address;
+    uint width = draw.rows[row].width;
+    uint pair = draw.color | (draw.color << 16);
+    for (uint x = 2u * gl_LocalInvocationID.x; x < width; x += 2u * gl_WorkGroupSize.x)
+        words[lane(start, x) >> 1] = pair;
+}
+#elif defined(PARALLEL_COPY)
+// One group owns each destination row. The host proves that copy sources
+// and destinations are disjoint and each invocation owns both packed pixels.
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint start = draw.rows[row].address;
+    uint width = draw.rows[row].width;
+    uint source = uint(draw.rows[row].base[0]);
+    for (uint x = 2u * gl_LocalInvocationID.x; x < width; x += 2u * gl_WorkGroupSize.x) {
+        uint dst = lane(start, x) >> 1;
+        uint pair = words[lane(source, x) >> 1];
+        if ((draw.mask & 1u) != 0u) pair |= 0x80008000u;
+        if ((draw.mask & 2u) != 0u) {
+            uint old = words[dst];
+            if ((old & 0x8000u) != 0u) pair = (pair & 0xffff0000u) | (old & 0xffffu);
+            if ((old & 0x80000000u) != 0u) pair = (pair & 0xffffu) | (old & 0xffff0000u);
+        }
+        words[dst] = pair;
+    }
+}
+#else
+uint loadPixel(uint at) { return (words[at >> 1] >> ((at & 1u) * 16u)) & 65535u; }
+void writePixel(uint at, uint value) {
+    uint shift = (at & 1u) * 16u;
+    words[at >> 1] = (words[at >> 1] & ~(65535u << shift)) | (value << shift);
+}
+const int ditherGrid[16] = int[16](-4,0,-3,1, 2,-2,3,-1, -3,1,-4,0, 3,-1,2,-2);
+
+uint sampleTexel(uint u, uint v, uint depth, Style style, uint material) {
+    uint mx = (style.window & 31u) << 3;
+    uint my = ((style.window >> 5) & 31u) << 3;
+    u = ((u & ~mx) | ((style.window >> 7) & mx)) & 255u;
+    v = ((v & ~my) | ((style.window >> 12) & my)) & 255u;
+    uint x = (((style.mode & 15u) << 6) + (u >> (2u - min(depth, 2u)))) & 1023u;
+    uint y = (((style.mode & 16u) << 4) + v) & 511u;
+    bool four = depth == 0u;
+#ifdef PARALLEL_DRAW
+    uint word = loadPixel(y*1024+x);
+#else
+    uint line = four ? ((y & 63u) << 2) | ((x & 15u) >> 2) : ((y & 31u) << 3) | ((x & 31u) >> 2);
+    uint tag = four ? ((y >> 6) << 6) | (x >> 4) : ((y >> 5) << 5) | (x >> 5);
+    if (CACHE.tags[line] != tag) {
+        CACHE.tags[line] = tag;
+        for (uint k=0; k<4; ++k) CACHE.texels[line*4+k] = loadPixel(y*1024+(x & ~3u)+k);
+        ++draw.misses;
+    }
+    uint word = CACHE.texels[line*4 + (x & 3u)];
+#endif
+    if (depth >= 2u) return word;
+    uint index = four ? ((word >> ((u & 3u)*4)) & 15u) : ((word >> ((u & 1u)*8)) & 255u);
+#ifdef PARALLEL_DRAW
+#ifdef SHARED_BATCH
+    return INFO(4096u + 260u * material + 4u + index);
+#else
+    return table.materials[material].palette[index];
+#endif
+#else
+    return CACHE.palette[index];
+#endif
+}
+
+#if !defined(TIMING_SHADE) || !defined(GEOMETRY_TIMING)
+void storeColor(uint at, uint value, bool blend, Style style) {
+    uint dst = loadPixel(at);
+    if ((style.mask & 2u) != 0u && (dst & 32768u) != 0u) return;
+    if (blend) {
+        uint mixed = value & 32768u;
+        uint mode = (style.mode >> 5) & 3u;
+        for (uint k=0; k<3; ++k) {
+            uint b = (dst >> (5*k)) & 31u, f = (value >> (5*k)) & 31u;
+            uint c = mode == 0u ? (b+f)/2u : mode == 1u ? min(31u,b+f) :
+                     mode == 2u ? b-min(b,f) : min(31u,b+f/4u);
+            mixed |= c << (5*k);
+        }
+        value = mixed;
+    }
+    writePixel(at,value | ((style.mask & 1u) << 15));
+}
+
+bool shade(uint r, uint i, uint at, uint depth, bool textured, Style style, uint material) {
+    bool blend = (style.flags & 4u) != 0u;
+    int attrs[5];
+    for (int k=0; k<5; ++k) attrs[k] = int(uint(draw.rows[r].base[k]) + i*uint(draw.rows[r].step[k])) >> 12;
+    uint texel = 0;
+    if (textured) {
+        uint u = uint(attrs[3]);
+        if ((style.flags & 16u) != 0u && (style.mode & 4096u) == 0u &&
+            (((style.flags >> 5) ^ i) & 1u) != 0u &&
+            (u & (15u >> min(depth,2u))) == 0u) --u;
+#ifdef TIMING_SHADE
+        texel = scratch.data[COLORS + (prepared.info[r] & 32767u) + i];
+#else
+        texel = sampleTexel(u, uint(attrs[4]), depth, style, material);
+#endif
+        if (texel == 0u) return false;
+        blend = blend && (texel & 32768u) != 0u;
+    }
+    uint value = texel & 32768u;
+    if (textured && (style.flags & 2u) != 0u) value = texel;
+    else {
+        int bias = (style.flags & 8u) == 0u ? 0 : ditherGrid[((at >> 8) & 12u) | (at & 3u)];
+        for (uint k=0; k<3; ++k) {
+            int c = attrs[k];
+            if (textured) c = (int((texel >> (k*5)) & 31u)*c) >> 4;
+            value |= uint(clamp(c+bias,0,255) >> 3) << (k*5);
+        }
+    }
+    storeColor(at, value, blend, style);
+    return true;
+}
+#endif
+
+#if defined(TIMING_BIN) || defined(TIMING_PREFIX) || defined(TIMING_RESOLVE) || defined(TIMING_SHADE)
+#ifdef GEOMETRY_TIMING
+#include "ps1_geometry.glsl"
+#else
+#include "ps1_timing.glsl"
+#endif
+#elif defined(PARALLEL_DRAW)
+// Fixed ownership of each packed word retains ordering even when two spans
+// blend different halves of the same word. Spans are clipped to one row.
+void main() {
+    uint link = draw.heads[gl_WorkGroupID.x];
+    while (link != 0u) {
+        uint r = link - 1u;
+#ifdef SHARED_BATCH
+        uint material = INFO(r), at = 4096u + 260u * material;
+        Style style = Style(INFO(at), INFO(at+1u), INFO(at+2u), INFO(at+3u));
+#else
+        uint material = table.materialIndex[r];
+        Style style = table.materials[material].style;
+#endif
+        uint depth = (style.mode >> 7) & 3u;
+        bool textured = (style.flags & 1u) != 0u;
+        uint start = draw.rows[r].address;
+        uint end = start + draw.rows[r].width;
+        uint first = start >> 1;
+        uint word = first + ((gl_LocalInvocationID.x - first) & (gl_WorkGroupSize.x - 1u));
+        for (; word < ((end+1u) >> 1); word += gl_WorkGroupSize.x) {
+            uint x = 2u * word;
+            if (x >= start) shade(r, x-start, x, depth, textured, style, material);
+            if (x+1u < end) shade(r, x+1u-start, x+1u, depth, textured, style, material);
+        }
+        link = draw.rows[r].transparent;
+    }
+}
+#else
+void main() {
+    uint depth = (draw.mode >> 7) & 3u;
+    bool textured = (draw.flags & 1u) != 0u;
+    Style style = Style(draw.mode,draw.mask,draw.window,draw.flags);
+    if (textured && depth < 2u) {
+        uint len = (depth == 1u && CACHE.tail != draw.clut) ? 256u : (CACHE.prefix != draw.clut ? 16u : 0u);
+        uint base = ((draw.clut >> 6) & 511u)*1024 + (draw.clut & 63u)*16;
+        for (uint i=0; i<len; ++i) CACHE.palette[i] = loadPixel(lane(base,i));
+        if (len == 256u) CACHE.tail = draw.clut;
+        CACHE.prefix = draw.clut;
+        draw.paletteEntries = len;
+    }
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
+    uint duration = 0u;
+#endif
+    for (uint r=0; r<draw.count; ++r) {
+        uint n = draw.rows[r].width;
+        uint start = draw.rows[r].address;
+        uint transparent = 0;
+        uint chunk[128];
+        for (uint i=0; i<n; ++i) {
+            uint at = lane(start, i);
+            if (draw.kind == 0u) { writePixel(at, draw.color); continue; }
+            uint value = 0;
+            bool blend = (draw.flags & 4u) != 0u;
+            if (draw.kind == 1u) {
+                if ((i & 127u) == 0u) {
+                    for (uint j=0; j<min(128u,n-i); ++j)
+                        chunk[j] = loadPixel(lane(uint(draw.rows[r].base[0]), i+j));
+                }
+                value = chunk[i & 127u];
+            } else {
+                if (!shade(r, i, at, depth, textured, style, 0u)) ++transparent;
+                continue;
+            }
+            storeColor(at, value, blend, style);
+        }
+        draw.rows[r].transparent = transparent;
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
+        if (textured) {
+            uint write = draw.heads[0] + draw.heads[1]*(n-transparent) + draw.heads[2]*transparent;
+            duration += max(max(write,draw.heads[3]), draw.heads[4]+draw.heads[5]*n);
+        }
+#endif
+    }
+#if defined(TIMING_SERIAL) && !defined(GEOMETRY_TIMING)
+    if (textured) draw.heads[8] = duration + draw.misses*draw.heads[6] + draw.paletteEntries*draw.heads[7];
+#endif
+}
+#endif
+#endif

@@ -1,0 +1,14 @@
+[package]
+name = "obelisk-media"
+description = "Bounded optical media readers, track layout and PlayStation executable identification"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chd = { version = "=0.3.4", features = ["verify_block_crc"] }

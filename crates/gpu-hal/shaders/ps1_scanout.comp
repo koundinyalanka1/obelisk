@@ -1,0 +1,152 @@
+#version 450
+#ifdef METAL_FRAGMENT
+layout(location = 0) out vec4 fragmentColor;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(rgba8, binding = 2) uniform writeonly image2D outputImage;
+#endif
+layout(std430, binding = 0) readonly buffer Vram { uint words[]; };
+#if defined(METAL_FRAGMENT) || defined(METAL_PAIR)
+layout(std140, binding = 1) uniform Display
+#else
+layout(push_constant) uniform Display
+#endif
+{ uvec4 display; };
+
+uint pixel(uint row, uint x) {
+    uint at = row | (x & 1023u);
+    return (words[at >> 1] >> ((at & 1u)*16u)) & 65535u;
+}
+
+// display.w is packed by Filter::configure. Higher bits describe the
+// source rectangle so the fragment and compute paths clamp identically.
+const uint INTERLACED = 2u, ODD = 4u, SMOOTH = 8u, DOUBLE_SIZE = 16u, EDGES = 32u;
+
+uvec3 expand555(uint value) {
+    uvec3 rgb = uvec3(value, value >> 5, value >> 10) & 31u;
+    return (rgb << 3) | (rgb >> 2);
+}
+
+uvec3 sourcePixel(ivec2 p) {
+    uint row = ((uint(p.y) + display.y) & 511u) * 1024u;
+    return expand555(pixel(row, uint(p.x) + display.x));
+}
+
+// Linear bob for field-rendered RGB555. The opposite parity may already
+// contain the next draw. Never interpolate across a display boundary.
+uvec3 fieldPixel(ivec2 p, ivec2 limit) {
+    if ((display.w & INTERLACED) == 0u || (p.y & 1) == int((display.w & ODD) >> 2))
+        return sourcePixel(p);
+    int a = p.y == 0 ? 1 : p.y - 1;
+    int b = p.y == limit.y ? a : p.y + 1;
+    return (sourcePixel(ivec2(p.x, a)) + sourcePixel(ivec2(p.x, b)) + 1u) >> 1;
+}
+
+uint distanceRGB(uvec3 a, uvec3 b) {
+    uvec3 delta = max(a, b) - min(a, b);
+    return max(delta.r, max(delta.g, delta.b));
+}
+
+uvec3 filtered(ivec2 outPixel) {
+    bool scaled = (display.w & DOUBLE_SIZE) != 0u;
+    ivec2 p = scaled ? outPixel / 2 : outPixel;
+    ivec2 limit = ivec2((display.w >> 8) & 4095u, display.w >> 20) - 1;
+    uvec3 center = fieldPixel(p, limit);
+    if ((display.w & (SMOOTH | EDGES)) == 0u)
+        return center;
+
+    // Choose the two neighbours on this subpixel's side of the source.
+    ivec2 side = (outPixel & 1) * 2 - 1;
+    ivec2 dx = ivec2(side.x, 0), dy = ivec2(0, side.y);
+    uvec3 a = fieldPixel(clamp(p + dx, ivec2(0), limit), limit);
+    uvec3 b = fieldPixel(clamp(p + dy, ivec2(0), limit), limit);
+    uvec3 c = fieldPixel(clamp(p - dx, ivec2(0), limit), limit);
+    uvec3 d = fieldPixel(clamp(p - dy, ivec2(0), limit), limit);
+
+    // Round only supported corners. Protect straight edges, isolated
+    // pixels, and the ends of one-pixel-wide lines.
+    if ((display.w & EDGES) != 0u && distanceRGB(a, b) <= 9u &&
+        distanceRGB(a, center) > 16u && distanceRGB(a, c) > 16u &&
+        distanceRGB(b, d) > 16u)
+        return (center * 2u + (a + b) * 3u + 4u) >> 3;
+
+    // One RGB555 step expands to 8 or 9. A gate on the whole colour
+    // avoids bleeding individual channels across artwork and text.
+    if ((display.w & SMOOTH) != 0u) {
+        uvec3 sum = center * 4u;
+        sum += distanceRGB(a, center) <= 9u ? a : center;
+        sum += distanceRGB(b, center) <= 9u ? b : center;
+        sum += distanceRGB(c, center) <= 9u ? c : center;
+        sum += distanceRGB(d, center) <= 9u ? d : center;
+        center = (sum + 4u) >> 3;
+    }
+    return center;
+}
+
+#ifndef METAL_FRAGMENT
+// A 15-bit display starts on either half of an aligned VRAM word.
+// Clip the unseen halves at the edges, including after a row wrap.
+void scanoutPair(ivec2 lane, ivec2 size) {
+    bool rgb24 = display.z != 0u;
+    int skip = rgb24 || display.w > 1u ? 0 : int(display.x & 1u);
+    ivec2 p = ivec2(2 * lane.x - skip, lane.y);
+    if (p.x >= size.x || p.y >= size.y) return;
+
+    uvec3 left = uvec3(0), right = uvec3(0);
+    if (display.w > 1u) {
+        left = filtered(p);
+        if (p.x + 1 < size.x)
+            right = filtered(p + ivec2(1, 0));
+    } else if (display.w != 0u) {
+        uint row = ((uint(p.y) + display.y) & 511u) * 512u;
+        uint x = display.x + uint(lane.x) * (rgb24 ? 3u : 2u);
+        uint column = (x >> 1) & 511u;
+        uint word = words[row + column];
+        if (rgb24) {
+            // Two RGB24 pixels cover three halfwords. An odd source X
+            // places the first two color bytes in the upper halfword.
+            uint next = words[row + ((column + 1u) & 511u)];
+            bool odd = (x & 1u) != 0u;
+            uint a = odd ? (word >> 16) | (next << 16) : word;
+            uint b = odd ? next >> 8 : (word >> 24) | (next << 8);
+            left = uvec3(a, a >> 8, a >> 16) & 255u;
+            right = uvec3(b, b >> 8, b >> 16) & 255u;
+        } else {
+            // Expand both RGB555 colors in parallel. Each channel lands
+            // in the low byte of its halfword. Drop both mask bits.
+            uvec3 rgb = uvec3(word, word >> 5, word >> 10) & 0x001f001fu;
+            rgb = (rgb << 3) | (rgb >> 2);
+            left = rgb & 255u;
+            right = rgb >> 16;
+        }
+    }
+    if (p.x >= 0)
+        imageStore(outputImage, p, vec4(vec3(left) / 255.0, 1.0));
+    if (p.x + 1 < size.x)
+        imageStore(outputImage, p + ivec2(1, 0), vec4(vec3(right) / 255.0, 1.0));
+}
+#endif
+
+void main() {
+#ifdef METAL_FRAGMENT
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    uvec3 rgb = uvec3(0);
+    if (display.w > 1u) {
+        rgb = filtered(p);
+    } else if (display.w != 0u) {
+        if (display.z == 0u) {
+            rgb = sourcePixel(p);
+        } else {
+            uint row = ((uint(p.y) + display.y) & 511u) * 1024u;
+            uint first = display.x * 2u + uint(p.x) * 3u;
+            for (uint c = 0u; c < 3u; ++c) {
+                uint b = first + c;
+                rgb[c] = (pixel(row, b / 2u) >> ((b & 1u) * 8u)) & 255u;
+            }
+        }
+    }
+    fragmentColor = vec4(vec3(rgb) / 255.0, 1.0);
+#else
+    scanoutPair(ivec2(gl_GlobalInvocationID.xy), imageSize(outputImage));
+#endif
+}

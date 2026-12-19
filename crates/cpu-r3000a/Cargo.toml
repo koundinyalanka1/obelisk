@@ -1,0 +1,17 @@
+[package]
+name = "cpu-r3000a"
+description = "Portable R3000A CPU interpreter and coprocessor interface for PS1 and the PS2 IOP"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+emu-common.workspace = true
+
+[lints]
+workspace = true

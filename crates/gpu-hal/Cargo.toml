@@ -1,0 +1,28 @@
+[package]
+name = "gpu-hal"
+description = "GPU command execution and scanout on Vulkan and native iOS Metal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+geometry-timing = ["gpu-timing", "resident-vram"]
+resident-vram = []
+reference = []
+gpu-timing = []
+diagnostic = ["vulkan"]
+default = ["vulkan"]
+vulkan = ["dep:ash", "obelisk-abi/vulkan"]
+
+[dependencies]
+emu-common.workspace = true
+ash = { workspace = true, optional = true }
+obelisk-abi.workspace = true
+
+[lints]
+workspace = true
