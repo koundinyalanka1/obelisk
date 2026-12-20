@@ -13,6 +13,44 @@ struct Flags {
 }
 emu_common::state_fields!(Flags, mac, status, clip);
 
+// Only the two instruction words determine register dependencies. Compare
+// both on every hit so MPG, EE writes and state loads need no invalidation.
+#[derive(Clone, Copy, Default)]
+struct Access {
+    read: u128,
+    write: u128,
+    pair: u64,
+    lower: u8,
+    discard: bool,
+}
+
+impl Access {
+    fn decode(pair: u64) -> Self {
+        let (read, upper, lower) = vector_accesses((pair >> 32) as u32, pair as u32);
+        // A paired upper write wins for the whole register, including
+        // disjoint masks. Other lower effects (e.g. address updates) remain.
+        let discard = upper.0 != 0 && upper.0 == lower.0;
+        let write = fields(upper.0, upper.1) | if discard { 0 } else { fields(lower.0, lower.1) };
+        Self {
+            read,
+            write: write & !15,
+            pair,
+            lower: lower.0 as u8,
+            discard,
+        }
+    }
+}
+
+/// Direct-mapped microinstruction dependency cache. It holds no guest
+/// state, and only the accelerated step consults it.
+pub struct AccessCache([Access; 512]);
+impl Default for AccessCache {
+    fn default() -> Self {
+        // The all-zero pair has empty masks and VF00 as both destinations.
+        Self([Access::decode(0); 512])
+    }
+}
+
 pub struct VuCore<const C: usize, const D: usize> {
     pub code: [u8; C],
     pub data: [u8; D],
@@ -478,6 +516,23 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
     /// Returns an XGKICK data address to the board, which owns GIF arbitration.
     pub fn step_scalar(&mut self) -> Result<Option<u16>, u8> {
+        self.step_pair(|_, pair| Access::decode(pair))
+    }
+
+    /// Issue one cycle with cached register masks. Pipeline contents,
+    /// operands, branch targets and flags are always read live.
+    pub fn step_cached(&mut self, cache: &mut AccessCache) -> Result<Option<u16>, u8> {
+        self.step_pair(|index, pair| {
+            let entry = &mut cache.0[index % 512];
+            if entry.pair != pair {
+                *entry = Access::decode(pair);
+            }
+            *entry
+        })
+    }
+
+    #[inline]
+    fn step_pair(&mut self, decode: impl FnOnce(usize, u64) -> Access) -> Result<Option<u16>, u8> {
         if !self.running {
             return Ok(None);
         }
@@ -487,8 +542,9 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         self.flag_pipe.rotate_left(1);
         self.flag_pipe[2] = self.flags();
         let at = self.pc as usize * 8 % C;
-        let lo = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
-        let hi = u32::from_le_bytes(self.code[at + 4..at + 8].try_into().unwrap());
+        let pair = u64::from_le_bytes(self.code[at..at + 8].try_into().unwrap());
+        let lo = pair as u32;
+        let hi = (pair >> 32) as u32;
         let [a, b, c] = self.pending;
         self.pending = [b, c, 0];
         if let Some((n, q)) = self.division {
@@ -506,20 +562,15 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 }
             }
         }
-        let (read, upper, lower) = vector_accesses(hi, lo);
-        if read & (a | b | c) != 0 {
+        let access = decode(at / 8, pair);
+        if access.read & (a | b | c) != 0 {
             return Ok(None);
         }
-        // If both halves write the same register the entire lower result
-        // is discarded, even for disjoint fields. The lower operation can
-        // still have other effects, such as advancing an address register.
-        let discard = upper.0 != 0 && upper.0 == lower.0;
-        self.pending[2] =
-            (fields(upper.0, upper.1) | if discard { 0 } else { fields(lower.0, lower.1) }) & !15;
+        self.pending[2] = access.write;
         self.m_bit = hi & (1 << 29) != 0;
         let branch = self.branch.take();
         self.pc = self.pc.wrapping_add(1);
-        let dst = lower.0 as usize;
+        let dst = access.lower as usize;
         let old = self.vf[dst];
         let kick = if hi >> 31 == 0 {
             self.lower(lo, visible)?
@@ -538,7 +589,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 _ => (),
             }
         }
-        if !discard && dst != 0 {
+        if !access.discard && dst != 0 {
             self.vf[dst] = after;
         }
         if hi >> 31 != 0 {

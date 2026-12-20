@@ -371,7 +371,7 @@ impl Board {
                 }
             }
             if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
-                match self.vu1.step_scalar() {
+                match self.vu1.step_cached(&mut self.vu1_cache) {
                     Ok(Some(addr)) => self.kick = Some(addr),
                     Ok(None) => (),
                     Err(_) => {

@@ -822,3 +822,37 @@ fn mov_s_preserves_packed_fields_including_self_copies() {
         }
     }
 }
+
+#[test]
+fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
+    use emu_common::state::{State, Stream};
+    let mut cache = crate::vu::AccessCache::default();
+    let mut slow = Vu1::default();
+    let mut fast = Vu1::default();
+    let (mut a, mut b) = ([0; 35000], [0; 35000]);
+    for (pc, upper, lower) in [
+        (0, 0x010108e8, 0x8000033c),
+        (0, 0x010108e8, 0x8000033c),
+        (0, 0x008108e8, 0x8000033c),
+        (0, 0x008108e8, 0x8021133c),
+        (512, 0x010108e8, 0x8000033c),
+        (0, 0, 0),
+    ] {
+        let at = pc as usize * 8;
+        let code = program(&[lower, upper, 0x10010001, 0x41031968, 0x03002800, 0x000002ff]);
+        for vu in [&mut slow, &mut fast] {
+            vu.code[at..at + 24].copy_from_slice(&code.0[..24]);
+            vu.vf[1] = [2f32.to_bits(); 4];
+            vu.start(pc);
+        }
+        for _ in 0..12 {
+            assert_eq!(slow.step_scalar(), fast.step_cached(&mut cache));
+            slow.state(&mut Stream::Write(&mut a)).unwrap();
+            fast.state(&mut Stream::Write(&mut b)).unwrap();
+            assert!(
+                a == b,
+                "different VU state at {pc} after {upper:x}/{lower:x}"
+            );
+        }
+    }
+}
