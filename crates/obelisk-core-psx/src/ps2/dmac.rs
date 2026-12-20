@@ -125,6 +125,17 @@ impl Dmac {
                 ch.lane = 0;
                 ch.burst = 0
             }
+        } else if i == 3
+            && matches!(n, 1 | 2)
+            && self.global[0] >> 2 & 3 == n as u32 + 1
+            && ch.regs[0] & 0x10c == 0x104
+            && ch.regs[2] != 0
+            && matches!(ch.regs[0] >> 28 & 7, 1 | 7)
+        {
+            // The producer polls the drain's TADR for free ring space.
+            // During CNT/END it tracks the next unconsumed inline word.
+            // Keep the eventual tag address latched for the next fetch.
+            return ch.regs[1];
         }
         ch.regs[i]
     }
@@ -678,6 +689,7 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
     b.service_dma(2);
     b.service_dma(6);
     assert_eq!(b.dmac.reg(0x9010, None), 0x100);
+    assert_eq!(b.dmac.reg(0x9030, None), 0x100);
     assert_eq!(b.dmac.reg(0x9020, None), 1);
     assert_eq!(b.vif[1].regs[4], 0);
     assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
@@ -689,8 +701,10 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
     assert!(b.dmac.active(&b.iop.sif, &b.ipu));
     b.service_dma(2);
     assert_eq!(b.vif[1].regs[4], 0x102);
+    assert_eq!(b.dmac.reg(0x9030, None), 0x110);
     b.service_dma(2);
     assert!(b.dmac.active(&b.iop.sif, &b.ipu));
+    assert_eq!(b.dmac.reg(0x9030, None), 0x120);
     b.service_dma(6);
     assert_eq!(b.vif[1].regs[4], 0x506);
     assert_eq!(b.dmac.reg(0x9010, None), 0x220);
