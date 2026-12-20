@@ -254,13 +254,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     self.q = q
                 }
             }
-            _ => self.upper(w)?,
+            _ => self.upper::<false>(w)?,
         }
         self.vi[0] = 0;
         self.vf[0] = ZERO;
         Ok(())
     }
-    fn upper(&mut self, w: u32) -> Result<(), u8> {
+    fn upper<const FAST: bool>(&mut self, w: u32) -> Result<(), u8> {
         let s = self.vf[(w >> 11 & 31) as usize];
         let t = (w >> 16 & 31) as usize;
         let b = self.vf[t];
@@ -288,6 +288,25 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     f = sub
                 }
             }
+        }
+        // Decode once for long vectors. Keep the single-lane path and
+        // conversions in the scalar implementation below.
+        if FAST
+            && w >> 21 & 15 >= 14
+            && (op < 60 || acc)
+            && let Some((mut value, mut mac)) = arithmetic(f, s, b, self.q, self.i, self.acc)
+        {
+            if w & (1 << 21) == 0 {
+                value[3] = if acc { self.acc[3] } else { self.vf[d][3] };
+                mac &= 0xeeee;
+            }
+            if acc {
+                self.acc = value;
+            } else if d != 0 {
+                self.vf[d] = value;
+            }
+            self.set_mac(mac);
+            return Ok(());
         }
         let mut mac = 0;
         for lane in 0..4 {
@@ -342,10 +361,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         if op >= 60 && !acc || matches!(f, 0x10..=0x17 | 0x1d | 0x1f | 0x2b | 0x2f) {
             return Ok(());
         }
+        self.set_mac(mac);
+        Ok(())
+    }
+    fn set_mac(&mut self, mac: u16) {
         self.mac = mac;
         let flags = (0..4).fold(0, |a, i| a | (u16::from((mac >> (i * 4)) & 15 != 0) << i));
         self.status = (self.status & !15) | flags | (flags << 6);
-        Ok(())
     }
     pub fn quad(&self, n: u16) -> u128 {
         let addr = n as usize * 16 % D;
@@ -533,7 +555,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
     /// Returns an XGKICK data address to the board, which owns GIF arbitration.
     pub fn step_scalar(&mut self) -> Result<Option<u16>, u8> {
-        self.step_pair(|_, pair| Access::decode(pair))
+        self.step_pair::<false>(|_, pair| Access::decode(pair))
     }
 
     /// Cycles during which this running microprogram cannot release
@@ -559,7 +581,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// Issue one cycle with cached register masks. Pipeline contents,
     /// operands, branch targets and flags are always read live.
     pub fn step_cached(&mut self, cache: &mut AccessCache) -> Result<Option<u16>, u8> {
-        self.step_pair(|index, pair| {
+        self.step_pair::<true>(|index, pair| {
             let entry = &mut cache.0[index % 512];
             if entry.pair != pair {
                 *entry = Access::decode(pair);
@@ -569,7 +591,10 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
 
     #[inline]
-    fn step_pair(&mut self, decode: impl FnOnce(usize, u64) -> Access) -> Result<Option<u16>, u8> {
+    fn step_pair<const FAST: bool>(
+        &mut self,
+        decode: impl FnOnce(usize, u64) -> Access,
+    ) -> Result<Option<u16>, u8> {
         if !self.running {
             return Ok(None);
         }
@@ -617,7 +642,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let after = self.vf[dst];
         self.vf[dst] = old;
         let lower_flags = self.flags();
-        self.upper(hi)?;
+        self.upper::<FAST>(hi)?;
         // An explicit flag setter takes priority over the paired upper op.
         if hi >> 31 == 0 {
             match lo >> 25 {
@@ -710,4 +735,102 @@ fn vector_accesses(hi: u32, lo: u32) -> (u128, (u32, u32), (u32, u32)) {
 }
 fn special(w: u32) -> u32 {
     (w >> 4 & 0x7c) | (w & 3)
+}
+
+// Structure the four lanes as independent operations so the host can
+// vectorize them. Widen the PS2 significands exactly, preserving signed
+// zero and exponent 255. Keep the product and accumulate separate.
+#[inline]
+fn arithmetic(
+    f: u32,
+    s: [u32; 4],
+    t: [u32; 4],
+    q: u32,
+    i: u32,
+    acc: [u32; 4],
+) -> Option<([u32; 4], u16)> {
+    let y = match f {
+        0..=0x1b => [unpack(t[(f & 3) as usize]); 4],
+        0x1c | 0x20 | 0x21 | 0x24 | 0x25 => [unpack(q); 4],
+        0x1e | 0x22 | 0x23 | 0x26 | 0x27 => [unpack(i); 4],
+        _ => t.map(unpack),
+    };
+    let x = s.map(unpack);
+    let values: [f64; 4] = match f {
+        0..=3 | 0x20 | 0x22 | 0x28 => core::array::from_fn(|l| x[l] + y[l]),
+        4..=7 | 0x24 | 0x26 | 0x2c => core::array::from_fn(|l| x[l] - y[l]),
+        8..=11 | 0x21 | 0x23 | 0x29 => core::array::from_fn(|l| unpack(acc[l]) + x[l] * y[l]),
+        12..=15 | 0x25 | 0x27 | 0x2d => core::array::from_fn(|l| unpack(acc[l]) - x[l] * y[l]),
+        0x18..=0x1c | 0x1e | 0x2a => core::array::from_fn(|l| x[l] * y[l]),
+        _ => return None,
+    };
+    let packed = values.map(pack);
+    let flags: [u16; 4] = core::array::from_fn(|l| {
+        let v = values[l];
+        let bits = packed[l];
+        let zero = bits << 1 == 0;
+        u16::from(zero)
+            | ((bits >> 31) as u16) << 4
+            | u16::from(v != 0. && zero) << 8
+            | u16::from(v.abs() > unpack(0x7fffffff)) << 12
+    });
+    Some((
+        packed,
+        flags[0] << 3 | flags[1] << 2 | flags[2] << 1 | flags[3],
+    ))
+}
+
+#[test]
+fn wide_arithmetic_matches_scalar_registers_and_flags() {
+    let mut slow = Vu0::default();
+    let mut fast = Vu0::default();
+    let mut seed = 19u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for k in 0..96 {
+        let s = match k {
+            0 => [0, 0x80000000, 0x7fffff, 0x807fffff],
+            1 => [0x7fffffff, 0xffffffff, 0x00800000, 0x80800000],
+            2 => [1f32.to_bits(), 0xbf800000, 0x7fc00000, 0x3f7fffff],
+            _ => core::array::from_fn(|_| random()),
+        };
+        let t = if k < 3 {
+            s
+        } else {
+            core::array::from_fn(|_| random())
+        };
+        let acc = core::array::from_fn(|_| random());
+        for f in 0..48 {
+            for dst in [0, 1, 3, 32] {
+                let op = if dst == 32 {
+                    60 | (f & 3) | ((f & !3) << 4)
+                } else {
+                    f | (dst << 6)
+                };
+                for mask in [14, 15] {
+                    let w = mask << 21 | 2 << 16 | 1 << 11 | op;
+                    for vu in [&mut slow, &mut fast] {
+                        vu.vf[1] = s;
+                        vu.vf[2] = t;
+                        vu.vf[3] = acc;
+                        vu.acc = acc;
+                        vu.q = t[1];
+                        vu.i = s[0];
+                        vu.mac = 0xaaaa;
+                        vu.status = 0x2aa;
+                    }
+                    assert_eq!(slow.upper::<false>(w), fast.upper::<true>(w));
+                    assert_eq!(slow.vf, fast.vf, "VF {w:x}");
+                    assert_eq!(slow.acc, fast.acc, "ACC {w:x}");
+                    assert_eq!(
+                        (slow.mac, slow.status, slow.clip),
+                        (fast.mac, fast.status, fast.clip),
+                        "flags {w:x}"
+                    );
+                }
+            }
+        }
+    }
 }

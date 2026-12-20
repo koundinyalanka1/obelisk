@@ -1,22 +1,26 @@
 //! Widen the significand before arithmetic, including biased exponent 255.
 //! Converting back discards excess bits instead of rounding to nearest.
+// Move the exponent and fraction together. The two formats differ by
+// 29 fraction bits and an exponent bias of 896. Preserve the sign when
+// flushing a denormal, and treat PS2 exponent 255 as an ordinary exponent.
+#[inline]
 pub fn unpack(v: u32) -> f64 {
-    let exp = (v >> 23) & 255;
-    let sign = (v as u64 >> 31) << 63;
-    f64::from_bits(if exp == 0 {
-        sign
-    } else {
-        sign | (((exp + 896) as u64) << 52) | (((v & 0x7fffff) as u64) << 29)
-    })
+    let sign = u64::from(v & 0x80000000) << 32;
+    let magnitude = u64::from(v & 0x7fffffff);
+    let biased = (magnitude << 29) + (896 << 52);
+    f64::from_bits(sign | if magnitude < 1 << 23 { 0 } else { biased })
 }
+
+#[inline]
 pub fn pack(v: f64) -> u32 {
     let bits = v.to_bits();
     let sign = ((bits >> 63) as u32) << 31;
-    let exp = ((bits >> 52) & 2047) as i32 - 896;
-    sign | match exp {
-        ..=0 => 0,
-        256.. => 0x7fffffff,
-        _ => ((exp as u32) << 23) | ((bits >> 29) as u32 & 0x7fffff),
+    let magnitude = bits & !(1 << 63);
+    let raw = (magnitude >> 29).wrapping_sub(896 << 23);
+    sign | if magnitude < 897 << 52 {
+        0
+    } else {
+        raw.min(0x7fffffff) as u32
     }
 }
 pub fn sqrt(x: f64) -> f64 {
@@ -108,5 +112,35 @@ impl crate::Cpu {
             self.fpr[d] = bits
         }
         Ok(())
+    }
+}
+
+#[test]
+fn widening_and_truncation_preserve_signed_zero_and_extended_range() {
+    for sign in [0u32, 0x80000000] {
+        let sign64 = (sign as u64) << 32;
+        for exp in 0..=2047u64 {
+            for frac in [0, 1, (1 << 29) - 1, 1 << 29, (1 << 52) - 1] {
+                let input = f64::from_bits(sign64 | exp << 52 | frac);
+                let expected = match exp {
+                    0..=896 => 0,
+                    897..=1151 => ((exp - 896) << 23 | frac >> 29) as u32,
+                    _ => 0x7fffffff,
+                };
+                assert_eq!(pack(input), sign | expected);
+            }
+        }
+        for exp in 0..=255u32 {
+            for frac in [0, 1, 0x456789, 0x7fffff] {
+                let raw = sign | exp << 23 | frac;
+                let want = if exp == 0 {
+                    0
+                } else {
+                    u64::from(exp + 896) << 52 | u64::from(frac) << 29
+                };
+                assert_eq!(unpack(raw).to_bits(), sign64 | want);
+                assert_eq!(pack(unpack(raw)), if exp == 0 { sign } else { raw });
+            }
+        }
     }
 }
