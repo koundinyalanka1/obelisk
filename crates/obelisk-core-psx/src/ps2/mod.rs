@@ -20,6 +20,8 @@ mod gif;
 mod hle_elf;
 mod iop_bus;
 mod ipu;
+#[cfg(feature = "ps2-debug")]
+mod profile;
 mod scheduler;
 mod sif;
 mod sio2;
@@ -94,6 +96,8 @@ pub(crate) struct Machine {
     halt: Option<Halt>,
     pub ticks: u64,
     pub skipped: u64,
+    #[cfg(feature = "ps2-debug")]
+    profile: Option<Box<profile::Profile>>,
 }
 struct Board {
     ram: PageRam<RAM_SIZE>,
@@ -258,6 +262,8 @@ impl Machine {
             halt: None,
             ticks: 0,
             skipped: 0,
+            #[cfg(feature = "ps2-debug")]
+            profile: debug_env("OBELISK_PS2_PROFILE").then(|| Box::new(profile::Profile::new())),
         }))
     }
     fn initialize(&mut self) {

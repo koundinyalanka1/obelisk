@@ -83,7 +83,18 @@ impl Machine {
                 if b.rom.is_none() && b.dispatch(&mut self.cpu, &mut self.interrupted) {
                     spent = 1;
                 } else if b.regs.waiting == 0 || self.interrupted.is_some() {
-                    spent = self.cpu.run_plain_until_scalar(b, budget);
+                    #[cfg(feature = "ps2-debug")]
+                    {
+                        spent = if let Some(p) = &mut self.profile {
+                            self.cpu.run_observed(b, budget, |a, w| p.visit(a, w))
+                        } else {
+                            self.cpu.run_plain_until_scalar(b, budget)
+                        };
+                    }
+                    #[cfg(not(feature = "ps2-debug"))]
+                    {
+                        spent = self.cpu.run_plain_until_scalar(b, budget);
+                    }
                     self.skipped = self.skipped.wrapping_add(spent as u64);
                     // Commit a plain burst before the following MMIO write.
                     // Newly armed DMA must not inherit cycles prior to STR.
@@ -116,6 +127,10 @@ impl Machine {
                 b.regs.irq_wait += spent;
             }
             *left -= spent as u64;
+            #[cfg(feature = "ps2-debug")]
+            if let Some(p) = &mut self.profile {
+                p.record(b, budget, spent);
+            }
             self.ticks = self.ticks.wrapping_add(spent as u64);
             self.beam += spent as u64 * beam_rate;
             let hblank = self.beam >= EE_HZ * 1001;

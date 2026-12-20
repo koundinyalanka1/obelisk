@@ -553,3 +553,84 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
         assert_eq!(cpu.pc, 12);
     }
 }
+
+#[test]
+fn compound_wait_loop_stops_at_each_deadline_and_resamples_ram() {
+    // A branch-likely can annul its delay slot. Two RAM flags and a
+    // conditional move determine the path back to the head of the loop.
+    let mut ram = program(&[
+        0x8c22_0000, // LW r2,0(r1)
+        0x8c23_0004, // LW r3,4(r1)
+        0x5443_0003, // BNEL r2,r3,check
+        0x2404_0001, // ADDIU r4,zero,1
+        0x9024_0008, // LBU r4,8(r1)
+        0x0004_200a, // MOVZ r4,zero,r4
+        0x1480_fff9, // check: BNE r4,zero,head
+        0x0080_282d, // DADDU r5,r4,zero
+        0x0000_000d, // BREAK
+    ]);
+    for second in [0, 1] {
+        ram.store(512, 4, 1);
+        ram.store(516, 4, second);
+        ram.store(520, 1, 1);
+        let mut initial = Cpu::new(0);
+        initial.write(1, 512);
+        initial.gpr[4] = u128::MAX;
+        for count in [0, u32::MAX - 100] {
+            for status in [0, 0x18001] {
+                initial.cop0.regs[9] = count;
+                initial.cop0.regs[11] = count.wrapping_add(263);
+                initial.cop0.regs[12] = status;
+                let mut scalar = initial.clone();
+                for budget in 0..=512 {
+                    let mut fast = initial.clone();
+                    let mut visits = 0;
+                    let ran = fast.run_observed(&mut ram, budget, |_, _| visits += 1);
+                    assert_eq!(ran, if status == 0 { budget } else { budget.min(263) });
+                    assert!(fast == scalar, "deadline {budget} status {status:x}");
+                    if budget == 512 {
+                        assert!(
+                            visits < 64,
+                            "{visits} visits status={status:x} count={count} second={second}"
+                        );
+                    }
+                    if !scalar.cop0.pending() {
+                        assert_eq!(scalar.step(&mut ram), Step::Retired);
+                    }
+                }
+            }
+        }
+        initial.cop0.regs[12] = 0;
+        initial.run_plain_until_scalar(&mut ram, 513);
+        ram.store(516, 4, 1);
+        ram.store(520, 1, 0);
+        assert!(initial.run_plain_until_scalar(&mut ram, 512) < 16);
+        assert_eq!(initial.pc, 32);
+        assert_eq!(initial.gpr[5], 0);
+    }
+}
+
+#[test]
+fn repeated_registers_do_not_hide_memory_or_coprocessor_updates() {
+    for body in [
+        // Increment a memory word and restore the temporary register.
+        [0x8c22_0000, 0x2442_0001, 0xac22_0000, 0x2402_0000],
+        // MTHI followed by MFHI and increment, with a changing HI at the branch.
+        [0x0000_1010, 0x2442_0001, 0x0040_0011, 0x2402_0000],
+        // ADD.S f0,f0,f1
+        [0x4601_0000, 0, 0, 0],
+    ] {
+        let mut ram = program(&[body[0], body[1], body[2], body[3], 0x1420_fffb, 0]);
+        let mut scalar_ram = Ram(ram.0);
+        let mut cpu = Cpu::new(0);
+        cpu.write(1, 512);
+        cpu.fpr[1] = 1f32.to_bits();
+        let mut scalar = cpu.clone();
+        for _ in 0..600 {
+            assert_eq!(scalar.step(&mut scalar_ram), Step::Retired);
+        }
+        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 600), 600);
+        assert!(cpu == scalar);
+        assert_eq!(ram.0, scalar_ram.0);
+    }
+}

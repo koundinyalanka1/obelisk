@@ -240,6 +240,49 @@ fn sx(v: u32) -> u64 {
     v as i32 as u64
 }
 
+// At a taken backward branch the delay slot is pending. A second visit
+// with identical state proves that the same path will repeat until the
+// next bus event, provided the body only read local memory and executed
+// integer instructions. Stores, floating point and MMI discard the sample.
+struct LoopState {
+    pc: u32,
+    target: u32,
+    gpr: [u128; 32],
+    hi: u64,
+    lo: u64,
+    sa: u32,
+    start: u32,
+}
+
+impl LoopState {
+    fn check(sample: &mut Option<Self>, cpu: &Cpu, elapsed: u32, left: u32) -> u32 {
+        if let Some(prev) = sample
+            && prev.pc == cpu.pc
+            && prev.target == cpu.next_pc
+            && prev.hi == cpu.hi
+            && prev.lo == cpu.lo
+            && prev.sa == cpu.sa
+            && prev.gpr == cpu.gpr
+        {
+            let period = elapsed - prev.start;
+            let skip = left / period * period;
+            // A masked Compare can split the same wait into two runs.
+            prev.start = elapsed + skip;
+            return skip;
+        }
+        *sample = Some(Self {
+            pc: cpu.pc,
+            target: cpu.next_pc,
+            gpr: cpu.gpr,
+            hi: cpu.hi,
+            lo: cpu.lo,
+            sa: cpu.sa,
+            start: elapsed,
+        });
+        0
+    }
+}
+
 impl Cpu {
     pub fn new(pc: u32) -> Self {
         let mut regs = [0; 32];
@@ -435,11 +478,48 @@ impl Cpu {
     /// Skip only complete iterations. All loop detectors stop before a Count
     /// interrupt, bus deadline, unmodelled delay slot or instruction page end.
     pub fn run_plain_until_scalar(&mut self, bus: &mut impl EeBus, budget: u32) -> u32 {
+        self.run_burst(bus, budget, |_, _| {})
+    }
+
+    /// Visit each instruction the burst decoder examines. Rejected words
+    /// may be visited again at the next deadline. Skipped loop iterations
+    /// cost guest cycles but require no further decoder visits.
+    #[cfg(any(test, feature = "ps2-debug"))]
+    pub fn run_observed(
+        &mut self,
+        bus: &mut impl EeBus,
+        budget: u32,
+        visit: impl FnMut(u32, u32),
+    ) -> u32 {
+        self.run_burst(bus, budget, visit)
+    }
+
+    fn run_burst(
+        &mut self,
+        bus: &mut impl EeBus,
+        budget: u32,
+        mut visit: impl FnMut(u32, u32),
+    ) -> u32 {
+        if self.cop0.pending() {
+            return 0;
+        }
+        // No plain instruction observes Count or changes interrupt masks.
+        // Only an enabled Compare can stop this burst early. Equal values
+        // at entry mean the next match is a full counter wrap away.
+        let before_compare = self.cop0.regs[11]
+            .wrapping_sub(self.cop0.regs[9])
+            .wrapping_sub(1);
+        let budget = if self.cop0.regs[12] & 0x18007 == 0x18001 {
+            budget.min(before_compare.saturating_add(1))
+        } else {
+            budget
+        };
         let mut elapsed = 0;
+        let mut sample = None;
         // Plain instructions cannot modify CP0. Keep the current 4 KiB
         // translation only for this burst, including jumps within the page.
         let mut page = None;
-        while elapsed < budget && !self.cop0.pending() && !bus.yield_requested() {
+        while elapsed < budget && !bus.yield_requested() {
             let pc = self.pc;
             if pc & 3 != 0 {
                 break;
@@ -455,11 +535,8 @@ impl Cpu {
                 }
             };
             let Some(w) = bus.plain(a) else { break };
-            let left = (budget - elapsed).min(
-                self.cop0.regs[11]
-                    .wrapping_sub(self.cop0.regs[9])
-                    .wrapping_sub(1),
-            );
+            visit(a, w);
+            let left = (budget - elapsed).min(before_compare.wrapping_sub(elapsed));
             if !self.delay && self.next_pc == pc.wrapping_add(4) && a & 4095 <= 4084 && left >= 3 {
                 let r = (w >> 16 & 31) as usize;
                 let val = self.gpr[r] as u64;
@@ -500,7 +577,6 @@ impl Cpu {
                     0
                 };
                 if skip > 0 {
-                    self.cop0.tick(skip);
                     elapsed += skip;
                     continue;
                 }
@@ -514,8 +590,12 @@ impl Cpu {
                 }
                 1 => matches!(w >> 16 & 31, 0..=3|16..=19|24|25),
                 2..=7 | 9..=15 | 20..=23 | 25 | 47 | 51 => true,
-                17 if matches!(w >> 21 & 31, 0 | 2 | 4 | 6 | 8) => true,
+                17 if matches!(w >> 21 & 31, 0 | 2 | 4 | 6 | 8) => {
+                    sample = None;
+                    true
+                }
                 17 | 28 => {
+                    sample = None;
                     // Both decoders reject reserved operations before any
                     // writeback. Neither reads the PC or accesses the bus.
                     let rs = (w >> 21 & 31) as usize;
@@ -531,11 +611,13 @@ impl Cpu {
                     }
                     self.gpr[0] = 0;
                     self.advance_pc();
-                    self.cop0.tick(1);
                     elapsed += 1;
                     continue;
                 }
                 30..=33 | 35..=37 | 39..=41 | 43 | 49 | 55 | 57 | 63 => {
+                    if matches!(op, 31 | 40 | 41 | 43 | 49 | 57 | 63) {
+                        sample = None;
+                    }
                     let base = self.gpr[(w >> 21 & 31) as usize] as u32;
                     let addr = base.wrapping_add_signed(w as i16 as i32);
                     let rt = (w >> 16 & 31) as usize;
@@ -543,7 +625,6 @@ impl Cpu {
                         break;
                     }
                     self.advance_pc();
-                    self.cop0.tick(1);
                     elapsed += 1;
                     continue;
                 }
@@ -555,9 +636,12 @@ impl Cpu {
             self.advance_pc();
             let result = self.execute(bus, w, pc);
             debug_assert_eq!(result, Ok(()));
-            self.cop0.tick(1);
             elapsed += 1;
+            if self.delay && self.next_pc < self.pc && left > 64 {
+                elapsed += LoopState::check(&mut sample, self, elapsed, left - 1);
+            }
         }
+        self.cop0.tick(elapsed);
         elapsed
     }
 }

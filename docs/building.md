@@ -101,6 +101,7 @@ Each trace is enabled by its own environment variable and prints to standard err
 | --- | --- |
 | `OBELISK_PS2_TRACE` | CDVD N and S commands with their parameters, the IOP registers and stack at each N command, SIF register writes, drive DMA starts, unmapped EE loads and stores, and EE kernel console text. The example adds the sector count after each field that read sectors. Passing `--trace` in place of the PNG path sets this variable. |
 | `OBELISK_PS2_SYSCALL` | EE system calls with their first three arguments, program counter and EE tick count. |
+| `OBELISK_PS2_PROFILE` | On shutdown, reports EE cycles, scheduler grant counts (1–2, 3–16, 17–128 and 129–1024 cycles), VU running cycles and the busiest 64-byte EE RAM regions and primary opcodes. Counts visits by the burst decoder, including retries and excluding folded iterations. |
 | `OBELISK_PS2_IOPBP=ADDR,...` | IOP registers each time the IOP reaches one of the hexadecimal addresses. While the variable is set the IOP runs one instruction at a time, which changes its timing. |
 | `OBELISK_PS2_WATCH=ADDR,...` | Changes to aligned 16-byte blocks containing the specified hexadecimal EE RAM offsets. Reports the current EE PC, return address, tick and new data, including changes by DMA. The PC need not be the writer. Watching memory limits the EE to one tick at a time and can change timing. |
 | `OBELISK_PS2_RPC` | SIF command packets sent to the IOP, four quadwords from each header. |
