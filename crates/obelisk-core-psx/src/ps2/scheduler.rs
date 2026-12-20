@@ -55,10 +55,17 @@ impl Machine {
             .collect();
         let mut wait = cpu_r5900::WaitLoop::default();
         let mut generation = b.dma_writes;
+        // Plain EE execution cannot observe a timer between edges.
+        // Accumulate short DMA grants until the first observable tick.
+        let mut timer_ticks = 0;
+        let mut timer_limit = b.timer_deadline();
         while *left > 0 {
             let beam_rate = if b.regs.pal { 15625 * 1001 } else { 15750000 };
             let hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
-            let mut budget = b.deadline((*left).min(hblank_in).min(1024) as u32, self.credit);
+            let mut budget = b.device_deadline(
+                ((*left).min(hblank_in).min(1024) as u32).min(timer_limit),
+                self.credit,
+            );
             #[cfg(feature = "ps2-debug")]
             let watch_pc = self.cpu.pc;
             #[cfg(feature = "ps2-debug")]
@@ -115,6 +122,12 @@ impl Machine {
                     // Newly armed DMA must not inherit cycles prior to STR.
                     if spent == 0 {
                         wait.clear();
+                        // Scalar instructions can read or reprogram the timers.
+                        if timer_ticks != 0 {
+                            b.advance_timers(timer_ticks, false);
+                            timer_ticks = 0;
+                        }
+                        timer_limit = 1;
                         let pc = self.cpu.pc;
                         let regs_before = [3usize, 4, 5, 6].map(|r| self.cpu.gpr[r] as u32);
                         if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
@@ -166,7 +179,14 @@ impl Machine {
             self.beam += spent as u64 * beam_rate;
             let hblank = self.beam >= EE_HZ * 1001;
             self.beam %= EE_HZ * 1001;
-            b.advance(spent, hblank, self.credit & 1);
+            timer_ticks += spent;
+            timer_limit -= spent;
+            if timer_limit == 0 || hblank {
+                b.advance_timers(timer_ticks, hblank);
+                timer_ticks = 0;
+                timer_limit = b.timer_deadline();
+            }
+            b.advance_devices(spent, hblank, self.credit & 1);
             #[cfg(feature = "ps2-debug")]
             for (a, previous) in &mut watches {
                 let data = &b.ram.as_slice()[*a..*a + 16];
@@ -278,8 +298,14 @@ impl Machine {
             if ticks != 0
                 && let Some(request) = b.iop.drive(|cd| cd.advance(ticks))
             {
+                if timer_ticks != 0 {
+                    b.advance_timers(timer_ticks, false);
+                }
                 return Some(request);
             }
+        }
+        if timer_ticks != 0 {
+            b.advance_timers(timer_ticks, false);
         }
         b.gs.csr ^= 1 << 13;
         b.gs.csr |= 8;
@@ -334,7 +360,7 @@ impl Board {
 
     /// Upper bound on the next observable event in EE ticks. The IOP
     /// fractional clock also contains the half-rate DMA bus phase.
-    fn deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
+    fn device_deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
         self.image_source = None;
         if self.regs.blank_ticks != 0 {
             limit = limit.min(self.regs.blank_ticks);
@@ -368,6 +394,11 @@ impl Board {
         if let Some(n) = self.iop.cdvd.ticks_to_read() {
             limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
         }
+        limit
+    }
+
+    fn timer_deadline(&self) -> u32 {
+        let mut limit = u32::MAX;
         for t in &self.regs.timers {
             if t[1] & 128 == 0 || t[1] & 3 == 3 {
                 continue;
@@ -378,14 +409,26 @@ impl Board {
             } else {
                 65536 - t[0]
             };
-            limit = limit.min((until << shift) - (t[4] & ((1 << shift) - 1)));
+            // An older snapshot can carry more divider ticks than the
+            // current clock permits. Apply that residue on the first tick.
+            if t[4] >= 1 << shift {
+                return 1;
+            }
+            limit = limit.min((until << shift) - t[4]);
         }
         limit
     }
+    // Direct board tests step all devices together.
+    #[cfg(test)]
+    fn deadline(&mut self, limit: u32, credit: u32) -> u32 {
+        self.device_deadline(limit.min(self.timer_deadline()), credit)
+    }
+    #[cfg(test)]
     fn advance(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
-        if hblank {
-            self.gs.csr |= 4
-        }
+        self.advance_timers(ticks, hblank);
+        self.advance_devices(ticks, hblank, dma_phase);
+    }
+    fn advance_timers(&mut self, ticks: u32, hblank: bool) {
         for (n, t) in self.regs.timers.iter_mut().enumerate() {
             if t[1] & 128 == 0 {
                 continue;
@@ -416,6 +459,11 @@ impl Board {
                 t[1] |= 2048
             }
             t[0] = value & 65535;
+        }
+    }
+    fn advance_devices(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
+        if hblank {
+            self.gs.csr |= 4
         }
         for _ in 0..ticks {
             if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
@@ -700,6 +748,7 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
         }
         cd.write(4, 8);
         let latency = 8 * cd.ticks_to_read().unwrap();
+        m.board.regs.timers[0] = [0, 0x82, 0, 0, 0];
         let mut left = m.begin_field();
         let blank = m.board.regs.blank_ticks;
         assert!(blank > latency);
@@ -708,6 +757,8 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
             Some(DiscRequest::User2048(16))
         ));
         assert_eq!(m.board.regs.blank_ticks, blank - latency);
+        let timer = m.board.regs.timers[0];
+        assert_eq!((timer[0], timer[4]), (latency / 512, latency % 512));
         assert_eq!(m.board.regs.stat & 12, 0);
         assert_eq!(m.board.iop.interrupts.status() & 0x801, 0);
         m.board.iop.cdvd.supply(&[0; 2048], true);
@@ -717,6 +768,37 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
         assert_eq!(m.board.regs.stat & 12, 12);
         assert_eq!(m.board.iop.interrupts.status() & 0x801, 0x801);
     }
+}
+
+#[test]
+fn short_grants_observe_timer_reads_reprogramming_and_interrupts() {
+    let mut m = Machine::new(None, 0).unwrap();
+    m.cpu = cpu_r5900::Cpu::new(0);
+    m.cpu.write(1, 0x10000000);
+    m.cpu.write(3, 65530);
+    m.cpu.write(5, 0x81);
+    m.beam = EE_HZ * 1001 - 9 * 15750000;
+    let b = &mut m.board;
+    // Keep grants short while VIF1 waits on a local microprogram.
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0x14000000);
+    b.regs.timers[0] = [7, 0x280, 0, 0, 0];
+    b.regs.timers[1] = [0, 0x1c3, 1, 0, 0]; // HBLANK on tick 9
+    b.regs.timers[2] = [0, 0x1c1, 2, 0, 7]; // compare on tick 57
+    let words = b.ram.as_mut_slice().as_chunks_mut::<4>().0;
+    words[13] = 0x8c220000u32.to_le_bytes(); // LW r2, COUNT
+    words[14] = 0xac230000u32.to_le_bytes(); // SW r3, COUNT
+    words[32] = 0x8c240000u32.to_le_bytes(); // LW r4 after overflow
+    words[33] = 0xac250010u32.to_le_bytes(); // SW r5, MODE selects /16
+    words[65] = 0x8c260000u32.to_le_bytes(); // LW r6 after 32 EE cycles
+    assert!(m.run_budget(&mut 70).is_none());
+    assert_eq!([2, 4, 6].map(|i| m.cpu.gpr[i]), [13, 3, 4]);
+    let r = &m.board.regs;
+    assert_eq!(r.stat & 0xe00, 0xe00);
+    assert_eq!((r.timers[0][0], r.timers[0][4]), (4, 5));
+    assert_eq!(r.timers[1][0], 0);
+    assert_eq!((r.timers[2][0], r.timers[2][4]), (0, 13));
 }
 
 #[test]
