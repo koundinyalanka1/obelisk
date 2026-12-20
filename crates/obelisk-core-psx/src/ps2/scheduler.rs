@@ -308,13 +308,13 @@ impl Board {
             if t[1] & 128 == 0 || t[1] & 3 == 3 {
                 continue;
             }
-            let div = [2, 32, 512][t[1] as usize & 3];
+            let shift = 1 + (t[1] & 3) * 4;
             let until = if t[0] < t[2] {
                 t[2] - t[0]
             } else {
                 65536 - t[0]
             };
-            limit = limit.min(until * div - t[4] % div);
+            limit = limit.min((until << shift) - (t[4] & ((1 << shift) - 1)));
         }
         limit
     }
@@ -326,14 +326,16 @@ impl Board {
             if t[1] & 128 == 0 {
                 continue;
             }
-            let div = [2, 32, 512, 1][t[1] as usize & 3];
-            t[4] = t[4].wrapping_add(ticks);
             let add = if t[1] & 3 == 3 {
+                t[4] = 0;
                 u32::from(hblank)
             } else {
-                t[4] / div
+                // Bus clock, /16, /256 in half-rate EE cycles.
+                let shift = 1 + (t[1] & 3) * 4;
+                let elapsed = t[4].wrapping_add(ticks);
+                t[4] = elapsed & ((1 << shift) - 1);
+                elapsed >> shift
             };
-            t[4] %= div;
             let value = t[0].wrapping_add(add);
             if t[0] < t[2] && value >= t[2] {
                 if t[1] & 0x500 == 0x100 {
@@ -596,5 +598,26 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
         assert_eq!(m.board.regs.blank_ticks, 0);
         assert_eq!(m.board.regs.stat & 12, 12);
         assert_eq!(m.board.iop.interrupts.status() & 0x801, 0x801);
+    }
+}
+
+#[test]
+fn timer_dividers_preserve_phase_after_short_bus_grants() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for (mode, div) in [(0, 2), (1, 32), (2, 512)] {
+        b.regs.timers[0] = [0, mode | 0x1c0, 3, 0, 0];
+        let mut elapsed = 0;
+        while elapsed < 3 * div {
+            let remaining = 3 * div - elapsed;
+            assert_eq!(b.deadline(2048, 0), remaining);
+            let grant = (1 + elapsed % 13).min(remaining);
+            b.advance(grant, false, 0);
+            elapsed += grant;
+            assert_eq!(b.regs.timers[0][0], elapsed / div % 3);
+            assert_eq!(b.regs.timers[0][4], elapsed % div);
+        }
+        assert_ne!(b.regs.stat & 512, 0);
+        b.regs.stat &= !512;
     }
 }

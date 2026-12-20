@@ -403,7 +403,7 @@ impl Cpu {
         }
         let result = fetched.and_then(|word| {
             self.advance_pc();
-            self.execute(bus, word, pc)
+            self.execute::<false>(bus, word, pc)
         });
         self.gpr[0] = 0;
         self.cop0.tick(1);
@@ -648,6 +648,11 @@ impl Cpu {
             };
             let Some(w) = bus.plain(a) else { break };
             visit(a, w);
+            if w == 0 {
+                self.advance_pc();
+                elapsed += 1;
+                continue;
+            }
             let left = (budget - elapsed).min(before_compare.wrapping_sub(elapsed));
             if !self.delay && self.next_pc == pc.wrapping_add(4) && a & 4095 <= 4084 && left >= 3 {
                 let r = (w >> 16 & 31) as usize;
@@ -761,7 +766,7 @@ impl Cpu {
                 break;
             }
             self.advance_pc();
-            let result = self.execute(bus, w, pc);
+            let result = self.execute::<true>(bus, w, pc);
             debug_assert_eq!(result, Ok(()));
             elapsed += 1;
             if self.delay && self.next_pc < self.pc && left > 64 {

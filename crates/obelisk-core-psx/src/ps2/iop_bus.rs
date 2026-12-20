@@ -90,13 +90,13 @@ impl Iop {
             self.timers.hblank(false);
         }
         for (i, r) in self.wide.iter_mut().enumerate() {
-            let div = [1, 8, 16, 256][(r[1] >> 13) as usize & 3];
+            let shift = [0, 3, 4, 8][(r[1] >> 13) as usize & 3];
             let elapsed = r[3].wrapping_add(ticks);
-            r[3] = elapsed % div;
+            r[3] = elapsed & ((1 << shift) - 1);
             let add = if i == 0 && r[1] & 256 != 0 {
                 u32::from(hblank)
             } else {
-                elapsed / div
+                elapsed >> shift
             };
             let (count, overflow) = r[0].overflowing_add(add);
             if r[2].wrapping_sub(r[0]).wrapping_sub(1) < add {
@@ -910,4 +910,19 @@ fn iop_bus_serves_word_key_reads_and_completes_1024_byte_toc_dma() {
         &iop.ram.as_slice()[0x400..0x406],
         &[0x04, 0x02, 0xf2, 0x00, 0x86, 0x72]
     );
+}
+
+#[test]
+fn wide_timers_keep_fractional_ticks_across_bursts() {
+    let mut iop = Iop::new(0).unwrap();
+    for (mode, div) in [(0, 1), (1, 8), (2, 16), (3, 256)] {
+        iop.wide[1] = [0, mode << 13, 0, 0];
+        let mut elapsed = 0;
+        for ticks in [1, 3, 7, 29, 223, 257] {
+            elapsed += ticks;
+            iop.advance(ticks, false);
+            assert_eq!(iop.wide[1][0], elapsed / div);
+            assert_eq!(iop.wide[1][3], elapsed % div);
+        }
+    }
 }

@@ -13,7 +13,16 @@ impl Cpu {
         }
     }
 
-    pub(crate) fn execute(&mut self, bus: &mut impl EeBus, w: u32, pc: u32) -> Result<(), u8> {
+    // The burst decoder has already handled memory, MMI and arithmetic
+    // COP1 operations, and stopped before any instruction that can trap.
+    // Specialize the remaining integer path without another bus dispatch.
+    #[inline(always)]
+    pub(crate) fn execute<const BURST: bool>(
+        &mut self,
+        bus: &mut impl EeBus,
+        w: u32,
+        pc: u32,
+    ) -> Result<(), u8> {
         let op = w >> 26;
         let func = w & 63;
         let rs = (w >> 21 & 31) as usize;
@@ -50,7 +59,7 @@ impl Cpu {
                         }
                         return Ok(());
                     }
-                    12 => return if bus.syscall(self) { Ok(()) } else { Err(8) },
+                    12 if !BURST => return if bus.syscall(self) { Ok(()) } else { Err(8) },
                     13 => return Err(9),
                     15 => return Ok(()),
                     16 => self.hi,
@@ -140,7 +149,7 @@ impl Cpu {
                     _ => a.wrapping_add(imm as u64),
                 },
             ),
-            16 => match rs {
+            16 if !BURST => match rs {
                 0 if rd == 25 && matches!(w & 0x7ff, 1 | 3) => {
                     self.write(rt, sx(self.cop0.pcr[(w >> 1 & 1) as usize]))
                 }
@@ -179,9 +188,11 @@ impl Cpu {
                     }
                 }
                 8 => self.branch((self.fcsr >> 23 & 1) as usize == rt & 1, rt & 2 != 0, w),
-                16 | 20 => self.floating(w)?,
+                16 | 20 if !BURST => self.floating(w)?,
                 _ => return Err(10),
             },
+            47 | 51 => (), // CACHE, PREF
+            _ if BURST => return Err(10),
             18 => {
                 let vu = bus.vu0().ok_or(11)?;
                 match rs {
@@ -195,7 +206,6 @@ impl Cpu {
                 }
             }
             28 => self.mmi(w, rs, rt, rd)?,
-            47 | 51 => (), // CACHE, PREF
             26 | 27 | 34 | 38 | 42 | 44..=46 => {
                 let n = if matches!(op, 26 | 27 | 44 | 45) {
                     8
