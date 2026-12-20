@@ -20,7 +20,7 @@ fn identity_is_available_before_init_and_no_console_is_faked() {
         assert_eq!(CStr::from_ptr(info.library_name), c"Obelisk PSX");
         assert_eq!(
             CStr::from_ptr(info.valid_extensions),
-            c"exe|cue|chd|iso|bin|m3u"
+            c"exe|elf|cue|chd|iso|bin|m3u"
         );
         assert!(info.need_fullpath);
     }
@@ -64,6 +64,92 @@ mod diagnostic_tests {
     thread_local! {
         static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
     }
+    #[test]
+    fn ps2_threaded_gs_reuses_command_buffers_after_warmup() {
+        let mut gs = gpu_hal::gs::Reference::new().unwrap();
+        assert!(gs.enable_threaded());
+        let mut draw = || {
+            for value in 0..16384 {
+                gs.reg(1, value);
+            }
+            gs.checkpoint();
+        };
+        draw();
+        draw();
+        ALLOCATIONS.set(Some(0));
+        for _ in 0..8 {
+            draw();
+        }
+        assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    }
+
+    #[test]
+    fn ps2_warm_frames_and_atomic_state_decode() {
+        use crate::playstation_video::{Filter, Output};
+        use obelisk_media::{ElfImage, ElfSegment};
+        let image = ElfImage {
+            entry: 0x100000,
+            gp: 0,
+            segments: vec![
+                ElfSegment {
+                    offset: 0,
+                    address: 0x100000,
+                    file_size: 8,
+                    memory_size: 4096,
+                    flags: 5,
+                },
+                ElfSegment {
+                    // A BSS-only segment has no backing file range.
+                    offset: u32::MAX,
+                    address: 0x110000,
+                    file_size: 0,
+                    memory_size: 4096,
+                    flags: 6,
+                },
+            ],
+            bytes: 0x1000ffffu64.to_le_bytes().to_vec(),
+        };
+        let machine = playstation::GuestMachine::Ps2(ps2::Machine::load_elf(image).unwrap());
+        let session = playstation::Session::new(
+            machine,
+            false,
+            None,
+            Output::Software(vec![0; 1280 * 1024].into_boxed_slice()),
+            Filter::Native,
+            None,
+            None,
+        );
+        let ports = Ports::default();
+        let run = || session.run(Callbacks::default(), ports, session.generation());
+        run();
+        ALLOCATIONS.set(Some(0));
+        run();
+        run();
+        assert_eq!(ALLOCATIONS.replace(None), Some(0));
+
+        let mut state = vec![0; session.state_size()];
+        assert!(session.write_state(&mut state, ports));
+        let ram = session.ram().cast::<u8>();
+        let card = session.card().cast::<u8>();
+        unsafe {
+            ram.write(99);
+            card.write(44);
+        }
+        // A valid checksum with the last device truncated forces a rollback
+        // after the reader has already overwritten the EE RAM.
+        let len = u32::from_le_bytes(state[12..16].try_into().unwrap()) - 1;
+        let crc =
+            crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&state[72..72 + len as usize]);
+        state[12..16].copy_from_slice(&len.to_le_bytes());
+        state[16..20].copy_from_slice(&crc.to_le_bytes());
+        let generation = session.generation();
+        assert!(!session.read_state(&state, ports));
+        assert_eq!(session.generation(), generation);
+        assert_eq!(ram, session.ram().cast());
+        assert_eq!(card, session.card().cast());
+        assert_eq!(unsafe { (ram.read(), card.read()) }, (99, 44));
+    }
+
     struct CountedSystem;
     #[global_allocator]
     static ALLOCATOR: CountedSystem = CountedSystem;

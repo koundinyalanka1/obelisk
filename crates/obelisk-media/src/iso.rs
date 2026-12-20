@@ -411,58 +411,7 @@ impl<R: SectorReader> Reader<'_, R> {
     }
 
     fn elf(&mut self, file: Extent) -> MediaResult<()> {
-        file.check_range(0, 52)?;
-        let h = self.sector(file.lba)?;
-        if !h.starts_with(b"\x7fELF") || h[6] != 1 || le32(h, 20) != 1 || le16(h, 40) != 52 {
-            return Err(MediaError::Invalid);
-        }
-        if h[4] != 1 || h[5] != 1 || le16(h, 16) != 2 || le16(h, 18) != 8 {
-            return Err(MediaError::Unsupported);
-        }
-        let phoff = le32(h, 28);
-        let phnum = le16(h, 44);
-        if phnum > MAX_PROGRAM_HEADERS {
-            return Err(MediaError::Limit);
-        }
-        if phnum == 0 || phoff < 52 || le16(h, 42) != 32 {
-            return Err(MediaError::Invalid);
-        }
-        file.check_range(phoff, u32::from(phnum) * 32)?;
-        let shoff = le32(h, 32);
-        let shnum = le16(h, 48);
-        let shstrndx = le16(h, 50);
-        if shnum == 0 {
-            if shoff != 0 || shstrndx != 0 || !matches!(le16(h, 46), 0 | 40) {
-                return Err(MediaError::Unsupported);
-            }
-        } else {
-            if shoff < 52 || le16(h, 46) != 40 || shstrndx >= shnum {
-                return Err(MediaError::Invalid);
-            }
-            file.check_range(shoff, u32::from(shnum) * 40)?;
-        }
-        let mut load_end = 0;
-        let mut ph = [0; 32];
-        for i in 0..u32::from(phnum) {
-            self.read_at(file, phoff + i * 32, &mut ph)?;
-            let kind = le32(&ph, 0);
-            let offset = le32(&ph, 4);
-            let size = le32(&ph, 16);
-            if kind != 0 && size != 0 {
-                file.check_range(offset, size)?;
-            }
-            if kind == 1 {
-                if size > le32(&ph, 20) {
-                    return Err(MediaError::Invalid);
-                }
-                if size != 0 {
-                    load_end = load_end.max(offset + size);
-                }
-            }
-        }
-        if load_end == 0 {
-            return Err(MediaError::Invalid);
-        }
+        let (_, _, _, load_end) = elf_headers(file, |at, dst| self.read_at(file, at, dst))?;
         self.sector(file.lba + (load_end - 1) / BLOCK as u32)?;
         Ok(())
     }
@@ -471,7 +420,7 @@ impl<R: SectorReader> Reader<'_, R> {
         &mut self,
         volume: Volume,
         config: Extent,
-    ) -> MediaResult<(Console, Extent, Option<Region>)> {
+    ) -> MediaResult<(Console, Extent, Option<Region>, Option<super::DiscSerial>)> {
         if config.bytes > MAX_CONFIG as u32 {
             return Err(MediaError::Limit);
         }
@@ -483,8 +432,10 @@ impl<R: SectorReader> Reader<'_, R> {
             .rsplit(|&c| separator(c))
             .next()
             .ok_or(MediaError::Invalid)?;
-        let product_region = Region::from_boot_name(Name::parse(basename)?.base);
-        Ok((console, self.resolve(volume, path)?, product_region))
+        let parsed = Name::parse(basename)?.base;
+        let product_region = Region::from_boot_name(parsed);
+        let serial = super::cd::parse_serial(parsed);
+        Ok((console, self.resolve(volume, path)?, product_region, serial))
     }
 }
 
@@ -492,7 +443,7 @@ pub fn identify(disc: &mut impl SectorReader) -> MediaResult<Console> {
     Ok(identify_boot(disc)?.0)
 }
 
-/// Verified console and, for PS1, a territory hint from the boot executable.
+/// Verified console and a territory hint from the boot executable.
 /// Prefer the release's product code to the optional SDK region string, which
 /// a localized executable can retain from its original Japanese build.
 pub fn identify_boot(disc: &mut impl SectorReader) -> MediaResult<(Console, Option<Region>)> {
@@ -503,6 +454,7 @@ pub fn identify_boot(disc: &mut impl SectorReader) -> MediaResult<(Console, Opti
 pub struct BootRecord {
     pub console: Console,
     pub region: Option<Region>,
+    pub serial: Option<super::DiscSerial>,
     pub executable_lba: u32,
     pub executable_bytes: u32,
 }
@@ -526,13 +478,13 @@ impl DiscPolicy {
             cached: None,
         };
         let volume = reader.volume()?;
-        let (console, executable, product_region) =
+        let (console, executable, product_region, serial) =
             match reader.find(volume, volume.root, b"SYSTEM.CNF")? {
                 Some(entry) => reader.boot(volume, entry.file()?)?,
                 None => {
                     let fallback = reader.find(volume, volume.root, b"PSX.EXE")?;
                     let file = fallback.ok_or(MediaError::Unrecognized)?.file()?;
-                    (Console::Ps1, file, None)
+                    (Console::Ps1, file, None, None)
                 }
             };
         let region = match console {
@@ -545,14 +497,153 @@ impl DiscPolicy {
                     return Err(MediaError::Truncated);
                 }
                 reader.elf(executable)?;
-                None
+                product_region
             }
         };
         Ok(BootRecord {
             console,
             region,
+            serial,
             executable_lba: executable.lba,
             executable_bytes: executable.bytes,
+        })
+    }
+}
+
+/// A PT_LOAD in the original ELF address space.
+#[derive(Clone, Debug)]
+pub struct ElfSegment {
+    pub offset: u32,
+    pub address: u32,
+    pub file_size: u32,
+    pub memory_size: u32,
+    pub flags: u32,
+}
+
+pub struct ElfImage {
+    pub entry: u32,
+    pub gp: u32,
+    pub segments: Vec<ElfSegment>,
+    pub bytes: Vec<u8>,
+}
+
+fn elf_headers(
+    file: Extent,
+    mut read: impl FnMut(u32, &mut [u8]) -> MediaResult<()>,
+) -> MediaResult<(u32, u32, Vec<ElfSegment>, u32)> {
+    file.check_range(0, 52)?;
+    let mut header = [0; 52];
+    read(0, &mut header)?;
+    let h = &header;
+    if !h.starts_with(b"\x7fELF") || h[6] != 1 || le32(h, 20) != 1 || le16(h, 40) != 52 {
+        return Err(MediaError::Invalid);
+    }
+    if h[4] != 1 || h[5] != 1 || le16(h, 16) != 2 || le16(h, 18) != 8 {
+        return Err(MediaError::Unsupported);
+    }
+    let phoff = le32(h, 28);
+    let phnum = le16(h, 44);
+    if phnum > MAX_PROGRAM_HEADERS {
+        return Err(MediaError::Limit);
+    }
+    if phnum == 0 || phoff < 52 || le16(h, 42) != 32 {
+        return Err(MediaError::Invalid);
+    }
+    file.check_range(phoff, u32::from(phnum) * 32)?;
+    let shoff = le32(h, 32);
+    let shnum = le16(h, 48);
+    let shstrndx = le16(h, 50);
+    if shnum == 0 {
+        if shoff != 0 || shstrndx != 0 || !matches!(le16(h, 46), 0 | 40) {
+            return Err(MediaError::Unsupported);
+        }
+    } else {
+        if shoff < 52 || le16(h, 46) != 40 || shstrndx >= shnum {
+            return Err(MediaError::Invalid);
+        }
+        file.check_range(shoff, u32::from(shnum) * 40)?;
+    }
+    let mut segments = Vec::new();
+    let mut load_end = 0;
+    let mut gp = 0;
+    let mut ph = [0; 32];
+    for i in 0..u32::from(phnum) {
+        read(phoff + i * 32, &mut ph)?;
+        let kind = le32(&ph, 0);
+        let offset = le32(&ph, 4);
+        let size = le32(&ph, 16);
+        if kind != 0 && size != 0 {
+            file.check_range(offset, size)?;
+        }
+        if kind == 0x7000_0000 && size >= 24 {
+            let mut reginfo = [0; 24];
+            read(offset, &mut reginfo)?;
+            gp = le32(&reginfo, 20);
+        }
+        if kind == 1 {
+            segments.push(ElfSegment {
+                offset,
+                address: le32(&ph, 8),
+                file_size: size,
+                memory_size: le32(&ph, 20),
+                flags: le32(&ph, 24),
+            });
+            if size > le32(&ph, 20) {
+                return Err(MediaError::Invalid);
+            }
+            if size != 0 {
+                load_end = load_end.max(offset + size);
+            }
+        }
+    }
+    if load_end == 0 {
+        return Err(MediaError::Invalid);
+    }
+
+    Ok((le32(h, 24), gp, segments, load_end))
+}
+
+impl ElfImage {
+    pub fn read(source: &mut impl crate::ReadAt) -> MediaResult<Self> {
+        let len = u32::try_from(source.byte_len()).map_err(|_| MediaError::Limit)?;
+        if len > 64 << 20 {
+            return Err(MediaError::Limit);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len as usize)
+            .map_err(|_| MediaError::Limit)?;
+        bytes.resize(len as usize, 0);
+        for (n, chunk) in bytes.chunks_mut(65536).enumerate() {
+            source.read_exact_at(n as u64 * 65536, chunk)?;
+        }
+        let (entry, gp, segments, _) = elf_headers(Extent { lba: 0, bytes: len }, |at, dst| {
+            dst.copy_from_slice(&bytes[at as usize..][..dst.len()]);
+            Ok(())
+        })?;
+        if entry & 3 != 0
+            || !segments.iter().any(|s| {
+                s.flags & 1 != 0
+                    && entry >= s.address
+                    && s.file_size.saturating_sub(entry - s.address) >= 4
+            })
+        {
+            return Err(MediaError::Invalid);
+        }
+        for s in &segments {
+            if !matches!(s.address >> 28, 0 | 2 | 3 | 8 | 10)
+                || (s.address & 0x0fff_ffff)
+                    .checked_add(s.memory_size)
+                    .is_none_or(|end| end > 32 << 20)
+            {
+                return Err(MediaError::Invalid);
+            }
+        }
+        Ok(Self {
+            entry,
+            gp,
+            segments,
+            bytes,
         })
     }
 }

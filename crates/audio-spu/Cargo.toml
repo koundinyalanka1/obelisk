@@ -7,6 +7,10 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# SPU2 inspection accessors for PS2 debug builds; see docs/building.md#ps2-debug-build.
+ps2-debug = []
+
 [dependencies]
 emu-common.workspace = true
 

@@ -1,0 +1,486 @@
+use super::*;
+
+#[test]
+fn every_format_packs_a_page_without_overlaps() {
+    for format in [0, 1, 2, 10, 19, 20, 27, 36, 44, 48, 49, 50, 58] {
+        let surface = Surface {
+            format,
+            base: 0,
+            width: 2,
+        };
+        let (w, h) = match format {
+            19 => (128, 64),
+            20 => (128, 128),
+            2 | 10 | 50 | 58 => (64, 64),
+            _ => (64, 32),
+        };
+        let mut used = [0u32; 2048];
+        for y in 0..h {
+            for x in 0..w {
+                let (word, shift, mask) = surface.address(x, y);
+                assert_eq!(used[word] & (mask << shift), 0, "PSM {format} at {x},{y}");
+                used[word] |= mask << shift;
+            }
+        }
+        assert!(
+            used.iter()
+                .all(|v| v.count_ones() as usize == w * h * surface.bits() / 2048)
+        );
+        assert_eq!(surface.address(w, 0).0, surface.address(0, 0).0 + 2048);
+    }
+}
+
+#[test]
+fn solid_sprites_match_pixel_pipeline_across_clip_and_wrap() {
+    let mut fast = Reference::new().unwrap();
+    let mut reference = Reference::new().unwrap();
+    for gs in [&mut fast, &mut reference] {
+        gs.raster.as_mut().unwrap().vram.as_mut_slice().fill(0x7d);
+        gs.raster.as_mut().unwrap().dirty.0.fill(0);
+    }
+    for (ctx, format, mask, test, scan) in [
+        (0, 0, 0, 0, 0),
+        (1, 1, 0, 0x30000, 0),
+        (1, 0, 0xff0000, 0, 0),
+        (0, 0, 0, 0, 2),
+        (0, 1, 0, 0, 3),
+    ] {
+        for (gs, alpha) in [(&mut fast, 0), (&mut reference, 3)] {
+            // ATE with ATST=ALWAYS forces the per-pixel path.
+            gs.reg(0, 6 | (ctx as u64) << 9);
+            gs.reg(0x40 + ctx, 0x00410003_00870005);
+            gs.reg(0x4c + ctx, 511 | 3 << 16 | format << 24 | mask << 32);
+            gs.reg(0x4a + ctx, ctx as u64);
+            gs.reg(0x47 + ctx, test | alpha);
+            gs.reg(0x22, scan);
+            gs.reg(1, 0);
+            gs.reg(5, (70 << 20) | (142 << 4));
+            gs.reg(1, 0x167ca051 + format + scan);
+            gs.reg(5, 1);
+        }
+        assert!(
+            fast.raster.as_ref().unwrap().vram.as_slice()
+                == reference.raster.as_ref().unwrap().vram.as_slice()
+        );
+        assert_eq!(
+            fast.raster.as_ref().unwrap().dirty.0,
+            reference.raster.as_ref().unwrap().dirty.0
+        );
+    }
+}
+
+#[test]
+fn transfers_and_indexed_aliases_share_local_storage() {
+    let mut gs = Reference::new().unwrap();
+    let fb = Surface::frame(1 << 16);
+    gs.write(fb, 0, 0, 0xab000000);
+    gs.reg(0x50, 0x01010000_01010000);
+    gs.reg(0x52, 1 << 32 | 4);
+    gs.reg(0x53, 0);
+    gs.upload(0x0807060504030201);
+    gs.upload(0x0c0b0a09);
+    assert_eq!(gs.read(fb, 0, 0), 0xab030201);
+    assert_eq!(gs.read(fb, 2, 0), 0x090807);
+    gs.reg(0x53, 1);
+    assert_eq!(gs.download(), 0x0807060504030201);
+    assert_eq!(gs.download(), 0x0c0b0a09);
+    for (format, expected) in [(27, 0xab), (36, 11), (44, 10)] {
+        assert_eq!(gs.read(Surface { format, ..fb }, 0, 0), expected)
+    }
+    gs.reg(0x50, 0x00010020_00010000);
+    gs.reg(0x53, 2);
+    assert_eq!(gs.read(Surface { base: 32, ..fb }, 0, 0), 0xab030201);
+}
+
+#[test]
+fn indexed_pixels_interleave_columns_like_the_hardware() {
+    // Games upload 4-bit and 8-bit textures pre-swizzled as 32-bit words.
+    // The first word of a column holds alternate 8-pixel groups of rows 0 and 2.
+    let mut gs = Reference::new().unwrap();
+    let ct32 = Surface {
+        base: 0,
+        width: 2,
+        format: 0,
+    };
+    gs.write(ct32, 0, 0, 0x7654_3210);
+    let t4 = Surface { format: 20, ..ct32 };
+    for (nibble, (x, y)) in [
+        (0, 0),
+        (4, 2),
+        (8, 0),
+        (12, 2),
+        (16, 0),
+        (20, 2),
+        (24, 0),
+        (28, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(gs.read(t4, x, y), nibble as u32);
+    }
+    gs.write(ct32, 0, 0, 0x3322_1100);
+    let t8 = Surface { format: 19, ..ct32 };
+    for (byte, (x, y)) in [(0, 0), (4, 2), (8, 0), (12, 2)].into_iter().enumerate() {
+        assert_eq!(gs.read(t8, x, y), byte as u32 * 0x11);
+    }
+}
+
+#[test]
+fn constant_triangle_attributes_survive_exact_alpha_and_depth_tests() {
+    let mut gs = Reference::new().unwrap();
+    let fb = Surface::frame(10 << 16);
+    let z = Surface {
+        base: 32,
+        width: 10,
+        format: 48,
+    };
+    // At (2, 1) the independently rounded weights 0.7, 0.2 and 0.1
+    // sum to less than one. The whole triangle has alpha 128 and Z 256.
+    gs.write(z, 2, 1, 256);
+    gs.reg(0x4e, 1);
+    gs.reg(0x47, 0x50809); // Z >= destination and alpha == 128
+    gs.reg(0, 3 | 8);
+    gs.reg(1, 0x80402010);
+    for (x, y) in [(0, 0), (10, 0), (0, 10)] {
+        gs.reg(5, (256 << 32) | (y << 20) | (x << 4));
+    }
+    for y in 0..10 {
+        for x in 0..10 - y {
+            assert_eq!(gs.read(fb, x, y), 0x80402010, "{x}, {y}");
+            assert_eq!(gs.read(z, x, y), 256);
+        }
+    }
+}
+
+#[test]
+fn destination_alpha_depth_blend_and_alpha_failure() {
+    let mut gs = Reference::new().unwrap();
+    let fb = Surface::frame(10 << 16);
+    let z = Surface {
+        base: 32,
+        width: 10,
+        format: 48,
+    };
+    gs.reg(0x4e, 1);
+    gs.write(fb, 0, 0, 0x80000020);
+    gs.write(z, 0, 0, 42);
+    gs.reg(1, 0x40000060);
+    gs.reg(0x47, 0x74000);
+    gs.reg(5, 43 << 32);
+    assert_eq!(gs.read(z, 0, 0), 42);
+    gs.reg(0x47, 0x7c000);
+    gs.reg(5, 42 << 32);
+    assert_eq!(gs.read(fb, 0, 0), 0x80000020);
+    gs.reg(0, 64);
+    gs.reg(0x42, 0x44);
+    gs.reg(5, 43 << 32);
+    assert_eq!(gs.read(fb, 0, 0), 0x40000040);
+    assert_eq!(gs.read(z, 0, 0), 43);
+    gs.reg(0, 0);
+    gs.reg(0x47, 0x32001);
+    gs.reg(5, 44 << 32);
+    assert_eq!(gs.read(fb, 0, 0), 0x40000040);
+    assert_eq!(gs.read(z, 0, 0), 44);
+}
+
+#[test]
+fn bilinear_and_display_circuits_use_distinct_strides() {
+    let mut gs = Reference::new().unwrap();
+    let tex = 32 | (1 << 14) | (1 << 26) | (1 << 35);
+    let surface = Surface::texture(tex);
+    gs.write(surface, 0, 0, 0xff);
+    gs.write(surface, 1, 0, 0xff0000);
+    gs.reg(6, tex);
+    gs.reg(0, 0x110);
+    gs.reg(0x14, 32);
+    gs.reg(3, 16 | (8 << 16));
+    gs.reg(5, 0);
+    let mut out = [0; 2];
+    gs.display[0] = 1;
+    gs.display[7] = 10 << 9;
+    gs.display[8] = 1 << 32;
+    gs.scanout(&mut out, false);
+    assert_eq!(out, [0xff7f007f, 0xff000000]);
+    gs.display[0] = 3 | 32;
+    gs.display[9] = (1 << 9) | 1;
+    gs.scanout(&mut out, false);
+    assert_eq!(out, [0xffff0000, 0xff0000ff]);
+    gs.display[0] |= 255 << 8;
+    gs.scanout(&mut out, false);
+    assert_eq!(out, [0xff7f007f, 0xff000000]);
+}
+
+#[test]
+fn stage_coalesces_pages_and_rebuilds_after_context_loss() {
+    let mut gs = Reference::new().unwrap();
+    for full in [false, true] {
+        let mut bytes = 0;
+        gs.stage(full, |_, data| bytes += data.len());
+        assert_eq!(bytes, (4 << 20) + 24);
+    }
+    gs.write(Surface::frame(2), 0, 0, 1);
+    gs.write(Surface::frame(3), 0, 0, 2);
+    let mut spans = [(0, 0); 2];
+    let mut i = 0;
+    gs.stage(false, |offset, data| {
+        spans[i] = (offset, data.len());
+        i += 1;
+    });
+    assert_eq!(spans, [(16384, 16384), (4 << 20, 24)]);
+    gs.stage(false, |offset, _| assert_eq!(offset, 4 << 20));
+}
+
+fn flat_scene(gs: &mut Reference) {
+    gs.reg(0x40, 0x001f0002_00230001);
+    gs.reg(0x4c, 10 << 16);
+    gs.reg(0, 6);
+    gs.reg(1, 0x80010203);
+    gs.reg(5, 0);
+    gs.reg(5, 0x02000200);
+    gs.reg(0, 0x43);
+    gs.reg(0x42, 0x44);
+    gs.reg(0x47, 0xc000);
+    gs.reg(1, 0x407f10ff);
+    gs.reg(5, 0x00100010);
+    gs.reg(5, 0x00300200);
+    gs.reg(5, 0x01400020);
+    gs.reg(0, 0);
+    gs.reg(0x47, 0);
+    gs.reg(0x4c, 0xff0000 << 32 | 10 << 16);
+    gs.reg(1, 0x90325374);
+    gs.reg(5, 0x00e00170);
+}
+
+#[test]
+fn deferred_draws_checkpoint_before_local_reads_and_transfer_feedback() {
+    let mut reference = Reference::new().unwrap();
+    let mut deferred = Reference::new().unwrap();
+    deferred.enable_compute();
+    flat_scene(&mut reference);
+    flat_scene(&mut deferred);
+    assert!(
+        deferred.raster.as_ref().unwrap().vram.as_slice()
+            != reference.raster.as_ref().unwrap().vram.as_slice()
+    );
+    let before = deferred.raster.as_ref().unwrap().regs;
+    deferred.checkpoint();
+    assert_eq!(deferred.raster.as_ref().unwrap().regs, before);
+    assert!(
+        deferred.raster.as_ref().unwrap().vram.as_slice()
+            == reference.raster.as_ref().unwrap().vram.as_slice()
+    );
+    for gs in [&mut reference, &mut deferred] {
+        flat_scene(gs);
+        gs.reg(0x50, 10 << 16);
+        gs.reg(0x51, 2 << 16 | 1);
+        gs.reg(0x52, 1 << 32 | 2);
+        gs.reg(0x53, 1);
+    }
+    assert_eq!(deferred.download(), reference.download());
+    assert!(
+        deferred.raster.as_ref().unwrap().vram.as_slice()
+            == reference.raster.as_ref().unwrap().vram.as_slice()
+    );
+}
+
+#[test]
+fn a_dropped_frame_retries_draws_and_a_new_device_gets_the_whole_stream() {
+    let mut gs = Reference::new().unwrap();
+    gs.enable_compute();
+    let mut submission = Submission::default();
+    flat_scene(&mut gs);
+    let stage = |s: &mut Submission, gs: &mut Reference, full: bool| {
+        let mut commands = 0;
+        s.stage(gs, full, |offset, data| {
+            assert!(offset + data.len() <= GS_BUFFER_SIZE);
+            if offset > (4 << 20) + 24 {
+                commands += 1;
+            }
+        });
+        commands
+    };
+    assert_eq!(stage(&mut submission, &mut gs, true), 3);
+    assert_eq!(submission.grid, [2, 2]);
+    assert_eq!(stage(&mut submission, &mut gs, false), 3);
+    submission.commit();
+    assert_eq!(stage(&mut submission, &mut gs, false), 0);
+    flat_scene(&mut gs);
+    assert_eq!(stage(&mut submission, &mut gs, false), 3);
+    assert_eq!(stage(&mut Submission::default(), &mut gs, true), 6);
+    gs.reset();
+    assert_eq!(stage(&mut submission, &mut gs, false), 0);
+    flat_scene(&mut gs);
+    assert_eq!(stage(&mut submission, &mut gs, false), 3);
+}
+
+#[test]
+fn field_mode_doubles_lines_without_crossing_into_next_buffer() {
+    let mut gs = Reference::new().unwrap();
+    gs.display[0] = 1;
+    gs.display[2] = 3;
+    gs.display[7] = 1 << 9;
+    gs.display[8] = 3 << 44;
+    let fb = Surface::frame(1 << 16);
+    for (y, color) in [0xff, 0xff00, 0xff0000, 0xffffff].into_iter().enumerate() {
+        gs.write(fb, 0, y, color);
+    }
+    for bob in [false, true] {
+        let mut out = [0; 4];
+        gs.scanout(&mut out, bob);
+        assert_eq!(out, [0xffff0000, 0xffff0000, 0xff00ff00, 0xff00ff00]);
+    }
+}
+
+#[test]
+fn compiled_offsets_match_scalar_for_aliases_depth_and_wraparound() {
+    for format in 0..64 {
+        for width in [0, 1, 5, 63] {
+            let s = Surface {
+                format,
+                width,
+                base: 16371,
+            };
+            for y in 0..130 {
+                for x in [0, 1, 7, 8, 15, 31, 32, 63, 64, 127, 128, 2047] {
+                    assert_eq!(
+                        s.address(x, y),
+                        s.scalar_address(x, y),
+                        "PSM {format}, {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn threaded_transfers_registers_interrupts_and_states_match_serial_execution() {
+    use emu_common::state::{State, Stream};
+    let mut serial = Reference::new().unwrap();
+    let mut threaded = Reference::new().unwrap();
+    assert!(threaded.enable_threaded());
+    for gs in [&mut serial, &mut threaded] {
+        gs.reg(0x50, (4 << 16 | 64) << 32);
+        gs.reg(0x52, 256 | (96 << 32));
+        gs.reg(0x53, 0);
+        for i in 0..12288u64 {
+            gs.upload(i | (!i << 32));
+        }
+        flat_scene(gs);
+        gs.reg(0x60, 0xffffffff_00000041);
+        gs.reg(0x61, 0);
+        gs.reg(0x62, 0xffffffff_00000023);
+        assert_eq!(gs.csr & 3, 3);
+        assert_eq!(gs.siglbl, 0x2300000041);
+    }
+    assert!(threaded.raster.is_none());
+    let snapshot = |gs: &mut Reference| {
+        let mut bytes = vec![0; (4 << 20) + 4096];
+        gs.state(&mut Stream::Write(&mut bytes)).unwrap();
+        bytes
+    };
+    let expected = snapshot(&mut serial);
+    assert!(snapshot(&mut threaded) == expected);
+    for _ in 0..500 {
+        flat_scene(&mut threaded);
+    }
+    threaded.state(&mut Stream::Read(&expected)).unwrap();
+    assert!(snapshot(&mut threaded) == expected);
+    for gs in [&mut serial, &mut threaded] {
+        gs.reg(0x50, 4 << 16 | 64);
+        gs.reg(0x53, 1);
+    }
+    for _ in 0..12288 {
+        assert_eq!(serial.download(), threaded.download());
+    }
+    for _ in 0..500 {
+        flat_scene(&mut threaded);
+    }
+    threaded.reset();
+    serial.reset();
+    assert!(snapshot(&mut threaded) == snapshot(&mut serial));
+}
+
+#[test]
+fn threaded_compute_stages_nonoverlapping_field_copies_and_replays_on_readback() {
+    let mut gs = Reference::new().unwrap();
+    assert!(gs.enable_threaded());
+    gs.enable_compute();
+    let tex = 64 | (2 << 14) | (7 << 26) | (6 << 30) | (1 << 35);
+    let fb = Surface::frame(2 << 16);
+    let src = Surface::texture(tex);
+    for y in 0..64 {
+        for x in 0..128 {
+            gs.write(src, x, y, 0xaa000000 | (y * 128 + x) as u32);
+        }
+    }
+    for _ in 0..3000 {
+        gs.reg(0x0f, 0);
+    }
+    gs.reg(0x40, 2 | 121 << 16 | 1 << 32 | 29 << 48);
+    gs.reg(0x4c, 2 << 16);
+    gs.reg(0x14, 32);
+    gs.reg(6, tex);
+    gs.reg(0, 0x116);
+    gs.reg(1, 0x73000000);
+    gs.reg(3, 8 | (8 << 16));
+    gs.reg(5, 0);
+    gs.reg(3, 2056 | (1032 << 16));
+    gs.reg(5, 2048 | (512 << 16));
+    let mut submission = Submission::default();
+    let mut record = [0u32; 16];
+    submission.stage(&mut gs, true, |_, bytes| {
+        if bytes.len() == 64 {
+            for (v, b) in record.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *v = u32::from_le_bytes(*b);
+            }
+        }
+    });
+    assert_eq!(submission.grid, [8, 2]);
+    assert_eq!(&record[11..15], &[tex as u32, 0, 0x20001, 0xffffff]);
+    assert_eq!(gs.raster.as_ref().unwrap().raw_read(fb, 9, 10), 0);
+    for y in 0..32 {
+        for x in 0..128 {
+            let expected = if (2..=121).contains(&x) && (1..=29).contains(&y) {
+                0x73000000 | (y * 256 + x) as u32
+            } else {
+                0
+            };
+            assert_eq!(gs.read(fb, x, y), expected);
+        }
+    }
+}
+
+#[test]
+fn compute_rejects_feedback_and_fractional_texture_samples() {
+    let mut gs = Reference::new().unwrap();
+    gs.enable_compute();
+    gs.reg(0x40, 127 << 16 | 127 << 48);
+    gs.reg(0x4c, 2 << 16);
+    gs.reg(0x14, 32);
+    gs.reg(0, 0x116);
+    let tex = (2 << 14) | (7 << 26) | (6 << 30) | (1 << 35);
+    let draw = |gs: &mut Reference, base: u64, bias: u64| {
+        gs.reg(6, tex | base);
+        gs.reg(3, bias | (bias << 16));
+        gs.reg(5, 0);
+        gs.reg(3, (1024 + bias) | ((512 + bias) << 16));
+        gs.reg(5, 1024 | (512 << 16));
+        gs.finish();
+    };
+    let mut submission = Submission::default();
+    for (base, bias) in [(0, 8), (32, 8), (64, 7), (16352, 8)] {
+        draw(&mut gs, base, bias);
+        submission.stage(&mut gs, true, |_, _| {});
+        assert_eq!(submission.grid, [0; 2]);
+    }
+    draw(&mut gs, 64, 8);
+    // A later solid sprite overlapping the pending texture must force
+    // replay before modifying its source.
+    gs.reg(0, 6);
+    gs.reg(5, (32 * 16) << 16);
+    gs.reg(5, 1024 | (1024 << 16));
+    submission.stage(&mut gs, true, |_, _| {});
+    assert_eq!(submission.grid, [0; 2]);
+}

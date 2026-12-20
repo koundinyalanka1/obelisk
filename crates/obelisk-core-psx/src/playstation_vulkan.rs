@@ -29,6 +29,7 @@ unsafe impl Send for Active {}
 pub(super) struct Context {
     env: EnvironmentFn,
     profile: bool,
+    gs: bool,
     generation: u64,
     controlled_destroy: bool,
     checkpoint_failed: bool,
@@ -45,7 +46,7 @@ impl Drop for Context {
     }
 }
 
-pub(super) fn request(env: EnvironmentFn, profile: bool) -> Option<Shared> {
+pub(super) fn request(env: EnvironmentFn, profile: bool, gs: bool) -> Option<Shared> {
     let epoch = crate::runtime().epoch;
     // Opt in only when the frontend guarantees a live destroy callback before
     // replacing a device in a continuing session. Other v5 hosts may lose it.
@@ -64,6 +65,7 @@ pub(super) fn request(env: EnvironmentFn, profile: bool) -> Option<Shared> {
     let session = Arc::new(Mutex::new(Context {
         env,
         profile,
+        gs,
         generation: 0,
         controlled_destroy,
         checkpoint_failed: false,
@@ -126,16 +128,13 @@ unsafe extern "C" fn reset() {
     }
     if provided
         && let Some(api) = unsafe { VulkanInterface::from_header(base) }
-        && let Ok(renderer) = unsafe { Renderer::new(api, ctx.profile) }
+        && let Ok(renderer) = unsafe { Renderer::for_console(api, ctx.profile, ctx.gs) }
     {
         ctx.active = Some(Active { api, renderer });
         return;
     }
     drop(ctx);
-    super::playstation::message(
-        env,
-        c"Obelisk could not initialize the PS1 Vulkan interface.",
-    );
+    super::playstation::message(env, c"Obelisk could not initialize the Vulkan interface.");
 }
 
 unsafe extern "C" fn destroy() {
@@ -149,7 +148,7 @@ unsafe extern "C" fn destroy() {
         ctx.generation = ctx.generation.wrapping_add(1);
         ctx.active.take()
     };
-    let owner = crate::runtime().ps1.clone();
+    let owner = crate::runtime().session.clone();
     let active = if controlled && let Some(owner) = owner {
         owner.before_vulkan_destroy(&session, detach)
     } else {
@@ -172,6 +171,10 @@ impl Context {
 
     pub(super) fn ready(&self) -> bool {
         self.active.is_some()
+    }
+    pub(super) fn stage_gs(&mut self, gs: &mut gpu_hal::gs::Reference) -> Option<u64> {
+        self.active.as_mut()?.renderer.stage_gs(gs).ok()?;
+        Some(self.generation)
     }
     pub(super) fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> Option<u64> {
         self.active.as_mut()?.renderer.stage(vram, uploads).ok()?;

@@ -71,6 +71,9 @@ def prepare_media(work, target):
     import firmware_fixtures
     import media_fixtures
     import ps1_fixtures
+    import ps2_fixtures
+
+    ps2_fixtures.make(work)
 
     firmware_fixtures.make_firmware(work)
     media_fixtures.make_images(work)

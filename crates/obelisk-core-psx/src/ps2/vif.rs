@@ -1,0 +1,268 @@
+//! Word-stream VIF decoder. Bit and component state survive DMA tags and
+//! field boundaries, including V3 packets that straddle quadwords.
+use super::gif::Gif;
+use cpu_r5900::vu::VuCore;
+use gpu_hal::gs::Reference;
+
+#[derive(Default)]
+pub(super) struct Vif {
+    pub regs: [u32; 24],
+    code: u32,
+    left: u32,
+    addr: usize,
+    cycle: usize,
+    packed: u128,
+    bits: usize,
+    pub irq: bool,
+}
+emu_common::state_fields!(Vif,regs,code,left,addr,cycle,packed,bits,irq;
+ |v|v.bits<=96&&v.left<=262144&&v.addr<=1<<22&&v.cycle<=256);
+
+impl Vif {
+    pub fn direct(&self) -> bool {
+        self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
+    }
+    pub fn waiting(&self, running: bool, gif: &Gif) -> bool {
+        self.left == 0
+            && match self.code >> 24 & 127 {
+                0x10 | 0x14 | 0x15 | 0x17 => running,
+                0x11 => running || gif.flush_pending(false),
+                0x13 => running || gif.flush_pending(true),
+                _ => false,
+            }
+    }
+    pub fn word<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        gif: &mut Gif,
+        gs: &mut Reference,
+        w: u32,
+    ) {
+        if self.left == 0 {
+            self.code = w;
+            self.regs[8] = w;
+            let imm = w & 65535;
+            let n = ((w >> 16 & 255).wrapping_sub(1) & 255) + 1;
+            self.addr = 0;
+            self.bits = 0;
+            self.packed = 0;
+            self.cycle = 0;
+            match w >> 24 & 127 {
+                1 => self.regs[4] = imm,
+                2 => {
+                    self.regs[12] = imm & 1023;
+                    self.regs[14] = self.regs[13];
+                    self.regs[0] &= !(1 << 7)
+                }
+                3 => self.regs[13] = imm & 1023,
+                4 => self.regs[9] = imm & 1023,
+                5 => self.regs[5] = imm & 3,
+                6 => gif.mask = imm & 0x8000 != 0,
+                7 => self.regs[3] = imm,
+                0x14 | 0x15 | 0x17 => {
+                    if super::debug_env("OBELISK_PS2_VU") {
+                        let top = self.regs[14] as u16;
+                        eprintln!(
+                            "VIF launch {w:#010x} pc={:#x} running={} top={top:#x} data={:032x} vi={:04x?}",
+                            v.pc,
+                            v.running,
+                            v.quad(top),
+                            v.vi
+                        );
+                    }
+                    v.itop = self.regs[9] as u16;
+                    v.top = self.regs[14] as u16;
+                    self.regs[15] = v.top as u32;
+                    self.regs[10] = v.itop as u32;
+                    self.regs[0] ^= 128;
+                    self.regs[14] = (self.regs[13] & 1023)
+                        + if self.regs[0] & 128 != 0 {
+                            self.regs[12] & 1023
+                        } else {
+                            0
+                        };
+                    v.start(if w >> 24 & 127 == 0x17 {
+                        v.pc
+                    } else {
+                        imm as u16
+                    })
+                }
+                0x20 => self.left = 1,
+                0x30 | 0x31 => self.left = 4,
+                0x4a => {
+                    self.addr = imm as usize * 8;
+                    self.left = 2 * n
+                }
+                0x50 | 0x51 => self.left = if imm == 0 { 262144 } else { imm * 4 },
+                0x60..=0x7f => {
+                    self.addr = (imm & 1023) as usize
+                        + if imm & 0x8000 != 0 {
+                            self.regs[14] as usize & 1023
+                        } else {
+                            0
+                        };
+                    self.left = n
+                }
+                _ => (),
+            }
+        } else {
+            let op = self.code >> 24 & 127;
+            match op {
+                0x20 => self.regs[7] = w,
+                0x30 | 0x31 => {
+                    self.regs[16 + (op as usize & 1) * 4 + (4 - self.left.min(4)) as usize] = w
+                }
+                0x4a => {
+                    let at = (self.addr % C) & !3;
+                    v.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    self.addr += 4
+                }
+                0x50 | 0x51 => {
+                    self.packed |= (w as u128) << self.bits;
+                    self.bits += 32;
+                    if self.bits == 128 {
+                        gif.push(gs, 2, self.packed);
+                        self.bits = 0;
+                        self.packed = 0
+                    }
+                }
+                0x60..=0x7f => {
+                    self.unpack(v, w);
+                    self.complete();
+                    return;
+                }
+                _ => (),
+            }
+            self.left -= 1;
+        }
+        self.complete()
+    }
+    fn complete(&mut self) {
+        self.regs[6] = self.left & 255;
+        if self.left == 0 && self.code >> 31 != 0 {
+            self.irq = true;
+            self.regs[0] |= 1 << 11
+        }
+    }
+    fn unpack<const C: usize, const D: usize>(&mut self, v: &mut VuCore<C, D>, word: u32) {
+        let op = self.code >> 24;
+        let n = ((op >> 2 & 3) + 1) as usize;
+        let size = 32 >> (op & 3);
+        let need = if size == 4 { 16 } else { n * size };
+        let cl = self.regs[4] as usize & 255;
+        let wl = ((self.regs[4] as usize >> 8).wrapping_sub(1) & 255) + 1;
+        let cl = if cl == 0 { 256 } else { cl };
+        self.packed |= (word as u128) << self.bits;
+        self.bits += 32;
+        while self.left != 0 {
+            let fill = self.cycle >= cl && wl > cl;
+            if !fill && self.bits < need {
+                break;
+            }
+            for lane in 0..4 {
+                let mask = if op & 16 != 0 {
+                    self.regs[7] >> (8 * self.cycle.min(3) + lane * 2) & 3
+                } else {
+                    0
+                };
+                if mask == 3 {
+                    continue;
+                }
+                let row = self.regs[16 + lane];
+                let value = if size == 4 {
+                    if lane == 3 {
+                        ((self.packed >> 15) & 1) as u32 * 128
+                    } else {
+                        ((self.packed >> (5 * lane)) as u32 & 31) << 3
+                    }
+                } else {
+                    let value = (self.packed >> (size * (lane % n))) as u32;
+                    if self.code & 0x4000 != 0 {
+                        value & (u32::MAX >> (32 - size))
+                    } else {
+                        (((value << (32 - size)) as i32) >> (32 - size)) as u32
+                    }
+                };
+                let value = match mask {
+                    1 => row,
+                    2 => self.regs[20 + self.cycle.min(3)],
+                    _ if fill => row,
+                    _ if self.regs[5] & 3 != 0 && size != 4 => {
+                        let sum = row.wrapping_add(value);
+                        if self.regs[5] & 3 == 2 {
+                            self.regs[16 + lane] = sum
+                        }
+                        sum
+                    }
+                    _ => value,
+                };
+                let at = (self.addr * 16 + lane * 4) % D;
+                v.data[at..at + 4].copy_from_slice(&value.to_le_bytes())
+            }
+            if !fill {
+                self.packed = self.packed.checked_shr(need as u32).unwrap_or(0);
+                self.bits -= need
+            }
+            self.left -= 1;
+            self.addr += 1;
+            self.cycle += 1;
+            if self.cycle == wl {
+                self.cycle = 0;
+                self.addr += cl.saturating_sub(wl)
+            }
+        }
+        if self.left == 0 {
+            self.packed = 0;
+            self.bits = 0
+        }
+    }
+}
+
+#[test]
+fn unpack_handles_widths_masks_stride_and_fill() {
+    let mut vif = Vif::default();
+    let mut vu = cpu_r5900::Vu1::default();
+    let mut gif = Gif::default();
+    let mut gs = Reference::new().unwrap();
+    for form in 0..16 {
+        let mut send = |w| vif.word(&mut vu, &mut gif, &mut gs, w);
+        send(0x60014000 | form << 24);
+        let count = (form >> 2) + 1;
+        let width = 32u32 >> (form & 3);
+        let words = if width == 4 {
+            1
+        } else {
+            (count * width).div_ceil(32)
+        };
+        for _ in 0..words {
+            send(u32::MAX);
+        }
+        let expected = if width == 4 {
+            [248, 248, 248, 128]
+        } else {
+            [u32::MAX >> (32 - width); 4]
+        };
+        assert_eq!(
+            vu.quad(0),
+            expected
+                .iter()
+                .rev()
+                .fold(0u128, |v, &x| v << 32 | x as u128)
+        );
+        assert_eq!(vif.left, 0);
+    }
+    vu.data.fill(0);
+    for w in [0x01000102, 0x62020000, 0x80ff] {
+        vif.word(&mut vu, &mut gif, &mut gs, w)
+    }
+    assert_eq!(vu.quad(0), u128::MAX);
+    assert_eq!(vu.quad(1), 0);
+    assert_eq!(vu.quad(2) as u32, 0xffffff80);
+    for w in [
+        0x01000201, 0x30000000, 1, 2, 3, 4, 0x20000000, 0x000000c4, 0x70020000, 9,
+    ] {
+        vif.word(&mut vu, &mut gif, &mut gs, w)
+    }
+    assert_eq!(vu.quad(0), 0xffffffff_00000009_00000002_00000009);
+    assert_eq!(vu.quad(1), 0x00000004_00000003_00000002_00000001);
+}

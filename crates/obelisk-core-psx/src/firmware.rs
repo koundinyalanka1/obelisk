@@ -34,11 +34,23 @@ pub(super) fn register_options(env: EnvironmentFn) {
         },
         Variable {
             key: super::playstation_video::FILTER_OPTION.as_ptr(),
-            value: c"PS1 display filter (reload); native|pixel|smooth|sharp|enhanced".as_ptr(),
+            value: c"Display filter (reload); native|pixel|smooth|sharp|enhanced".as_ptr(),
         },
         Variable {
             key: super::playstation::trace::OPTION.as_ptr(),
-            value: c"PS1 playtest diagnostics (reload); disabled|enabled".as_ptr(),
+            value: c"Playtest diagnostics (reload); disabled|enabled".as_ptr(),
+        },
+        Variable {
+            key: c"obelisk_no_game".as_ptr(),
+            value: c"Console for no-content launch (reload); ps1|ps2".as_ptr(),
+        },
+        Variable {
+            key: c"obelisk_ps2_bios".as_ptr(),
+            value: c"PS2 firmware region (reload); auto|strict_region|any_region".as_ptr(),
+        },
+        Variable {
+            key: c"obelisk_ps2_deinterlace".as_ptr(),
+            value: c"PS2 interlaced video (reload); auto|weave|bob".as_ptr(),
         },
         #[cfg(feature = "diagnostic")]
         Variable {
@@ -60,15 +72,21 @@ enum Choice {
     OpenBios,
 }
 
-fn choice(env: EnvironmentFn) -> Result<Choice, &'static str> {
-    let mut var = Variable {
-        key: OPTION.as_ptr(),
-        value: ptr::null(),
+pub(crate) fn option(env: EnvironmentFn, key: &CStr) -> Option<CString> {
+    let mut v = Variable {
+        key: key.as_ptr(),
+        value: std::ptr::null(),
     };
-    if !unsafe { env(GET_VARIABLE, (&raw mut var).cast()) } || var.value.is_null() {
-        return Ok(Choice::Auto);
+    if !unsafe { env(GET_VARIABLE, (&raw mut v).cast()) } || v.value.is_null() {
+        return None;
     }
-    match unsafe { CStr::from_ptr(var.value) }.to_bytes() {
+    Some(unsafe { CStr::from_ptr(v.value) }.to_owned())
+}
+fn choice(env: EnvironmentFn) -> Result<Choice, &'static str> {
+    let Some(choice) = option(env, OPTION) else {
+        return Ok(Choice::Auto);
+    };
+    match choice.to_bytes() {
         b"auto" => Ok(Choice::Auto),
         b"sony" => Ok(Choice::Sony),
         b"openbios" => Ok(Choice::OpenBios),

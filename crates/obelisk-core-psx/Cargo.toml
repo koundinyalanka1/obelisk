@@ -19,10 +19,14 @@ firmware-probe = []
 gpu-timing = ["gpu-hal/gpu-timing"]
 reference = ["gpu-hal/reference"]
 diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
+# PS2 traces, IOP breakpoints and bring-up snapshots, all opt-in through
+# OBELISK_PS2_* variables; see docs/building.md#ps2-debug-build. Off in release cores.
+ps2-debug = ["gpu-hal/ps2-debug", "audio-spu/ps2-debug"]
 
 [dependencies]
 crc = "=3.4.0"
 audio-spu.workspace = true
+cpu-r5900.workspace = true
 cpu-r3000a.workspace = true
 emu-common.workspace = true
 gpu-hal.workspace = true
@@ -42,3 +46,7 @@ required-features = ["reference"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "ps2_bringup"
+required-features = ["reference"]

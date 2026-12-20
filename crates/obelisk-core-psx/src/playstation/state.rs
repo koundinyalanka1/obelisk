@@ -1,4 +1,4 @@
-//! PS1 field-boundary states. The fixed envelope keeps the Libretro rewind
+//! Console field-boundary states. The fixed envelope keeps the Libretro rewind
 //! buffer size stable across controller, tray and audio queue changes.
 use super::{Guest, Ports, Running, Session};
 use emu_common::state::{State, Stream};
@@ -12,7 +12,7 @@ const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
 
 fn identity(guest: &Guest, analog: bool, ports: Ports) -> [u8; 52] {
     let mut result = [0; 52];
-    result[..20].copy_from_slice(&guest.machine.identity);
+    result[..20].copy_from_slice(&guest.machine.identity());
     if let Some(disks) = &guest.disks {
         result[20..40].copy_from_slice(&disks.state_identity());
         result[40] = 1;
@@ -37,6 +37,12 @@ fn decode(guest: &mut Guest, src: &[u8]) -> bool {
 }
 
 impl Session {
+    pub(crate) fn state_size(&self) -> usize {
+        if self.ps2 { 48 << 20 } else { SIZE }
+    }
+    fn magic(&self) -> &'static [u8; 8] {
+        if self.ps2 { b"OBLKPS2\0" } else { MAGIC }
+    }
     fn state_guard(&self) -> Option<Running<'_>> {
         self.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -53,7 +59,7 @@ impl Session {
         let Some(len) = encode(&mut guest, data) else {
             return false;
         };
-        header[..8].copy_from_slice(MAGIC);
+        header[..8].copy_from_slice(self.magic());
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(len as u32).to_le_bytes());
         header[16..20].copy_from_slice(&CRC.checksum(&data[..len]).to_le_bytes());
@@ -64,7 +70,7 @@ impl Session {
 
     pub(crate) fn read_state(&self, src: &[u8], ports: Ports) -> bool {
         let (header, data) = src.split_at(HEADER);
-        if &header[..8] != MAGIC || header[8..12] != VERSION.to_le_bytes() {
+        if &header[..8] != self.magic() || header[8..12] != VERSION.to_le_bytes() {
             return false;
         }
         let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
@@ -84,10 +90,13 @@ impl Session {
         // RAM, scratchpad and card addresses are part of the frontend contract.
         // Keep their allocations on both success and a partial decode failure.
         let mut previous = Vec::new();
-        if previous.try_reserve_exact(SIZE - HEADER).is_err() {
+        if previous
+            .try_reserve_exact(self.state_size() - HEADER)
+            .is_err()
+        {
             return false;
         }
-        previous.resize(SIZE - HEADER, 0);
+        previous.resize(self.state_size() - HEADER, 0);
         let Some(used) = encode(&mut guest, &mut previous) else {
             return false;
         };

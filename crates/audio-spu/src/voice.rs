@@ -45,6 +45,13 @@ impl Voice {
         regs[7] = regs[3];
     }
 
+    pub(super) fn set_address(&mut self, address: usize) {
+        self.address = address & !7;
+    }
+    pub(super) fn address(&self) -> usize {
+        self.address
+    }
+
     pub(super) fn key_off(&mut self) {
         if self.phase != Phase::Off {
             self.phase = Phase::Release;
@@ -172,7 +179,7 @@ emu_common::state_enum!(Phase, 0 => Off, 1 => Attack, 2 => Decay, 3 => Sustain, 
 emu_common::state_fields!(
     Voice,
     phase, envelope_counter, address, pitch_counter, samples, flags, need_block, key_delay;
-    |s| s.address < super::RAM_WORDS && s.address.is_multiple_of(8) && s.pitch_counter < SAMPLES * 0x1000
+    |s| s.address < 1<<20 && s.address.is_multiple_of(8) && s.pitch_counter < SAMPLES * 0x1000
 );
 
 #[test]

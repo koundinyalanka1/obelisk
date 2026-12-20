@@ -4,6 +4,7 @@ mod disc;
 mod xa;
 mod xa_coefficients;
 use disc::Mounted;
+pub(crate) use disc::msf;
 use obelisk_media::{CdSector, DiscToc, Region, SectorFormat};
 
 #[cfg(test)]

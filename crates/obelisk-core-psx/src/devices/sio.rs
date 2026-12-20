@@ -15,7 +15,7 @@ mod tests;
 
 pub use card::CARD_SIZE;
 use card::Card;
-use pad::Pad;
+pub(crate) use pad::Pad;
 pub use pad::{Controller, Rumble, STICKS_CENTERED};
 
 /// /ACK falls this many clocks after a byte ends: psx-spx gives about 1,500

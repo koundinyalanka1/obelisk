@@ -13,6 +13,8 @@ static id<MTLComputePipelineState> rasterPipeline(id<MTLDevice> device, const ch
 @property(nonatomic,strong) id<MTLCommandBuffer> open;
 @property(nonatomic,strong) id<MTLCommandBuffer> lastDraw;
 @property(nonatomic,strong) id<MTLComputePipelineState> pair;
+@property(nonatomic,strong) id<MTLComputePipelineState> gsBin;
+@property(nonatomic,strong) id<MTLComputePipelineState> gsDraw;
 @property(nonatomic) NSUInteger used;
 @property(nonatomic) NSUInteger capacity;
 @property(nonatomic) BOOL scratch;
@@ -38,7 +40,7 @@ static void endPass(NSArray *resources) {
         group.open = nil;
     }
 }
-void *ob_metal_create(const char *source, const char *paired, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes, unsigned slotCount, const char *const *timing, const char *shufflePrefix, size_t scratchBytes, size_t cacheBytes) {
+void *ob_metal_create(const char *source, const char *paired, const char *raster, const char *fill, const char *copy, const char *parallelDraw, size_t batchBytes, unsigned slotCount, const char *const *timing, const char *shufflePrefix, size_t scratchBytes, size_t cacheBytes, size_t gsBytes) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) return NULL;
@@ -47,10 +49,20 @@ void *ob_metal_create(const char *source, const char *paired, const char *raster
         if (!library) return NULL;
         MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [library newFunctionWithName:@"screen_vertex"];
-        desc.fragmentFunction = [library newFunctionWithName:@"ps1_scanout"];
+        desc.fragmentFunction = [library newFunctionWithName:(gsBytes ? @"ps2_gs_scanout" : @"ps1_scanout")];
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-        id<MTLBuffer> vram = [device newBufferWithLength:1024 * 512 * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vram = [device newBufferWithLength:(gsBytes ?: 1024 * 512 * 2) options:MTLResourceStorageModeShared];
+        if (gsBytes) {
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            if (!pipeline || !vram || !queue) return NULL;
+            ObRecording *group = [ObRecording new];
+            group.pair = rasterPipeline(device, paired, @"ps2_gs_scanout_pair");
+            group.gsBin = rasterPipeline(device, fill, @"ps2_gs_bin");
+            group.gsDraw = rasterPipeline(device, raster, @"ps2_gs_draw");
+            if (!group.gsBin || !group.gsDraw) return NULL;
+            return (__bridge_retained void *)@[pipeline, vram, [NSNull null], queue, group];
+        }
         id<MTLComputePipelineState> draw = rasterPipeline(device, raster, timing ? @"ps1_timing_serial" : @"ps1_raster");
         id<MTLComputePipelineState> fillPipeline = rasterPipeline(device, fill, @"ps1_fill");
         id<MTLComputePipelineState> copyPipeline = rasterPipeline(device, copy, @"ps1_copy");
@@ -148,6 +160,18 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
         if (!cb || !texture || cb.device != pipeline.device || texture.device != pipeline.device ||
             texture.pixelFormat != MTLPixelFormatBGRA8Unorm) return false;
         ObRecording *group = resources.lastObject;
+        if (group.gsDraw && display[0]) {
+            MTLSize tiles = MTLSizeMake(display[0] & 65535, display[0] >> 16, 1);
+            // Serial encoders share the same hazard-tracked GS buffer.
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                id<MTLComputeCommandEncoder> draw = [cb computeCommandEncoder];
+                if (!draw) return false;
+                [draw setComputePipelineState:pass ? group.gsDraw : group.gsBin];
+                [draw setBuffer:resources[1] offset:0 atIndex:0];
+                [draw dispatchThreadgroups:tiles threadsPerThreadgroup:pass ? MTLSizeMake(8,8,1) : MTLSizeMake(32,1,1)];
+                [draw endEncoding];
+            }
+        }
         if (group.pair && (texture.usage & MTLTextureUsageShaderWrite)) {
             id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
             if (!compute) return false;
@@ -155,7 +179,7 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
             [compute setBuffer:resources[1] offset:0 atIndex:0];
             [compute setBytes:display length:4 * sizeof(uint32_t) atIndex:1];
             [compute setTexture:texture atIndex:2];
-            NSUInteger skip = display[2] ? 0 : display[0] & 1;
+            NSUInteger skip = group.gsDraw || display[2] ? 0 : display[0] & 1;
             [compute dispatchThreadgroups:MTLSizeMake((texture.width + skip + 15)/16, (texture.height + 7)/8, 1)
                     threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [compute endEncoding];

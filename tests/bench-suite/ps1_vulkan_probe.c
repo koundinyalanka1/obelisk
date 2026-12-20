@@ -140,6 +140,10 @@ bool probe_vk_context(void *data) {
     hw.context_reset();
     return true;
 }
+void probe_vk_recreate(void) {
+    hw.context_destroy();
+    hw.context_reset();
+}
 bool probe_vk_interface(void *data) {
     *(const struct retro_hw_render_interface_vulkan **)data=&api;
     return true;
@@ -156,7 +160,7 @@ static void check_frame(const void *data,unsigned w,unsigned h,size_t pitch) {
     for(unsigned i=0;i<w*h;i++,src+=4) pixels[i]=((uint32_t)src[0]<<16)|((uint32_t)src[1]<<8)|src[2];
     frames++;
     // Recreate between two fields of the same emulated machine.
-    if(frames==4) {hw.context_destroy(); hw.context_reset();}
+    if(frames==4) probe_vk_recreate();
     oracle(pixels,w,h,w*4);
 }
 retro_video_refresh_t probe_vk_oracle(retro_video_refresh_t cb) {oracle=cb; return cb ? check_frame : NULL;}

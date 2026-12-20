@@ -88,6 +88,12 @@ impl Pad {
         self.sticks = sticks;
     }
 
+    pub(crate) fn analog(&self) -> bool {
+        self.analog
+    }
+    pub(crate) fn config(&self) -> bool {
+        self.config
+    }
     pub(crate) fn rumble(&self) -> Rumble {
         self.rumble
     }

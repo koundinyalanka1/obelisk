@@ -1,0 +1,96 @@
+#version 450
+#include "ps2_gs_batch.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+shared uint bin[32];
+
+int edge(ivec2 a, ivec2 b, ivec2 p) {
+    ivec2 d=b-a, q=p-a;
+    return d.x*q.y-d.y*q.x;
+}
+bool inside(ivec2 a,ivec2 b,ivec2 p) {
+    int e=edge(a,b,p);
+    return e>0 || (e==0 && (b.y<a.y || (b.y==a.y && b.x>a.x)));
+}
+bool triangle(uint r,ivec2 p) {
+    ivec2 a=ivec2(xy(words[r+9u])), b=ivec2(xy(words[r+10u])), c=ivec2(xy(words[r+11u]));
+    int area=edge(a,b,c);
+    if(area==0) return false;
+    if(area<0) {ivec2 tmp=b;b=c;c=tmp;}
+    return inside(a,b,p) && inside(b,c,p) && inside(c,a,p);
+}
+bool alphaTest(uint test,uint a) {
+    if((test&1u)==0u) return true;
+    uint mode=(test>>1)&7u, refAlpha=(test>>4)&255u;
+    if(mode==0u) return false;
+    if(mode==2u) return a<refAlpha;
+    if(mode==3u) return a<=refAlpha;
+    if(mode==4u) return a==refAlpha;
+    if(mode==5u) return a>=refAlpha;
+    if(mode==6u) return a>refAlpha;
+    if(mode==7u) return a!=refAlpha;
+    return true;
+}
+ivec3 rgb(uint c) {return ivec3(c,c>>8,c>>16)&255;}
+ivec3 selectColor(uint sel,ivec3 src,ivec3 dst) {
+    return (sel&3u)==0u ? src : ((sel&3u)==1u ? dst : ivec3(0));
+}
+uint apply(uint r, uvec2 p, uint old, bool rgb24) {
+    if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) return old;
+    uint f=words[r+4u], prim=f&7u;
+    if(((f>>11)&3u)==2u+(p.y&1u)) return old;
+    if(prim>=3u && prim<=5u && !triangle(r,ivec2(p)*16)) return old;
+    uint src=words[r+5u], test=words[r+8u], mask=words[r+3u];
+    // The host proves that all sampled pages are disjoint from the
+    // entire batch of render targets. Integer UV strides include field
+    // copies that sample every second source scanline.
+    if((f&16u)!=0u) {
+        uint tex=words[r+11u], keep=words[r+14u];
+        uvec2 uv=xy(words[r+12u])+(p-(xy(words[r+9u])>>4))*xy(words[r+13u]);
+        uint address=gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y);
+        src=(words[address]&keep)|(src&~keep);
+    }
+    uint dst=rgb24 ? old&0xffffffu : old;
+    if(!rgb24 && (test&16384u)!=0u && (dst>>31)!=((test>>15)&1u)) return old;
+    if(!alphaTest(test,src>>24)) {
+        uint fail=(test>>12)&3u;
+        if(fail==0u || fail==2u) return old;
+        if(fail==3u) mask|=0xff000000u;
+    }
+    if((f&64u)!=0u && ((f&16384u)==0u || (src>>31)!=0u)) {
+        uint alpha=words[r+6u], sel=(alpha>>4)&3u;
+        int factor=int(sel==0u ? src>>24 : (sel==1u ? dst>>24 : words[r+7u]&255u));
+        ivec3 a=rgb(src), b=rgb(dst);
+        ivec3 result=(((selectColor(alpha,a,b)-selectColor(alpha>>2,a,b))*factor)>>7)
+                      +selectColor(alpha>>6,a,b);
+        if((f&32768u)!=0u) result=clamp(result,ivec3(0),ivec3(255));
+        uvec3 c=uvec3(result)&255u;
+        src=(src&0xff000000u)|c.x|(c.y<<8)|(c.z<<16);
+    }
+    if((f&8192u)!=0u) src|=0x80000000u;
+    if(rgb24) mask|=0xff000000u;
+    return (old&mask)|(src&~mask);
+}
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    if(lane<32u) bin[lane]=words[tileStart()+lane];
+    barrier();
+    uint groups=(words[HEADER]+31u)/32u;
+    uint frame=words[RECORDS+2u], fmt=(frame>>24)&63u;
+    for(uint j=0u;j<4u;j++){
+        uvec2 p=origin()+gl_LocalInvocationID.xy+uvec2(j&1u,j>>1)*8u;
+        uint address=gsAddress(frame&511u,(frame>>16)&63u,fmt,p.x,p.y);
+        uint color=0u;
+        bool loaded=false;
+        for(uint i=0u;i<groups;i++){
+            uint bits=bin[i];
+            while(bits!=0u) {
+                uint r=RECORDS+16u*(32u*i+uint(findLSB(bits)));
+                bits&=bits-1u;
+                if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) continue;
+                if(!loaded){color=words[address];loaded=true;}
+                color=apply(r,p,color,fmt==1u);
+            }
+        }
+        if(loaded) words[address]=color;
+    }
+}

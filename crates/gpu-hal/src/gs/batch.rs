@@ -1,0 +1,344 @@
+//! Ordered draws for a single, non-aliasing 32/24-bit framebuffer.
+//! Keep the commands until a guest read, transfer or state capture needs
+//! CPU pixels. A replacement context can rebuild VRAM without the old GPU.
+#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+use super::Reference;
+use super::{Raster, Surface, Vertex};
+
+const CAPACITY: usize = 1024;
+const HEADER: usize = (4 << 20) + 24;
+const RECORDS: usize = HEADER + 16;
+const RECORD_BYTES: usize = 64;
+// One bit per primitive, one bin per 16x16 tile in the GS coordinate range.
+pub const GS_BUFFER_SIZE: usize = RECORDS + CAPACITY * RECORD_BYTES + 128 * 128 * (CAPACITY / 8);
+
+#[derive(Default)]
+pub(super) struct Batch {
+    records: Vec<[u32; 16]>,
+    base: u64,
+    // Page ranges covering every draw in the batch. Texture reads are
+    // restricted to pages above all writes, including later commands.
+    write_end: usize,
+    read_start: Option<usize>,
+}
+impl Batch {
+    pub fn clear(&mut self) {
+        self.base = self.base.wrapping_add(self.records.len() as u64);
+        self.records.clear();
+        self.write_end = 0;
+        self.read_start = None;
+    }
+}
+
+#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+#[derive(Default)]
+pub(crate) struct Submission {
+    completed: u64,
+    staged: u64,
+    pub grid: [u32; 2],
+}
+#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+impl Submission {
+    pub fn commit(&mut self) {
+        self.completed = self.staged;
+        self.grid = [0; 2];
+    }
+
+    pub fn stage(&mut self, gs: &mut Reference, full: bool, mut copy: impl FnMut(usize, &[u8])) {
+        gs.stage(full, &mut copy);
+        let batch = &gs.raster.as_ref().unwrap().batch;
+        let first = if full {
+            0
+        } else {
+            self.completed.saturating_sub(batch.base) as usize
+        };
+        self.staged = batch.base.wrapping_add(batch.records.len() as u64);
+        self.grid = [0; 2];
+        let records = &batch.records[first.min(batch.records.len())..];
+        if records.is_empty() {
+            return;
+        }
+        let mut lo = [2048; 2];
+        let mut hi = [0; 2];
+        let bytes = |word: &[u32; 16]| {
+            let mut bytes = [0; 64];
+            for (dst, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(word) {
+                *dst = w.to_le_bytes();
+            }
+            bytes
+        };
+        for (i, record) in records.iter().enumerate() {
+            for axis in 0..2 {
+                let shift = 16 * axis;
+                lo[axis] = lo[axis].min((record[0] >> shift) & 65535);
+                hi[axis] = hi[axis].max((record[1] >> shift) & 65535);
+            }
+            copy(RECORDS + RECORD_BYTES * i, &bytes(record));
+        }
+        self.grid = core::array::from_fn(|i| (hi[i] - lo[i]).div_ceil(16));
+        let header = [records.len() as u32, lo[0], lo[1], self.grid[0]];
+        let mut packed = [0; 16];
+        for (dst, v) in packed.as_chunks_mut::<4>().0.iter_mut().zip(header) {
+            *dst = v.to_le_bytes();
+        }
+        copy(HEADER, &packed);
+    }
+}
+
+impl Raster {
+    /// Exact, integer-stride PSMCT32 sprite copies, including alternate
+    /// video lines. A linear sample at the texel center has one nonzero tap.
+    /// Return the four additional record words shared with gs_draw.
+    pub(super) fn sprite_copy(&self, a: Vertex, b: Vertex) -> Option<[u32; 4]> {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let frame = self.regs[0x4c + ctx];
+        let test = self.regs[0x47 + ctx];
+        let tex = self.regs[6 + ctx];
+        let src = Surface::texture(tex);
+        if prim & (7 | 16 | 32 | 64 | 128 | 256) != 6 | 16 | 256
+            || (a.x | a.y | b.x | b.y) & 15 != 0
+            || frame >> 32 != 0
+            || Surface::frame(frame).format > 1
+            || src.format != 0
+            || src.base & 31 != 0
+            || self.regs[8 + ctx] & 10 != 0
+            || self.regs[0x22] & 2 != 0
+            || self.regs[0x4a + ctx] & 1 != 0
+            || test & 0x4001 != 0
+            || test & 65536 != 0 && (test >> 17 & 3 != 1 || self.regs[0x4e + ctx] >> 32 & 1 == 0)
+        {
+            return None;
+        }
+        let mask = match tex >> 34 & 7 {
+            1 if b.rgba == 0x80808080 => u32::MAX,
+            2 => 0xffffff,
+            3 => u32::MAX,
+            _ => return None,
+        };
+        let mut origin = 0;
+        let mut stride = 0;
+        for (i, span) in [b.x - a.x, b.y - a.y].into_iter().enumerate() {
+            let start = i32::from(a.uv[i]);
+            let delta = i32::from(b.uv[i]) - start;
+            if span <= 0
+                || delta < 0
+                || delta % span != 0
+                || self.regs[0x14 + ctx] & 32 != 0 && start & 15 != 8
+            {
+                return None;
+            }
+            let step = delta / span;
+            let end = (start >> 4) + (span / 16 - 1) * step;
+            if end >= 1 << (tex >> (26 + 4 * i) & 15) {
+                return None;
+            }
+            if i == 0 && end as usize >= src.width * 64
+                || i == 1 && src.base / 32 + (end as usize / 32 + 1) * src.width > 512
+            {
+                return None;
+            }
+            origin |= (start as u32 >> 4) << (16 * i);
+            stride |= (step as u32) << (16 * i);
+        }
+        Some([tex as u32, origin, stride, mask])
+    }
+
+    pub(super) fn copy_sprite(
+        &mut self,
+        fb: Surface,
+        a: Vertex,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+        [tex, origin, stride, mask]: [u32; 4],
+    ) {
+        let src = Surface {
+            format: 0,
+            ..Surface::texture(tex as u64)
+        };
+        let x0 = (origin & 65535) as usize;
+        let y0 = (origin >> 16) as usize;
+        for y in ys {
+            let v = y0 + (y - a.y / 16) as usize * (stride >> 16) as usize;
+            for x in xs.clone() {
+                let u = x0 + (x - a.x / 16) as usize * (stride & 65535) as usize;
+                let color = (self.raw_read(src, u, v) & mask) | (b.rgba & !mask);
+                self.raw_write(fb, x as usize, y as usize, color);
+            }
+        }
+    }
+
+    /// Enable the bounded GPU command stream. Allocation failure leaves
+    /// the CPU renderer usable with the existing scanout backend.
+    pub fn enable_compute(&mut self) {
+        if self.batch.records.capacity() == 0 {
+            let _ = self.batch.records.try_reserve_exact(CAPACITY);
+        }
+    }
+
+    pub(super) fn defer(&mut self, kind: u64, v: [Vertex; 3]) -> bool {
+        if self.batch.records.capacity() == 0 || !matches!(kind, 0 | 3..=6) {
+            return false;
+        }
+        let prim = self.prim();
+        let ctx = ((prim >> 9) & 1) as usize;
+        let frame = self.regs[0x4c + ctx];
+        let fb = Surface::frame(frame);
+        let test = self.regs[0x47 + ctx] as u32;
+        let zbuf = self.regs[0x4e + ctx];
+        // Other draws and texture feedback are resolved in guest order
+        // through the scalar pixel pipeline. Never read a stale CPU page.
+        if prim & (32 | 128) != 0
+            || prim & 8 != 0 && matches!(kind, 3..=5) && v.iter().any(|p| p.rgba != v[2].rgba)
+            || fb.format > 1
+            || fb.width == 0
+            || test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0)
+        {
+            return false;
+        }
+        let copy = if prim & 16 != 0 {
+            let Some(copy) = self.sprite_copy(v[0], v[1]) else {
+                return false;
+            };
+            Some(copy)
+        } else {
+            None
+        };
+        let last = match kind {
+            0 => 0,
+            6 => 1,
+            _ => 2,
+        };
+        let verts = &v[..=last];
+        if verts
+            .iter()
+            .any(|p| !(0..=32767).contains(&p.x) || !(0..=32767).contains(&p.y))
+        {
+            return false;
+        }
+        let sc = self.regs[0x40 + ctx];
+        let bounds = |f: fn(&Vertex) -> i32, clip: u64| {
+            let min = verts.iter().map(f).min().unwrap() as u32;
+            let max = verts.iter().map(f).max().unwrap() as u32;
+            let (start, end) = if last == 0 {
+                (min / 16, min / 16 + 1)
+            } else {
+                (min.div_ceil(16), max.div_ceil(16))
+            };
+            (
+                start.max(clip as u32 & 2047),
+                end.min((clip as u32 >> 16 & 2047) + 1),
+            )
+        };
+        let (x0, x1) = bounds(|p| p.x, sc);
+        let (y0, y1) = bounds(|p| p.y, sc >> 32);
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        // Independent invocations must never alias through pitch or wrap.
+        if x1 as usize > fb.width * 64 || y1.div_ceil(32) as usize * fb.width > 512 {
+            return false;
+        }
+        let records = &self.batch.records;
+        if records.len() == CAPACITY || records.first().is_some_and(|r| r[2] != frame as u32) {
+            self.checkpoint();
+        }
+        let write_end = fb.base / 32 + y1.div_ceil(32) as usize * fb.width;
+        let read_start = copy.map(|r| Surface::texture(r[0] as u64).base / 32);
+        if self.batch.read_start.is_some_and(|start| write_end > start)
+            || read_start.is_some_and(|start| self.batch.write_end.max(write_end) > start)
+        {
+            return false;
+        }
+        self.batch.write_end = self.batch.write_end.max(write_end);
+        if let Some(start) = read_start {
+            self.batch.read_start = Some(self.batch.read_start.unwrap_or(start).min(start));
+        }
+        let alpha = self.regs[0x42 + ctx];
+        let flags = (prim as u32 & 2047 & !8)
+            | ((self.regs[0x22] as u32 & 3) << 11)
+            | ((self.regs[0x4a + ctx] as u32 & 1) << 13)
+            | ((self.regs[0x49] as u32 & 1) << 14)
+            | ((self.regs[0x46] as u32 & 1) << 15);
+        let mut record = [
+            x0 | y0 << 16,
+            x1 | y1 << 16,
+            frame as u32,
+            (frame >> 32) as u32,
+            flags,
+            v[last].rgba,
+            alpha as u32,
+            (alpha >> 32) as u32,
+            test,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for (xy, p) in record[9..].iter_mut().zip(verts) {
+            *xy = p.x as u32 | (p.y as u32) << 16;
+        }
+        if let Some(copy) = copy {
+            record[11..15].copy_from_slice(&copy);
+        }
+        self.batch.records.push(record);
+        true
+    }
+
+    /// Reconstruct the CPU mirror through the same primitive code as the
+    /// software backend. Replay never changes the guest's vertex assembly.
+    pub fn checkpoint(&mut self) {
+        if self.batch.records.is_empty() {
+            return;
+        }
+        let registers = self.regs;
+        let mut batch = core::mem::take(&mut self.batch);
+        for r in &batch.records {
+            let flags = r[4];
+            let prim = flags as u64 & 2047;
+            let ctx = (prim >> 9) as usize & 1;
+            self.regs[0] = prim;
+            self.regs[0x1a] = 1;
+            self.regs[0x22] = (flags as u64 >> 11) & 3;
+            self.regs[0x4a + ctx] = (flags as u64 >> 13) & 1;
+            self.regs[0x49] = (flags as u64 >> 14) & 1;
+            self.regs[0x46] = (flags as u64 >> 15) & 1;
+            let end = r[1] - 0x10001;
+            self.regs[0x40 + ctx] = (r[0] & 65535) as u64
+                | ((end & 65535) as u64) << 16
+                | ((r[0] >> 16) as u64) << 32
+                | ((end >> 16) as u64) << 48;
+            self.regs[0x4c + ctx] = r[2] as u64 | (r[3] as u64) << 32;
+            self.regs[0x42 + ctx] = r[6] as u64 | (r[7] as u64) << 32;
+            self.regs[0x47 + ctx] = r[8] as u64;
+            self.regs[0x4e + ctx] = 1 << 32;
+            let v = core::array::from_fn(|n| Vertex {
+                x: (r[9 + n] & 65535) as i32,
+                y: (r[9 + n] >> 16) as i32,
+                rgba: r[5],
+                ..Vertex::default()
+            });
+            if prim & 16 != 0 {
+                let range =
+                    |shift: u32| ((r[0] >> shift) & 65535) as i32..((r[1] >> shift) & 65535) as i32;
+                self.copy_sprite(
+                    Surface::frame(self.regs[0x4c + ctx]),
+                    v[0],
+                    v[1],
+                    range(0),
+                    range(16),
+                    r[11..15].try_into().unwrap(),
+                );
+            } else {
+                self.primitive(prim & 7, v);
+            }
+        }
+        self.regs = registers;
+        batch.clear();
+        self.batch = batch;
+    }
+}

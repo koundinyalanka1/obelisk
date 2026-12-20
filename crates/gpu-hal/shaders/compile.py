@@ -13,7 +13,7 @@ KERNELS = (
     "raster", "fill", "copy", "draw", "timing_serial", "timing_bin",
     "timing_prefix", "timing_resolve", "timing_shade", "geometry_serial",
     "geometry_bin", "geometry_prefix", "geometry_prefix_shuffle", "geometry_shade",
-    "scanout",
+    "scanout", "gs_bin", "gs_draw", "gs_scanout",
 )
 DIAGNOSTICS = (
     ("generate.comp", "generate.comp", ()),
@@ -77,6 +77,8 @@ def translate(cross, spv, kernel, stage, out):
     if kernel.endswith("_shuffle"):
         options = ["--msl-ios", "--msl-ios-use-simdgroup-functions", "--msl-version", "20200"]
     entry = "ps1_" + kernel.replace("geometry_", "timing_").removesuffix("_shuffle")
+    if kernel.startswith("gs_"):
+        entry = "ps2_" + kernel
     program = subprocess.check_output([cross, spv, "--msl", "--msl-decoration-binding",
                                        *options, "--rename-entry-point", "main", entry, stage])
     (out / f"{kernel}.metal").write_bytes(program)
@@ -96,9 +98,12 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as temp:
         for kernel in KERNELS:
             source = "ps1_scanout.comp" if kernel == "scanout" else "ps1_raster.comp"
+            if kernel.startswith("gs_"):
+                source = f"ps2_{kernel}.comp"
             flags = symbols(kernel)
             if args.vulkan:
-                spv = args.out / f"ps1_{kernel}.comp.spv"
+                prefix = "ps2" if kernel.startswith("gs_") else "ps1"
+                spv = args.out / f"{prefix}_{kernel}.comp.spv"
                 # Vulkan packs dispatch data into a single storage buffer.
                 shared = kernel == "draw" or kernel.startswith("geometry_")
                 vk_flags = flags + ["SHARED_BATCH"] if shared else flags
@@ -106,10 +111,10 @@ def main():
                 check_layout(cross, spv)
             if args.metal:
                 spv = Path(temp, f"{kernel}.spv")
-                if kernel == "scanout":
+                if kernel in ("scanout", "gs_scanout"):
                     compile_program(compiler, validator, source, spv, ["METAL_FRAGMENT"], "frag")
                     translate(cross, spv, kernel, "frag", args.out)
-                    kernel, flags = "scanout_pair", ["METAL_PAIR"]
+                    kernel, flags = kernel + "_pair", ["METAL_PAIR"]
                 compile_program(compiler, validator, source, spv, flags, "comp")
                 check_layout(cross, spv)
                 translate(cross, spv, kernel, "comp", args.out)

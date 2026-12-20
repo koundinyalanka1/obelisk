@@ -1,12 +1,12 @@
+mod machine;
+use crate::ps2;
+pub(crate) use machine::GuestMachine;
 pub(super) mod disks;
 pub(super) mod state;
 pub(super) mod trace;
 use super::{Callbacks, Phase, Ports, input, runtime};
 use crate::playstation_video::{Filter, Output};
-use crate::ps1::{
-    AUDIO_HZ, Access, Halt, MAX_AUDIO_FRAMES, MAX_HEIGHT, Machine, Picture, RAM_SIZE, Region,
-    Rumble,
-};
+use crate::ps1::{AUDIO_HZ, Access, Halt, MAX_HEIGHT, Machine, Picture, RAM_SIZE, Region, Rumble};
 use crate::vfs::File;
 use core::ffi::{CStr, c_void};
 use core::ptr;
@@ -23,9 +23,31 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum DiscRequest {
+    Cd2352(u32),
+    User2048(u32),
+}
+
+impl DiscRequest {
+    pub(crate) fn read(
+        self,
+        reader: &mut Disc<impl obelisk_media::ReadAt>,
+        sector: &mut obelisk_media::CdSector,
+    ) -> obelisk_media::MediaResult<obelisk_media::SectorFormat> {
+        match self {
+            Self::Cd2352(lba) => reader.read_cd_sector(lba, sector),
+            Self::User2048(lba) => {
+                reader.read_user_sector(lba, sector.first_chunk_mut().unwrap())?;
+                Ok(obelisk_media::SectorFormat::Cooked)
+            }
+        }
+    }
+}
+
 struct Guest {
     trace: Option<Box<trace::Window>>,
-    machine: Machine,
+    machine: GuestMachine,
     disks: Option<disks::Disks>,
     output: Output,
     /// The picture size and rate the frontend last heard of.
@@ -38,29 +60,31 @@ impl Guest {
     fn restart_trace(&mut self) {
         if let Some(trace) = &mut self.trace {
             trace.restart();
-            *self.machine.triangle_setup_timer() = Some(0);
+            if let GuestMachine::Ps1(m) = &mut self.machine {
+                *m.triangle_setup_timer() = Some(0)
+            }
             self.output.take_stats();
         }
     }
 }
 
-fn av_info(picture: Picture, filter: Filter) -> RetroSystemAvInfo {
+fn av_info(picture: Picture, filter: Filter, ps2: bool) -> RetroSystemAvInfo {
     RetroSystemAvInfo {
-        geometry: geometry(picture, filter),
+        geometry: geometry(picture, filter, ps2),
         timing: RetroSystemTiming {
             fps: picture.field_rate,
-            sample_rate: AUDIO_HZ.into(),
+            sample_rate: if ps2 { ps2::AUDIO_HZ } else { AUDIO_HZ }.into(),
         },
     }
 }
 
 /// Every mode keeps the 4:3 picture of a television.
-fn geometry(picture: Picture, filter: Filter) -> RetroGameGeometry {
+fn geometry(picture: Picture, filter: Filter, ps2: bool) -> RetroGameGeometry {
     RetroGameGeometry {
         base_width: picture.width as u32,
         base_height: picture.height as u32,
-        max_width: filter.max_width(),
-        max_height: MAX_HEIGHT as u32,
+        max_width: if ps2 { 1280 } else { filter.max_width() },
+        max_height: if ps2 { 1024 } else { MAX_HEIGHT as u32 },
         aspect_ratio: 4.0 / 3.0,
     }
 }
@@ -77,7 +101,7 @@ pub(super) struct Session {
     logger: Option<obelisk_abi::raw::LogPrintf>,
     guest: Mutex<Guest>,
     filter: Filter,
-    pub(super) region: u32,
+    ps2: bool,
     /// A DualShock starts in analog mode.
     analog: bool,
     rumble: Option<SetRumbleState>,
@@ -94,7 +118,7 @@ impl Drop for Running<'_> {
 
 impl Session {
     pub(super) fn new(
-        mut machine: Machine,
+        machine: impl Into<GuestMachine>,
         analog: bool,
         rumble: Option<SetRumbleState>,
         output: Output,
@@ -102,17 +126,20 @@ impl Session {
         disks: Option<disks::Disks>,
         logger: Option<obelisk_abi::raw::LogPrintf>,
     ) -> Arc<Self> {
-        output.attach(&mut machine);
-        *machine.triangle_setup_timer() = logger.map(|_| 0);
-        let region = if machine.firmware_region() == Some(Region::Europe) {
-            obelisk_abi::raw::REGION_PAL
-        } else {
-            obelisk_abi::raw::REGION_NTSC
-        };
+        let mut machine = machine.into();
+        let ps2 = matches!(machine, GuestMachine::Ps2(_));
+        if let GuestMachine::Ps1(m) = &mut machine {
+            output.attach(m);
+            *m.triangle_setup_timer() = logger.map(|_| 0);
+        } else if let GuestMachine::Ps2(m) = &mut machine
+            && !matches!(output, Output::Software(_))
+        {
+            m.gs().enable_compute();
+        }
         Arc::new(Self {
             logger,
             filter,
-            region,
+            ps2,
             analog,
             rumble,
             guest: Mutex::new(Guest {
@@ -145,8 +172,20 @@ impl Session {
     fn guest(&self) -> MutexGuard<'_, Guest> {
         self.guest.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub(super) fn region(&self) -> u32 {
+        let guest = self.guest();
+        let pal = match &guest.machine {
+            GuestMachine::Ps1(m) => m.firmware_region() == Some(Region::Europe),
+            GuestMachine::Ps2(m) => m.picture().field_rate == 50.,
+        };
+        if pal {
+            obelisk_abi::raw::REGION_PAL
+        } else {
+            obelisk_abi::raw::REGION_NTSC
+        }
+    }
     pub(super) fn av_info(&self) -> RetroSystemAvInfo {
-        av_info(self.guest().reported, self.filter)
+        av_info(self.guest().reported, self.filter, self.ps2)
     }
     pub(super) fn ram(&self) -> *mut c_void {
         self.guest().machine.ram_ptr().cast()
@@ -204,8 +243,9 @@ impl Session {
         let start = self.logger.map(|_| std::time::Instant::now());
         let mut work = trace::FieldWork::default();
         let mut staged = None;
+        let mut unsupported_drive_command = None;
         let inputs = input::read(cb, ports, self.analog);
-        let mut pcm = [[0i16; 2]; MAX_AUDIO_FRAMES];
+        let mut pcm = [[0i16; 2]; 1024];
         let (frame, picture, change, halt, audio_frames, rumble) = {
             let mut guest = self.guest();
             if self.generation() != token {
@@ -215,38 +255,36 @@ impl Session {
                 return;
             }
             for (port, input) in inputs.into_iter().enumerate() {
-                guest
-                    .machine
-                    .set_controller(port, input.map(|i| i.controller));
-                if let Some(input) = input {
-                    guest.machine.set_input(port, input.buttons, input.sticks);
-                }
+                guest.machine.input(port, input);
             }
             if let Some(trace) = &guest.trace {
                 work.cpu.seed_samples(trace.completed_fields());
             }
             let halt = if let Some(mut left) = guest.machine.begin_field() {
-                while let Some(lba) = if start.is_some() {
-                    guest.machine.run_counted::<true>(&mut left, &mut work.cpu)
-                } else {
-                    guest.machine.run_budget(&mut left)
-                } {
+                while let Some(request) = guest
+                    .machine
+                    .run(&mut left, start.is_some().then_some(&mut work.cpu))
+                {
+                    let (lba, raw) = match request {
+                        DiscRequest::Cd2352(n) => (n, true),
+                        DiscRequest::User2048(n) => (n, false),
+                    };
                     // VFS may reenter reset/unload. Only the serialized reader
                     // is borrowed while the host is running its callback.
                     let reader = guest.disks.as_ref().and_then(disks::Disks::reader);
                     let mut sector = [0; 2352];
                     // Never block on a reentrant VFS operation under the guest lock.
-                    if let Some(result) = reader.as_ref().and_then(|r| {
-                        r.try_lock()
-                            .ok()?
-                            .try_read_cached_cd_sector(lba, &mut sector)
-                    }) {
+                    if raw
+                        && let Some(result) = reader.as_ref().and_then(|r| {
+                            r.try_lock()
+                                .ok()?
+                                .try_read_cached_cd_sector(lba, &mut sector)
+                        })
+                    {
                         if start.is_some() {
                             work.sector(lba, true, result.is_ok());
                         }
-                        let io = &mut guest.machine.bus.io;
-                        io.cdrom.supply(&sector, result.ok());
-                        io.latch_cdrom_irq();
+                        guest.machine.supply(request, &sector, result.ok());
                         continue;
                     }
                     if !guest.machine.before_disc_io() {
@@ -255,10 +293,8 @@ impl Session {
                     drop(guest);
                     let read_start = start.map(|_| std::time::Instant::now());
                     let kind = reader.as_ref().and_then(|r| {
-                        r.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .read_cd_sector(lba, &mut sector)
-                            .ok()
+                        let mut reader = r.lock().unwrap_or_else(PoisonError::into_inner);
+                        request.read(&mut reader, &mut sector).ok()
                     });
                     if let Some(t) = read_start {
                         work.read_us += t.elapsed().as_micros() as u64;
@@ -269,9 +305,7 @@ impl Session {
                     if self.generation() != token {
                         return;
                     }
-                    let io = &mut guest.machine.bus.io;
-                    io.cdrom.supply(&sector, kind);
-                    io.latch_cdrom_irq();
+                    guest.machine.supply(request, &sector, kind);
                 }
                 guest.machine.halt()
             } else {
@@ -293,37 +327,58 @@ impl Session {
                 *told = now;
             }
             if let Some(t) = start {
+                work.board_us = t.elapsed().as_micros() as u64;
+            }
+            if start.is_some()
+                && let GuestMachine::Ps1(machine) = &mut *machine
+            {
                 #[cfg(feature = "gpu-timing")]
                 {
                     work.timing_waits = machine.take_timing_waits();
                 }
                 work.ordered_prepare_ns = machine.take_ordered_prepare_ns();
-                work.board_us = t.elapsed().as_micros() as u64;
+
                 if let Some(ns) = machine.triangle_setup_timer() {
                     work.triangle_setup_ns = core::mem::take(ns);
                 }
             }
-            let (frame, picture) = output.prepare(machine, self.filter);
+            let (frame, picture) = match machine {
+                GuestMachine::Ps1(m) => output.prepare(m, self.filter),
+                GuestMachine::Ps2(m) => {
+                    unsupported_drive_command = m.take_unsupported_drive_command();
+                    output.prepare_ps2(m, self.filter)
+                }
+            };
             if let Some(finished) = finished {
                 let now = std::time::Instant::now();
                 work.finish_to_stage_ns = now.duration_since(finished).as_nanos() as u64;
                 staged = Some(now);
             }
             let change = if picture.field_rate != reported.field_rate {
-                Change::AvInfo(av_info(picture, self.filter))
+                Change::AvInfo(av_info(picture, self.filter, self.ps2))
             } else if (picture.width, picture.height) != (reported.width, reported.height) {
-                Change::Geometry(geometry(picture, self.filter))
+                Change::Geometry(geometry(picture, self.filter, self.ps2))
             } else {
                 Change::None
             };
-            let frames = machine.audio_frames();
-            machine.bus.io.drain_audio(&mut pcm[..frames]);
+            let frames = machine.drain_audio(&mut pcm);
             (frame, picture, change, halt, frames, rumble)
         };
+        // A frontend may call reset or unload while handling a message.
+        // Dispatch only after releasing the guest lock.
+        if let (Some(command), Some(env)) = (unsupported_drive_command, cb.environment)
+            && self.generation() == token
+        {
+            let text = std::ffi::CString::new(format!(
+                "Obelisk can't handle PS2 drive command {command:#04x}. This disc may not start."
+            ))
+            .expect("drive command message contains no NUL");
+            message(env, &text);
+        }
         if let (Some(halt), Some(env)) = (halt, cb.environment)
             && self.generation() == token
         {
-            report_halt(env, halt);
+            report_halt(env, halt, self.ps2);
         }
         if !matches!(change, Change::None) {
             if self.generation() != token {
@@ -400,15 +455,11 @@ impl Session {
                     trace,
                     ..
                 } = &mut *guest;
-                trace.as_mut().and_then(|window| {
-                    window.field(
-                        token,
-                        t.elapsed(),
-                        work,
-                        &pcm[..audio_frames],
-                        machine,
-                        output,
-                    )
+                trace.as_mut().and_then(|window| match machine {
+                    GuestMachine::Ps1(m) => {
+                        window.field(token, t.elapsed(), work, &pcm[..audio_frames], m, output)
+                    }
+                    GuestMachine::Ps2(m) => window.ps2(m, work, audio_frames),
                 })
             };
             if let Some(lines) = lines {
@@ -416,7 +467,7 @@ impl Session {
                     if self.generation() != token {
                         break;
                     }
-                    line.emit(log);
+                    line.emit(log, self.ps2);
                 }
             }
         }
@@ -433,12 +484,16 @@ pub(super) fn message(env: EnvironmentFn, text: &CStr) {
     }
 }
 
-fn report_halt(env: EnvironmentFn, halt: Halt) {
+fn report_halt(env: EnvironmentFn, halt: Halt, ps2: bool) {
     let mut bytes = [0u8; 128];
     let mut dst = &mut bytes[..127];
     let written = match halt {
         Halt::Exception { pc, code } => {
-            write!(dst, "PS1 halted: exception {code} at guest PC {pc:#010x}.")
+            write!(
+                dst,
+                "PS{} halted: exception {code} at guest PC {pc:#010x}.",
+                if ps2 { 2 } else { 1 }
+            )
         }
         Halt::Unsupported { pc, access: None } => write!(
             dst,
@@ -481,13 +536,21 @@ fn memory_map(env: EnvironmentFn, session: Option<&Session>) {
             start: 0,
             select: 0,
             disconnect: 0,
-            len: RAM_SIZE,
+            len: s.memory_size(obelisk_abi::raw::MEMORY_SYSTEM_RAM),
             addrspace: ptr::null(),
         };
         let scratch = RetroMemoryDescriptor {
-            ptr: guest.machine.bus.scratch_ptr().cast(),
-            start: crate::ps1::SCRATCH_BASE as usize,
-            len: crate::ps1::SCRATCH_SIZE,
+            ptr: guest.machine.scratch_ptr().cast(),
+            start: if s.ps2 {
+                0x70000000
+            } else {
+                crate::ps1::SCRATCH_BASE as usize
+            },
+            len: if s.ps2 {
+                ps2::SCRATCH_SIZE
+            } else {
+                crate::ps1::SCRATCH_SIZE
+            },
             ..main
         };
         [main, scratch]
@@ -521,7 +584,6 @@ pub(super) fn probing(epoch: u64) -> bool {
 enum Candidate {
     Machine(Arc<Session>),
     Refused(String),
-    Ps2,
 }
 
 pub(super) fn load(path: Option<&CStr>) -> bool {
@@ -539,80 +601,9 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
         rt.phase = Phase::Probing;
         (rt.vfs, env, rt.epoch)
     };
-    let analog = input::analog_option(env);
-    let rumble = input::rumble_interface(env);
-    let result = std::panic::catch_unwind(|| {
-        let analog = match analog {
-            Ok(analog) => analog,
-            Err(reason) => return Some(Candidate::Refused(reason.into())),
-        };
-        let policy = match path.map(|_| disks::policy(env)).transpose() {
-            Ok(policy) => policy.unwrap_or(DiscPolicy::Strict),
-            Err(reason) => return Some(Candidate::Refused(reason.into())),
-        };
-        let playlist = match path {
-            Some(path) if path.to_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".m3u")) =>
-                Some(obelisk_media::read_playlist(&vfs?, path).ok()?),
-            _ => None,
-        };
-        let path = playlist.as_ref().map(|list| list[0].as_c_str()).or(path);
-        let mut mounted = None;
-        let machine = match path {
-            Some(path) => match policy.open(&vfs?, path).ok()? {
-                Content::PsxExe(mut file) if playlist.is_none() => Machine::load(&mut file).ok()?,
-                Content::PsxExe(_) => return None,
-                Content::Disc(mut disc) => {
-                    let record = policy.boot_record(&mut disc).ok()?;
-                    if record.console == Console::Ps2 {
-                        return Some(Candidate::Ps2);
-                    }
-                    if !probing(epoch) {
-                        return None;
-                    }
-                    let Ok(dir) = super::firmware::system_directory(env) else {
-                        const MESSAGE: &str = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
-                        return Some(Candidate::Refused(MESSAGE.into()));
-                    };
-                    let region = disks::territory(&mut disc, record.region)?;
-                    let firmware = match super::firmware::lookup(env, vfs, epoch, Some((&dir, region))) {
-                        Ok(firmware) if probing(epoch) => firmware,
-                        Ok(_) => return None,
-                        Err(reason) => return Some(Candidate::Refused(reason)),
-                    };
-                    let mut machine = Machine::boot(firmware).ok()?;
-                    machine.bus.io.cdrom.mount(disc.toc().clone(), region);
-                    let identity = disks::fingerprint(&mut disc, &record)?;
-                    let mut disks = disks::Disks::new(path.to_owned(), disc, policy, identity);
-                    if let Some(list) = playlist.as_ref() {
-                        disks.append_images(vfs?, &list[1..], machine.firmware_region())?;
-                    }
-                    mounted = Some(disks);
-                    machine
-                }
-            },
-            None => match super::firmware::lookup(env, vfs, epoch, None) {
-                Ok(image) if probing(epoch) => Machine::boot(image).ok()?,
-                Ok(_) => return None,
-                Err(reason) => return Some(Candidate::Refused(reason)),
-            },
-        };
-        if !probing(epoch) || runtime().callbacks.video.is_none() {
-            return None;
-        }
-        let filter = match Filter::read(env) {
-            Ok(value) => value,
-            Err(reason) => return Some(Candidate::Refused(reason.into())),
-        };
-        let logger = trace::logger(env);
-        if !probing(epoch) {
-            return None;
-        }
-        let output = Output::negotiate(env, logger.is_some())?;
-        let session = Session::new(machine, analog, rumble, output, filter, mounted, logger);
-        Some(Candidate::Machine(session))
-    })
-    .ok()
-    .flatten();
+    let result = std::panic::catch_unwind(|| candidate(path, vfs, env, epoch))
+        .ok()
+        .flatten();
     if !probing(epoch) {
         return false;
     }
@@ -623,13 +614,13 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                 if rt.epoch != epoch || rt.phase != Phase::Probing {
                     return false;
                 }
-                rt.ps1 = Some(Arc::clone(&session));
+                rt.session = Some(Arc::clone(&session));
                 rt.phase = Phase::Loaded;
             }
             if session.guest().disks.is_some() {
                 disks::register(env);
                 if !runtime()
-                    .ps1
+                    .session
                     .as_ref()
                     .is_some_and(|s| Arc::ptr_eq(s, &session))
                 {
@@ -639,7 +630,10 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
             memory_map(env, Some(&session));
             let rt = runtime();
             return rt.phase == Phase::Loaded
-                && rt.ps1.as_ref().is_some_and(|s| Arc::ptr_eq(s, &session));
+                && rt
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &session));
         }
         Some(Candidate::Refused(reason)) => {
             message(
@@ -647,7 +641,6 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
                 &std::ffi::CString::new(reason).expect("NUL-free firmware message"),
             );
         }
-        Some(Candidate::Ps2) => message(env, crate::ps2::DISC_STATUS),
         None => {}
     }
     let mut rt = runtime();
@@ -655,4 +648,151 @@ pub(super) fn load(path: Option<&CStr>) -> bool {
         rt.phase = Phase::Ready;
     }
     false
+}
+
+fn candidate(
+    path: Option<&CStr>,
+    vfs: Option<crate::vfs::FrontendVfs>,
+    env: EnvironmentFn,
+    epoch: u64,
+) -> Option<Candidate> {
+    let analog = input::analog_option(env);
+    let rumble = input::rumble_interface(env);
+    let analog = match analog {
+        Ok(analog) => analog,
+        Err(reason) => return Some(Candidate::Refused(reason.into())),
+    };
+    let policy = match path.map(|_| disks::policy(env)).transpose() {
+        Ok(policy) => policy.unwrap_or(DiscPolicy::Strict),
+        Err(reason) => return Some(Candidate::Refused(reason.into())),
+    };
+    let playlist = match path {
+        Some(path)
+            if path
+                .to_bytes()
+                .last_chunk::<4>()
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".m3u")) =>
+        {
+            Some(obelisk_media::read_playlist(&vfs?, path).ok()?)
+        }
+        _ => None,
+    };
+    let path = playlist.as_ref().map(|list| list[0].as_c_str()).or(path);
+    let mut mounted = None;
+    let mut machine: GuestMachine = match path {
+        Some(path) => match policy.open(&vfs?, path).ok()? {
+            Content::PsxExe(mut file) if playlist.is_none() => {
+                Machine::load(&mut file).ok()?.into()
+            }
+            Content::Ps2Elf(image) if playlist.is_none() => {
+                GuestMachine::Ps2(ps2::Machine::load_elf(image)?)
+            }
+            Content::PsxExe(_) | Content::Ps2Elf(_) => return None,
+            Content::Disc(mut disc) => {
+                let record = policy.boot_record(&mut disc).ok()?;
+                if !probing(epoch) {
+                    return None;
+                }
+                let (machine, region) = if record.console == Console::Ps2 {
+                    let fw = match ps2::firmware::lookup(env, vfs?, epoch, Some(&record)) {
+                        Ok(fw) if probing(epoch) => fw,
+                        Ok(_) => return None,
+                        Err(reason) => return Some(Candidate::Refused(reason)),
+                    };
+                    let region = fw.discs;
+                    (
+                        GuestMachine::Ps2(ps2::Machine::boot(
+                            fw,
+                            ps2::Medium::for_disc(&disc, record.serial),
+                        )?),
+                        region,
+                    )
+                } else {
+                    let Ok(dir) = super::firmware::system_directory(env) else {
+                        const MESSAGE: &str = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
+                        return Some(Candidate::Refused(MESSAGE.into()));
+                    };
+                    let region = disks::territory(&mut disc, record.region)?;
+                    let firmware =
+                        match super::firmware::lookup(env, vfs, epoch, Some((&dir, region))) {
+                            Ok(firmware) if probing(epoch) => firmware,
+                            Ok(_) => return None,
+                            Err(reason) => return Some(Candidate::Refused(reason)),
+                        };
+                    let mut machine = Machine::boot(firmware).ok()?;
+                    machine.bus.io.cdrom.mount(disc.toc().clone(), region);
+                    let region = machine
+                        .firmware_region()
+                        .map_or(disks::DiscRegion::Any, disks::DiscRegion::Require);
+                    (machine.into(), region)
+                };
+                let identity = disks::fingerprint(&mut disc, &record)?;
+                let mut disks = disks::Disks::new(
+                    record.console,
+                    region,
+                    path.to_owned(),
+                    disc,
+                    policy,
+                    identity,
+                );
+                if let Some(list) = playlist.as_ref() {
+                    disks.append_images(vfs?, &list[1..])?;
+                }
+                mounted = Some(disks);
+                machine
+            }
+        },
+        None => match super::firmware::option(env, c"obelisk_no_game")
+            .as_deref()
+            .map(CStr::to_bytes)
+        {
+            None | Some(b"ps1") => match super::firmware::lookup(env, vfs, epoch, None) {
+                Ok(image) if probing(epoch) => Machine::boot(image).ok()?.into(),
+                Ok(_) => return None,
+                Err(reason) => return Some(Candidate::Refused(reason)),
+            },
+            Some(b"ps2") => match ps2::firmware::lookup(env, vfs?, epoch, None) {
+                Ok(fw) if probing(epoch) => {
+                    GuestMachine::Ps2(ps2::Machine::boot(fw, ps2::Medium::EMPTY)?)
+                }
+                Ok(_) => return None,
+                Err(reason) => return Some(Candidate::Refused(reason)),
+            },
+            _ => return Some(Candidate::Refused("Invalid obelisk_no_game value.".into())),
+        },
+    };
+    if !probing(epoch) || runtime().callbacks.video.is_none() {
+        return None;
+    }
+    let filter = match Filter::read(env) {
+        Ok(value) => value,
+        Err(reason) => return Some(Candidate::Refused(reason.into())),
+    };
+    let logger = trace::logger(env);
+    if !probing(epoch) {
+        return None;
+    }
+    let output = if let GuestMachine::Ps2(board) = &mut machine {
+        board.bob = match super::firmware::option(env, c"obelisk_ps2_deinterlace")
+            .as_deref()
+            .map(CStr::to_bytes)
+        {
+            None | Some(b"auto" | b"weave") => false,
+            Some(b"bob") => true,
+            _ => {
+                return Some(Candidate::Refused(
+                    "Invalid obelisk_ps2_deinterlace value.".into(),
+                ));
+            }
+        };
+        if !probing(epoch) {
+            return None;
+        }
+        Output::negotiate(env, logger.is_some(), true)
+            .or_else(|| probing(epoch).then(|| Output::ps2(env)).flatten())?
+    } else {
+        Output::negotiate(env, logger.is_some(), false)?
+    };
+    let session = Session::new(machine, analog, rumble, output, filter, mounted, logger);
+    Some(Candidate::Machine(session))
 }

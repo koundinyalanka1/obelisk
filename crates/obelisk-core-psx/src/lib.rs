@@ -71,7 +71,7 @@ enum Phase {
 struct Runtime {
     callbacks: Callbacks,
     vfs: Option<FrontendVfs>,
-    ps1: Option<Arc<playstation::Session>>,
+    session: Option<Arc<playstation::Session>>,
     #[cfg(feature = "diagnostic")]
     hardware: hardware::VideoState,
     phase: Phase,
@@ -81,8 +81,8 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn take_ps1(&mut self) -> Option<Arc<playstation::Session>> {
-        let old = self.ps1.take();
+    fn take_session(&mut self) -> Option<Arc<playstation::Session>> {
+        let old = self.session.take();
         if let Some(session) = &old {
             session.cancel_frame();
         }
@@ -105,10 +105,10 @@ extern "C" fn retro_api_version() -> c_uint {
 extern "C" fn retro_set_environment(callback: Environment) {
     #[cfg(feature = "diagnostic")]
     let previous;
-    let (epoch, old_ps1, old_env) = {
+    let (epoch, old_session, old_env) = {
         let mut rt = runtime();
         let old_env = rt.callbacks.environment;
-        let old_ps1 = rt.take_ps1();
+        let old_session = rt.take_session();
         rt.callbacks.environment = callback;
         rt.no_game_accepted = false;
         rt.vfs = None;
@@ -123,11 +123,11 @@ extern "C" fn retro_set_environment(callback: Environment) {
             rt.phase = Phase::Ready;
         }
         rt.epoch = rt.epoch.wrapping_add(1);
-        (rt.epoch, old_ps1, old_env)
+        (rt.epoch, old_session, old_env)
     };
     #[cfg(feature = "diagnostic")]
     previous.close();
-    playstation::unmap(old_ps1, old_env);
+    playstation::unmap(old_session, old_env);
     if runtime().epoch != epoch {
         return;
     }
@@ -190,7 +190,7 @@ extern "C" fn retro_init() {
 #[unsafe(no_mangle)]
 extern "C" fn retro_deinit() {
     let mut rt = runtime();
-    let old_ps1 = rt.take_ps1();
+    let old_session = rt.take_session();
     let env = rt.callbacks.environment;
     #[cfg(feature = "diagnostic")]
     let previous = core::mem::take(&mut rt.hardware);
@@ -201,7 +201,7 @@ extern "C" fn retro_deinit() {
     drop(rt);
     #[cfg(feature = "diagnostic")]
     previous.close();
-    playstation::unmap(old_ps1, env);
+    playstation::unmap(old_session, env);
 }
 
 #[unsafe(no_mangle)]
@@ -211,7 +211,7 @@ unsafe extern "C" fn retro_get_system_info(info: *mut RetroSystemInfo) {
             info.write(RetroSystemInfo {
                 library_name: c"Obelisk PSX".as_ptr(),
                 library_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast(),
-                valid_extensions: c"exe|cue|chd|iso|bin|m3u".as_ptr(),
+                valid_extensions: c"exe|elf|cue|chd|iso|bin|m3u".as_ptr(),
                 need_fullpath: true,
                 block_extract: false,
             });
@@ -224,7 +224,7 @@ unsafe extern "C" fn retro_get_system_av_info(info: *mut RetroSystemAvInfo) {
     if info.is_null() {
         return;
     }
-    let session = runtime().ps1.clone();
+    let session = runtime().session.clone();
     if let Some(session) = session {
         unsafe {
             info.write(session.av_info());
@@ -298,7 +298,7 @@ extern "C" fn retro_load_game_special(_: c_uint, _: *const RetroGameInfo, _: usi
 #[unsafe(no_mangle)]
 extern "C" fn retro_unload_game() {
     let mut rt = runtime();
-    let old_ps1 = rt.take_ps1();
+    let old_session = rt.take_session();
     let env = rt.callbacks.environment;
     if rt.phase != Phase::Cold {
         rt.epoch = rt.epoch.wrapping_add(1);
@@ -309,7 +309,7 @@ extern "C" fn retro_unload_game() {
     drop(rt);
     #[cfg(feature = "diagnostic")]
     previous.close();
-    playstation::unmap(old_ps1, env);
+    playstation::unmap(old_session, env);
 }
 
 #[unsafe(no_mangle)]
@@ -319,7 +319,7 @@ extern "C" fn retro_run() {
         return;
     }
     let callbacks = rt.callbacks;
-    if let Some(session) = &rt.ps1 {
+    if let Some(session) = &rt.session {
         let session = Arc::clone(session);
         let token = session.generation();
         let ports = rt.ports;
@@ -338,7 +338,7 @@ extern "C" fn retro_run() {
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_reset() {
-    let session = runtime().ps1.clone();
+    let session = runtime().session.clone();
     if let Some(session) = session {
         session.reset();
     }
@@ -356,45 +356,48 @@ extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint) {
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_region() -> c_uint {
-    runtime().ps1.as_ref().map_or(REGION_NTSC, |s| s.region)
+    let session = runtime().session.clone();
+    session.map_or(REGION_NTSC, |s| s.region())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_serialize_size() -> usize {
-    runtime()
-        .ps1
-        .as_ref()
-        .map_or(0, |_| playstation::state::SIZE)
+    runtime().session.as_ref().map_or(0, |s| s.state_size())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
-    if data.is_null() || size < playstation::state::SIZE {
+    if data.is_null() {
         return false;
     }
     let (session, ports) = {
         let rt = runtime();
-        (rt.ps1.clone(), rt.ports)
+        (rt.session.clone(), rt.ports)
     };
     session.is_some_and(|s| {
+        if size < s.state_size() {
+            return false;
+        }
         // The frontend supplies a writable buffer for this serialized ABI call.
-        let bytes =
-            unsafe { core::slice::from_raw_parts_mut(data.cast(), playstation::state::SIZE) };
+        let bytes = unsafe { core::slice::from_raw_parts_mut(data.cast(), s.state_size()) };
         s.write_state(bytes, ports)
     })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> bool {
-    if data.is_null() || size < playstation::state::SIZE {
+    if data.is_null() {
         return false;
     }
     let (session, ports) = {
         let rt = runtime();
-        (rt.ps1.clone(), rt.ports)
+        (rt.session.clone(), rt.ports)
     };
     session.is_some_and(|s| {
-        let bytes = unsafe { core::slice::from_raw_parts(data.cast(), playstation::state::SIZE) };
+        if size < s.state_size() {
+            return false;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(data.cast(), s.state_size()) };
         s.read_state(bytes, ports)
     })
 }
@@ -407,8 +410,8 @@ extern "C" fn retro_cheat_set(_: c_uint, _: bool, _: *const c_char) {}
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
-    let rt = runtime();
-    let Some(session) = rt.ps1.as_ref() else {
+    let session = runtime().session.clone();
+    let Some(session) = session else {
         return core::ptr::null_mut();
     };
     match id {
@@ -421,9 +424,5 @@ extern "C" fn retro_get_memory_data(id: c_uint) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
-    match (id, runtime().ps1.is_some()) {
-        (MEMORY_SYSTEM_RAM, true) => crate::ps1::RAM_SIZE,
-        (MEMORY_SAVE_RAM, true) => crate::ps1::CARD_SIZE,
-        _ => 0,
-    }
+    runtime().session.as_ref().map_or(0, |s| s.memory_size(id))
 }

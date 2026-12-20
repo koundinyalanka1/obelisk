@@ -46,6 +46,7 @@ extern bool probe_vk_context(void *);
 extern bool probe_vk_interface(void *);
 extern retro_video_refresh_t probe_vk_oracle(retro_video_refresh_t);
 extern unsigned probe_vk_frames(void);
+extern void probe_vk_recreate(void);
 extern void probe_vk_reject_next(void);
 extern bool probe_vk_rejected(void);
 #endif
@@ -164,7 +165,7 @@ static void *load_symbol(void *handle, const char *name)
 }
 
 static const char ps1_message[] = "PS1 disc identified; a frontend system directory with compatible firmware is required.";
-static const char ps2_message[] = "PS2 disc identified; PS2 emulation is not implemented.";
+static const char ps2_message[] = "PS2 disc identified. A frontend system directory with a compatible 4 MiB ROM0 is required.";
 static const char ps1_break_message[] = "PS1 halted: exception 9 at guest PC 0x80010000.";
 enum { PS1_RAM_SIZE = 2 * 1024 * 1024 };
 
@@ -174,7 +175,7 @@ static struct frontend {
     const char *expected_message;
     unsigned messages, option_sets, bios_queries, dir_queries;
     bool vk_option;
-    const char *system_dir, *bios, *incomplete_disc;
+    const char *system_dir, *bios, *ps2_bios, *no_game, *incomplete_disc;
     struct retro_disk_control_callback disks;
     char firmware_message[512];
     bool may_map_ram, achievements_disabled, cancel_xrgb, cancel_map;
@@ -223,10 +224,14 @@ static void set_memory_map(const struct retro_memory_map *map)
         CHECK(d->flags == RETRO_MEMDESC_SYSTEM_RAM);
         CHECK(ram != NULL && (uintptr_t)ram % 4096 == 0 && d->ptr == ram);
         CHECK(d->offset == 0 && d->start == 0 && d->select == 0 && d->disconnect == 0);
-        CHECK(size == PS1_RAM_SIZE && d->len == size);
+        CHECK((size == PS1_RAM_SIZE || size == 32u << 20) && d->len == size);
         const struct retro_memory_descriptor *scratch = &map->descriptors[1];
         CHECK(scratch->ptr && scratch->ptr != ram && scratch->flags == RETRO_MEMDESC_SYSTEM_RAM);
-        CHECK(scratch->start == 0x1f800000 && scratch->len == 1024);
+        if (size == PS1_RAM_SIZE) {
+            CHECK(scratch->start == 0x1f800000 && scratch->len == 1024);
+        } else {
+            CHECK(scratch->start == 0x70000000 && scratch->len == 16384);
+        }
         CHECK(!scratch->offset && !scratch->select && !scratch->disconnect && !scratch->addrspace);
         frontend.mapped_scratch = scratch->ptr;
     }
@@ -287,6 +292,12 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
             if (strcmp(v->key, "obelisk_ps1_bios") == 0) {
                 CHECK(!bios && strstr(v->value, "; auto|sony|openbios"));
                 bios = true;
+            } else if (strcmp(v->key, "obelisk_no_game") == 0) {
+                CHECK(strstr(v->value, "; ps1|ps2"));
+            } else if (strcmp(v->key, "obelisk_ps2_bios") == 0) {
+                CHECK(strstr(v->value, "; auto|strict_region|any_region"));
+            } else if (strcmp(v->key, "obelisk_ps2_deinterlace") == 0) {
+                CHECK(strstr(v->value, "; auto|weave|bob"));
             } else if (strcmp(v->key, "obelisk_ps1_incomplete_disc") == 0) {
                 CHECK(!incomplete && strstr(v->value, "; disabled|enabled"));
                 incomplete = true;
@@ -376,6 +387,14 @@ static bool RETRO_CALLCONV environment(unsigned command, void *data)
         }
         if (strcmp(v->key, "obelisk_ps1_analog") == 0) {
             v->value = frontend.analog;
+            return v->value != NULL;
+        }
+        if (strcmp(v->key, "obelisk_no_game") == 0) {
+            v->value = frontend.no_game;
+            return v->value != NULL;
+        }
+        if (strcmp(v->key, "obelisk_ps2_bios") == 0) {
+            v->value = frontend.ps2_bios;
             return v->value != NULL;
         }
         if (strcmp(v->key, "obelisk_ps1_bios") != 0)
@@ -541,7 +560,7 @@ static void check_identity(void)
     core.retro_get_system_info(&info);
     CHECK(info.library_name && strcmp(info.library_name, "Obelisk PSX") == 0);
     CHECK(info.library_version && info.library_version[0] != '\0');
-    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|cue|chd|iso|bin|m3u") == 0);
+    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|elf|cue|chd|iso|bin|m3u") == 0);
     CHECK(info.need_fullpath);
     info = (struct retro_system_info){0};
 }
@@ -708,6 +727,8 @@ static void RETRO_CALLCONV video(const void *data, unsigned width, unsigned heig
         diagnostic_video(data, width, height, pitch);
 }
 
+#include "ps2_probe.h"
+
 enum session_mode { BATCH_AUDIO, SAMPLE_AUDIO, REFUSE_XRGB, REFUSE_NO_GAME };
 
 static void session(const char *label, bool diagnostic, enum session_mode mode, enum vfs_mode service)
@@ -739,6 +760,7 @@ static void session(const char *label, bool diagnostic, enum session_mode mode, 
     scenario = label;
     reject_content();
     check_media();
+    check_ps2();
     CHECK((frontend.dir_queries != 0) == (vfs.mode == VFS_AVAILABLE) && !frontend.bios_queries);
     scenario = label;
     frontend.requested_xrgb = false;

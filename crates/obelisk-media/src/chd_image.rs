@@ -262,6 +262,9 @@ impl<F: ReadAt> SectorReader for ChdDisc<F> {
     }
 }
 impl<F: ReadAt> ChdDisc<F> {
+    pub(super) fn dvd(&self) -> bool {
+        self.geometry.unit == DVD_UNIT
+    }
     pub(super) fn toc(&self) -> &crate::DiscToc {
         &self.layout.toc
     }

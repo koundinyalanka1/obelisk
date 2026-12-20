@@ -114,21 +114,22 @@ struct Channel {
     resume_at: u64,
 }
 
+/// MADR is a 24-bit byte address on both the PS1 and the PS2 IOP.
+pub(crate) fn advance_address(addr: u32, control: u32, bytes: i32) -> u32 {
+    addr.wrapping_add_signed(if control & 2 != 0 { -bytes } else { bytes }) & ADDRESS_MASK
+}
+
 impl Channel {
     fn reads_ram(&self) -> bool {
         self.chcr & 1 != 0
     }
 
     fn mdec_address(&self, offset: i32) -> u32 {
-        self.addr
-            .wrapping_add_signed(if self.chcr & 2 != 0 { -offset } else { offset })
-            & ADDRESS_MASK
+        advance_address(self.addr, self.chcr, offset)
     }
 
     fn next_address(&self) -> u32 {
-        self.addr
-            .wrapping_add_signed(if self.chcr & 2 != 0 { -4 } else { 4 })
-            & ADDRESS_MASK
+        advance_address(self.addr, self.chcr, 4)
     }
 
     /// Write RAM without changing a peripheral request.

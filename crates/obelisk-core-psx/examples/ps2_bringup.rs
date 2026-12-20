@@ -1,0 +1,268 @@
+//! Run an operator-supplied ROM0 through the reference PS2 board.
+#[path = "shared/pad.rs"]
+mod pad;
+#[path = "shared/png.rs"]
+mod png;
+
+use obelisk_media::{MediaError, MediaResult, ReadAt, Source};
+use obelisk_psx_libretro::ps2::bringup::Probe;
+use std::{
+    env,
+    ffi::{CStr, CString},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    time::Instant,
+};
+
+struct Files {
+    trace_reads: bool,
+}
+struct Local {
+    file: File,
+    len: u64,
+    trace_reads: bool,
+}
+impl ReadAt for Local {
+    fn byte_len(&self) -> u64 {
+        self.len
+    }
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> MediaResult<()> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.file.read_exact(buf))
+            .map_err(|_| MediaError::Io)?;
+        if cfg!(feature = "ps2-debug") && self.trace_reads {
+            eprintln!("media-read {offset} {}", buf.len());
+        }
+        Ok(())
+    }
+}
+impl Source for Files {
+    type File = Local;
+    fn open(&self, path: &CStr) -> MediaResult<Local> {
+        let f = File::open(path.to_str().map_err(|_| MediaError::Invalid)?)
+            .map_err(|_| MediaError::Io)?;
+        let len = f.metadata().map_err(|_| MediaError::Io)?.len();
+        Ok(Local {
+            file: f,
+            len,
+            trace_reads: self.trace_reads,
+        })
+    }
+}
+fn main() -> Result<(), String> {
+    let args: Vec<_> = env::args().collect();
+    if !(2..=6).contains(&args.len()) {
+        return Err(
+            "usage: ps2_bringup ROM0 [disc|-] [fields] [frame.png|-|--trace] [FIELD:BUTTONS,...]"
+                .into(),
+        );
+    }
+    let path = CString::new(args[1].as_bytes()).map_err(|e| e.to_string())?;
+    let disc = if let Some(name) = args.get(2).filter(|s| *s != "-") {
+        let name = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+        let files = Files {
+            trace_reads: cfg!(feature = "ps2-debug")
+                && env::var_os("OBELISK_PS2_MEDIA_READS").is_some(),
+        };
+        Some(
+            obelisk_media::open_disc(&files, &name)
+                .map_err(|e| format!("Cannot open disc ({e:?})"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "ps2-debug")]
+    if args.get(4).is_some_and(|p| p == "--trace") {
+        // SAFETY: The process is single-threaded until boot starts the GS worker.
+        unsafe {
+            env::set_var("OBELISK_PS2_TRACE", "1");
+        }
+    }
+    let mut probe = Probe::boot(&Files { trace_reads: false }, &path, disc)?;
+    let fields: u32 = args
+        .get(3)
+        .map_or(Ok(600), |s| s.parse())
+        .map_err(|_| "Invalid field count")?;
+    let script = pad::script(args.get(5))?;
+    println!("ROM0 {:04} {:?}", probe.version, probe.region);
+    #[cfg(feature = "ps2-debug")]
+    if env::var_os("OBELISK_PS2_GPU_CASE").is_some() {
+        probe.enable_compute();
+    }
+    let mut buttons = 0;
+    // The `ps2-debug` feature enables the hooks below and the core's
+    // traces. See docs/building.md#ps2-debug-build.
+    let mut prev_sectors = 0;
+    #[cfg(feature = "ps2-debug")]
+    let first = env::var("OBELISK_PS2_LOAD").map_or(0, |spec| {
+        let (at, path) = spec.split_once(':').unwrap();
+        probe.load_state(path);
+        at.parse().unwrap()
+    });
+    #[cfg(not(feature = "ps2-debug"))]
+    let first = 0;
+    #[cfg(feature = "ps2-debug")]
+    let save = env::var("OBELISK_PS2_SAVE").ok();
+    #[cfg(feature = "ps2-debug")]
+    let every: Option<(u32, String)> = env::var("OBELISK_PS2_EVERY").ok().and_then(|s| {
+        s.split_once(':')
+            .map(|(n, d)| (n.parse().unwrap(), d.to_string()))
+    });
+    #[cfg(feature = "ps2-debug")]
+    let mut benchmark = env::var_os("OBELISK_PS2_BENCH").map(|_| Benchmark::new());
+    let start = Instant::now();
+    for field in first..fields {
+        #[cfg(feature = "ps2-debug")]
+        if let Some((n, dir)) = &every
+            && field > first
+            && field % n == 0
+        {
+            std::fs::create_dir_all(dir).unwrap();
+            probe.save_state(&format!("{dir}/f{field}.state"));
+            let (w, h, pixels) = probe.frame();
+            let visible = pixels.iter().filter(|&&p| p & 0xffffff != 0).count();
+            std::fs::write(format!("{dir}/f{field}.png"), png::png(w, h, &pixels)).unwrap();
+            let (ee, iop) = probe.pcs();
+            eprintln!(
+                "[snapshot {field}] sectors={} EE={ee:#010x} IOP={iop:#010x} {w}x{h} nonblack={visible}",
+                probe.sectors
+            );
+        }
+        #[cfg(feature = "ps2-debug")]
+        if let Some((at, path)) = save.as_deref().and_then(|s| s.split_once(':'))
+            && at.parse::<u32>().ok() == Some(field)
+        {
+            probe.save_state(path);
+        }
+        for &(at, mask) in &script {
+            if at == field {
+                buttons = mask;
+            }
+        }
+        #[cfg(feature = "ps2-debug")]
+        if let Some(stats) = benchmark.as_mut() {
+            let timer = Instant::now();
+            let (pixels, samples, rate) =
+                probe.measure_field(buttons, &mut stats.pixels, &mut stats.audio)?;
+            stats.record(timer.elapsed(), pixels, samples, rate);
+        } else {
+            probe.field(buttons)?;
+        }
+        #[cfg(not(feature = "ps2-debug"))]
+        probe.field(buttons)?;
+        if cfg!(feature = "ps2-debug")
+            && env::var_os("OBELISK_PS2_TRACE").is_some()
+            && probe.sectors != prev_sectors
+        {
+            eprintln!(
+                "[field {}] sectors={} EE={:#010x} IOP={:#010x}",
+                field + 1,
+                probe.sectors,
+                probe.pcs().0,
+                probe.pcs().1
+            );
+            prev_sectors = probe.sectors;
+        }
+        if let Some(cmd) = probe.take_unsupported_drive_command() {
+            eprintln!(
+                "Field {}: unsupported CDVD command {cmd:#04x} after {} guest sector reads",
+                field + 1,
+                probe.sectors,
+            );
+        }
+    }
+    let elapsed = start.elapsed();
+    #[cfg(feature = "ps2-debug")]
+    if let Some(stats) = benchmark {
+        stats.report();
+    }
+    #[cfg(feature = "ps2-debug")]
+    if let Ok(dir) = env::var("OBELISK_PS2_DUMP") {
+        print!("{}", probe.dump(&dir));
+    }
+    let (ee, iop) = probe.pcs();
+    let (w, h, pixels) = probe.frame();
+    let visible = pixels.iter().filter(|&&p| p & 0xffffff != 0).count();
+    println!(
+        "{} fields in {elapsed:.2?} (through field {fields}), EE {ee:#010x}, IOP {iop:#010x}, {} guest sector reads, {} audio frames, {w}x{h} with {visible} nonblack pixels",
+        fields.saturating_sub(first),
+        probe.sectors,
+        probe.audio_frames
+    );
+    if let Some(file) = args.get(4).filter(|p| *p != "-" && *p != "--trace") {
+        std::fs::write(file, png::png(w, h, &pixels)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ps2-debug")]
+struct Benchmark {
+    pixels: Vec<u32>,
+    audio: [[i16; 2]; 1024],
+    milliseconds: Vec<f64>,
+    video_hash: u64,
+    audio_hash: u64,
+    samples: usize,
+    audible: usize,
+    peak: u16,
+    late: usize,
+    budget: f64,
+}
+
+#[cfg(feature = "ps2-debug")]
+impl Benchmark {
+    fn new() -> Self {
+        Self {
+            pixels: vec![0; 1280 * 1024],
+            audio: [[0; 2]; 1024],
+            milliseconds: Vec::new(),
+            video_hash: 0,
+            audio_hash: 0,
+            samples: 0,
+            audible: 0,
+            peak: 0,
+            late: 0,
+            budget: 0.0,
+        }
+    }
+    fn record(&mut self, elapsed: std::time::Duration, pixels: usize, samples: usize, rate: f64) {
+        let ms = elapsed.as_secs_f64() * 1000.;
+        self.milliseconds.push(ms);
+        self.late += usize::from(ms > 1000. / rate);
+        self.budget += 1000. / rate;
+        self.samples += samples;
+        // Fingerprint each field outside the measured interval.
+        let mix = |h: u64, x: u32| (h ^ u64::from(x)).wrapping_mul(0x100000001b3);
+        for &p in &self.pixels[..pixels] {
+            self.video_hash = mix(self.video_hash, p);
+        }
+        for &[l, r] in &self.audio[..samples] {
+            self.audio_hash = mix(self.audio_hash, l as u16 as u32 | (r as u32) << 16);
+            self.audible += usize::from(l != 0 || r != 0);
+            self.peak = self.peak.max(l.unsigned_abs()).max(r.unsigned_abs());
+        }
+    }
+    fn report(mut self) {
+        let n = self.milliseconds.len();
+        if n == 0 {
+            return;
+        }
+        self.milliseconds.sort_unstable_by(f64::total_cmp);
+        let total: f64 = self.milliseconds.iter().sum();
+        let percentile = |q: usize| self.milliseconds[(q * n).div_ceil(100) - 1];
+        println!(
+            "bench fields={n} fields/s={:.2} speed={:.1}% p50_ms={:.2} p95_ms={:.2} late={} audio_frames={} nonzero={} peak={} video={:016x} audio={:016x}",
+            n as f64 * 1000. / total,
+            100. * self.budget / total,
+            percentile(50),
+            percentile(95),
+            self.late,
+            self.samples,
+            self.audible,
+            self.peak,
+            self.video_hash,
+            self.audio_hash
+        );
+    }
+}

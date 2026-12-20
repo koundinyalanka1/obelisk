@@ -14,7 +14,7 @@ fn decimal(value: u8) -> Option<u32> {
         .then_some(u32::from(value >> 4) * 10 + u32::from(value & 15))
 }
 
-fn msf(frames: u32) -> [u8; 3] {
+pub(crate) fn msf(frames: u32) -> [u8; 3] {
     [bcd(frames / 4500), bcd(frames / 75 % 60), bcd(frames % 75)]
 }
 

@@ -30,7 +30,16 @@ struct Slot {
     identity: [u8; 20],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DiscRegion {
+    Any,
+    IfKnown(Region),
+    Require(Region),
+}
+
 pub(crate) struct Disks {
+    console: Console,
+    region: DiscRegion,
     policy: DiscPolicy,
     paths: Vec<Option<Slot>>,
     index: Option<usize>,
@@ -48,12 +57,16 @@ fn mounted_reader(disc: Disc<File>) -> Arc<Mutex<Disc<File>>> {
 
 impl Disks {
     pub(super) fn new(
+        console: Console,
+        region: DiscRegion,
         path: CString,
         disc: Disc<File>,
         policy: DiscPolicy,
         identity: [u8; 20],
     ) -> Self {
         Self {
+            console,
+            region,
             policy,
             paths: vec![Some(Slot { path, identity })],
             index: Some(0),
@@ -62,14 +75,9 @@ impl Disks {
         }
     }
 
-    pub(super) fn append_images(
-        &mut self,
-        vfs: FrontendVfs,
-        paths: &[CString],
-        bios: Option<Region>,
-    ) -> Option<()> {
+    pub(super) fn append_images(&mut self, vfs: FrontendVfs, paths: &[CString]) -> Option<()> {
         for path in paths {
-            let (_, _, identity) = verify(vfs, path, bios, self.policy)?;
+            let (_, _, identity, _) = verify(vfs, path, self.region, self.policy, self.console)?;
             self.paths.push(Some(Slot {
                 path: path.clone(),
                 identity,
@@ -110,7 +118,7 @@ pub(super) fn territory(
 }
 
 /// Normalize identity across container formats and frontend paths. Hash the CD
-/// layout, primary descriptor, and up to one PS1 RAM image of the boot file.
+/// layout, primary descriptor, and a RAM-sized prefix of the boot file.
 pub(super) fn fingerprint(
     disc: &mut Disc<File>,
     record: &obelisk_media::BootRecord,
@@ -127,7 +135,11 @@ pub(super) fn fingerprint(
     let mut sector = [0; 2048];
     disc.read_user_sector(16, &mut sector).ok()?;
     parts.extend_from_slice(&emu_common::sha1(&sector));
-    let length = (record.executable_bytes as usize).min(RAM_SIZE + 2048);
+    let limit = match record.console {
+        Console::Ps1 => RAM_SIZE + 2048,
+        Console::Ps2 => ps2::RAM_SIZE,
+    };
+    let length = (record.executable_bytes as usize).min(limit);
     for offset in (0..length).step_by(2048) {
         disc.read_user_sector(record.executable_lba + (offset / 2048) as u32, &mut sector)
             .ok()?;
@@ -136,29 +148,43 @@ pub(super) fn fingerprint(
     Some(emu_common::sha1(&parts))
 }
 
+type VerifiedDisc = (
+    Disc<File>,
+    Option<Region>,
+    [u8; 20],
+    Option<obelisk_media::DiscSerial>,
+);
+
 fn verify(
     vfs: FrontendVfs,
     path: &CStr,
-    bios: Option<Region>,
+    bios: DiscRegion,
     policy: DiscPolicy,
-) -> Option<(Disc<File>, Option<Region>, [u8; 20])> {
+    console: Console,
+) -> Option<VerifiedDisc> {
     let Content::Disc(mut disc) = policy.open(&vfs, path).ok()? else {
         return None;
     };
     let record = policy.boot_record(&mut disc).ok()?;
-    if record.console != Console::Ps1 {
+    if record.console != console {
         return None;
     }
-    let region = territory(&mut disc, record.region)?;
-    if bios.is_some() && bios != region {
-        return None;
+    let region = if console == Console::Ps2 {
+        record.region
+    } else {
+        territory(&mut disc, record.region)?
+    };
+    match bios {
+        DiscRegion::Require(r) if region != Some(r) => return None,
+        DiscRegion::IfKnown(r) if region.is_some_and(|actual| actual != r) => return None,
+        _ => {}
     }
     let identity = fingerprint(&mut disc, &record)?;
-    Some((disc, region, identity))
+    Some((disc, region, identity, record.serial))
 }
 
 fn session() -> Option<Arc<Session>> {
-    runtime().ps1.clone()
+    runtime().session.clone()
 }
 
 extern "C" fn ejected() -> bool {
@@ -215,19 +241,19 @@ extern "C" fn add() -> bool {
 unsafe extern "C" fn replace(index: u32, info: *const RetroGameInfo) -> bool {
     let (s, vfs) = {
         let rt = runtime();
-        (rt.ps1.clone(), rt.vfs)
+        (rt.session.clone(), rt.vfs)
     };
     let (Some(s), Some(vfs)) = (s, vfs) else {
         return false;
     };
     let index = index as usize;
-    let (token, bios, policy) = {
+    let (token, bios, policy, console) = {
         let guest = s.guest();
         let Some(d) = &guest.disks else { return false };
         if !d.ejected || index >= d.paths.len() {
             return false;
         }
-        (s.generation(), guest.machine.firmware_region(), d.policy)
+        (s.generation(), d.region, d.policy, d.console)
     };
     let replacement = if let Some(info) = unsafe { info.as_ref() } {
         if info.path.is_null() {
@@ -237,7 +263,7 @@ unsafe extern "C" fn replace(index: u32, info: *const RetroGameInfo) -> bool {
         if path.is_empty() || path.to_bytes().len() > 16 * 1024 {
             return false;
         }
-        let Some((_, _, identity)) = verify(vfs, path, bios, policy) else {
+        let Some((_, _, identity, _)) = verify(vfs, path, bios, policy, console) else {
             return false;
         };
         Some(Slot {
@@ -269,7 +295,7 @@ unsafe extern "C" fn replace(index: u32, info: *const RetroGameInfo) -> bool {
 extern "C" fn set_ejected(open: bool) -> bool {
     let (s, vfs) = {
         let rt = runtime();
-        (rt.ps1.clone(), rt.vfs)
+        (rt.session.clone(), rt.vfs)
     };
     let (Some(s), Some(vfs)) = (s, vfs) else {
         return false;
@@ -284,23 +310,28 @@ extern "C" fn set_ejected(open: bool) -> bool {
     if open {
         d.ejected = true;
         let old = d.reader.take();
-        let io = &mut guest.machine.bus.io;
-        io.cdrom.eject();
-        io.latch_cdrom_irq();
+        match &mut guest.machine {
+            GuestMachine::Ps1(m) => {
+                m.bus.io.cdrom.eject();
+                m.bus.io.latch_cdrom_irq()
+            }
+            GuestMachine::Ps2(m) => m.mount(ps2::Medium::EMPTY),
+        }
         s.cancel_frame();
         drop(guest);
         drop(old);
         return true;
     }
     let policy = d.policy;
+    let console = d.console;
     let path = d
         .index
         .and_then(|i| d.paths[i].as_ref().map(|slot| slot.path.clone()));
     let token = s.generation();
-    let bios = guest.machine.firmware_region();
+    let bios = d.region;
     drop(guest);
     let image = if let Some(path) = path {
-        let Some(image) = verify(vfs, &path, bios, policy) else {
+        let Some(image) = verify(vfs, &path, bios, policy, console) else {
             return false;
         };
         Some(image)
@@ -311,17 +342,27 @@ extern "C" fn set_ejected(open: bool) -> bool {
     if s.generation() != token {
         return false;
     }
-    let tray = image
-        .as_ref()
-        .map(|(disc, region, _)| (disc.toc().clone(), *region));
-    guest.machine.bus.io.cdrom.close(tray);
+    match &mut guest.machine {
+        GuestMachine::Ps1(m) => m.bus.io.cdrom.close(
+            image
+                .as_ref()
+                .map(|(disc, region, _, _)| (disc.toc().clone(), *region)),
+        ),
+        GuestMachine::Ps2(m) => m.mount(
+            image
+                .as_ref()
+                .map_or(ps2::Medium::EMPTY, |(disc, _, _, serial)| {
+                    ps2::Medium::for_disc(disc, *serial)
+                }),
+        ),
+    }
     let d = guest.disks.as_mut().expect("disc session");
-    if let (Some((_, _, identity)), Some(slot)) =
+    if let (Some((_, _, identity, _)), Some(slot)) =
         (&image, d.index.and_then(|i| d.paths[i].as_mut()))
     {
         slot.identity = *identity;
     }
-    d.reader = image.map(|(disc, _, _)| mounted_reader(disc));
+    d.reader = image.map(|(disc, _, _, _)| mounted_reader(disc));
     d.ejected = false;
     s.cancel_frame();
     true

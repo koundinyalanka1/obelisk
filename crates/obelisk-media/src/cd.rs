@@ -147,6 +147,14 @@ impl DiscToc {
 }
 
 impl<F: super::ReadAt> super::Disc<F> {
+    /// Whether the medium is a DVD. Flat images carry no media tag, so a
+    /// cooked image is a DVD when it has a UDF bridge or outgrows a CD.
+    pub fn dvd(&self) -> bool {
+        match &self.0 {
+            super::Format::Track(t) => t.dvd,
+            super::Format::Chd(c) => c.dvd(),
+        }
+    }
     pub fn toc(&self) -> &DiscToc {
         match &self.0 {
             super::Format::Track(t) => &t.toc,
@@ -193,23 +201,37 @@ pub enum Region {
     Europe,
 }
 
+pub type DiscSerial = ([u8; 4], u32);
+
+/// Parse a standard Sony catalog basename (e.g. `SLES_038.07` or `PBPX_952.01`)
+/// into its uppercase four-letter prefix and five-digit number.
+pub fn parse_serial(name: &[u8]) -> Option<DiscSerial> {
+    let name: &[u8; 11] = name.try_into().ok()?;
+    if name[4] != b'_'
+        || !name[..4].iter().all(u8::is_ascii_alphabetic)
+        || name[8] != b'.'
+        || !name[5..8].iter().chain(&name[9..]).all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut letters: [u8; 4] = name[..4].try_into().ok()?;
+    letters.make_ascii_uppercase();
+    let number = name[5..8]
+        .iter()
+        .chain(&name[9..])
+        .fold(0u32, |acc, &d| acc * 10 + u32::from(d - b'0'));
+    Some((letters, number))
+}
+
 impl Region {
     /// Sony's product code in a boot path (e.g. SLES_038.07). Callers verify
-    /// that SYSTEM.CNF actually names a readable PS-X EXE before using it.
+    /// that SYSTEM.CNF actually names a readable executable before using it.
     pub(super) fn from_boot_name(name: &[u8]) -> Option<Self> {
-        let name: &[u8; 11] = name.try_into().ok()?;
-        if name[4] != b'_'
-            || name[8] != b'.'
-            || !name[5..8].iter().chain(&name[9..]).all(u8::is_ascii_digit)
-        {
-            return None;
-        }
-        let mut code: [u8; 4] = name[..4].try_into().ok()?;
-        code.make_ascii_uppercase();
+        let (code, _) = parse_serial(name)?;
         match &code {
             b"SCUS" | b"SLUS" => Some(Self::NorthAmerica),
             b"SCES" | b"SLES" => Some(Self::Europe),
-            b"SCPS" | b"SLPS" | b"SLPM" => Some(Self::Japan),
+            b"SCPS" | b"SLPS" | b"SLPM" | b"PAPX" | b"PBPX" => Some(Self::Japan),
             _ => None,
         }
     }

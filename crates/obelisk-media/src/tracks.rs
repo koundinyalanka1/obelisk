@@ -23,10 +23,11 @@ pub(super) struct Track<F: ReadAt> {
     files: Vec<F>,
     data_file: usize,
     audio: Vec<AudioExtent>,
-    mode: Mode,
+    pub(super) mode: Mode,
     byte_start: u64,
     count: u32,
     pub(super) toc: crate::DiscToc,
+    pub(super) dvd: bool,
 }
 
 impl<F: ReadAt> Track<F> {
@@ -58,6 +59,7 @@ impl<F: ReadAt> Track<F> {
             byte_start: first.checked_mul(stride).ok_or(MediaError::Limit)?,
             count,
             toc: crate::DiscToc::single(count),
+            dvd: false,
         })
     }
 
@@ -175,6 +177,24 @@ fn cooked_signature<F: ReadAt>(file: &mut F) -> MediaResult<bool> {
     Ok(matches!(header[0], 0..=3 | 255) && &header[1..6] == b"CD001" && header[6] == 1)
 }
 
+/// DVD-ROM media carry a UDF volume recognition sequence after the ISO 9660
+/// descriptors, and PS2 firmware relies on that bridge layout. A cooked image
+/// without one is a CD unless it holds more than a 99-minute CD can.
+fn dvd_layout<F: ReadAt>(file: &mut F, frames: u64) -> MediaResult<bool> {
+    const CD_FRAMES: u64 = 99 * 60 * 75;
+    if frames > CD_FRAMES {
+        return Ok(true);
+    }
+    let mut id = [0; 6];
+    for lba in 17..frames.min(32) {
+        file.read_exact_at(lba * SECTOR_SIZE as u64, &mut id)?;
+        if matches!(&id[1..], b"NSR02" | b"NSR03") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn open<S: Source>(
     fs: &S,
     path: &CStr,
@@ -200,5 +220,8 @@ pub(super) fn open<S: Source>(
         (Some(Err(error)), false) => return Err(error),
         (None, false) => return cue::open(fs, path, file, prefix),
     };
-    Track::window(file, mode, 0, frames)
+    let dvd = mode == Mode::Cooked && dvd_layout(&mut file, frames)?;
+    let mut track = Track::window(file, mode, 0, frames)?;
+    track.dvd = dvd;
+    Ok(track)
 }

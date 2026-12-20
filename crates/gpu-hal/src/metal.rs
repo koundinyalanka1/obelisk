@@ -44,6 +44,7 @@ unsafe extern "C" {
         shuffle_prefix: *const c_char,
         scratch_bytes: usize,
         cache_bytes: usize,
+        gs_bytes: usize,
     ) -> *mut c_void;
     fn ob_metal_now() -> u64;
     fn ob_metal_take_draw(objects: *mut c_void) -> *mut c_void;
@@ -136,6 +137,8 @@ impl Drop for ScanSample {
 }
 
 pub struct Scanout {
+    gs: bool,
+    gs_submission: crate::gs::Submission,
     staged_ns: u64,
     queued_ns: u64,
     staged_sample: ScanSample,
@@ -161,11 +164,25 @@ impl Scanout {
     /// # Safety
     /// The frontend must implement the negotiated RetroPal Metal contract.
     pub unsafe fn new(presenter: Presenter, profile: bool) -> Option<Self> {
-        let shader = CString::new(concat!(
-            include_str!("metal/fullscreen.metal"),
-            "\n",
-            include_str!(concat!(env!("OUT_DIR"), "/scanout.metal"))
-        ))
+        unsafe { Self::for_console(presenter, profile, false) }
+    }
+
+    /// # Safety
+    /// The frontend must implement the negotiated RetroPal Metal contract.
+    pub unsafe fn for_console(presenter: Presenter, profile: bool, gs: bool) -> Option<Self> {
+        let shader = CString::new(if gs {
+            concat!(
+                include_str!("metal/fullscreen.metal"),
+                "\n",
+                include_str!(concat!(env!("OUT_DIR"), "/gs_scanout.metal"))
+            )
+        } else {
+            concat!(
+                include_str!("metal/fullscreen.metal"),
+                "\n",
+                include_str!(concat!(env!("OUT_DIR"), "/scanout.metal"))
+            )
+        })
         .ok()?;
         #[cfg(not(feature = "gpu-timing"))]
         let serial = include_str!(concat!(env!("OUT_DIR"), "/raster.metal"));
@@ -173,10 +190,20 @@ impl Scanout {
         let serial = include_str!(concat!(env!("OUT_DIR"), "/geometry_serial.metal"));
         #[cfg(all(feature = "gpu-timing", not(feature = "geometry-timing")))]
         let serial = include_str!(concat!(env!("OUT_DIR"), "/timing_serial.metal"));
-        let raster = CString::new(serial).ok()?;
+        let raster = CString::new(if gs {
+            include_str!(concat!(env!("OUT_DIR"), "/gs_draw.metal"))
+        } else {
+            serial
+        })
+        .ok()?;
         let parallel_draw =
             CString::new(include_str!(concat!(env!("OUT_DIR"), "/draw.metal"))).ok()?;
-        let fill = CString::new(include_str!(concat!(env!("OUT_DIR"), "/fill.metal"))).ok()?;
+        let fill = CString::new(if gs {
+            include_str!(concat!(env!("OUT_DIR"), "/gs_bin.metal"))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/fill.metal"))
+        })
+        .ok()?;
         let copy = CString::new(include_str!(concat!(env!("OUT_DIR"), "/copy.metal"))).ok()?;
         #[cfg(feature = "geometry-timing")]
         let timing = [
@@ -232,15 +259,24 @@ impl Scanout {
         #[cfg(not(feature = "gpu-timing"))]
         let (timing_ptr, scratch_bytes) = (core::ptr::null(), 0);
         Some(Self {
+            gs,
+            gs_submission: Default::default(),
             cache_live: false,
             encoding_failed: false,
             objects: NonNull::new(unsafe {
                 ob_metal_create(
                     shader.as_ptr(),
-                    concat!(
-                        include_str!(concat!(env!("OUT_DIR"), "/scanout_pair.metal")),
-                        "\0"
-                    )
+                    if gs {
+                        concat!(
+                            include_str!(concat!(env!("OUT_DIR"), "/gs_scanout_pair.metal")),
+                            "\0"
+                        )
+                    } else {
+                        concat!(
+                            include_str!(concat!(env!("OUT_DIR"), "/scanout_pair.metal")),
+                            "\0"
+                        )
+                    }
                     .as_ptr()
                     .cast(),
                     raster.as_ptr(),
@@ -257,6 +293,7 @@ impl Scanout {
                     } else {
                         0
                     },
+                    if gs { crate::gs::GS_BUFFER_SIZE } else { 0 },
                 )
             })?,
             presenter,
@@ -286,6 +323,27 @@ impl Scanout {
             && batch.queued_upload_runs().is_some()
     }
 
+    pub fn stage_gs(&mut self, gs: &mut crate::gs::Reference) -> bool {
+        if !self.gs || self.encoding_failed {
+            return false;
+        }
+        self.drain_scans();
+        self.gs_submission
+            .stage(gs, self.field == 0, |offset, src| {
+                assert!(offset + src.len() <= crate::gs::GS_BUFFER_SIZE);
+                unsafe {
+                    ob_metal_stage(
+                        self.objects.as_ptr(),
+                        src.as_ptr().cast(),
+                        offset,
+                        src.len(),
+                    )
+                }
+            });
+        self.field += 1;
+        true
+    }
+
     pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> bool {
         if !self.stage_uploads(vram, uploads) {
             return false;
@@ -307,6 +365,9 @@ impl Scanout {
     }
 
     fn stage_uploads(&mut self, vram: &[u16], uploads: &mut Batch) -> bool {
+        if self.gs {
+            return false;
+        }
         if self.encoding_failed {
             return false;
         }
@@ -465,6 +526,12 @@ impl Scanout {
             return false;
         }
         let mut command = core::ptr::null_mut();
+        let mut display = display;
+        if self.gs {
+            // Only PS1 uses word zero for a display offset.
+            let [x, y] = self.gs_submission.grid;
+            display[0] = x | (y << 16);
+        }
         let mut frame = Frame {
             objects: self.objects,
             display,
@@ -504,6 +571,9 @@ impl Scanout {
             // submit. Release without waiting on an uncommitted command.
             self.record_scan(unsafe { ob_metal_finished_duration(command) });
         }
+        if self.gs && ok {
+            self.gs_submission.commit();
+        }
         ok
     }
 }
@@ -533,6 +603,9 @@ impl Scanout {
         vram: &[u16],
         batch: &mut crate::raster::Batch,
     ) -> Option<core::ops::Range<usize>> {
+        if self.gs {
+            return None;
+        }
         if self.encoding_failed || vram.len() != 1024 * 512 {
             return None;
         }

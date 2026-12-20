@@ -1,0 +1,535 @@
+//! Vector arithmetic shared by COP2 macro mode and microprogram execution.
+//! Micro addresses count instruction pairs, data addresses count quadwords.
+use crate::float::{pack, sqrt, unpack};
+use emu_common::state::{InvalidState, Result as StateResult, State, Stream};
+
+pub type Vu0 = VuCore<4096, 4096>;
+pub type Vu1 = VuCore<16384, 16384>;
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    mac: u16,
+    status: u16,
+    clip: u32,
+}
+emu_common::state_fields!(Flags, mac, status, clip);
+
+pub struct VuCore<const C: usize, const D: usize> {
+    pub code: [u8; C],
+    pub data: [u8; D],
+    pub vf: [[u32; 4]; 32],
+    pub vi: [u16; 16],
+    pub acc: [u32; 4],
+    pub q: u32,
+    pub i: u32,
+    pub p: u32,
+    pub r: u32,
+    pub mac: u16,
+    pub status: u16,
+    pub clip: u32,
+    pub running: bool,
+    pub pc: u16,
+    cmsar0: u16,
+    pub top: u16,
+    pub itop: u16,
+    branch: Option<u16>,
+    end: bool,
+    division: Option<(u8, u32)>,
+    // The lower flag checks see the result from four cycles earlier.
+    flag_pipe: [Flags; 3],
+    m_bit: bool,
+}
+impl<const C: usize, const D: usize> State for VuCore<C, D> {
+    fn state(&mut self, s: &mut Stream<'_>) -> StateResult {
+        s.bytes(&mut self.code)?;
+        s.bytes(&mut self.data)?;
+        self.vf.state(s)?;
+        self.vi.state(s)?;
+        self.acc.state(s)?;
+        self.q.state(s)?;
+        self.i.state(s)?;
+        self.p.state(s)?;
+        self.r.state(s)?;
+        self.mac.state(s)?;
+        self.status.state(s)?;
+        self.clip.state(s)?;
+        self.running.state(s)?;
+        self.pc.state(s)?;
+        self.cmsar0.state(s)?;
+        self.top.state(s)?;
+        self.itop.state(s)?;
+        self.branch.state(s)?;
+        self.end.state(s)?;
+        self.division.state(s)?;
+        if self.running {
+            self.flag_pipe.state(s)?;
+            self.m_bit.state(s)?;
+        }
+        if self.vi[0] != 0 || self.vf[0] != ZERO {
+            return Err(InvalidState);
+        }
+        Ok(())
+    }
+}
+const ZERO: [u32; 4] = [0, 0, 0, 0x3f800000];
+impl<const C: usize, const D: usize> Default for VuCore<C, D> {
+    fn default() -> Self {
+        let mut vf = [[0; 4]; 32];
+        vf[0] = ZERO;
+        Self {
+            code: [0; C],
+            data: [0; D],
+            vf,
+            vi: [0; 16],
+            acc: [0; 4],
+            q: 0,
+            i: 0,
+            p: 0,
+            r: ZERO[3],
+            mac: 0,
+            status: 0,
+            clip: 0,
+            running: false,
+            pc: 0,
+            cmsar0: 0,
+            top: 0,
+            itop: 0,
+            branch: None,
+            end: false,
+            division: None,
+            flag_pipe: [Flags::default(); 3],
+            m_bit: false,
+        }
+    }
+}
+
+impl<const C: usize, const D: usize> VuCore<C, D> {
+    fn flags(&self) -> Flags {
+        Flags {
+            mac: self.mac,
+            status: self.status,
+            clip: self.clip,
+        }
+    }
+    pub fn start(&mut self, pc: u16) {
+        // A stopped microprogram has drained the flag pipeline.
+        self.flag_pipe = [self.flags(); 3];
+        self.m_bit = false;
+        self.pc = pc;
+        self.running = true;
+        self.end = false;
+        self.branch = None;
+    }
+    pub fn vector(&self, r: usize) -> u128 {
+        self.vf[r]
+            .iter()
+            .rev()
+            .fold(0, |acc, x| acc << 32 | *x as u128)
+    }
+    pub fn set_vector(&mut self, r: usize, v: u128) {
+        if r != 0 {
+            self.vf[r] = core::array::from_fn(|j| (v >> (32 * j)) as u32)
+        }
+    }
+    pub fn control(&self, r: usize) -> u32 {
+        match r {
+            0..=15 => self.vi[r] as u32,
+            16 => self.status as u32,
+            17 => self.mac as u32,
+            18 => self.clip,
+            20 => self.r,
+            21 => self.i,
+            22 => self.q,
+            26 => self.pc as u32,
+            27 => self.cmsar0 as u32,
+            29 => self.running as u32,
+            _ => 0,
+        }
+    }
+    pub fn set_control(&mut self, r: usize, v: u32) {
+        match r {
+            1..=15 => self.vi[r] = v as u16,
+            16 => self.status = v as u16,
+            18 => self.clip = v & 0xffffff,
+            20 => self.r = v & 0x7fffff | ZERO[3],
+            21 => self.i = v,
+            22 => self.q = v,
+            // CTC2 to CMSAR0 only selects the entry point. VCALLMSR
+            // launches it independently of the stopped micro PC (TPC).
+            27 => self.cmsar0 = v as u16,
+            _ => (),
+        }
+    }
+    /// A VCALLMS occupies the execution unit. Interlocked writes can
+    /// proceed early when a microinstruction grants access with M.
+    pub(crate) fn interlocked(&self, word: u32) -> bool {
+        self.running
+            && match word >> 21 & 31 {
+                1 | 2 => word & 1 != 0,                // QMFC2.I, CFC2.I
+                5 | 6 => word & 1 != 0 && !self.m_bit, // QMTC2.I, CTC2.I
+                16..=31 => true,                       // Macro arithmetic or another launch
+                _ => false,
+            }
+    }
+    pub fn macro_op(&mut self, w: u32) -> Result<(), u8> {
+        match w & 63 {
+            0x38 => self.start((w >> 6 & 0x7fff) as u16),
+            0x39 => self.start(self.cmsar0),
+            0x30..=0x35 => {
+                self.lower(w & 0x1ffffff | 0x80000000, self.flags())?;
+            }
+            60..=63 if special(w) >= 0x30 => {
+                self.lower(w & 0x1ffffff | 0x80000000, self.flags())?;
+                if let Some((_, q)) = self.division.take() {
+                    self.q = q
+                }
+            }
+            _ => self.upper(w)?,
+        }
+        self.vi[0] = 0;
+        self.vf[0] = ZERO;
+        Ok(())
+    }
+    fn upper(&mut self, w: u32) -> Result<(), u8> {
+        let s = self.vf[(w >> 11 & 31) as usize];
+        let t = (w >> 16 & 31) as usize;
+        let b = self.vf[t];
+        let op = w & 63;
+        let sub = special(w);
+        let mut d = (w >> 6 & 31) as usize;
+        let mut acc = false;
+        let mut f = op;
+        if op >= 60 {
+            match sub {
+                0x2f => return Ok(()),
+                0x1f => {
+                    let z = unpack(b[3]).abs();
+                    let mut flags = 0;
+                    for (l, x) in s[..3].iter().enumerate() {
+                        let a = unpack(*x);
+                        flags |= (u32::from(a > z) | u32::from(a < -z) << 1) << (l * 2)
+                    }
+                    self.clip = (self.clip << 6 | flags) & 0xffffff;
+                    return Ok(());
+                }
+                0x10..=0x17 | 0x1d => d = t,
+                _ => {
+                    acc = true;
+                    f = sub
+                }
+            }
+        }
+        let mut mac = 0;
+        for lane in 0..4 {
+            if w & (1 << (24 - lane)) == 0 {
+                continue;
+            }
+            let a = unpack(s[lane]);
+            let y = match f {
+                0..=0x1b => unpack(b[(f & 3) as usize]),
+                0x1c | 0x20 | 0x21 | 0x24 | 0x25 => unpack(self.q),
+                0x1d..=0x1f | 0x22 | 0x23 | 0x26 | 0x27 => unpack(self.i),
+                _ => unpack(b[lane]),
+            };
+            let old = unpack(self.acc[lane]);
+            let value = if op >= 60 && !acc {
+                let scale = (1u32 << [0, 4, 12, 15][(sub & 3) as usize]) as f64;
+                match sub {
+                    0x10..=0x13 => pack(s[lane] as i32 as f64 / scale),
+                    0x14..=0x17 => (a * scale) as i32 as u32,
+                    _ => s[lane] & 0x7fffffff,
+                }
+            } else {
+                let v = match f {
+                    0..=3 | 0x20 | 0x22 | 0x28 => a + y,
+                    4..=7 | 0x24 | 0x26 | 0x2c => a - y,
+                    8..=11 | 0x21 | 0x23 | 0x29 => old + a * y,
+                    12..=15 | 0x25 | 0x27 | 0x2d => old - a * y,
+                    0x10..=0x13 | 0x1d | 0x2b => a.max(y),
+                    0x14..=0x17 | 0x1f | 0x2f => a.min(y),
+                    0x18..=0x1c | 0x1e | 0x2a => a * y,
+                    0x2e => {
+                        let p = unpack(s[(lane + 1) % 3]) * unpack(b[(lane + 2) % 3]);
+                        if acc { p } else { old - p }
+                    }
+                    _ => return Err(10),
+                };
+                let bits = pack(v);
+                let flags = u16::from(bits << 1 == 0)
+                    | ((bits >> 31) as u16) << 4
+                    | u16::from(v != 0. && bits << 1 == 0) << 8
+                    | u16::from(v.abs() > unpack(0x7fffffff)) << 12;
+                mac |= flags << (3 - lane);
+                bits
+            };
+            if acc {
+                self.acc[lane] = value
+            } else if d != 0 {
+                self.vf[d][lane] = value
+            }
+        }
+        // Conversions, ABS, MAX and MINI leave MAC and STATUS intact.
+        if op >= 60 && !acc || matches!(f, 0x10..=0x17 | 0x1d | 0x1f | 0x2b | 0x2f) {
+            return Ok(());
+        }
+        self.mac = mac;
+        let flags = (0..4).fold(0, |a, i| a | (u16::from((mac >> (i * 4)) & 15 != 0) << i));
+        self.status = (self.status & !15) | flags | (flags << 6);
+        Ok(())
+    }
+    pub fn quad(&self, n: u16) -> u128 {
+        let addr = n as usize * 16 % D;
+        u128::from_le_bytes(self.data[addr..addr + 16].try_into().unwrap())
+    }
+    fn lower(&mut self, w: u32, visible: Flags) -> Result<Option<u16>, u8> {
+        let op = w >> 25;
+        let s = (w >> 11 & 31) as usize;
+        let t = (w >> 16 & 31) as usize;
+        let d = (w >> 6 & 15) as usize;
+        let a = self.vi[s & 15];
+        let b = self.vi[t & 15];
+        let imm = ((w << 21) as i32 >> 21) as u16;
+        let sub = special(w);
+        let ext = op == 0x40 && w & 63 >= 60;
+        let lanes = w >> 21 & 15;
+        let fs = (w >> 21 & 3) as usize;
+        let ft = (w >> 23 & 3) as usize;
+        if op <= 1 || ext && (0x34..=0x37).contains(&sub) {
+            let store = if ext { sub & 1 != 0 } else { op & 1 != 0 };
+            let base = if store { t } else { s } & 15;
+            let reg = if store { s } else { t };
+            let addr = if ext {
+                if sub >= 0x36 {
+                    self.vi[base] = self.vi[base].wrapping_sub(1)
+                }
+                let pos = self.vi[base];
+                if sub < 0x36 {
+                    self.vi[base] = pos.wrapping_add(1)
+                }
+                pos
+            } else {
+                self.vi[base].wrapping_add(imm)
+            };
+            for l in 0..4 {
+                if lanes & (8 >> l) == 0 {
+                    continue;
+                }
+                let i = addr as usize * 16 % D + 4 * l;
+                let word = &mut self.data[i..i + 4];
+                if store {
+                    word.copy_from_slice(&self.vf[reg][l].to_le_bytes())
+                } else {
+                    self.vf[reg][l] = u32::from_le_bytes(word.try_into().unwrap())
+                }
+            }
+        } else if matches!(op, 4 | 5) || ext && matches!(sub, 0x3e | 0x3f) {
+            for l in 0..4 {
+                if lanes & (8 >> l) == 0 {
+                    continue;
+                }
+                let i = a.wrapping_add(if ext { 0 } else { imm }) as usize * 16 % D + 4 * l;
+                if op == 5 || ext && sub == 0x3f {
+                    self.data[i..i + 4].copy_from_slice(&(b as u32).to_le_bytes())
+                } else {
+                    self.vi[t & 15] = u16::from_le_bytes([self.data[i], self.data[i + 1]])
+                }
+            }
+        } else if ext {
+            match sub {
+                0x30 | 0x31 | 0x3d | 0x40 | 0x41 | 0x64 => {
+                    if sub == 0x40 {
+                        self.r = ZERO[3]
+                            | ((self.r << 1 | ((self.r >> 4 ^ self.r >> 22) & 1)) & 0x7fffff)
+                    }
+                    let src = self.vf[s];
+                    for l in 0..4 {
+                        if lanes & (8 >> l) != 0 {
+                            self.vf[t][l] = match sub {
+                                0x30 => src[l],
+                                0x31 => src[(l + 1) & 3],
+                                0x3d => a as i16 as u32,
+                                0x64 => self.p,
+                                _ => self.r,
+                            }
+                        }
+                    }
+                }
+                0x38..=0x3a => {
+                    let x = unpack(self.vf[s][fs]);
+                    let y = unpack(self.vf[t][ft]);
+                    let q = match sub {
+                        0x38 => x / y,
+                        0x39 => sqrt(y),
+                        _ => x / sqrt(y),
+                    };
+                    self.division = Some((if sub == 0x3a { 13 } else { 7 }, pack(q)))
+                }
+                0x3b => (),
+                0x3c => self.vi[t & 15] = self.vf[s][fs] as u16,
+                0x42 | 0x43 => {
+                    self.r = ZERO[3]
+                        | ((self.vf[s][fs] ^ if sub == 0x43 { self.r } else { 0 }) & 0x7fffff)
+                }
+                0x68 => self.vi[t & 15] = self.top,
+                0x69 => self.vi[t & 15] = self.itop,
+                0x6c => return Ok(Some(a)),
+                0x70..=0x73 | 0x76 | 0x78..=0x7b => {
+                    let v = self.vf[s].map(unpack);
+                    let sum = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    self.p = pack(match sub {
+                        0x70 => sum,
+                        0x71 => 1. / sum,
+                        0x72 => sqrt(sum),
+                        0x73 => 1. / sqrt(sum),
+                        0x76 => v.iter().sum(),
+                        0x78 => sqrt(v[fs]),
+                        0x79 => 1. / sqrt(v[fs]),
+                        0x7a => 1. / v[fs],
+                        _ => unpack(self.p),
+                    })
+                }
+                _ => return Err(10),
+            }
+        } else {
+            match op {
+                8 | 9 => {
+                    let n = ((w >> 10 & 0x7800) | (w & 2047)) as u16;
+                    self.vi[t & 15] = if op == 8 {
+                        a.wrapping_add(n)
+                    } else {
+                        a.wrapping_sub(n)
+                    }
+                }
+                0x10 => self.vi[1] = u16::from(visible.clip == w & 0xffffff),
+                0x11 => self.clip = w & 0xffffff,
+                0x12 => self.vi[1] = u16::from(visible.clip & w & 0xffffff != 0),
+                0x13 => self.vi[1] = u16::from((visible.clip | w) & 0xffffff == 0xffffff),
+                0x14..=0x17 => {
+                    // VU User's Manual pp. 152–155. Imm12 is split across
+                    // bit 21 and bits 10..0. FSSET updates only DS..ZS.
+                    let mask = ((w >> 10 & 0x800) | (w & 0x7ff)) as u16;
+                    let flags = visible.status & 0xfff;
+                    match op {
+                        0x14 => self.vi[t & 15] = u16::from(flags == mask),
+                        0x15 => self.status = (self.status & 63) | (mask & 0xfc0),
+                        0x16 => self.vi[t & 15] = flags & mask,
+                        _ => self.vi[t & 15] = flags | mask,
+                    }
+                }
+                0x18 => self.vi[t & 15] = u16::from(a == visible.mac),
+                0x1a => self.vi[t & 15] = a & visible.mac,
+                0x1b => self.vi[t & 15] = a | visible.mac,
+                0x1c => self.vi[t & 15] = visible.clip as u16 & 4095,
+                0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c..=0x2f => {
+                    let take = match op {
+                        0x28 => a == b,
+                        0x29 => a != b,
+                        0x2c => (a as i16) < 0,
+                        0x2d => (a as i16) > 0,
+                        0x2e => (a as i16) <= 0,
+                        0x2f => (a as i16) >= 0,
+                        _ => true,
+                    };
+                    if op == 0x21 || op == 0x25 {
+                        self.vi[t & 15] = self.pc.wrapping_add(1)
+                    }
+                    if take {
+                        self.branch = Some(if matches!(op, 0x24 | 0x25) {
+                            a
+                        } else {
+                            self.pc.wrapping_add(imm)
+                        })
+                    }
+                }
+                0x40 => match w & 63 {
+                    0x30 => self.vi[d] = a.wrapping_add(b),
+                    0x31 => self.vi[d] = a.wrapping_sub(b),
+                    0x32 => self.vi[t & 15] = a.wrapping_add(((w << 21) as i32 >> 27) as u16),
+                    0x34 => self.vi[d] = a & b,
+                    0x35 => self.vi[d] = a | b,
+                    _ => return Err(10),
+                },
+                _ => return Err(10),
+            }
+        }
+        Ok(None)
+    }
+    /// A busy PATH1 blocks another kick, while ordinary microinstructions
+    /// may run alongside the current transfer. An immediate is not an opcode.
+    pub fn next_is_kick(&self) -> bool {
+        let at = self.pc as usize * 8 % C;
+        let lo = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+        self.code[at + 7] & 128 == 0 && lo >> 25 == 0x40 && lo & 0x7ff == 0x6fc
+    }
+    /// Returns an XGKICK data address to the board, which owns GIF arbitration.
+    pub fn step_scalar(&mut self) -> Result<Option<u16>, u8> {
+        if !self.running {
+            return Ok(None);
+        }
+        // Advance on WAITQ stalls too. At issue the newest result is
+        // from cycle N-1, so three more stages expose N-4 to the lower op.
+        let visible = self.flag_pipe[0];
+        self.flag_pipe.rotate_left(1);
+        self.flag_pipe[2] = self.flags();
+        let at = self.pc as usize * 8 % C;
+        let lo = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
+        let hi = u32::from_le_bytes(self.code[at + 4..at + 8].try_into().unwrap());
+        if let Some((n, q)) = self.division {
+            if n <= 1 {
+                self.q = q;
+                self.division = None
+            } else {
+                self.division = Some((n - 1, q));
+                if hi >> 31 == 0
+                    && lo >> 25 == 0x40
+                    && lo & 63 >= 60
+                    && (0x38..=0x3b).contains(&special(lo))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        self.m_bit = hi & (1 << 29) != 0;
+        let branch = self.branch.take();
+        self.pc = self.pc.wrapping_add(1);
+        let s = (hi >> 11 & 31) as usize;
+        let t = (hi >> 16 & 31) as usize;
+        let old = (self.vf[s], self.vf[t]);
+        let kick = if hi >> 31 == 0 {
+            self.lower(lo, visible)?
+        } else {
+            None
+        };
+        let after = (self.vf[s], self.vf[t]);
+        (self.vf[s], self.vf[t]) = old;
+        let lower_flags = self.flags();
+        self.upper(hi)?;
+        // An explicit flag setter takes priority over the paired upper op.
+        if hi >> 31 == 0 {
+            match lo >> 25 {
+                0x11 => self.clip = lower_flags.clip,
+                0x15 => self.status = lower_flags.status,
+                _ => (),
+            }
+        }
+        for (r, before, after) in [(s, old.0, after.0), (t, old.1, after.1)] {
+            if self.vf[r] == before {
+                self.vf[r] = after
+            }
+        }
+        if hi >> 31 != 0 {
+            self.i = lo
+        }
+        self.vi[0] = 0;
+        self.vf[0] = ZERO;
+        if let Some(pc) = branch {
+            self.pc = pc
+        }
+        self.pc %= (C / 8) as u16;
+        self.running = !self.end;
+        self.end = hi & (1 << 30) != 0;
+        Ok(kick)
+    }
+}
+fn special(w: u32) -> u32 {
+    (w >> 4 & 0x7c) | (w & 3)
+}

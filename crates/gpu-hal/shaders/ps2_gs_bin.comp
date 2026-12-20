@@ -1,0 +1,15 @@
+#version 450
+#include "ps2_gs_batch.glsl"
+// One bit per command in guest order. No atomics or cross-tile sorting.
+layout(local_size_x=32) in;
+void main() {
+    uvec2 lo=origin();
+    uint lane=gl_LocalInvocationIndex;
+    uint first=lane*32u, count=words[HEADER], bits=0u;
+    for(uint i=first;i<min(first+32u,count);i++) {
+        uint r=RECORDS+16u*i;
+        if (all(lessThan(xy(words[r]),lo+16u)) && all(greaterThan(xy(words[r+1u]),lo)))
+            bits|=1u<<(i-first);
+    }
+    words[tileStart()+lane]=bits;
+}

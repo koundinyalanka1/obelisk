@@ -3,7 +3,7 @@ use cpu_r3000a::BusFault;
 
 #[cfg(test)]
 mod tests;
-mod transform;
+pub(crate) mod transform;
 
 #[derive(Clone, Copy)]
 enum Command {

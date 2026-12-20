@@ -1,0 +1,673 @@
+//! EE DMA. Each service grant consumes at most one quadword or tag.
+//! An empty destination FIFO leaves the transfer live for the next turn.
+use super::Board;
+use emu_common::state_fields;
+#[derive(Default, Clone, Copy)]
+struct Channel {
+    regs: [u32; 9],
+    end: bool,
+    // Interleave burst count, or the deferred second VIF word of a
+    // source-chain tag. These two DMA modes are mutually exclusive.
+    burst: u32,
+    lane: u8,
+}
+const TAG_WORD: u8 = 4;
+state_fields!(Channel, regs, end, burst, lane; |c| c.lane <= TAG_WORD);
+pub(super) struct Dmac {
+    ch: [Channel; 10],
+    global: [u32; 7],
+    pub enable: u32,
+}
+impl Default for Dmac {
+    fn default() -> Self {
+        Self {
+            ch: Default::default(),
+            global: [0; 7],
+            enable: 0x1201,
+        }
+    }
+}
+state_fields!(Dmac, ch, global, enable);
+const BASES: [u32; 10] = [
+    0x8000, 0x9000, 0xa000, 0xb000, 0xb400, 0xc000, 0xc400, 0xc800, 0xd000, 0xd400,
+];
+impl Dmac {
+    // The two SPR channels use burst mode. Without cycle stealing
+    // the DMA master holds the bus until the transfer finishes.
+    pub fn spr_burst(&self) -> bool {
+        self.global[0] & 3 == 1
+            && self.enable & 65536 == 0
+            && (self.ch[8].regs[0] | self.ch[9].regs[0]) & 256 != 0
+    }
+    pub fn poll(&self, at: u32) -> Option<u32> {
+        match at {
+            0xe000 => Some(self.global[0]),
+            0xe010 => Some(self.global[1]),
+            _ => BASES
+                .iter()
+                .position(|&base| base == at)
+                .map(|n| self.ch[n].regs[0]),
+        }
+    }
+    pub fn active(&self, sif: &super::sif::Sif, ipu: &super::ipu::Ipu) -> bool {
+        self.global[0] & 1 != 0
+            && self.enable & 65536 == 0
+            && self.ch.iter().enumerate().any(|(n, c)| {
+                // Blocked payloads cannot advance inside a plain EE burst.
+                // A tag fetch, completion or the opposite IPU channel can
+                // still require a bus grant at the next half-rate tick.
+                if c.regs[0] & 256 == 0 {
+                    return false;
+                }
+                let payload = c.regs[2] != 0;
+                match n {
+                    3 if payload => !ipu.output_empty(),
+                    4 if payload => !ipu.input_full(),
+                    5 if payload || c.regs[0] & 12 == 4 && !c.end => !sif.to_ee.empty(),
+                    _ => true,
+                }
+            })
+    }
+    pub fn irq(&self) -> bool {
+        let status = self.global[1];
+        status & (status >> 16) & 0x7fff != 0 || status & 0x8000 != 0
+    }
+    pub fn condition(&self) -> bool {
+        self.global[1] & self.global[2] & 1023 == self.global[2] & 1023
+    }
+    pub fn reg(&mut self, at: u32, value: Option<u32>) -> u32 {
+        if (0xe000..0xe070).contains(&at) {
+            let i = (at - 0xe000) as usize / 16;
+            if let Some(v) = value {
+                let old = self.global[i];
+                self.global[i] = if i == 1 {
+                    (old & !(v & 65535)) ^ (v & 0xffff0000)
+                } else {
+                    v
+                }
+            }
+            return self.global[i];
+        }
+        let Some(n) = BASES.iter().position(|&base| at.wrapping_sub(base) < 0x90) else {
+            return 0;
+        };
+        let ch = &mut self.ch[n];
+        let i = (at - BASES[n]) as usize / 16;
+        if let Some(v) = value {
+            // Stopping a running chain clears STR but keeps the tag latched
+            // in CHCR. The IPU driver saves that tag after stopping DMA.
+            if i == 0 && ch.regs[0] & 256 != 0 && v & 256 == 0 {
+                ch.regs[0] &= !256;
+                return ch.regs[0];
+            }
+            ch.regs[i] = if i == 2 { v & 65535 } else { v };
+            if i == 0 {
+                // A nonzero QWC resumes the current payload. Its tag can
+                // terminate the chain before the next TADR fetch.
+                ch.end = v & 12 == 4 && ch.regs[2] != 0 && ch.last_tag(matches!(n, 3 | 5 | 8));
+                ch.lane = 0;
+                ch.burst = 0
+            }
+        }
+        ch.regs[i]
+    }
+}
+impl Channel {
+    fn last_tag(&self, dest: bool) -> bool {
+        let ctrl = self.regs[0];
+        let id = ctrl >> 28 & 7;
+        (!dest && id == 0) || id == 7 || ctrl & 128 != 0 && ctrl >> 31 != 0
+    }
+
+    fn reference_tag(&self) -> bool {
+        matches!(self.regs[0] >> 28 & 7, 0 | 3 | 4)
+    }
+
+    fn tag(&mut self, v: u128, dest: bool) {
+        let [ctrl, _, _, tag, ..] = self.regs;
+        let size = v as u32 & 65535;
+        let id = v >> 28 & 7;
+        let addr = (v >> 32) as u32 & !15;
+        let next = tag.wrapping_add(16);
+        let after = next.wrapping_add(size * 16);
+        let stack = (ctrl >> 4 & 3) as usize;
+        self.regs[0] = ctrl & 65535 | v as u32 & 0xffff0000;
+        self.regs[1] = if dest || matches!(id, 0 | 3 | 4) {
+            addr
+        } else {
+            next
+        };
+        self.regs[2] = size;
+        self.end = self.last_tag(dest);
+        self.regs[3] = match id {
+            1 | 7 => after,
+            2 => addr,
+            5 if stack < 2 => {
+                self.regs[4 + stack] = after;
+                self.regs[0] += 16;
+                addr
+            }
+            6 if (1..=2).contains(&stack) => {
+                self.regs[0] -= 16;
+                self.regs[3 + stack]
+            }
+            5 | 6 => {
+                self.end = true;
+                next
+            }
+            _ => next,
+        };
+    }
+}
+impl Board {
+    fn vif_blocked(&self, n: usize) -> bool {
+        let running = if n == 0 {
+            self.vu0.running
+        } else {
+            self.vu1.running
+        };
+        self.vif[n].waiting(running, &self.gif) || self.vif[n].direct() && !self.gif.ready(2)
+    }
+    fn dma_read(&self, addr: u32) -> u128 {
+        let data = if addr >> 31 != 0 {
+            &self.scratch.as_slice()[addr as usize & 0x3ff0..]
+        } else {
+            &self.ram.as_slice()[addr as usize & 0x1fffff0..]
+        };
+        u128::from_le_bytes(data[..16].try_into().unwrap())
+    }
+    fn dma_write(&mut self, addr: u32, v: u128) {
+        let data = if addr >> 31 != 0 {
+            &mut self.scratch.as_mut_slice()[addr as usize & 0x3ff0..]
+        } else {
+            &mut self.ram.as_mut_slice()[addr as usize & 0x1fffff0..]
+        };
+        data[..16].copy_from_slice(&v.to_le_bytes())
+    }
+    pub fn service_dma(&mut self, ticks: u32) {
+        if self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
+            return;
+        }
+        let first = if self.dmac.spr_burst() { 8 } else { 0 };
+        for n in first..10 {
+            let mut ch = self.dmac.ch[n];
+            if ch.regs[0] & 256 == 0 {
+                continue;
+            }
+            let mode = ch.regs[0] >> 2 & 3;
+            let from = matches!(n, 3 | 5 | 8);
+            let sq = self.dmac.global[3];
+            let ring = match self.dmac.global[0] >> 2 & 3 {
+                2 => n == 1 || n == 8,
+                3 => n == 2 || n == 8,
+                _ => false,
+            };
+            let (mask, base) = (
+                self.dmac.global[4] & 0x7fff_fff0,
+                self.dmac.global[5] & 0x7fff_fff0,
+            );
+            let wrap = |a: u32| base | (a & mask);
+            let drain = ring && n != 8 && mode == 1;
+            let producer = self.dmac.ch[8].regs[1];
+            'grant: for _ in 0..ticks.div_ceil(2) {
+                if n == 2 && self.gif.full() || n <= 1 && self.vif_blocked(n) {
+                    break;
+                }
+                if n <= 1 && ch.lane == TAG_WORD {
+                    self.vif_word(n, ch.burst);
+                    ch.lane = 0;
+                    ch.burst = 0;
+                } else if ch.regs[2] == 0 && mode == 1 && !ch.end {
+                    if drain && ch.regs[3] == producer {
+                        self.dmac.global[1] |= 1 << 14;
+                        break;
+                    }
+                    let tag = match n {
+                        5 => {
+                            let Some(v) = self.iop.sif.to_ee.pop() else {
+                                break;
+                            };
+                            v
+                        }
+                        8 => {
+                            let v = self.dma_read(ch.regs[8] | 1 << 31);
+                            ch.regs[8] = ch.regs[8].wrapping_add(16);
+                            v
+                        }
+                        _ => self.dma_read(ch.regs[3]),
+                    };
+                    if n == 6 && ch.regs[0] & 64 != 0 && !self.iop.sif.to_iop.push(tag >> 64) {
+                        break;
+                    }
+                    if n == 9 && ch.regs[0] & 64 != 0 {
+                        // SPR_TO with TTE reserves one full quadword in
+                        // scratchpad for each tag, even a zero-length END.
+                        self.dma_write(ch.regs[8] | 1 << 31, tag);
+                        ch.regs[8] = ch.regs[8].wrapping_add(16) & 16383;
+                    }
+                    if matches!(n, 0..=2 | 8 | 9) && super::debug_env("OBELISK_PS2_DMATAG") {
+                        eprintln!(
+                            "DMA{n} tag={:#010x} {tag:032x} chcr={:#010x} sadr={:#06x}",
+                            ch.regs[3], ch.regs[0], ch.regs[8]
+                        );
+                    }
+                    ch.tag(tag, from);
+                    if drain {
+                        ch.regs[3] = wrap(ch.regs[3]);
+                        if ch.regs[2] != 0 && !ch.reference_tag() {
+                            ch.regs[1] = wrap(ch.regs[1]);
+                        }
+                    }
+                    if n <= 1 && ch.regs[0] & 64 != 0 {
+                        self.vif_word(n, (tag >> 64) as u32);
+                        if self.vif_blocked(n) {
+                            ch.lane = TAG_WORD;
+                            ch.burst = (tag >> 96) as u32;
+                            break;
+                        }
+                        self.vif_word(n, (tag >> 96) as u32)
+                    }
+                } else if ch.regs[2] != 0 {
+                    let a = ch.regs[1];
+                    // Only inline payloads consume the ring. REF, REFE and
+                    // REFS may read external data while the ring is empty.
+                    let inline = drain && !ch.reference_tag();
+                    if drain && (if inline { a } else { ch.regs[3] }) == producer {
+                        self.dmac.global[1] |= 1 << 14;
+                        if inline {
+                            break;
+                        }
+                    }
+                    let v = self.dma_read(a);
+                    match n {
+                        1 if ch.regs[0] & 1 == 0 => {
+                            let value =
+                                self.gs.download() as u128 | (self.gs.download() as u128) << 64;
+                            self.dma_write(a, value);
+                        }
+                        0 | 1 => {
+                            // A launch or flush can stall between any two
+                            // words, even FLUSH and MSCNT in one quadword.
+                            while ch.lane < 4 {
+                                if self.vif_blocked(n) {
+                                    break 'grant;
+                                }
+                                self.vif_word(n, (v >> (32 * ch.lane)) as u32);
+                                ch.lane += 1;
+                            }
+                            ch.lane = 0;
+                        }
+                        2 => {
+                            self.gif.enqueue(v);
+                        }
+                        3 => {
+                            let Some(q) = self.ipu.pop() else { break };
+                            self.dma_write(a, q)
+                        }
+                        4 => {
+                            if !self.ipu.push(v) {
+                                break;
+                            }
+                        }
+                        5 => {
+                            let Some(q) = self.iop.sif.to_ee.pop() else {
+                                break;
+                            };
+                            self.dma_write(a, q)
+                        }
+                        6 => {
+                            if !self.iop.sif.to_iop.push(v) {
+                                break;
+                            }
+                        }
+                        8 | 9 => {
+                            let spr = ch.regs[8] | 1 << 31;
+                            if n == 8 {
+                                self.dma_write(a, self.dma_read(spr))
+                            } else {
+                                self.dma_write(spr, v)
+                            }
+                            ch.regs[8] = ch.regs[8].wrapping_add(16) & 16383
+                        }
+                        _ => {
+                            self.dmac.global[1] |= 0x8000;
+                            break;
+                        }
+                    }
+                    ch.regs[2] -= 1;
+                    ch.regs[1] = a.wrapping_add(16);
+                    if inline || n == 8 && ring {
+                        ch.regs[1] = wrap(ch.regs[1]);
+                    }
+                    if mode == 2 {
+                        ch.burst = ch.burst.wrapping_add(1);
+                        if ch.burst == sq >> 16 & 255 {
+                            ch.burst = 0;
+                            ch.regs[1] = ch.regs[1].wrapping_add((sq & 255) * 16)
+                        }
+                    }
+                }
+                if ch.regs[2] == 0 && (mode != 1 || ch.end) {
+                    ch.regs[0] &= !256;
+                    self.dmac.global[1] |= 1 << n;
+                    break;
+                }
+            }
+            self.dmac.ch[n] = ch
+        }
+    }
+}
+
+#[test]
+fn source_tags_and_return_stack() {
+    let mut c = Channel::default();
+    let tag = |id: u128| 0x2000 << 32 | id << 28 | 3;
+    for (id, data, next, end) in [
+        (0, 0x2000, 0x110, true),
+        (1, 0x110, 0x140, false),
+        (2, 0x110, 0x2000, false),
+        (3, 0x2000, 0x110, false),
+        (4, 0x2000, 0x110, false),
+        (7, 0x110, 0x140, true),
+    ] {
+        c.regs[3] = 0x100;
+        c.tag(tag(id), false);
+        assert_eq!((c.regs[1], c.regs[3], c.end), (data, next, end));
+    }
+    c.regs[3] = 0x100;
+    c.tag(tag(5), false);
+    assert_eq!(c.regs[3], 0x2000);
+    c.tag(tag(6), false);
+    assert_eq!(c.regs[3], 0x140);
+    assert!(!c.end);
+    c.tag(tag(6), false);
+    assert!(c.end);
+}
+
+#[test]
+fn spr_to_tag_transfer_keeps_referenced_payloads_aligned_across_wrap() {
+    for tte in [false, true] {
+        let mut m = super::Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        let first = 0x11223344_55667788_00000200_30000001;
+        let second = 0x88776655_44332211_00000400_30000001;
+        let end = 0x70000000;
+        b.dma_write(0x100, first);
+        b.dma_write(0x110, second);
+        b.dma_write(0x120, end);
+        b.dma_write(0x200, 0xaa);
+        b.dma_write(0x400, 0xbb);
+        b.dmac.reg(0xd480, Some(0x3ff0));
+        b.dmac.reg(0xd430, Some(0x100));
+        b.dmac.reg(0xd400, Some(if tte { 0x144 } else { 0x104 }));
+        b.service_dma(10);
+        let actual = [0x3ff0, 0, 16, 32, 48].map(|a| b.dma_read(0x80000000 | a));
+        assert_eq!(
+            actual,
+            if tte {
+                [first, 0xaa, second, 0xbb, end]
+            } else {
+                [0xaa, 0xbb, 0, 0, 0]
+            }
+        );
+        assert_eq!(b.dmac.reg(0xd480, None), if tte { 64 } else { 16 });
+        assert_eq!(b.dmac.reg(0xd400, None) & 256, 0);
+        assert_ne!(b.dmac.reg(0xe010, None) & (1 << 9), 0);
+    }
+}
+
+#[test]
+fn suspended_ipu_chain_preserves_the_tag_and_stops_after_refe() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    // REF, REFE, then a stale REF from a previous trip around the ring.
+    b.dma_write(0x100, 0x00000200_30000002);
+    b.dma_write(0x110, 0x00000220_00000002);
+    b.dma_write(0x120, 0x00000240_30000002);
+    b.dmac.reg(0xb430, Some(0x100));
+    b.dmac.reg(0xb400, Some(0x105));
+    for (tag, next) in [(0x30000000, 0x110), (0, 0x120)] {
+        b.service_dma(4);
+        b.dmac.enable |= 1 << 16;
+        let saved = b.dmac.reg(0xb400, Some(5));
+        assert_eq!(saved, tag | 5);
+        assert_eq!(b.dmac.reg(0xb430, None), next);
+        assert_eq!(b.dmac.reg(0xb420, None), 1);
+        b.dmac.reg(0xb400, Some(saved | 256));
+        b.dmac.enable &= !(1 << 16);
+        b.service_dma(2);
+    }
+    b.service_dma(8);
+    assert_eq!(b.dmac.reg(0xb400, None), 5);
+    assert_eq!(b.dmac.reg(0xb410, None), 0x240);
+    assert_eq!(b.dmac.reg(0xb430, None), 0x120);
+    assert_ne!(b.dmac.reg(0xe010, None) & 16, 0);
+    assert_eq!(b.ipu.reg(2, None), 4 << 8);
+}
+
+#[test]
+fn resumed_chain_uses_the_restored_tag_only_for_a_pending_payload() {
+    let mut d = Dmac::default();
+    for (base, ctrl, qwc, end) in [
+        (0xb400, 0x105, 0, false),      // Fresh chain, fetch the first tag
+        (0xb400, 0x70000105, 1, true),  // END
+        (0xb400, 0x30000105, 1, false), // REFE extended to REF
+        (0xb400, 0xb0000105, 1, false), // IRQ without TIE
+        (0xb400, 0xb0000185, 1, true),  // IRQ with TIE
+        (0xc000, 0x104, 1, false),      // Destination tag ID 0
+    ] {
+        d.reg(base + 32, Some(qwc));
+        d.reg(base, Some(ctrl));
+        assert_eq!(d.ch[if base == 0xc000 { 5 } else { 4 }].end, end);
+    }
+}
+
+#[test]
+fn blocked_ipu_payloads_sleep_until_the_fifo_changes() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xb020, Some(1));
+    b.dmac.reg(0xb000, Some(256));
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
+    b.dmac.reg(0xb420, Some(9));
+    b.dmac.reg(0xb400, Some(257));
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
+    b.service_dma(18);
+    assert_eq!(b.dmac.reg(0xb420, None), 1);
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
+    b.ipu.reg(0, Some(0x40000000)); // FDEC pulls data into the bit window
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
+    b.service_dma(2);
+    assert_eq!(b.dmac.reg(0xb420, None), 0);
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
+}
+
+#[test]
+fn vif_launch_holds_later_words_in_the_same_dma_grant() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    // MSCAL followed by STCYCL, first in a payload, then in an END tag
+    // with tag transfer enabled and no payload to keep the channel busy.
+    for (ctrl, packet, lane, qwc) in [
+        (0x101, 0x01000101_14000000, 1, 1),
+        (0x145, 0x01000101_14000000_00000000_70000000, TAG_WORD, 0),
+    ] {
+        b.vif[1].regs[4] = 0;
+        b.dma_write(0x100, packet);
+        b.dmac.reg(0xe010, Some(2));
+        b.dmac.reg(0x9010, Some(0x100));
+        b.dmac.reg(0x9020, Some(qwc));
+        b.dmac.reg(0x9030, Some(0x100));
+        b.dmac.reg(0x9000, Some(ctrl));
+        b.service_dma(8);
+        assert!(b.vu1.running);
+        assert_eq!(b.dmac.ch[1].lane, lane);
+        assert_eq!(b.dmac.reg(0x9020, None), qwc);
+        assert_eq!(b.dmac.reg(0xe010, None) & 2, 0);
+        assert_eq!(b.vif[1].regs[4], 0);
+        b.vu1.running = false;
+        b.service_dma(2);
+        assert_eq!(b.vif[1].regs[4], 0x101);
+        assert_eq!(b.dmac.ch[1].lane, 0);
+        assert_eq!(b.dmac.reg(0x9000, None) & 256, 0);
+        assert_eq!(b.dmac.reg(0xe010, None) & 2, 2);
+    }
+}
+
+#[test]
+fn vif_flush_waits_for_drawing_and_flusha_includes_pending_path_three() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let ad = (14u128 << 64) | (1 << 60) | 0x8001;
+    for path in [1, 2] {
+        assert!(!b.gif.push(&mut b.gs, path, ad));
+        b.vif_word(1, 0x10000000); // FLUSHE
+        assert!(!b.vif_blocked(1));
+        b.vif_word(1, 0x11000000); // FLUSH
+        assert!(b.vif_blocked(1));
+        assert!(b.gif.push(&mut b.gs, path, 0x61 << 64));
+        assert!(!b.vif_blocked(1));
+    }
+    b.gif.enqueue(ad);
+    assert!(!b.vif_blocked(1));
+    b.vif_word(1, 0x13000000); // FLUSHA
+    assert!(b.vif_blocked(1));
+    b.gif.mask = true;
+    assert!(!b.vif_blocked(1));
+    b.gif.mask = false;
+    b.gif.drain_one(&mut b.gs);
+    b.gif.mask = true;
+    assert!(b.vif_blocked(1));
+    b.gif.enqueue(0x61 << 64);
+    b.gif.drain_one(&mut b.gs);
+    assert!(!b.vif_blocked(1));
+}
+
+#[test]
+fn masked_path_three_fills_then_resumes_in_order_after_vif_unmasks_it() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.vif_word(1, 0x06008000);
+    // A stream can wait on GIF_STAT.FQC before starting the VIF1
+    // chain that unmasks PATH3. Place FINISH across the FIFO wrap.
+    for n in 0..15 {
+        b.dma_write(n * 16, 0x8000); // empty EOP
+    }
+    b.dma_write(15 * 16, (14u128 << 64) | (1 << 60) | 0x8001);
+    b.dma_write(16 * 16, 0x61 << 64);
+    b.dmac.reg(0xa020, Some(17));
+    b.dmac.reg(0xa000, Some(0x101));
+    b.service_dma(40);
+    assert_eq!(b.gif.status() >> 24, 16);
+    assert_eq!(b.dmac.reg(0xa020, None), 1);
+    assert_eq!(b.dmac.reg(0xa010, None), 16 * 16);
+    assert!(!b.gif.can_drain());
+    b.gif.drain_one(&mut b.gs);
+    assert_eq!(b.gif.status() >> 24, 16);
+
+    b.vif_word(1, 0x06000000);
+    b.gif.drain_one(&mut b.gs);
+    b.service_dma(2);
+    assert_eq!(b.dmac.reg(0xa000, None) & 256, 0);
+    assert_eq!(b.gif.status() >> 24, 16);
+    assert!(b.gif.can_drain());
+    for _ in 0..15 {
+        b.gif.drain_one(&mut b.gs);
+    }
+    assert_eq!(b.gs.csr & 2, 0);
+    assert_eq!(b.gif.status() >> 24, 1);
+    b.gif.drain_one(&mut b.gs);
+    assert_eq!(b.gs.csr & 2, 2);
+    assert_eq!(b.gif.status(), 0);
+}
+
+#[test]
+fn direct_waits_for_path_one_and_mask_blocks_path_three() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.vif_word(1, 0x06008000);
+    assert!(!b.gif.ready(3));
+    let ad = (14u128 << 64) | (1 << 60) | 0x8001;
+    assert!(!b.gif.push(&mut b.gs, 1, ad));
+    let words = [
+        0x50000002u32,
+        0x8001,
+        0x10000000,
+        14,
+        0,
+        0,
+        0,
+        0x61,
+        0,
+        0,
+        0,
+        0,
+    ];
+    for (dst, w) in b
+        .ram
+        .as_mut_slice()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(words)
+    {
+        dst.copy_from_slice(&w.to_le_bytes())
+    }
+    b.dmac.reg(0x9020, Some(3));
+    b.dmac.reg(0x9000, Some(257));
+    b.service_dma(32);
+    assert_eq!(b.dmac.ch[1].lane, 1);
+    assert_eq!(b.dmac.ch[1].regs[2], 3);
+    assert!(b.gif.push(&mut b.gs, 1, 15 << 64));
+    b.service_dma(32);
+    assert_eq!(b.dmac.ch[1].regs[2], 0);
+    assert_eq!(b.gs.csr & 2, 2);
+    assert!(!b.gif.ready(3));
+    b.vif_word(1, 0x06000000);
+    assert!(b.gif.ready(3));
+}
+
+#[test]
+fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1 | 2 << 2)); // SPR_FROM -> VIF1
+    b.dmac.reg(0xe040, Some(0x30));
+    b.dmac.reg(0xe050, Some(0x100));
+    b.dmac.reg(0xd010, Some(0x130));
+    b.dmac.reg(0x9030, Some(0x130));
+    b.dmac.reg(0x9000, Some(0x105));
+    b.service_dma(2);
+    assert_ne!(b.dmac.reg(0xe010, None) & (1 << 14), 0);
+    b.dmac.reg(0xe010, Some(1 << 14));
+
+    // A CNT tag in the last slot points to one quadword at the start.
+    b.dma_write(0x80000000, 0x10000001);
+    b.dma_write(0x80000010, 0x01000102);
+    b.dma_write(0x80000020, 0x00000200_00000002);
+    b.dma_write(0x200, 0x01000304);
+    b.dma_write(0x210, 0x01000506);
+    b.dmac.reg(0xd020, Some(1));
+    b.dmac.reg(0xd000, Some(256));
+    b.service_dma(2);
+    b.service_dma(6);
+    assert_eq!(b.dmac.reg(0x9010, None), 0x100);
+    assert_eq!(b.dmac.reg(0x9020, None), 1);
+    assert_eq!(b.vif[1].regs[4], 0);
+
+    b.dmac.reg(0xd020, Some(2));
+    b.dmac.reg(0xd000, Some(256));
+    b.service_dma(4);
+    b.service_dma(2);
+    assert_eq!(b.vif[1].regs[4], 0x102);
+    b.service_dma(6);
+    assert_eq!(b.vif[1].regs[4], 0x506);
+    assert_eq!(b.dmac.reg(0x9010, None), 0x220);
+    assert_eq!(b.dmac.reg(0x9000, None) & 256, 0);
+}

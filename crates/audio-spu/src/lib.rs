@@ -1,5 +1,7 @@
 //! PS1 sound processor. Register offsets are bytes from 0x1f801c00.
 
+mod spu2;
+pub use spu2::Spu2;
 mod adpcm;
 pub use adpcm::AdpcmFilter;
 mod envelope;
@@ -347,21 +349,7 @@ impl Spu {
             }
             return [0; 2];
         }
-        self.noise_timer -= i32::from(4 + ((control >> 8) & 3));
-        if self.noise_timer < 0 {
-            let parity = ((self.noise >> 15)
-                ^ (self.noise >> 12)
-                ^ (self.noise >> 11)
-                ^ (self.noise >> 10)
-                ^ 1)
-                & 1;
-            self.noise = (self.noise << 1) | parity;
-            let period = 0x20000 >> ((control >> 10) & 15);
-            self.noise_timer += period;
-            if self.noise_timer < 0 {
-                self.noise_timer += period;
-            }
-        }
+        clock_noise(&mut self.noise, &mut self.noise_timer, control);
         let mut sum = [0i32; 2];
         let mut previous = 0;
         self.active_voices |= key_on & 0x00ff_ffff;
@@ -575,6 +563,7 @@ impl emu_common::state::State for Spu {
         stream.words(&mut self.ram)?;
         if stream.reading()
             && !(self.cursor < RAM_WORDS
+                && self.voices.iter().all(|v| v.address() < RAM_WORDS)
                 && self.manual_left <= FIFO_SIZE
                 && self.transfer_ticks < TRANSFER_TICKS
                 && self.sample_ticks < SAMPLE_TICKS
@@ -586,5 +575,18 @@ impl emu_common::state::State for Spu {
             return Err(emu_common::state::InvalidState);
         }
         Ok(())
+    }
+}
+
+fn clock_noise(noise: &mut u16, timer: &mut i32, control: u16) {
+    *timer -= i32::from(4 + ((control >> 8) & 3));
+    if *timer < 0 {
+        let parity = ((*noise >> 15) ^ (*noise >> 12) ^ (*noise >> 11) ^ (*noise >> 10) ^ 1) & 1;
+        *noise = (*noise << 1) | parity;
+        let period = 0x20000 >> ((control >> 10) & 15);
+        *timer += period;
+        if *timer < 0 {
+            *timer += period;
+        }
     }
 }

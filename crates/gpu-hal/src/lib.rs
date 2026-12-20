@@ -1,3 +1,4 @@
+pub mod gs;
 pub mod raster;
 
 #[cfg(target_os = "ios")]

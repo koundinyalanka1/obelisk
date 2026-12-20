@@ -36,7 +36,7 @@ impl Drop for Running {
 
 fn current(epoch: u64) -> bool {
     let rt = runtime();
-    rt.epoch == epoch && rt.phase == Phase::Loaded && rt.ps1.is_none()
+    rt.epoch == epoch && rt.phase == Phase::Loaded && rt.session.is_none()
 }
 
 pub(super) fn run(callbacks: Callbacks, epoch: u64, hardware_frame: Option<hardware::Token>) {

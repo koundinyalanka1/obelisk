@@ -1,0 +1,17 @@
+[package]
+name = "cpu-r5900"
+description = "Portable PS2 Emotion Engine and vector unit interpreters"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+emu-common.workspace = true
+
+[lints]
+workspace = true

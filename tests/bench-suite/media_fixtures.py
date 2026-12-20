@@ -9,9 +9,6 @@ BLOCK = 2048
 RAW = 2352
 CD_UNIT = RAW + 96
 SECTORS = 40
-ROOT = 20
-CONFIG = 21
-PROGRAM = 23
 SAMPLES = 25
 AUDIO_FRAMES = 4
 PREGAP = 2
@@ -37,7 +34,7 @@ def _record(name, lba, size, flags=0):
     return bytes((len(record),)) + record[1:]
 
 
-def _pvd(platform, root, path_size):
+def _pvd(platform, root, path_size, path_lba):
     pvd = bytearray(BLOCK)
     pvd[:7] = b"\x01CD001\x01"
     pvd[8:40] = b"PLAYSTATION".ljust(32)
@@ -45,8 +42,8 @@ def _pvd(platform, root, path_size):
     pvd[40:72] = volume.ljust(32)
     pvd[80:88] = _both("I", SECTORS)
     pvd[120:140] = _both("H", 1) * 2 + _both("H", BLOCK) + _both("I", path_size)
-    struct.pack_into("<I", pvd, 140, 18)
-    struct.pack_into(">I", pvd, 148, 19)
+    struct.pack_into("<I", pvd, 140, path_lba)
+    struct.pack_into(">I", pvd, 148, path_lba + 1)
     pvd[156:190] = root
     pvd[190:813] = b" " * (813 - 190)
     pvd[190:318] = volume.ljust(128)
@@ -78,27 +75,40 @@ def _ee_elf():
 
 def _iso(platform, name, config, program):
     image = bytearray(BLOCK * SECTORS)
+    # The tiny DVD fixtures need a UDF recognition sequence to distinguish
+    # them from cooked CD images. Only the ISO 9660 tree is populated.
+    vrs = (b"BEA01", b"NSR02", b"TEA01") if platform == b"PS2" else ()
+    path_lba = 18 + len(vrs)
+    root_lba = path_lba + 2
+    config_lba = root_lba + 1
+    program_lba = max(23, config_lba + 1)
+    samples = max(SAMPLES, program_lba + (len(program) + BLOCK - 1) // BLOCK)
+    if samples > SECTORS:
+        raise ValueError("Program does not fit on the fixture disc")
 
     def put(lba, data):
         start = lba * BLOCK
         image[start:start + len(data)] = data
 
-    for lba in (*range(16), *range(SAMPLES, SECTORS)):
+    for lba in (*range(16), *range(samples, SECTORS)):
         stamp = bytes((lba + 1,)) + b"OBELISK " + platform + b" " + str(lba).encode("ascii") + b"\n"
         put(lba, (stamp * (BLOCK // len(stamp) + 1))[:BLOCK])
-    root = _record(b"\0", ROOT, BLOCK, 2)
-    for lba, endian in ((18, "<"), (19, ">")):
-        path = b"\x01\0" + struct.pack(endian + "IH", ROOT, 1) + b"\0\0"
+    root = _record(b"\0", root_lba, BLOCK, 2)
+    for lba, endian in ((path_lba, "<"), (path_lba + 1, ">")):
+        path = b"\x01\0" + struct.pack(endian + "IH", root_lba, 1) + b"\0\0"
         put(lba, path)
-    put(16, _pvd(platform, root, len(path)))
+    put(16, _pvd(platform, root, len(path), path_lba))
     put(17, b"\xffCD001\x01")
-    put(ROOT, b"".join((
-        root, _record(b"\x01", ROOT, BLOCK, 2), _record(name, PROGRAM, len(program)),
-        _record(b"SAMPLES.BIN;1", SAMPLES, (SECTORS - SAMPLES) * BLOCK),
-        _record(b"SYSTEM.CNF;1", CONFIG, len(config)),
+    for lba, identifier in enumerate(vrs, 18):
+        put(lba, b"\0" + identifier + b"\x01")
+    # The playable example can use the whole remaining extent for its ELF.
+    put(root_lba, b"".join((
+        root, _record(b"\x01", root_lba, BLOCK, 2), _record(name, program_lba, len(program)),
+        _record(b"SAMPLES.BIN;1", samples, (SECTORS - samples) * BLOCK) if samples < SECTORS else b"",
+        _record(b"SYSTEM.CNF;1", config_lba, len(config)),
     )))
-    put(CONFIG, config)
-    put(PROGRAM, program)
+    put(config_lba, config)
+    put(program_lba, program)
     return bytes(image)
 
 
@@ -184,6 +194,10 @@ def _sources():
         "audio-only.cue": b'FILE "mixed-audio.bin" BINARY\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n',
         "ps1.iso": ps1,
         "ps2.iso": ps2,
+        "ps2-us.iso": _iso(b"PS2", b"SLUS_000.01;1", b"BOOT2 = cdrom0:\\SLUS_000.01;1\r\n", _ee_elf()),
+        "ps2.bin": b"".join(_xa_sector(i, ps2[i * BLOCK:(i + 1) * BLOCK]) for i in range(SECTORS)),
+        "ps2.cue": b'FILE "ps2.bin" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n',
+        "ps2-discs.m3u": b"ps2.cue\nps2.chd\n",
         "ps1.bin": b"".join(_xa_sector(i, block) for i, block in enumerate(blocks)),
         "discs.m3u": b"#EXTM3U\r\nps1.cue\r\nps1.chd\r\n",
         "ps1.cue": b'FILE "ps1.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n',
@@ -267,7 +281,8 @@ def make_images(out: Path):
 
 def make_sparse_dvd(path: Path, iso: bytes):
     image = bytearray(iso)
-    record = image.index(b"PS2.ELF;1", ROOT * BLOCK, (ROOT + 1) * BLOCK) - 33
+    root = struct.unpack_from("<I", image, 16 * BLOCK + 158)[0]
+    record = image.index(b"PS2.ELF;1", root * BLOCK, (root + 1) * BLOCK) - 33
     original = int.from_bytes(image[record + 2:record + 6], "little")
     length = int.from_bytes(image[record + 10:record + 14], "little")
     blocks = (length + BLOCK - 1) // BLOCK

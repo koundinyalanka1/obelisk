@@ -14,6 +14,8 @@ path = "src/lib.rs"
 geometry-timing = ["gpu-timing", "resident-vram"]
 resident-vram = []
 reference = []
+# GS register traces and memory access for PS2 debug builds; see docs/building.md#ps2-debug-build.
+ps2-debug = []
 gpu-timing = []
 diagnostic = ["vulkan"]
 default = ["vulkan"]

@@ -1,0 +1,415 @@
+use super::{Board, Cpu, Vu0};
+use cpu_r5900::EeBus;
+
+impl Board {
+    fn memory(&self, addr: u32) -> Option<&[u8]> {
+        let a = addr as usize;
+        Some(match addr {
+            0..=0x1ffffff => &self.ram.as_slice()[a..],
+            0x70000000..=0x70003fff => &self.scratch.as_slice()[a & 16383..],
+            0x11000000..=0x11003fff => &self.vu0.code[a & 4095..],
+            0x11004000..=0x11007fff => &self.vu0.data[a & 4095..],
+            0x11008000..=0x1100bfff => &self.vu1.code[a & 16383..],
+            0x1100c000..=0x1100ffff => &self.vu1.data[a & 16383..],
+            0x1c000000..=0x1c1fffff => &self.iop.ram.as_slice()[a & 0x1fffff..],
+            0x1fc00000..=0x1fffffff => &self.rom.as_ref()?.as_slice()[a & 0x3fffff..],
+            _ => return None,
+        })
+    }
+    pub fn vif_word(&mut self, n: usize, w: u32) {
+        if n == 0 {
+            self.vif[0].word(&mut self.vu0, &mut self.gif, &mut self.gs, w)
+        } else {
+            self.vif[1].word(&mut self.vu1, &mut self.gif, &mut self.gs, w)
+        }
+        if self.vif[n].irq {
+            self.regs.stat |= 1 << (4 + n)
+        }
+    }
+    fn io(&mut self, addr: u32, write: Option<u128>, n: usize) -> Option<u128> {
+        let v = write.unwrap_or(0);
+        let w = write.map(|v| v as u32);
+        let at = addr & 65535;
+        let id = at as usize >> 4 & 15;
+        let reg = |r: &mut u64| {
+            if write.is_some() {
+                let shift = 8 * (addr & 7);
+                let mask = (u64::MAX >> (64 - 8 * n.min(8))) << shift;
+                *r = (*r & !mask) | (((v as u64) << shift) & mask)
+            }
+            (*r >> (8 * (addr & 7))) as u128
+        };
+        if addr >> 16 == 0x1200 {
+            return Some(match at & !15 {
+                0..=0xf0 => reg(&mut self.gs.display[id]),
+                0x1000 => {
+                    // ps2-debug: GS CSR accesses.
+                    if super::debug_env("OBELISK_PS2_CSR") {
+                        eprintln!(
+                            "GS CSR {} {:#x} stat={:#x}",
+                            if w.is_some() { "w" } else { "r" },
+                            w.map_or(self.gs.csr, u64::from),
+                            self.regs.stat
+                        );
+                    }
+                    if let Some(value) = w {
+                        self.gs.csr &= !(value as u64 & 31);
+                        if value & 512 != 0 {
+                            self.gif = Default::default();
+                            self.gs.csr = 0x551b4000
+                        }
+                        self.sample_gs_irq();
+                    }
+                    self.gs.csr as u128
+                }
+                0x1010 => {
+                    let value = reg(&mut self.gs.imr);
+                    if w.is_some() {
+                        self.sample_gs_irq();
+                    }
+                    if super::debug_env("OBELISK_PS2_CSR") {
+                        eprintln!(
+                            "GS IMR {} {value:#x} csr={:#x}",
+                            if w.is_some() { "w" } else { "r" },
+                            self.gs.csr
+                        );
+                    }
+                    value
+                }
+                0x1040 => reg(&mut self.gs.busdir),
+                0x1080 => reg(&mut self.gs.siglbl),
+                _ => 0,
+            });
+        }
+        if (0x1f402000..=0x1f40203f).contains(&addr) {
+            let out = self.iop.drive(|c| {
+                let mut out = 0u128;
+                for i in 0..n.min(16) {
+                    let r = addr.wrapping_add(i as u32) & 63;
+                    if write.is_some() {
+                        c.write(r, (v >> (8 * i)) as u8);
+                    } else {
+                        out |= (c.read(r) as u128) << (8 * i);
+                    }
+                }
+                out
+            });
+            return Some(out);
+        }
+        // The EE reaches these IOP-side devices across the SBUS. That includes
+        // the IOP port of the SIF registers, with IOP write semantics:
+        // libkernel clears SIF_CTRL bit 5 there before an IOP reboot.
+        if matches!(
+            addr,
+            0x1a000000..=0x1a00ffff
+                | 0x1d000000..=0x1d00007f
+                | 0x1f801000..=0x1f809fff
+                | 0x1f900000..=0x1f9007ff
+        ) {
+            let n = n.min(4);
+            return Some(match w {
+                Some(v) => {
+                    self.iop.store(addr, n, v);
+                    0
+                }
+                None => self.iop.load(addr, n) as u128,
+            });
+        }
+        if addr >> 16 != 0x1000 {
+            return None;
+        }
+        let value = match at {
+            0..=0x183f if id < 4 => {
+                let timer = &mut self.regs.timers[at as usize >> 11];
+                if let Some(v) = w {
+                    timer[id] = if id == 1 {
+                        if v & 3 != timer[1] & 3 {
+                            timer[4] = 0;
+                        }
+                        v & 1023 | (timer[1] & !v & 3072)
+                    } else {
+                        v & 65535
+                    }
+                }
+                timer[id]
+            }
+            // IPU_CMD and IPU_TOP carry BUSY in bit 63.
+            0x2000..=0x203f => {
+                // ps2-debug: IPU register writes.
+                if let Some(v) = w
+                    && super::debug_env("OBELISK_PS2_IPU")
+                {
+                    let (c, t, b) = (
+                        self.ipu.reg(0, None),
+                        self.ipu.reg(1, None),
+                        self.ipu.reg(2, None),
+                    );
+                    eprintln!(
+                        "IPU w{id} {v:#010x} (before: data={c:#x} ctrl={t:#x} bp={b:#x}) ch3={:#x}/{:#x} ch4={:#x}/{:#x}",
+                        self.dmac.reg(0xb000, None),
+                        self.dmac.reg(0xb020, None),
+                        self.dmac.reg(0xb400, None),
+                        self.dmac.reg(0xb420, None)
+                    );
+                }
+                let r = self.ipu.reg(id, w.filter(|_| addr & 7 == 0));
+                return Some(u128::from(r >> (8 * (addr & 7))));
+            }
+            0x3000 => {
+                if let Some(v) = w {
+                    if v & 1 != 0 {
+                        self.gif = Default::default()
+                    }
+                    self.gif.stopped = v & 8 != 0
+                }
+                0
+            }
+            0x3010 => {
+                if let Some(v) = w {
+                    self.gif.mode = v
+                }
+                self.gif.mode
+            }
+            0x3020 => self.gif.status(),
+            0x3800..=0x3fff => {
+                let i = at as usize >> 10 & 1;
+                let ix = at as usize >> 4 & 63;
+                let vif = &mut self.vif[i];
+                if let Some(v) = w
+                    && ix == 1
+                {
+                    if v & 1 != 0 {
+                        *vif = Default::default()
+                    }
+                    if v & 8 != 0 {
+                        vif.irq = false;
+                        vif.regs[0] &= !(1 << 11)
+                    }
+                }
+                let Some(r) = vif.regs.get_mut(ix) else {
+                    return Some(0);
+                };
+                if ix != 1
+                    && let Some(v) = w
+                {
+                    *r = v
+                }
+                *r
+            }
+            0x4000..=0x5fff => {
+                if write.is_some() {
+                    for i in 0..(n / 4).max(1) {
+                        self.vif_word(at as usize >> 12 & 1, (v >> (32 * i)) as u32)
+                    }
+                } else if at >= 0x5000 {
+                    return Some(self.gs.download() as u128 | ((self.gs.download() as u128) << 64));
+                }
+                0
+            }
+            0x6000..=0x6fff => {
+                if write.is_some() {
+                    self.gif.enqueue(v);
+                }
+                0
+            }
+            0x7000..=0x700f => return Some(self.ipu.pop().unwrap_or(0)),
+            0x7010..=0x701f => {
+                self.ipu.push(v);
+                0
+            }
+            0x8000..=0xe06f => self.dmac.reg(at, w),
+            0xf000 => {
+                if let Some(v) = w {
+                    self.regs.stat &= !v
+                }
+                self.regs.stat
+            }
+            0xf010 => {
+                if let Some(v) = w {
+                    self.regs.mask ^= v & 32767
+                }
+                self.regs.mask
+            }
+            0xf180 => {
+                if let Some(v) = w
+                    && super::debug_env("OBELISK_PS2_TRACE")
+                {
+                    // ps2-debug: the EE kernel's debug console.
+                    eprint!("{}", (v as u8) as char);
+                }
+                0
+            }
+            0xf200..=0xf27f => {
+                if let Some(v) = w {
+                    self.iop.sif.write(id & 7, v, false)
+                }
+                self.iop.sif.read(id & 7, false)
+            }
+            0xf430 => {
+                if let Some(v) = w {
+                    self.regs.mch = v & 0x7fff_ffff;
+                    if v >> 16 & 4095 == 0x21 && v >> 6 & 15 == 1 && self.regs.rdram_data & 128 == 0
+                    {
+                        self.regs.device = 0
+                    }
+                }
+                // The memory controller completes each command synchronously.
+                0
+            }
+            0xf440 if write.is_some() => {
+                self.regs.rdram_data = v as u32;
+                0
+            }
+            0xf440 if self.regs.mch >> 6 & 15 != 0 => 0,
+            0xf440 => match self.regs.mch >> 16 & 4095 {
+                0x21 if self.regs.device < 2 => {
+                    self.regs.device += 1;
+                    31
+                }
+                0x23 => 0xd0d,
+                0x24 => 0x90,
+                0x40 => self.regs.mch & 31,
+                _ => 0,
+            },
+            0xf520 | 0xf590 => {
+                if let Some(v) = w {
+                    self.dmac.enable = v
+                }
+                self.dmac.enable
+            }
+            _ => 0,
+        };
+        Some(value as u128)
+    }
+}
+impl EeBus for Board {
+    fn plain(&self, a: u32) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            self.memory(a)?.get(..4)?.try_into().ok()?,
+        ))
+    }
+    fn local_ram(&self, a: u32, n: usize) -> bool {
+        // Naturally aligned accesses cannot cross either aperture.
+        debug_assert_eq!(a as usize & (n - 1), 0);
+        matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
+    }
+    fn poll_word(&self, a: u32) -> Option<u32> {
+        match a {
+            0x10003020 => Some(self.gif.status()),
+            0x10003800 => Some(self.vif[0].regs[0]),
+            0x10003c00 => Some(self.vif[1].regs[0]),
+            0x10008000..=0x1000e010 => self.dmac.poll(a & 65535),
+            0x1000f000 => Some(self.regs.stat),
+            0x1000f010 => Some(self.regs.mask),
+            0x1000f200..=0x1000f270 if a & 15 == 0 => {
+                Some(self.iop.sif.read(a as usize >> 4 & 7, false))
+            }
+            0x12001000 => Some(self.gs.csr as u32),
+            _ => self.plain(a),
+        }
+    }
+    fn load(&mut self, a: u32, n: usize) -> Option<u128> {
+        if let Some(data) = self.memory(a) {
+            // Constant widths let the host issue a single native load
+            // without clearing and copying a temporary quadword.
+            return Some(match n {
+                1 => *data.first()? as u128,
+                2 => u16::from_le_bytes(*data.first_chunk()?) as u128,
+                4 => u32::from_le_bytes(*data.first_chunk()?) as u128,
+                8 => u64::from_le_bytes(*data.first_chunk()?) as u128,
+                16 => u128::from_le_bytes(*data.first_chunk()?),
+                _ => return None,
+            });
+        }
+        let r = self
+            .io(a, None, n)
+            .map(|v| v & (u128::MAX >> (128 - 8 * n)));
+        if r.is_none() && super::debug_env("OBELISK_PS2_TRACE") {
+            eprintln!("EE unmapped load {a:#010x} n={n}");
+        }
+        r
+    }
+    fn store(&mut self, addr: u32, n: usize, v: u128) -> bool {
+        let a = addr as usize;
+        let data = match addr {
+            0..=0x1ffffff => &mut self.ram.as_mut_slice()[a..],
+            0x70000000..=0x70003fff => &mut self.scratch.as_mut_slice()[a & 16383..],
+            0x11000000..=0x11003fff => &mut self.vu0.code[a & 4095..],
+            0x11004000..=0x11007fff => &mut self.vu0.data[a & 4095..],
+            0x11008000..=0x1100bfff => &mut self.vu1.code[a & 16383..],
+            0x1100c000..=0x1100ffff => &mut self.vu1.data[a & 16383..],
+            0x1c000000..=0x1c1fffff => &mut self.iop.ram.as_mut_slice()[a & 0x1fffff..],
+            _ => {
+                let ok = self.io(addr, Some(v), n).is_some();
+                if !ok && super::debug_env("OBELISK_PS2_TRACE") {
+                    eprintln!("EE unmapped store {addr:#010x} n={n} v={v:#x}");
+                }
+                return ok;
+            }
+        };
+        let Some(dst) = data.get_mut(..n) else {
+            return false;
+        };
+        match n {
+            1 => dst[0] = v as u8,
+            2 => dst.copy_from_slice(&(v as u16).to_le_bytes()),
+            4 => dst.copy_from_slice(&(v as u32).to_le_bytes()),
+            8 => dst.copy_from_slice(&(v as u64).to_le_bytes()),
+            16 => dst.copy_from_slice(&v.to_le_bytes()),
+            _ => return false,
+        }
+        true
+    }
+    fn vu0(&mut self) -> Option<&mut Vu0> {
+        Some(&mut self.vu0)
+    }
+    fn condition(&self) -> bool {
+        self.dmac.condition()
+    }
+    fn syscall(&mut self, cpu: &mut Cpu) -> bool {
+        self.elf_syscall(cpu)
+    }
+}
+
+#[test]
+fn rdram_enumeration_and_iop_device_aperture() {
+    let mut m = super::Machine::new(None, 0x14).unwrap();
+    let b = &mut m.board;
+    let command = 0x1000f430;
+    let data = 0x1000f440;
+    for value in [0, 128, 0] {
+        assert!(b.store(data, 4, value));
+        assert!(b.store(command, 4, 0x80210040));
+        assert_eq!(b.load(command, 4), Some(0));
+        assert!(b.store(command, 4, 0x80210000));
+        let id = if value == 0 { 31 } else { 0 };
+        assert_eq!(b.load(data, 4), Some(id));
+        assert_eq!(b.load(data, 4), Some(id));
+        assert_eq!(b.load(data, 4), Some(0));
+    }
+    assert_eq!(b.load(0x1f40200f, 1), Some(0x14));
+    assert!(b.store(0x1f402016, 1, 3));
+    assert_eq!(b.iop.io(0x1f402018, None), 3);
+    assert_eq!(b.load(0x1f402018, 1), Some(6));
+}
+
+#[test]
+fn ee_stores_reach_the_iop_sif_port_with_iop_semantics() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // libkernel clears SIF_CTRL bit 5 through the IOP port before an IOP reboot.
+    b.iop.sif.write(4, 0x20, true);
+    assert_eq!(b.load(0x1d000040, 4), Some(0xf000_0022));
+    assert!(b.store(0x1d000040, 4, 0x20));
+    assert_eq!(b.load(0x1d000040, 4), Some(0xf000_0002));
+    assert_eq!(b.load(0x1000f240, 4), Some(0xf000_0102));
+    // The IOP sets SMFLG through its port and the EE clears it through its own.
+    assert!(b.store(0x1d000030, 4, 0x10000));
+    assert_eq!(b.load(0x1000f230, 4), Some(0x10000));
+    assert!(b.store(0x1000f230, 4, 0x10000));
+    assert_eq!(b.load(0x1d000030, 4), Some(0));
+    // Narrow stores across the SBUS keep the rest of an IOP register.
+    assert!(b.store(0x1f8010c4, 4, 0x0001_0010));
+    assert!(b.store(0x1f8010c6, 2, 0x20));
+    assert_eq!(b.load(0x1f8010c4, 4), Some(0x0020_0010));
+}

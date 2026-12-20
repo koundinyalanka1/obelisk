@@ -88,7 +88,7 @@ macro_rules! integers {
         }
     )+};
 }
-integers!(u8, u16, u32, u64, i8, i16, i32, i64);
+integers!(u8, u16, u32, u64, u128, i8, i16, i32, i64);
 
 impl State for usize {
     fn state(&mut self, stream: &mut Stream<'_>) -> Result {

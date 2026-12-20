@@ -1,0 +1,573 @@
+use super::{Board, DiscRequest, EE_HZ, Halt, Machine, iop_bus::IopBus};
+use cpu_r5900::Step;
+
+/// EE cycles before a newly raised INTC or DMAC request reaches the core.
+/// The controllers answer across the bus, so a loop already polling
+/// INTC_STAT reads a new bit before the kernel handler acknowledges it.
+/// sceGsSyncV waits for VBON that way while games keep the interrupt
+/// enabled for their own handlers. The handler must still run before the
+/// wait's closing DI, half a dozen instructions after the loop exits.
+pub(super) const IRQ_LATENCY: u32 = 8;
+
+impl Machine {
+    pub fn begin_field(&mut self) -> u64 {
+        let pal = self.board.regs.pal;
+        // Keep one time base across SetGsCrt changes, including mid-session.
+        let num = EE_HZ * if pal { 1200 } else { 1001 };
+        let den = 60000;
+        let total = num + self.fraction;
+        self.fraction = total % den;
+        // Fields begin at VBLANK IN. The falling edge comes after the
+        // non-visible lines, leaving the processors time to service IN
+        // before OUT. Latch the mode even if SetGsCrt runs mid-field.
+        let (blank, lines) = if pal { (49, 625) } else { (45, 525) };
+        self.board.regs.blank_ticks = (total / den * blank / lines) as u32;
+        total / den
+    }
+    pub fn run_budget(&mut self, left: &mut u64) -> Option<DiscRequest> {
+        // ps2-debug: IOP breakpoints. Listed addresses switch the
+        // IOP to single steps, which changes its timing.
+        let bps: Vec<u32> = if cfg!(feature = "ps2-debug") {
+            std::env::var("OBELISK_PS2_IOPBP")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let b = &mut self.board;
+        #[cfg(feature = "ps2-debug")]
+        let mut watches: Vec<_> = std::env::var("OBELISK_PS2_WATCH")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .map(|a| a & !15)
+            .filter(|&a| a < b.ram.as_slice().len())
+            .map(|a| {
+                (
+                    a,
+                    <[u8; 16]>::try_from(&b.ram.as_slice()[a..a + 16]).unwrap(),
+                )
+            })
+            .collect();
+        while *left > 0 {
+            let beam_rate = if b.regs.pal { 15625 * 1001 } else { 15750000 };
+            let hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
+            let mut budget = b.deadline((*left).min(hblank_in).min(1024) as u32, self.credit);
+            #[cfg(feature = "ps2-debug")]
+            let watch_pc = self.cpu.pc;
+            #[cfg(feature = "ps2-debug")]
+            if !watches.is_empty() {
+                budget = 1;
+            }
+            // Lines fall at once but rise IRQ_LATENCY cycles after the
+            // request, so an acknowledged request never reaches the core.
+            let request = u32::from(b.regs.stat & b.regs.mask != 0) | u32::from(b.dmac.irq()) << 1;
+            let seen = self.cpu.cop0.regs[13] >> 10 & 3;
+            let line = if request & !seen == 0 || b.regs.irq_wait >= IRQ_LATENCY {
+                b.regs.irq_wait = 0;
+                request
+            } else {
+                budget = budget.min(IRQ_LATENCY - b.regs.irq_wait);
+                request & seen
+            };
+            self.cpu.irq(line & 1 != 0, line & 2 != 0);
+            let mut spent = budget;
+            if b.dmac.spr_burst() {
+                // Fetches use the bus in this cacheless interpreter.
+                self.cpu.cop0.tick(budget);
+            } else if self.halt.is_none() && !b.regs.exit {
+                if b.rom.is_none() && b.dispatch(&mut self.cpu, &mut self.interrupted) {
+                    spent = 1;
+                } else if b.regs.waiting == 0 || self.interrupted.is_some() {
+                    spent = self.cpu.run_plain_until_scalar(b, budget);
+                    self.skipped = self.skipped.wrapping_add(spent as u64);
+                    // Commit a plain burst before the following MMIO write.
+                    // Newly armed DMA must not inherit cycles prior to STR.
+                    if spent == 0 {
+                        let pc = self.cpu.pc;
+                        let regs_before = [3usize, 4, 5, 6].map(|r| self.cpu.gpr[r] as u32);
+                        if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
+                            && let Step::Exception(code) = self.cpu.step(b)
+                        {
+                            // ps2-debug: EE kernel calls with their arguments.
+                            if code == 8 && super::debug_env("OBELISK_PS2_SYSCALL") {
+                                eprintln!(
+                                    "syscall {:#x} a0={:#x} a1={:#x} a2={:#x} pc={pc:#010x} t={}",
+                                    regs_before[0] as i32,
+                                    regs_before[1],
+                                    regs_before[2],
+                                    regs_before[3],
+                                    self.ticks
+                                );
+                            }
+                            if b.rom.is_none() {
+                                self.halt = Some(Halt::Exception { pc, code });
+                            }
+                        }
+                        spent += 1;
+                    }
+                }
+            }
+            if line != request {
+                b.regs.irq_wait += spent;
+            }
+            *left -= spent as u64;
+            self.ticks = self.ticks.wrapping_add(spent as u64);
+            self.beam += spent as u64 * beam_rate;
+            let hblank = self.beam >= EE_HZ * 1001;
+            self.beam %= EE_HZ * 1001;
+            b.advance(spent, hblank, self.credit & 1);
+            #[cfg(feature = "ps2-debug")]
+            for (a, previous) in &mut watches {
+                let data = &b.ram.as_slice()[*a..*a + 16];
+                if data != previous.as_slice() {
+                    eprintln!(
+                        "EE RAM {a:#010x} pc={watch_pc:#010x} ra={:#010x} t={} data={:032x}",
+                        self.cpu.gpr[31] as u32,
+                        self.ticks,
+                        u128::from_le_bytes(data.try_into().unwrap())
+                    );
+                    previous.copy_from_slice(data);
+                }
+            }
+            self.credit += spent;
+            let ticks = self.credit / 8;
+            self.credit %= 8;
+            if b.iop.sif.reset {
+                b.iop.sif.reset = false;
+                self.iop_cpu = cpu_r3000a::Cpu::power_on_iop();
+            }
+            if ticks != 0 || hblank {
+                if let Some(rom) = &b.rom {
+                    let mut bus = IopBus(&mut b.iop, rom);
+                    let mut left = ticks;
+                    while left != 0 {
+                        self.iop_cpu.set_external_irq(bus.0.irq());
+                        if !bps.is_empty() {
+                            let pc = self.iop_cpu.pc();
+                            if bps.contains(&pc) {
+                                let r = |i| self.iop_cpu.reg(i);
+                                eprintln!(
+                                    "IOPBP {pc:#x} v0={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ra={:#x} s0={:#x} s1={:#x}",
+                                    r(2),
+                                    r(4),
+                                    r(5),
+                                    r(6),
+                                    r(7),
+                                    r(31),
+                                    r(16),
+                                    r(17)
+                                );
+                            }
+                            self.iop_cpu.step(&mut bus);
+                            left -= 1;
+                            continue;
+                        }
+                        left -= self.iop_cpu.run_plain(&mut bus, left);
+                        if left > 0 {
+                            if cfg!(feature = "ps2-debug") {
+                                super::iop_bus::DEBUG_IOP_PC
+                                    .store(self.iop_cpu.pc(), std::sync::atomic::Ordering::Relaxed);
+                            }
+                            self.iop_cpu.step(&mut bus);
+                            // ps2-debug: the IOP caller of each traced CDVD command.
+                            if cfg!(feature = "ps2-debug")
+                                && super::iop_bus::DEBUG_NCMD
+                                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                let r = |i| self.iop_cpu.reg(i);
+                                eprintln!(
+                                    "NCMD at IOP pc={:#x} ra={:#x} sp={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} v0={:#x} v1={:#x} s0={:#x} s1={:#x} s2={:#x} s3={:#x} s4={:#x} s5={:#x} s6={:#x} s7={:#x} t0={:#x} t1={:#x}",
+                                    super::iop_bus::DEBUG_IOP_PC
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    r(31),
+                                    r(29),
+                                    r(4),
+                                    r(5),
+                                    r(6),
+                                    r(7),
+                                    r(2),
+                                    r(3),
+                                    r(16),
+                                    r(17),
+                                    r(18),
+                                    r(19),
+                                    r(20),
+                                    r(21),
+                                    r(22),
+                                    r(23),
+                                    r(8),
+                                    r(9)
+                                );
+                                let sp = r(29) as usize & 0x1fffff;
+                                let ram = bus.0.ram.as_slice();
+                                let words: Vec<String> = (0..160)
+                                    .map(|i| {
+                                        let a = (sp + 4 * i) & 0x1ffffc;
+                                        format!(
+                                            "{:x}:{:x}",
+                                            a,
+                                            u32::from_le_bytes(ram[a..a + 4].try_into().unwrap())
+                                        )
+                                    })
+                                    .collect();
+                                eprintln!("NCMD stack {}", words.join(" "));
+                            }
+                            left -= 1
+                        }
+                    }
+                }
+                b.iop.advance(ticks, hblank);
+            }
+            if b.regs.blank_ticks != 0 {
+                b.regs.blank_ticks -= spent;
+                if b.regs.blank_ticks == 0 {
+                    b.end_blank();
+                }
+            }
+            if ticks != 0
+                && let Some(request) = b.iop.drive(|cd| cd.advance(ticks))
+            {
+                return Some(request);
+            }
+        }
+        b.gs.csr ^= 1 << 13;
+        b.gs.csr |= 8;
+        b.sample_gs_irq();
+        b.regs.stat |= 4;
+        b.iop.interrupts.latch(1 | b.iop.timers.vblank(true) as u32);
+        None
+    }
+}
+impl Board {
+    pub(super) fn gs_irq(&self) -> bool {
+        self.gs.csr & !(self.gs.imr >> 8) & 31 != 0
+    }
+    // INT_GS latches the falling edge of the active-low output. The EE
+    // may acknowledge INTC_STAT while FINISH is still set in the GS.
+    pub(super) fn sample_gs_irq(&mut self) {
+        let asserted = self.gs_irq();
+        if asserted && !self.regs.gs_asserted {
+            self.regs.stat |= 1;
+        }
+        self.regs.gs_asserted = asserted;
+    }
+    fn end_blank(&mut self) {
+        self.iop
+            .interrupts
+            .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
+        self.regs.stat |= 1 << 3;
+    }
+    /// Upper bound on the next observable event in EE ticks. The IOP
+    /// fractional clock also contains the half-rate DMA bus phase.
+    fn deadline(&self, mut limit: u32, credit: u32) -> u32 {
+        if self.regs.blank_ticks != 0 {
+            limit = limit.min(self.regs.blank_ticks);
+        }
+        if self.gif.can_drain() || self.dmac.active(&self.iop.sif, &self.ipu) {
+            limit = limit.min(2 - (credit & 1));
+        }
+        if self.vu0.running || self.vu1.running || self.kick.is_some() {
+            limit = limit.min(16);
+        }
+        if let Some(n) = self.iop.cdvd.ticks_to_read() {
+            limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
+        }
+        for t in &self.regs.timers {
+            if t[1] & 128 == 0 || t[1] & 3 == 3 {
+                continue;
+            }
+            let div = [2, 32, 512][t[1] as usize & 3];
+            let until = if t[0] < t[2] {
+                t[2] - t[0]
+            } else {
+                65536 - t[0]
+            };
+            limit = limit.min(until * div - t[4] % div);
+        }
+        limit
+    }
+    fn advance(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
+        if hblank {
+            self.gs.csr |= 4
+        }
+        for (n, t) in self.regs.timers.iter_mut().enumerate() {
+            if t[1] & 128 == 0 {
+                continue;
+            }
+            let div = [2, 32, 512, 1][t[1] as usize & 3];
+            t[4] = t[4].wrapping_add(ticks);
+            let add = if t[1] & 3 == 3 {
+                u32::from(hblank)
+            } else {
+                t[4] / div
+            };
+            t[4] %= div;
+            let value = t[0].wrapping_add(add);
+            if t[0] < t[2] && value >= t[2] {
+                if t[1] & 0x500 == 0x100 {
+                    self.regs.stat |= 1 << (9 + n);
+                    t[1] |= 1024
+                }
+                if t[1] & 64 != 0 {
+                    t[0] = value % t[2];
+                    continue;
+                }
+            }
+            if value >= 65536 && t[1] & 0xa00 == 0x200 {
+                self.regs.stat |= 1 << (9 + n);
+                t[1] |= 2048
+            }
+            t[0] = value & 65535;
+        }
+        for _ in 0..ticks {
+            if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
+                break;
+            }
+            if self.vu0.running && self.vu0.step_scalar().is_err() {
+                self.vu0.running = false;
+                self.regs.stat |= 1 << 6
+            }
+            if let Some(pos) = self.kick
+                && self.gif.ready(1)
+            {
+                self.kick = if self.gif.push(&mut self.gs, 1, self.vu1.quad(pos)) {
+                    None
+                } else {
+                    Some(pos.wrapping_add(1))
+                }
+            }
+            if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
+                match self.vu1.step_scalar() {
+                    Ok(Some(addr)) => self.kick = Some(addr),
+                    Ok(None) => (),
+                    Err(_) => {
+                        if super::debug_env("OBELISK_PS2_VU") {
+                            let pc = self.vu1.pc.wrapping_sub(1) as usize & 2047;
+                            let pair = &self.vu1.code[pc * 8..pc * 8 + 8];
+                            eprintln!("VU1 error at {pc:#x} pair={pair:02x?}");
+                        }
+                        self.vu1.running = false;
+                        self.regs.stat |= 1 << 7
+                    }
+                }
+            }
+        }
+        if ticks + dma_phase >= 2 {
+            self.gif.drain_one(&mut self.gs);
+        }
+        self.service_dma((ticks + dma_phase) & !1);
+        self.sample_gs_irq();
+        if std::mem::take(&mut self.ipu.irq) {
+            self.regs.stat |= 1 << 8;
+        }
+    }
+}
+
+#[test]
+fn acknowledging_intc_does_not_retrigger_a_held_gs_finish() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.gs.reg(0x61, 0);
+    b.advance(1, false, 0);
+    assert_eq!(b.regs.stat & 1, 0);
+    assert!(b.store(0x12001010, 8, 0xfd00)); // unmask FINISH
+    assert_eq!(b.regs.stat & 1, 1);
+    assert!(b.store(0x1000f000, 4, 1));
+    for _ in 0..8 {
+        b.advance(1024, true, 0);
+    }
+    assert_eq!(b.gs.csr & 2, 2);
+    assert_eq!(b.regs.stat & 1, 0);
+    assert!(b.store(0x12001000, 8, 2));
+    b.gs.reg(0x61, 0);
+    b.advance(1, false, 0);
+    assert_eq!(b.regs.stat & 1, 1);
+}
+
+#[test]
+fn vu1_runs_during_path1_but_cannot_replace_a_pending_packet() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let code = [
+        0x80000efcu32,
+        0x2ff, // XGKICK vi1
+        0x10030007,
+        0x2ff, // IADDIU vi3, vi0, 7
+        0x800016fc,
+        0x800002ff, // Immediate with the bit pattern of XGKICK
+        0x800016fc,
+        0x2ff, // XGKICK vi2
+    ];
+    for (dst, word) in b.vu1.code.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    b.vu1.vi[2] = 12;
+    b.vu1.data[..16].copy_from_slice(&0x8000u128.to_le_bytes());
+    b.vu1.start(0);
+    b.gif.stopped = true;
+    b.advance(8, false, 0);
+    assert_eq!(b.kick, Some(0));
+    assert_eq!(b.vu1.pc, 3);
+    assert_eq!(b.vu1.vi[3], 7);
+    b.gif.stopped = false;
+    b.advance(1, false, 0);
+    assert_eq!(b.kick, Some(12));
+    assert_eq!(b.vu1.pc, 4);
+}
+
+#[test]
+fn polling_stops_at_timer_deadline_and_acknowledges_the_event() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // LW/ANDI/BEQZ/NOP polls INTC_STAT for timer 0, then stores the
+    // acknowledgement and stops. The register starts clear.
+    let code = [
+        0x8c220000u32,
+        0x30420200,
+        0x1040fffd,
+        0,
+        0xac220000,
+        0x1000ffff,
+        0,
+    ];
+    for (dst, w) in b
+        .ram
+        .as_mut_slice()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(code)
+    {
+        *dst = w.to_le_bytes();
+    }
+    m.cpu = cpu_r5900::Cpu::new(0);
+    m.cpu.write(1, 0x1000f000);
+    b.regs.timers[0] = [0, 0x1c0, 128, 0, 0];
+    assert_eq!(b.deadline(1024, 0), 256);
+    m.run_budget(&mut 256);
+    assert_eq!(m.cpu.pc, 0);
+    assert_eq!(m.board.regs.stat & 512, 512);
+    assert_eq!(m.board.regs.timers[0][0], 0);
+    m.run_budget(&mut 5);
+    assert_eq!(m.cpu.pc, 20);
+    assert_eq!(m.cpu.gpr[2], 512);
+    assert_eq!(m.board.regs.stat & 512, 0);
+    assert_eq!(m.credit, 5);
+    assert_eq!(m.ticks, 261);
+}
+
+#[test]
+fn scratchpad_burst_finishes_before_ee_can_reprogram_the_next_destination() {
+    let mut m = Machine::new(None, 0).unwrap();
+    m.cpu = cpu_r5900::Cpu::new(0);
+    m.cpu.write(1, 0x1000d010); // D8_MADR
+    m.cpu.write(2, 0x200);
+    m.cpu.cop0.regs[11] = 3;
+    let b = &mut m.board;
+    b.ram.as_mut_slice()[..4].copy_from_slice(&0xac220000u32.to_le_bytes()); // SW r2,0(r1)
+    b.scratch.as_mut_slice()[..32].fill(0x55);
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xd010, Some(0x100));
+    b.dmac.reg(0xd020, Some(2));
+    b.dmac.reg(0xd000, Some(0x100));
+    m.run_budget(&mut 4);
+    assert_eq!(m.cpu.pc, 0);
+    assert_eq!(m.cpu.cop0.regs[9], 4);
+    assert_ne!(m.cpu.cop0.regs[13] & 0x8000, 0);
+    assert_eq!(&m.board.ram.as_slice()[0x100..0x120], &[0x55; 32]);
+    assert_eq!(m.board.dmac.reg(0xd010, None), 0x120);
+    m.run_budget(&mut 1);
+    assert_eq!(m.cpu.pc, 4);
+    assert_eq!(m.board.dmac.reg(0xd010, None), 0x200);
+    let dmac = &mut m.board.dmac;
+    dmac.reg(0xd420, Some(2));
+    dmac.reg(0xd400, Some(0x100));
+    assert!(dmac.spr_burst());
+    dmac.reg(0xe000, Some(3)); // RELE allows the EE to use the bus.
+    assert!(!dmac.spr_burst());
+}
+
+#[test]
+fn raised_interrupts_reach_the_core_after_a_polling_loop_reads_them() {
+    // LW/ANDI/BEQZ/NOP polls INTC_STAT for timer 0 with the interrupt
+    // enabled, as sceGsSyncV polls VBON, then spins. Whichever loop
+    // instruction the request rises on, the poll reads the bit before the
+    // interrupt is taken and acknowledged.
+    let code = [0x8c220000u32, 0x30420200, 0x1040fffd, 0, 0x1000ffff, 0];
+    for (compare, prescale) in [(128, 0), (128, 1), (129, 0), (129, 1)] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        for (dst, w) in b
+            .ram
+            .as_mut_slice()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(code)
+        {
+            *dst = w.to_le_bytes();
+        }
+        b.regs.mask = 0x200;
+        b.regs.timers[0] = [0, 0x1c0, compare, 0, prescale];
+        m.cpu = cpu_r5900::Cpu::new(0);
+        m.cpu.cop0.regs[12] |= 0x10401;
+        m.cpu.write(1, 0x1000f000);
+        m.run_budget(&mut 300);
+        assert_eq!(m.cpu.gpr[2], 0x200, "compare {compare} prescale {prescale}");
+        assert!(matches!(m.cpu.pc, 16 | 20));
+        assert_eq!(m.board.regs.stat & 0x200, 0);
+        assert_eq!(m.board.regs.irq_wait, 0);
+    }
+}
+
+#[test]
+fn field_mode_changes_preserve_clock_phase() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let first = m.begin_field();
+    let rem = m.fraction;
+    m.board.regs.pal = true;
+    assert_eq!(m.begin_field(), EE_HZ / 50);
+    assert_eq!(m.fraction, rem);
+    m.board.regs.pal = false;
+    let total = (0..4).fold(first, |ticks, _| ticks + m.begin_field());
+    assert_eq!(total, EE_HZ * 1001 / 12000);
+    assert_eq!(m.fraction, 0);
+}
+
+#[test]
+fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
+    for pal in [false, true] {
+        let mut m = Machine::new(None, 0x14).unwrap();
+        m.board.regs.exit = true;
+        m.board.regs.pal = pal;
+        // Read one sector so the frontend has to resume this same field.
+        let cd = &mut m.board.iop.cdvd;
+        for byte in [16, 0, 0, 0, 1, 0, 0, 0] {
+            cd.write(5, byte);
+        }
+        cd.write(4, 8);
+        let latency = 8 * cd.ticks_to_read().unwrap();
+        let mut left = m.begin_field();
+        let blank = m.board.regs.blank_ticks;
+        assert!(blank > latency);
+        assert!(matches!(
+            m.run_budget(&mut left),
+            Some(DiscRequest::User2048(16))
+        ));
+        assert_eq!(m.board.regs.blank_ticks, blank - latency);
+        assert_eq!(m.board.regs.stat & 12, 0);
+        assert_eq!(m.board.iop.interrupts.status() & 0x801, 0);
+        m.board.iop.cdvd.supply(&[0; 2048], true);
+        assert_eq!(m.board.deadline(blank, 0), blank - latency);
+        assert!(m.run_budget(&mut left).is_none());
+        assert_eq!(m.board.regs.blank_ticks, 0);
+        assert_eq!(m.board.regs.stat & 12, 12);
+        assert_eq!(m.board.iop.interrupts.status() & 0x801, 0x801);
+    }
+}

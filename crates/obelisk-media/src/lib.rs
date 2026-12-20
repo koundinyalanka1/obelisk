@@ -5,11 +5,11 @@ use std::ffi::CStr;
 
 mod cd;
 mod chd_image;
-pub use cd::{CdSector, DiscToc, Region, SectorFormat};
+pub use cd::{CdSector, DiscSerial, DiscToc, Region, SectorFormat, parse_serial};
 mod iso;
 mod tracks;
 
-pub use iso::{BootRecord, identify, identify_boot};
+pub use iso::{BootRecord, ElfImage, ElfSegment, identify, identify_boot};
 
 pub const SECTOR_SIZE: usize = 2048;
 pub type Sector = [u8; SECTOR_SIZE];
@@ -138,6 +138,7 @@ impl<F: ReadAt> SectorReader for Disc<F> {
 
 pub enum Content<F: ReadAt> {
     PsxExe(F),
+    Ps2Elf(ElfImage),
     Disc(Disc<F>),
 }
 
@@ -155,6 +156,7 @@ impl DiscPolicy {
         file.read_exact_at(0, &mut magic)?;
         let format = match &magic {
             b"PS-X EXE" => return Ok(Content::PsxExe(file)),
+            [0x7f, b'E', b'L', b'F', ..] => return ElfImage::read(&mut file).map(Content::Ps2Elf),
             b"MComprHD" => Format::Chd(Box::new(chd_image::ChdDisc::open(file, self)?)),
             _ => Format::Track(tracks::open(source, path, file)?),
         };
@@ -169,6 +171,6 @@ pub fn open_content<S: Source>(source: &S, path: &CStr) -> MediaResult<Content<S
 pub fn open_disc<S: Source>(source: &S, path: &CStr) -> MediaResult<Disc<S::File>> {
     match open_content(source, path)? {
         Content::Disc(disc) => Ok(disc),
-        Content::PsxExe(_) => Err(MediaError::Unsupported),
+        Content::PsxExe(_) | Content::Ps2Elf(_) => Err(MediaError::Unsupported),
     }
 }

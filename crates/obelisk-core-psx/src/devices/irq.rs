@@ -1,38 +1,49 @@
-const IRQ_BITS: u16 = 0x07ff;
+use core::ops::{BitAnd, BitOr};
+use emu_common::state::{Result, State, Stream};
+
+/// I_STAT and I_MASK have the same latch/acknowledge semantics on both
+/// boards. Keep the original PS1 register and state-stream widths.
+pub(crate) type Interrupts = InterruptBank<u16, 11>;
+pub(crate) type IopInterrupts = InterruptBank<u32, 26>;
 
 #[derive(Default)]
-pub(crate) struct Interrupts {
-    stat: u16,
-    mask: u16,
+pub(crate) struct InterruptBank<T, const BITS: u32> {
+    stat: T,
+    mask: T,
 }
 
-impl Interrupts {
-    pub(crate) fn latch(&mut self, bits: u16) {
-        self.stat |= bits & IRQ_BITS;
+impl<T, const BITS: u32> InterruptBank<T, BITS>
+where
+    T: Copy + Default + PartialEq + BitAnd<Output = T> + BitOr<Output = T> + TryFrom<u32>,
+{
+    fn valid() -> T {
+        T::try_from((1 << BITS) - 1).ok().unwrap()
     }
-
-    pub(crate) fn ack(&mut self, value: u16) {
-        self.stat &= value;
+    pub(crate) fn latch(&mut self, bits: T) {
+        self.stat = self.stat | (bits & Self::valid());
     }
-
-    pub(crate) fn set_mask(&mut self, value: u16) {
-        self.mask = value & IRQ_BITS;
+    pub(crate) fn ack(&mut self, value: T) {
+        self.stat = self.stat & value;
     }
-
-    pub(crate) fn status(&self) -> u16 {
+    pub(crate) fn set_mask(&mut self, value: T) {
+        self.mask = value & Self::valid();
+    }
+    pub(crate) fn status(&self) -> T {
         self.stat
     }
-
-    pub(crate) fn mask(&self) -> u16 {
+    pub(crate) fn mask(&self) -> T {
         self.mask
     }
-
     pub(crate) fn pending(&self) -> bool {
-        self.stat & self.mask != 0
+        self.stat & self.mask != T::default()
     }
 }
-
-emu_common::state_fields!(Interrupts, stat, mask);
+impl<T: State, const BITS: u32> State for InterruptBank<T, BITS> {
+    fn state(&mut self, s: &mut Stream<'_>) -> Result {
+        self.stat.state(s)?;
+        self.mask.state(s)
+    }
+}
 
 #[cfg(test)]
 mod tests {

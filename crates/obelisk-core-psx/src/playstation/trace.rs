@@ -38,11 +38,11 @@ impl Line {
         let _ = line.0[..LINE_BYTES - 1].as_mut().write_fmt(args);
         line
     }
-    pub(super) fn emit(&self, log: LogPrintf) {
+    pub(super) fn emit(&self, log: LogPrintf, ps2: bool) {
         unsafe {
             log(
                 LOG_INFO,
-                c"PS1Trace %s".as_ptr(),
+                if ps2 { c"PS2Trace %s" } else { c"PS1Trace %s" }.as_ptr(),
                 self.0.as_ptr().cast::<core::ffi::c_char>(),
             )
         }
@@ -101,6 +101,33 @@ impl Window {
 
     pub(super) fn restart(&mut self) {
         *self = Self::default();
+    }
+
+    pub(super) fn ps2(
+        &mut self,
+        m: &crate::ps2::Machine,
+        work: FieldWork,
+        frames: usize,
+    ) -> Option<[Line; 6]> {
+        self.field += 1;
+        self.totals.board_us += work.board_us;
+        self.totals.present_us += work.present_us;
+        self.totals.reads += work.reads;
+        self.audio_frames += frames as u64;
+        if !self.field.is_multiple_of(FIELDS as u64) {
+            return None;
+        }
+        Some([
+            Line::new(format_args!("fields={} pc={:#x}", self.field, m.pc())),
+            Line::new(format_args!(
+                "ee_ticks={} burst_ticks={}",
+                m.ticks, m.skipped
+            )),
+            Line::new(format_args!("board_us={}", self.totals.board_us)),
+            Line::new(format_args!("present_us={}", self.totals.present_us)),
+            Line::new(format_args!("reads={}", self.totals.reads)),
+            Line::new(format_args!("audio_frames={}", self.audio_frames)),
+        ])
     }
 
     pub(super) fn field(

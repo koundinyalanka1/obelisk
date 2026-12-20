@@ -77,6 +77,7 @@ impl Filter {
 }
 
 pub(super) enum Output {
+    Software(Box<[u32]>),
     #[cfg(not(target_os = "ios"))]
     Vulkan(Arc<Mutex<super::playstation_vulkan::Context>>),
     #[cfg(test)]
@@ -94,7 +95,6 @@ pub(super) enum Frame {
         Option<u64>,
         [u32; 4],
     ),
-    #[cfg(test)]
     Pixels(*const u32),
     #[cfg(target_os = "ios")]
     Metal(Arc<Mutex<gpu_hal::metal::Scanout>>, Option<[u32; 4]>),
@@ -110,12 +110,12 @@ impl Output {
     }
 
     #[cfg(not(target_os = "ios"))]
-    pub(super) fn negotiate(env: EnvironmentFn, profile: bool) -> Option<Self> {
-        super::playstation_vulkan::request(env, profile).map(Self::Vulkan)
+    pub(super) fn negotiate(env: EnvironmentFn, profile: bool, gs: bool) -> Option<Self> {
+        super::playstation_vulkan::request(env, profile, gs).map(Self::Vulkan)
     }
 
     #[cfg(target_os = "ios")]
-    pub(super) fn negotiate(env: EnvironmentFn, profile: bool) -> Option<Self> {
+    pub(super) fn negotiate(env: EnvironmentFn, profile: bool, gs: bool) -> Option<Self> {
         use gpu_hal::metal::{Presenter, Scanout};
         use obelisk_abi::retropal_metal::{GET_METAL_V1, GET_METAL_V2, Interface, InterfaceV2};
         let mut v2 = InterfaceV2 {
@@ -134,12 +134,96 @@ impl Output {
             }
             Presenter::Synchronous(iface.render?)
         };
-        let scanout = unsafe { Scanout::new(presenter, profile) }?;
+        let scanout = unsafe { Scanout::for_console(presenter, profile, gs) }?;
         Some(Self::Metal(Arc::new(Mutex::new(scanout))))
+    }
+
+    pub(super) fn ps2(env: EnvironmentFn) -> Option<Self> {
+        let mut fmt = obelisk_abi::raw::PIXEL_FORMAT_XRGB8888;
+        if !unsafe {
+            env(
+                obelisk_abi::raw::ENVIRONMENT_SET_PIXEL_FORMAT,
+                (&raw mut fmt).cast(),
+            )
+        } {
+            return None;
+        }
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(1280 * 1024).ok()?;
+        pixels.resize(1280 * 1024, 0);
+        Some(Self::Software(pixels.into_boxed_slice()))
+    }
+    pub(super) fn prepare_ps2(
+        &mut self,
+        m: &mut crate::ps2::Machine,
+        filter: Filter,
+    ) -> (Frame, Picture) {
+        let mut picture = m.picture();
+        let (w, h) = (picture.width, picture.height);
+        let bob = m.bob;
+        let gs = m.gs();
+        let double = filter.doubles() && gs.display[2] & 1 == 0 && w <= 640 && h <= 512;
+        let smooth = matches!(filter, Filter::Smooth | Filter::Enhanced);
+        let edges = double && matches!(filter, Filter::Sharp | Filter::Enhanced);
+        let flags = (w as u32) << 8
+            | (h as u32) << 20
+            | u32::from(double) << 4
+            | u32::from(smooth) << 3
+            | u32::from(edges) << 5;
+        let field = if gs.display[2] & 3 == 3 {
+            // Interlaced frame mode reads only one row per pair of lines.
+            4
+        } else if bob && gs.display[2] & 1 != 0 {
+            1 | (gs.csr >> 12) as u32 & 2
+        } else {
+            0
+        };
+        let display = [0, gs.display[0] as u32, field, flags];
+        if double {
+            picture.width *= 2;
+            picture.height *= 2
+        }
+        let out = match self {
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => {
+                let generation = vk
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stage_gs(gs);
+                return (Frame::Vulkan(Arc::clone(vk), generation, display), picture);
+            }
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal) => {
+                let ok = metal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stage_gs(gs);
+                return (
+                    Frame::Metal(Arc::clone(metal), ok.then_some(display)),
+                    picture,
+                );
+            }
+            Self::Software(out) => out,
+            #[cfg(test)]
+            Self::Pixels(_) => unreachable!(),
+        };
+        m.scanout(out);
+        if double {
+            for y in (0..h).rev() {
+                for x in (0..w).rev() {
+                    let v = out[y * w + x];
+                    let i = y * 4 * w + x * 2;
+                    out[i..i + 2].fill(v);
+                    out[i + 2 * w..i + 2 * w + 2].fill(v)
+                }
+            }
+        }
+        (Frame::Pixels(out.as_ptr()), picture)
     }
 
     pub(super) fn take_stats(&mut self) -> gpu_hal::raster::DrawStats {
         match self {
+            Self::Software(_) => Default::default(),
             #[cfg(not(target_os = "ios"))]
             Self::Vulkan(vk) => vk
                 .lock()
@@ -157,6 +241,7 @@ impl Output {
 
     pub(super) fn attach(&self, _machine: &mut Machine) {
         match self {
+            Self::Software(_) => (),
             #[cfg(target_os = "ios")]
             Self::Metal(metal) => _machine.set_renderer(Box::new(Arc::clone(metal))),
             #[cfg(test)]
@@ -168,6 +253,7 @@ impl Output {
 
     pub(super) fn ready(&self) -> bool {
         match self {
+            Self::Software(_) => true,
             #[cfg(not(target_os = "ios"))]
             Self::Vulkan(vk) => vk.lock().unwrap_or_else(PoisonError::into_inner).ready(),
             #[cfg(target_os = "ios")]
@@ -180,6 +266,7 @@ impl Output {
     pub(super) fn prepare(&mut self, machine: &mut Machine, filter: Filter) -> (Frame, Picture) {
         let picture = machine.picture();
         match self {
+            Self::Software(_) => unreachable!(),
             #[cfg(test)]
             Self::Pixels(pixels) => {
                 let picture = machine.scanout(pixels);
@@ -215,7 +302,6 @@ impl Output {
 impl Frame {
     pub(super) fn present(self, picture: Picture, _video: VideoRefresh) {
         match self {
-            #[cfg(test)]
             Self::Pixels(data) => {
                 if let Some(video) = _video {
                     unsafe {

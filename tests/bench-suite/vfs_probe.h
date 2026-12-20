@@ -15,7 +15,7 @@ static struct {
     int root_fd;
     enum vfs_mode mode;
     enum vfs_fault fault;
-    bool firmware;
+    bool firmware, ps2;
 } vfs;
 
 static struct vfs_io {
@@ -146,7 +146,7 @@ static int64_t RETRO_CALLCONV vfs_read(struct retro_vfs_file_handle *file, void 
     ssize_t count = read(file->fd, buffer, length > READ_FRAGMENT ? READ_FRAGMENT : (size_t)length);
     if (count > 0) {
         io.bytes += (uint64_t)count;
-        CHECK(io.bytes <= (vfs.firmware ? 4 * 524288 : PER_LOAD_BYTE_LIMIT));
+        CHECK(io.bytes <= (vfs.ps2 ? 10 * 1024 * 1024 : vfs.firmware ? 4 * 524288 : PER_LOAD_BYTE_LIMIT));
         if (strcmp(file->uri, io.primary) != 0)
             io.companion_bytes += (uint64_t)count;
         if (count == READ_FRAGMENT && length > READ_FRAGMENT)

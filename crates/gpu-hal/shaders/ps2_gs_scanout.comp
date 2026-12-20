@@ -1,0 +1,62 @@
+#version 450
+#ifdef METAL_FRAGMENT
+layout(location=0) out vec4 fragmentColor;
+#else
+layout(local_size_x=8, local_size_y=8) in;
+layout(rgba8, binding=2) uniform writeonly image2D outputImage;
+#endif
+layout(std430, binding=0) readonly buffer Vram { uint words[]; };
+#if defined(METAL_FRAGMENT) || defined(METAL_PAIR)
+layout(std140, binding=1) uniform Display
+#else
+layout(push_constant) uniform Display
+#endif
+{ uvec4 display; };
+
+const uint SMOOTH=8u, DOUBLE_SIZE=16u, EDGES=32u;
+#include "ps2_gs_swizzle.glsl"
+
+// DISPFB1/2 point into the same swizzled allocation. The Z formats
+// and indexed formats are texture sources, never display circuits.
+uint circuit(uint reg, uvec2 p) {
+    uint low=words[CRTC+reg], high=words[CRTC+reg+1u];
+    uint fmt=(low>>15)&31u;
+    uint x=p.x+(high&2047u), y=p.y+((high>>11)&2047u);
+    bool halfWord=fmt==2u || fmt==10u;
+    uint address=gsAddress(low&511u,(low>>9)&63u,fmt,x,y);
+    uint c=words[address];
+    if (halfWord) {
+        c >>= (x&8u)*2u;
+        return ((c&31u)<<3)|((c&992u)<<6)|((c&31744u)<<9)|((c&32768u)<<16);
+    }
+    return fmt==1u ? c&0xffffffu : c;
+}
+
+uvec3 rgb(uint c) { return uvec3(c,c>>8,c>>16)&255u; }
+uvec3 fieldPixel(ivec2 pos, ivec2 limit) {
+    uvec2 p=uvec2(pos);
+    if ((display.z&4u)!=0u) p.y>>=1;
+    else if ((display.z&1u)!=0u) p.y=(p.y&~1u)|(display.z>>1);
+    uint pm=display.y;
+    uvec3 bg=rgb(words[CRTC+4u]);
+    uvec3 second=(pm&2u)!=0u ? rgb(circuit(2u,p)) : bg;
+    if ((pm&1u)==0u) return second;
+    uint first=circuit(0u,p);
+    if ((pm&130u)==0u) return rgb(first);
+    uint a=(pm&32u)!=0u ? (pm>>8)&255u : first>>24;
+    if ((pm&128u)!=0u) second=bg;
+    return (rgb(first)*a+second*(255u-a))/255u;
+}
+#include "scanout_filter.glsl"
+
+void main() {
+#ifdef METAL_FRAGMENT
+    fragmentColor=vec4(vec3(filtered(ivec2(gl_FragCoord.xy)))/255.0,1.0);
+#else
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(2,1);
+    ivec2 size=imageSize(outputImage);
+    if(p.y>=size.y) return;
+    for(int i=0;i<2&&p.x<size.x;i++,p.x++)
+        imageStore(outputImage,p,vec4(vec3(filtered(p))/255.0,1.0));
+#endif
+}

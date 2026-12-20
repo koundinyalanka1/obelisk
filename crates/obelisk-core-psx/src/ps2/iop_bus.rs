@@ -1,0 +1,851 @@
+use super::{Medium, cdvd::Cdvd, firmware::Rom, sif::Sif, sio2::Sio2};
+use crate::devices::timers::{TimerReg, Timers};
+use audio_spu::Spu2;
+use cpu_r3000a::{Bus, BusFault, PlainMemory, Width};
+use emu_common::{PageRam, state_fields};
+
+// ps2-debug: the IOP PC before its last single step, and a CDVD command
+// traced since, so the scheduler can report the command's caller.
+pub(super) static DEBUG_IOP_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static DEBUG_NCMD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(super) struct Iop {
+    pub ram: PageRam<{ 2 << 20 }>,
+    scratch: [u8; 1024],
+    pub sif: Sif,
+    pub cdvd: Cdvd,
+    pub sio: Sio2,
+    pub spu: Spu2,
+    pub interrupts: crate::devices::irq::IopInterrupts,
+    control: u32,
+    pub timers: Timers,
+    wide: [[u32; 4]; 3],
+    dma: [[u32; 4]; 13],
+    dpcr: [u32; 2],
+    dicr: [u32; 2],
+    left: [u32; 13],
+    sif_tag: [u32; 2],
+}
+state_fields!(
+    Iop, ram, scratch, sif, cdvd, sio, spu, interrupts, control, timers, wide, dma, dpcr, dicr,
+    left, sif_tag
+);
+impl Iop {
+    pub fn new(medium: impl Into<Medium>) -> Option<Self> {
+        Some(Self {
+            ram: PageRam::new()?,
+            scratch: [0; 1024],
+            sif: Default::default(),
+            cdvd: Cdvd::new(medium),
+            sio: Sio2::new()?,
+            spu: Spu2::new()?,
+            interrupts: Default::default(),
+            control: 0,
+            timers: Timers::new(false, false),
+            wide: [[0; 4]; 3],
+            dma: [[0; 4]; 13],
+            dpcr: [0; 2],
+            dicr: [0; 2],
+            left: [0; 13],
+            sif_tag: [0; 2],
+        })
+    }
+    pub fn reset(&mut self) {
+        self.ram.as_mut_slice().fill(0);
+        self.scratch.fill(0);
+        self.sif = Default::default();
+        self.cdvd.reset();
+        self.sio.reset();
+        self.spu.reset();
+        self.interrupts = Default::default();
+        self.control = 0;
+        self.timers = Timers::new(false, false);
+        self.wide = [[0; 4]; 3];
+        self.dma = [[0; 4]; 13];
+        self.dpcr = [0; 2];
+        self.dicr = [0; 2];
+        self.left = [0; 13];
+        self.sif_tag = [0; 2];
+    }
+    pub fn irq(&self) -> bool {
+        self.control & 1 != 0 && self.interrupts.pending()
+    }
+    /// Runs one drive access and raises the IOP interrupt once per reason
+    /// bit it newly sets. I_STAT latches edges, so a reason left pending,
+    /// as while CDVDMAN's handler issues the next read from its callback
+    /// before acknowledging, must not interrupt again.
+    pub(super) fn drive<R>(&mut self, access: impl FnOnce(&mut Cdvd) -> R) -> R {
+        let before = self.cdvd.irq;
+        let result = access(&mut self.cdvd);
+        if self.cdvd.irq & !before != 0 {
+            self.interrupts.latch(4)
+        }
+        result
+    }
+    pub fn advance(&mut self, ticks: u32, hblank: bool) {
+        self.interrupts
+            .latch(self.timers.advance(ticks, ticks) as u32);
+        if hblank {
+            self.interrupts.latch(self.timers.hblank(true) as u32);
+            self.timers.hblank(false);
+        }
+        for (i, r) in self.wide.iter_mut().enumerate() {
+            let div = [1, 8, 16, 256][(r[1] >> 13) as usize & 3];
+            let elapsed = r[3].wrapping_add(ticks);
+            r[3] = elapsed % div;
+            let add = if i == 0 && r[1] & 256 != 0 {
+                u32::from(hblank)
+            } else {
+                elapsed / div
+            };
+            let (count, overflow) = r[0].overflowing_add(add);
+            if r[2].wrapping_sub(r[0]).wrapping_sub(1) < add {
+                r[1] |= 1 << 11;
+                if r[1] & 16 != 0 {
+                    self.interrupts.latch(1 << (14 + i))
+                }
+                r[0] = if r[1] & 8 != 0 {
+                    count.wrapping_sub(r[2])
+                } else {
+                    count
+                }
+            } else {
+                r[0] = count
+            }
+            if overflow {
+                r[1] |= 4096;
+                if r[1] & 32 != 0 {
+                    self.interrupts.latch(1 << (14 + i))
+                }
+            }
+        }
+        self.spu.advance(ticks);
+        if self.spu.take_irq() {
+            self.interrupts.latch(1 << 9)
+        }
+        let reasons = self.cdvd.irq;
+        for ch in [3, 4, 7, 9, 10, 11, 12] {
+            if self.dma[ch][2] & 0x1000000 != 0 {
+                self.transfer(ch, ticks)
+            }
+        }
+        if self.cdvd.irq & !reasons != 0 {
+            self.interrupts.latch(4)
+        }
+        self.dma_irq();
+    }
+    fn transfer(&mut self, ch: usize, ticks: u32) {
+        let reg = &mut self.dma[ch];
+        let ram = self.ram.as_mut_slice();
+        let left = &mut self.left[ch];
+        let chain = matches!(ch, 9 | 10);
+        for _ in 0..ticks {
+            if *left == 0 {
+                if !chain || self.sif_tag[ch - 9] >> 31 != 0 {
+                    break;
+                }
+                // SIF0 fetches an IOP tag followed by an optional EE destination
+                // tag. SIF1 receives the destination tag from the EE stream.
+                let tag = if ch == 9 {
+                    let addr = reg[3] as usize & 0x1ffffc;
+                    let data =
+                        u128::from_le_bytes(core::array::from_fn(|n| ram[(addr + n) & 0x1fffff]));
+                    let header = reg[2] & 0x100 != 0;
+                    if header && !self.sif.to_ee.push(data >> 64) {
+                        return;
+                    }
+                    reg[3] = reg[3].wrapping_add(if header { 16 } else { 8 }) & 0xffffff;
+                    data
+                } else {
+                    let Some(tag) = self.sif.to_iop.pop() else {
+                        return;
+                    };
+                    tag
+                };
+                self.sif_tag[ch - 9] = tag as u32;
+                reg[0] = tag as u32 & 0xfffffc;
+                *left = (tag >> 32) as u32 & 0xffffff;
+                continue;
+            }
+            let at = reg[0] as usize & 0x1ffffc;
+            let word = u32::from_le_bytes(ram[at..at + 4].try_into().unwrap());
+            let mut count = 1;
+            match ch {
+                3 => {
+                    let Some(v) = self.cdvd.pop() else { return };
+                    ram[at..at + 4].copy_from_slice(&v.to_le_bytes())
+                }
+                4 | 7 => {
+                    let c = usize::from(ch == 7);
+                    if reg[2] & 1 != 0 {
+                        if !self.spu.dma_ready(c) {
+                            return;
+                        }
+                        self.spu.dma_write(c, word)
+                    } else {
+                        for i in [0, 2] {
+                            let v = self.spu.read(1024 * c + 0x1ac);
+                            ram[at + i..at + i + 2].copy_from_slice(&v.to_le_bytes())
+                        }
+                    }
+                }
+                9 | 10 => {
+                    let mut buf = [0; 16];
+                    let size = (*left).min(4) as usize * 4;
+                    if ch == 9 {
+                        for (i, b) in buf[..size].iter_mut().enumerate() {
+                            *b = ram[(at + i) & 0x1fffff]
+                        }
+                        if !self.sif.to_ee.push(u128::from_le_bytes(buf)) {
+                            return;
+                        }
+                    } else {
+                        let Some(v) = self.sif.to_iop.pop() else {
+                            return;
+                        };
+                        for (i, b) in v.to_le_bytes()[..size].iter().enumerate() {
+                            ram[(at + i) & 0x1fffff] = *b
+                        }
+                        // ps2-debug: the first quadwords of each SIF RPC packet.
+                        if super::debug_env("OBELISK_PS2_RPC") {
+                            static LEFT: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            let w = |k: usize| (v >> (32 * k)) as u32;
+                            if w(2) & 0xffff_fff0 == 0x8000_0000 {
+                                LEFT.store(4, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if LEFT.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                                LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                eprintln!(
+                                    "SIF1 {:#x}: {:08x} {:08x} {:08x} {:08x}",
+                                    at,
+                                    w(0),
+                                    w(1),
+                                    w(2),
+                                    w(3)
+                                );
+                            }
+                        }
+                    }
+                    count = size as u32 / 4
+                }
+                // Each SIO2 DMA block carries one transfer. The controller
+                // skips sender padding and pads short replies.
+                11 | 12 => {
+                    let size = (reg[1].wrapping_sub(1) & 65535) + 1;
+                    let pos = ((size - *left % size) % size * 4) as usize;
+                    let block =
+                        (((reg[1] >> 16).max(1) * size).saturating_sub(*left) / size) as usize;
+                    if ch == 11 {
+                        for (i, v) in word.to_le_bytes().into_iter().enumerate() {
+                            if self.sio.dma_in(v, block, pos + i) {
+                                self.interrupts.latch(1 << 17)
+                            }
+                        }
+                    } else {
+                        let Some(v) = self.sio.dma_out(block, pos) else {
+                            return;
+                        };
+                        ram[at..at + 4].copy_from_slice(&v);
+                    }
+                }
+                _ => return,
+            }
+            reg[0] = crate::devices::dma::advance_address(reg[0], reg[2], count as i32 * 4);
+            *left -= count;
+            if chain
+                && *left == 0
+                && self.sif_tag[ch - 9] & 0x40000000 != 0
+                && self.dicr[1] & (1 << ch) != 0
+            {
+                self.dicr[1] |= 1 << (24 + ch - 7);
+            }
+        }
+        if *left == 0 && (!chain || self.sif_tag[ch - 9] >> 31 != 0) {
+            reg[2] &= !0x11000000;
+            if ch == 3 {
+                self.cdvd.finish_dma();
+            }
+            if matches!(ch, 4 | 7) {
+                self.spu.dma_active(usize::from(ch == 7), false);
+            }
+            let bank = usize::from(ch > 6);
+            let n = ch % 7;
+            if self.dicr[bank] & (1 << (16 + n)) != 0 {
+                self.dicr[bank] |= 1 << (24 + n);
+            }
+        }
+    }
+    fn dma_irq(&mut self) {
+        let flags = (self.dicr[0] | self.dicr[1]) & 0x7f00_0000;
+        if self.dicr[0] & 0x8000 != 0 || self.dicr[0] & 0x800000 != 0 && flags != 0 {
+            self.dicr[0] |= 1 << 31;
+            self.interrupts.latch(8);
+        } else {
+            self.dicr[0] &= !(1 << 31);
+        }
+    }
+    /// Load `n` bytes from an I/O address.
+    pub(super) fn load(&mut self, a: u32, n: usize) -> u32 {
+        let mask = u32::MAX >> (32 - 8 * n);
+        if word_register(a) {
+            return (self.io(a & !3, None) >> (8 * (a & 3))) & mask;
+        }
+        let mut v = self.io(a, None);
+        // The SPU2 is a 16-bit device. A word access covers two registers.
+        if n == 4 && (0x1f900000..=0x1f9007ff).contains(&a) {
+            v |= self.io(a + 2, None) << 16;
+        }
+        v & mask
+    }
+    /// Store the low `n` bytes of `v` to an I/O address.
+    pub(super) fn store(&mut self, a: u32, n: usize, v: u32) {
+        #[cfg(feature = "ps2-debug")]
+        if matches!(
+            a,
+            0x1f9001b0 | 0x1f9005b0 | 0x1f8010c8 | 0x1f8010ca | 0x1f801508 | 0x1f80150a
+        ) && super::debug_env("OBELISK_PS2_ADMA")
+        {
+            let core = usize::from(matches!(a, 0x1f9005b0 | 0x1f801508 | 0x1f80150a));
+            let [madr, bcr, ..] = self.dma[4 + 3 * core];
+            eprintln!(
+                "SPU2 core{core} {a:#x} <- {v:#x} madr={madr:#x} bcr={bcr:#x} queued={} capture={}",
+                self.spu.debug_auto_words(core),
+                self.spu.debug_capture()
+            );
+        }
+        if word_register(a) {
+            let shift = 8 * (a & 3);
+            let lanes = (u32::MAX >> (32 - 8 * n)) << shift;
+            self.access(a & !3, Some((v << shift, lanes)));
+            return;
+        }
+        self.io(a, Some(v));
+        if n == 4 && (0x1f900000..=0x1f9007ff).contains(&a) {
+            self.io(a + 2, Some(v >> 16));
+        }
+    }
+    pub(super) fn io(&mut self, a: u32, write: Option<u32>) -> u32 {
+        self.access(a, write.map(|v| (v, u32::MAX)))
+    }
+    /// A write carries its value and the byte lanes it drives.
+    fn access(&mut self, a: u32, write: Option<(u32, u32)>) -> u32 {
+        let (v, lanes) = write.unwrap_or_default();
+        let w = write.is_some();
+        let merge = |old: u32| (old & !lanes) | (v & lanes);
+        let reg = |dst: &mut u32| {
+            if w {
+                *dst = merge(*dst)
+            }
+            *dst
+        };
+        match a {
+            0x1d000000..=0x1d00007f => {
+                let n = a as usize >> 4 & 7;
+                if w {
+                    // The mailbox and BD6 hold a value. Flag and control
+                    // writes set, clear or toggle only the driven bits.
+                    let value = if matches!(n, 1 | 6) {
+                        merge(self.sif.read(n, true))
+                    } else {
+                        v & lanes
+                    };
+                    self.sif.write(n, value, true)
+                }
+                self.sif.read(n, true)
+            }
+            0x1f402000..=0x1f40203f => {
+                if w {
+                    self.drive(|c| c.write(a & 63, v as u8));
+                    0
+                } else {
+                    self.cdvd.read(a & 63) as u32
+                }
+            }
+            // Expansion interface ready and IOP revision seen during ROM0 startup.
+            0x1a000006 => 1,
+            0x1f803204 => 0x20,
+            0x1f801070 => {
+                if w {
+                    // Zero acknowledges a line. Undriven lanes keep theirs.
+                    self.interrupts.ack(v | !lanes)
+                }
+                self.interrupts.status()
+            }
+            0x1f801074 => {
+                if w {
+                    self.interrupts.set_mask(merge(self.interrupts.mask()))
+                }
+                self.interrupts.mask()
+            }
+            0x1f801078 => {
+                if w {
+                    if lanes & 1 != 0 {
+                        self.control = v & 1;
+                    }
+                    0
+                } else {
+                    std::mem::take(&mut self.control)
+                }
+            }
+            0x1f801080..=0x1f8010ff | 0x1f801500..=0x1f80157f => {
+                let bank = usize::from(a >= 0x1f801500);
+                let n = a as usize >> 4 & 7;
+                let r = a as usize >> 2 & 3;
+                if n == 7 {
+                    if r == 0 {
+                        return reg(&mut self.dpcr[bank]);
+                    }
+                    if r > 1 {
+                        return 0;
+                    }
+                    if w {
+                        // Flags clear where a driven lane writes 1.
+                        let flags = self.dicr[bank] & !(v & lanes) & 0x7f000000;
+                        self.dicr[bank] = flags | (merge(self.dicr[bank]) & 0xffffff);
+                        self.dma_irq();
+                    }
+                    return self.dicr[bank];
+                }
+                let ch = bank * 7 + n;
+                if ch >= 13 {
+                    return 0;
+                }
+                let channel = &mut self.dma[ch];
+                if w && r == 2 && v & lanes & 0x1000000 != 0 {
+                    if matches!(ch, 4 | 7) {
+                        self.spu.dma_active(usize::from(ch == 7), true);
+                    }
+                    let b = channel[1];
+                    if matches!(ch, 9 | 10) {
+                        self.left[ch] = 0;
+                        self.sif_tag[ch - 9] = 0;
+                    } else {
+                        let size = ((b.wrapping_sub(1)) & 65535) + 1;
+                        self.left[ch] = if merge(channel[2]) & 0x600 == 0x200 {
+                            size * (b >> 16).max(1)
+                        } else {
+                            size
+                        };
+                        // ps2-debug: SIO2 and CDVD DMA starts.
+                        if (ch == 11 || ch == 12) && super::debug_env("OBELISK_PS2_CARD") {
+                            let at = channel[0] as usize & 0x1ffffc;
+                            eprintln!(
+                                "IOP ch{ch} start madr={:#x} bcr={:#x} chcr={:#x} words={} data={:02x?}",
+                                channel[0],
+                                b,
+                                merge(channel[2]),
+                                self.left[ch],
+                                &self.ram.as_slice()[at..at + 16]
+                            );
+                            if ch == 11 && b >> 16 > 1 {
+                                for k in 0..(b >> 16) as usize {
+                                    eprintln!(
+                                        "  block {k}: {:02x?} desc={:#x}",
+                                        &self.ram.as_slice()[at + 144 * k..at + 144 * k + 8],
+                                        self.sio.debug_desc(k)
+                                    );
+                                }
+                            }
+                        }
+                        if ch == 3 && super::debug_env("OBELISK_PS2_TRACE") {
+                            eprintln!(
+                                "IOP ch3 start madr={:#x} bcr={:#x} chcr={:#x} words={}",
+                                channel[0],
+                                b,
+                                merge(channel[2]),
+                                self.left[ch]
+                            );
+                        }
+                    }
+                }
+                reg(&mut channel[r])
+            }
+            0x1f801100..=0x1f80112b => {
+                let id = a as usize >> 4 & 3;
+                let r = match a & 12 {
+                    0 => TimerReg::Count,
+                    4 => TimerReg::Mode,
+                    _ => TimerReg::Target,
+                };
+                if w {
+                    self.interrupts
+                        .latch(self.timers.write(id, r, v as u16) as u32);
+                    0
+                } else {
+                    self.timers.read(id, r) as u32
+                }
+            }
+            0x1f801480..=0x1f8014ab => {
+                reg(&mut self.wide[a as usize >> 4 & 3][a as usize >> 2 & 3])
+            }
+            0x1f808200..=0x1f808280 => {
+                if w {
+                    if self.sio.write(a as usize & 255, v) {
+                        self.interrupts.latch(1 << 17)
+                    }
+                    0
+                } else {
+                    self.sio.read(a as usize & 255)
+                }
+            }
+            0x1f900000..=0x1f9007ff => {
+                if w {
+                    self.spu.write(a as usize, v as u16);
+                    0
+                } else {
+                    self.spu.read(a as usize) as u32
+                }
+            }
+            _ => 0,
+        }
+    }
+}
+pub(super) struct IopBus<'a>(pub &'a mut Iop, pub &'a Rom);
+impl IopBus<'_> {
+    fn bytes(&self, a: u32) -> Option<&[u8]> {
+        let a = a & 0x1fffffff;
+        match a {
+            0..=0x7fffff => Some(&self.0.ram.as_slice()[a as usize & 0x1fffff..]),
+            0x1f800000..=0x1f8003ff => Some(&self.0.scratch[a as usize & 1023..]),
+            0x1fc00000.. => Some(&self.1.as_slice()[a as usize & 0x3fffff..]),
+            _ => None,
+        }
+    }
+}
+impl PlainMemory for IopBus<'_> {
+    fn instruction(&self, pc: u32) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            self.bytes(pc)?.get(..4)?.try_into().ok()?,
+        ))
+    }
+    fn is_ram(&self, a: u32) -> bool {
+        a & 0x1fffffff < 0x800000
+    }
+    fn ram_word_mut(&mut self, a: u32) -> Option<&mut [u8; 4]> {
+        if !self.is_ram(a) {
+            return None;
+        }
+        (&mut self.0.ram.as_mut_slice()[a as usize & 0x1ffffc..][..4])
+            .try_into()
+            .ok()
+    }
+}
+impl Bus for IopBus<'_> {
+    fn fetch32(&mut self, a: u32) -> Result<u32, BusFault> {
+        self.instruction(a).ok_or(BusFault::Unmapped)
+    }
+    fn read(&mut self, a: u32, w: Width) -> Result<u32, BusFault> {
+        let n = width(w);
+        if let Some(bytes) = self.bytes(a) {
+            let mut v = [0; 4];
+            v[..n].copy_from_slice(bytes.get(..n).ok_or(BusFault::Unmapped)?);
+            return Ok(u32::from_le_bytes(v));
+        }
+        let phys = a & 0x1fffffff;
+        if (0x1f402000..=0x1f40203f).contains(&phys) {
+            let mut v = [0; 4];
+            for (i, dst) in v[..n].iter_mut().enumerate() {
+                *dst = self.0.cdvd.read((phys + i as u32) & 63);
+            }
+            return Ok(u32::from_le_bytes(v));
+        }
+        Ok(self.0.load(phys, n))
+    }
+    fn write(&mut self, a: u32, w: Width, v: u32) -> Result<(), BusFault> {
+        let a = a & 0x1fffffff;
+        if (0x1f402000..=0x1f40203f).contains(&a) {
+            self.0.drive(|c| {
+                for (i, &b) in v.to_le_bytes()[..width(w)].iter().enumerate() {
+                    c.write((a + i as u32) & 63, b);
+                }
+            });
+            return Ok(());
+        }
+        let dst = match a {
+            0..=0x7fffff => &mut self.0.ram.as_mut_slice()[a as usize & 0x1fffff..],
+            0x1f800000..=0x1f8003ff => &mut self.0.scratch[a as usize & 1023..],
+            _ => {
+                self.0.store(a, width(w), v);
+                return Ok(());
+            }
+        };
+        dst.get_mut(..width(w))
+            .ok_or(BusFault::Unmapped)?
+            .copy_from_slice(&v.to_le_bytes()[..width(w)]);
+        Ok(())
+    }
+    fn write_masked32(&mut self, a: u32, v: u32, mask: u8) -> Result<(), BusFault> {
+        for i in 0..4 {
+            if mask & (1 << i) != 0 {
+                self.write(a + i, Width::Byte, (v >> (i * 8)) & 255)?
+            }
+        }
+        Ok(())
+    }
+    fn isolated_store(&mut self, _: u32) -> Result<(), BusFault> {
+        Ok(())
+    }
+}
+/// 32-bit IOP registers. The IOP drives byte enables, so a narrow access
+/// selects lanes of the containing word. libsd, for one, stores the DMA
+/// block count alone with SH to BCR + 2.
+fn word_register(a: u32) -> bool {
+    matches!(
+        a,
+        0x1d000000..=0x1d00007f
+            | 0x1f801070..=0x1f80107f
+            | 0x1f801080..=0x1f8010ff
+            | 0x1f801480..=0x1f8014af
+            | 0x1f801500..=0x1f80157f
+    )
+}
+fn width(w: Width) -> usize {
+    match w {
+        Width::Byte => 1,
+        Width::Half => 2,
+        Width::Word => 4,
+    }
+}
+
+#[test]
+fn bidirectional_sif_dma_and_master_interrupt_gate() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    let payload = 0x1234567811111111_fedcba9800000000u128;
+    // Arm SIF0 first. There is no tag to consume yet.
+    b.dmac.reg(0xc000, Some(0x184));
+    b.service_dma(16);
+    assert_ne!(b.dmac.reg(0xc000, None) & 256, 0);
+    let tag = 0x00000200_70000001_00000004_80000100u128;
+    b.iop.ram.as_mut_slice()[..16].copy_from_slice(&tag.to_le_bytes());
+    b.iop.ram.as_mut_slice()[256..272].copy_from_slice(&payload.to_le_bytes());
+    b.iop.io(0x1f801574, Some(1 << 18));
+    b.iop.io(0x1f801074, Some(8));
+    b.iop.io(0x1f801528, Some(0x1000701));
+    b.iop.advance(16, false);
+    b.service_dma(16);
+    assert_eq!(&b.ram.as_slice()[512..528], &payload.to_le_bytes());
+    assert_eq!(b.iop.io(0x1f801574, None), 1 << 18 | 1 << 26);
+    assert_eq!(b.iop.io(0x1f801578, None), 0);
+    assert_eq!(b.iop.interrupts.status() & 8, 0);
+    b.iop.io(0x1f8010f4, Some(1 << 23));
+    assert_eq!(b.iop.io(0x1f8010f4, None), 1 << 31 | 1 << 23);
+    assert!(!b.iop.irq());
+    b.iop.io(0x1f801078, Some(1));
+    assert!(b.iop.irq());
+    assert_eq!(b.iop.io(0x1f801078, None), 1);
+    assert!(!b.iop.irq());
+    b.iop.io(0x1f801574, Some(1 << 26 | 1 << 18));
+    assert_eq!(b.iop.io(0x1f8010f4, None), 1 << 23);
+    // Send the response in an END chain with its IOP tag in the upper half.
+    let tag = 0x00000004_80000300_00000000_70000001u128;
+    b.ram.as_mut_slice()[496..512].copy_from_slice(&tag.to_le_bytes());
+    b.dmac.reg(0xc430, Some(496));
+    b.dmac.reg(0xc400, Some(0x145));
+    b.iop.io(0x1f801538, Some(0x41000300));
+    b.iop.advance(16, false);
+    assert_ne!(b.iop.dma[10][2] & 0x1000000, 0);
+    b.service_dma(16);
+    b.iop.advance(16, false);
+    assert_eq!(&b.iop.ram.as_slice()[768..784], &payload.to_le_bytes());
+    assert_eq!(b.iop.dma[10][2] & 0x1000000, 0);
+    b.iop.sif.write(3, 0x70000, true);
+    b.iop.sif.write(4, 0x10000, false);
+    assert_eq!(b.iop.sif.read(3, false), 0);
+    assert!(b.iop.sif.reset);
+}
+
+#[test]
+fn spu_dma_status_tracks_each_channel() {
+    let mut iop = Iop::new(0).unwrap();
+    for (dma, stat) in [(0x1f8010c0, 0x344), (0x1f801500, 0x744)] {
+        iop.io(dma + 4, Some(8));
+        iop.io(dma + 8, Some(0x01000001));
+        iop.advance(7, false);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x400);
+        iop.advance(1, false);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x80);
+        assert_eq!(iop.io(dma + 8, None) & 0x1000000, 0);
+    }
+}
+
+#[test]
+fn narrow_register_accesses_drive_only_their_byte_lanes() {
+    let mut iop = Iop::new(0).unwrap();
+    // libsd stores the block count alone with SH to BCR + 2.
+    iop.store(0x1f8010c4, 4, 0x0001_0010);
+    iop.store(0x1f8010c6, 2, 0x20);
+    assert_eq!(iop.load(0x1f8010c4, 4), 0x0020_0010);
+    assert_eq!(iop.load(0x1f8010c6, 2), 0x20);
+    assert_eq!(iop.load(0x1f8010c4, 2), 0x10);
+    // A byte store acknowledges only the lines in its lane.
+    iop.interrupts.latch(1 << 9 | 1 << 3);
+    iop.store(0x1f801070, 1, 0);
+    assert_eq!(iop.interrupts.status(), 1 << 9);
+    iop.store(0x1f801074, 4, 0x0108);
+    iop.store(0x1f801075, 1, 0x02);
+    assert_eq!(iop.interrupts.mask(), 0x0208);
+    // A store to the upper half of DICR clears the flags it writes as 1
+    // and keeps the rest. A store to the lower half clears none.
+    iop.store(0x1f8010f4, 4, 1 << 23 | 1 << 20);
+    iop.dicr[0] |= 1 << 28 | 1 << 26;
+    iop.store(0x1f8010f4, 1, 0);
+    assert_eq!(iop.dicr[0] & 0x7f00_0000, 1 << 28 | 1 << 26);
+    iop.store(0x1f8010f6, 2, 0x1090);
+    assert_eq!(
+        iop.load(0x1f8010f4, 4),
+        1 << 31 | 1 << 26 | 1 << 23 | 1 << 20
+    );
+    assert_ne!(iop.interrupts.status() & 8, 0);
+}
+
+#[test]
+fn auto_dma_channel_waits_for_half_of_the_buffer_to_play() {
+    let mut iop = Iop::new(0).unwrap();
+    iop.store(0x1f9001b0, 2, 1);
+    iop.store(0x1f8010f4, 4, 1 << 23 | 1 << 20);
+    // Two blocks of 256 left and 256 right samples fill the buffer at once.
+    iop.store(0x1f8010c4, 4, 32 << 16 | 16);
+    iop.store(0x1f8010c8, 4, 0x0100_0201);
+    iop.advance(512, false);
+    assert_eq!(iop.load(0x1f8010c8, 4) & 0x0100_0000, 0);
+    iop.store(0x1f8010f4, 4, 1 << 28 | 1 << 23 | 1 << 20);
+    // The third block waits until one block has played out.
+    iop.store(0x1f8010c4, 4, 16 << 16 | 16);
+    iop.store(0x1f8010c8, 4, 0x0100_0201);
+    iop.advance(255 * 768, false);
+    assert_ne!(iop.load(0x1f8010c8, 4) & 0x0100_0000, 0);
+    assert_eq!(iop.load(0x1f8010f4, 4) & 1 << 28, 0);
+    iop.advance(768, false);
+    assert_eq!(iop.load(0x1f8010c8, 4) & 0x0100_0000, 0);
+    assert_ne!(iop.load(0x1f8010f4, 4) & 1 << 28, 0);
+}
+
+#[test]
+fn pad_reply_survives_start_between_sio2_dma_channels() {
+    let mut iop = Iop::new(0).unwrap();
+    iop.sio
+        .input(0, Some(crate::ps1::Controller::Digital), 1 << 14, [128; 4]);
+    iop.io(0x1f808268, Some(0x3bc));
+    iop.io(0x1f808200, Some(0x00140540));
+    iop.ram.as_mut_slice()[..8].copy_from_slice(&[1, 0x42, 0, 0, 0, 0, 0, 0]);
+    iop.io(0x1f801544, Some(0x10002));
+    iop.io(0x1f801548, Some(0x01000201));
+    iop.advance(2, false);
+    assert_eq!(iop.interrupts.status() & (1 << 17), 0);
+    iop.io(0x1f808268, Some(0x3bd));
+    assert_ne!(iop.interrupts.status() & (1 << 17), 0);
+    assert_eq!(iop.io(0x1f80826c, None), 0x1100);
+    iop.io(0x1f801550, Some(0x80));
+    iop.io(0x1f801554, Some(0x10002));
+    iop.io(0x1f801558, Some(0x41000200));
+    iop.advance(2, false);
+    assert_eq!(
+        &iop.ram.as_slice()[0x80..0x85],
+        &[0xff, 0x41, 0x5a, 0xff, 0xbf]
+    );
+}
+
+#[test]
+fn card_dma_blocks_carry_one_transfer_and_complete_after_start() {
+    let mut iop = Iop::new(0).unwrap();
+    // sio2man queues one transfer per 144-byte block: set address, then
+    // the terminator, both to the card socket of pad 0.
+    iop.io(0x1f808268, Some(0x3bc));
+    iop.io(0x1f808200, Some(0x0024_0972));
+    iop.io(0x1f808204, Some(0x0010_0472));
+    let ram = iop.ram.as_mut_slice();
+    ram[..9].copy_from_slice(&[0x81, 0x23, 0, 0, 0, 0, 0, 0, 0]);
+    ram[9..144].fill(0xee);
+    ram[144..148].copy_from_slice(&[0x81, 0x81, 0, 0]);
+    iop.io(0x1f801544, Some(0x20024));
+    iop.io(0x1f801548, Some(0x01000201));
+    // Transmit DMA runs ahead of START, which must keep its transfers.
+    iop.advance(20, false);
+    iop.io(0x1f801550, Some(0x400));
+    iop.io(0x1f801554, Some(0x20024));
+    iop.io(0x1f801558, Some(0x41000200));
+    iop.io(0x1f808268, Some(0x3bd));
+    assert_eq!(iop.interrupts.status() & (1 << 17), 0);
+    iop.advance(100, false);
+    assert_ne!(iop.interrupts.status() & (1 << 17), 0);
+    let ram = iop.ram.as_slice();
+    assert_eq!(
+        &ram[0x400..0x409],
+        &[255, 255, 255, 255, 255, 255, 255, 0x2b, 0x55]
+    );
+    assert!(ram[0x409..0x490].iter().all(|&b| b == 0));
+    assert_eq!(&ram[0x490..0x494], &[255, 255, 0x2b, 0x55]);
+}
+
+#[test]
+fn drive_interrupts_latch_once_per_newly_raised_reason() {
+    let rom = super::firmware::Rom::new().unwrap();
+    let mut iop = Iop::new(Medium {
+        kind: 0x14,
+        leadout: 500_000,
+        track_count: 1,
+        ..Medium::EMPTY
+    })
+    .unwrap();
+    let mut bus = IopBus(&mut iop, &rom);
+    // NOP completes at once.
+    bus.write(0x1f402004, Width::Byte, 0).unwrap();
+    assert_ne!(bus.0.interrupts.status() & 4, 0);
+    bus.0.interrupts.ack(0);
+    // CDVDMAN's handler, called after I_STAT is acknowledged, may issue the
+    // next command from its callback before acknowledging the reason.
+    for p in [16, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0] {
+        bus.write(0x1f402005, Width::Byte, p).unwrap();
+    }
+    bus.write(0x1f402004, Width::Byte, 8).unwrap();
+    bus.0.advance(64, false);
+    assert_eq!(bus.0.interrupts.status() & 4, 0);
+    bus.write(0x1f402008, Width::Byte, 2).unwrap();
+    assert_eq!(bus.0.interrupts.status() & 4, 0);
+    // The next reason raised interrupts again.
+    bus.write(0x1f402004, Width::Byte, 0).unwrap();
+    assert_ne!(bus.0.interrupts.status() & 4, 0);
+}
+
+#[test]
+fn iop_bus_serves_word_key_reads_and_completes_1024_byte_toc_dma() {
+    let rom = super::firmware::Rom::new().unwrap();
+    let mut iop = Iop::new(Medium {
+        kind: 0x14,
+        serial_letters: *b"SCES",
+        serial_number: 51844,
+        leadout: 500_000,
+        track_count: 1,
+        ..Medium::EMPTY
+    })
+    .unwrap();
+    {
+        let mut bus = IopBus(&mut iop, &rom);
+        for p in [0, 0, 0, 75, 0, 0, 0] {
+            bus.write(0x1f402005, Width::Byte, p).unwrap();
+        }
+        bus.write(0x1f402004, Width::Byte, 0x0c).unwrap();
+        assert_eq!(
+            bus.read(0x1f402020, Width::Word).unwrap(),
+            u32::from_le_bytes([0xb2, 0x69, 0x71, 0x38])
+        );
+        bus.write(0x1f402008, Width::Byte, 0xff).unwrap();
+    }
+    iop.interrupts.ack(0);
+    // Program DMA3 for 1024 bytes (256 words) and trigger GetTOC (0x09).
+    iop.io(0x1f8010b0, Some(0x400));
+    iop.io(0x1f8010b4, Some(0x0001_0100));
+    iop.io(0x1f8010b8, Some(0x0100_0000));
+    iop.cdvd.write(4, 9);
+    iop.advance(300, false);
+    assert_eq!(iop.io(0x1f8010b8, None) & 0x0100_0000, 0);
+    assert_eq!(iop.cdvd.read(8) & 2, 2);
+    assert_ne!(iop.interrupts.status() & 4, 0);
+    assert_eq!(
+        &iop.ram.as_slice()[0x400..0x406],
+        &[0x04, 0x02, 0xf2, 0x00, 0x86, 0x72]
+    );
+}

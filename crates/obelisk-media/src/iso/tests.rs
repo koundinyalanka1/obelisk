@@ -244,7 +244,7 @@ fn nested_ps2_boot_above_four_gib_with_split_program_header() {
     disc.data.insert(17, primary);
     disc.data.insert(18, descriptor(2));
     disc.data.insert(19, descriptor(255));
-    let config = b"BOOT2X=not-a-key\nboot2=CdRom0:/bin\\Tools/gAmE.eLf;2\n";
+    let config = b"BOOT2X=not-a-key\nboot2=CdRom0:/bin\\Tools/sLeS_123.45;2\n";
     let exe = elf(BLOCK - 16);
     let root = [
         dir_record(b"BIN", hi + 1, BLOCK as u32, 2),
@@ -253,14 +253,17 @@ fn nested_ps2_boot_above_four_gib_with_split_program_header() {
     let sub = [dir_record(b"TOOLS", hi + 2, BLOCK as u32, 2)];
     let leaf = [
         dir_record(b"GAME.ELF;1", hi + 4, 64, 0),
-        dir_record(b"GAME.ELF;2", hi + 6, exe.len() as u32, 0),
+        dir_record(b"SLES_123.45;2", hi + 6, exe.len() as u32, 0),
     ];
     disc.data.insert(hi, dir(hi, hi, &root));
     disc.data.insert(hi + 1, dir(hi + 1, hi, &sub));
     disc.data.insert(hi + 2, dir(hi + 2, hi + 1, &leaf));
     disc.place(hi + 3, config);
     disc.place(hi + 6, &exe);
-    assert_eq!(identify(&mut disc), Ok(Console::Ps2));
+    let record = DiscPolicy::Strict.boot_record(&mut disc).unwrap();
+    assert_eq!(record.console, Console::Ps2);
+    assert_eq!(record.region, Some(Region::Europe));
+    assert_eq!(record.serial, Some((*b"SLES", 12345)));
     assert!(disc.reads.contains(&(hi + 7)));
     assert!(!disc.reads.contains(&(hi + 4)));
     assert!(disc.reads.len() <= 13);
@@ -568,4 +571,34 @@ fn elf_requires_little_endian_mips_exec_and_in_file_tables_and_segments() {
     put16(disc.block(EXE), 46, 40);
     put16(disc.block(EXE), 48, 1);
     assert_eq!(identify(&mut disc), Err(MediaError::Truncated));
+}
+
+#[test]
+fn standalone_elf_rejects_bad_entry_and_overrunning_bss() {
+    struct Image(Vec<u8>);
+    impl crate::ReadAt for Image {
+        fn byte_len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&mut self, at: u64, dst: &mut [u8]) -> MediaResult<()> {
+            dst.copy_from_slice(&self.0[at as usize..][..dst.len()]);
+            Ok(())
+        }
+    }
+    let mut file = Image(elf(52));
+    put32(&mut file.0, 72, 128);
+    let program = ElfImage::read(&mut file).unwrap();
+    assert_eq!(program.segments[0].memory_size, 128);
+    for (pos, bad) in [
+        (24, 0x100004),
+        (24, 0x100001),
+        (72, u32::MAX),
+        (68, 3),
+        (68, 5),
+        (76, 6),
+    ] {
+        let mut file = Image(elf(52));
+        put32(&mut file.0, pos, bad);
+        assert!(ElfImage::read(&mut file).is_err());
+    }
 }

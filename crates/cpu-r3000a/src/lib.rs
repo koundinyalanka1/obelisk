@@ -223,6 +223,13 @@ impl Cpu {
         cpu
     }
 
+    /// PS2 I/O processor reset state, with its own processor revision.
+    pub fn power_on_iop() -> Self {
+        let mut cpu = Self::power_on();
+        cpu.cop0[cop0::PRID] = 0x1f;
+        cpu
+    }
+
     #[inline]
     pub fn reg(&self, index: u8) -> u32 {
         self.regs.get(usize::from(index)).copied().unwrap_or(0)

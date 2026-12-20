@@ -1,0 +1,305 @@
+use crate::{Cpu, EeBus, sx};
+
+impl Cpu {
+    fn branch(&mut self, take: bool, likely: bool, w: u32) {
+        if !take && likely {
+            self.pc = self.next_pc;
+            self.next_pc = self.pc.wrapping_add(4)
+        } else {
+            self.delay = true;
+            if take {
+                self.next_pc = self.pc.wrapping_add_signed((w as i16 as i32) * 4)
+            }
+        }
+    }
+
+    pub(crate) fn execute(&mut self, bus: &mut impl EeBus, w: u32, pc: u32) -> Result<(), u8> {
+        let op = w >> 26;
+        let func = w & 63;
+        let rs = (w >> 21 & 31) as usize;
+        let rt = (w >> 16 & 31) as usize;
+        let rd = (w >> 11 & 31) as usize;
+        let sh = w >> 6 & 31;
+        let a = self.gpr[rs] as u64;
+        let b = self.gpr[rt] as u64;
+        let (x, y) = (a as u32, b as u32);
+        let (i, j) = (a as i64, b as i64);
+        let imm = w as i16 as i64;
+        let addr = x.wrapping_add(imm as u32);
+        let link = sx(pc.wrapping_add(8));
+        match op {
+            0 => {
+                let v = match func {
+                    0 => sx(y << sh),
+                    2 => sx(y >> sh),
+                    3 => sx(((y as i32) >> sh) as u32),
+                    4 => sx(y.wrapping_shl(x)),
+                    6 => sx(y.wrapping_shr(x)),
+                    7 => (y as i32).wrapping_shr(x) as u64,
+                    8 | 9 => {
+                        self.delay = true;
+                        self.next_pc = x;
+                        if func == 9 {
+                            self.write(rd, link)
+                        }
+                        return Ok(());
+                    }
+                    10 | 11 => {
+                        if (b == 0) == (func == 10) {
+                            self.write(rd, a)
+                        }
+                        return Ok(());
+                    }
+                    12 => return if bus.syscall(self) { Ok(()) } else { Err(8) },
+                    13 => return Err(9),
+                    15 => return Ok(()),
+                    16 => self.hi,
+                    18 => self.lo,
+                    17 | 19 | 41 => {
+                        match func {
+                            17 => self.hi = a,
+                            19 => self.lo = a,
+                            _ => self.sa = x & 127,
+                        }
+                        return Ok(());
+                    }
+                    20 => b.wrapping_shl(x),
+                    22 => b.wrapping_shr(x),
+                    23 => j.wrapping_shr(x) as u64,
+                    24..=27 => {
+                        self.multiply(func, x, y, rd, false);
+                        return Ok(());
+                    }
+                    32 => (x as i32).checked_add(y as i32).ok_or(12)? as u64,
+                    33 => sx(x.wrapping_add(y)),
+                    34 => (x as i32).checked_sub(y as i32).ok_or(12)? as u64,
+                    35 => sx(x.wrapping_sub(y)),
+                    36 => a & b,
+                    37 => a | b,
+                    38 => a ^ b,
+                    39 => !(a | b),
+                    40 => self.sa as u64,
+                    42 => u64::from(i < j),
+                    43 => u64::from(a < b),
+                    44 => i.checked_add(j).ok_or(12)? as u64,
+                    45 => a.wrapping_add(b),
+                    46 => i.checked_sub(j).ok_or(12)? as u64,
+                    47 => a.wrapping_sub(b),
+                    48..=52 | 54 => return trap(func & 7, a, b),
+                    56 => b << sh,
+                    58 => b >> sh,
+                    59 => (j >> sh) as u64,
+                    60 => b << (sh + 32),
+                    62 => b >> (sh + 32),
+                    63 => (j >> (sh + 32)) as u64,
+                    _ => return Err(10),
+                };
+                self.write(rd, v)
+            }
+            1 => match rt {
+                0..=3 | 16..=19 => {
+                    if rt & 16 != 0 {
+                        self.write(31, link)
+                    }
+                    self.branch((i < 0) == (rt & 1 == 0), rt & 2 != 0, w)
+                }
+                8..=12 | 14 => return trap(rt as u32 & 7, a, imm as u64),
+                24 => self.sa = ((x ^ w) & 15) * 8,
+                25 => self.sa = ((x ^ w) & 7) * 16,
+                _ => return Err(10),
+            },
+            2 | 3 => {
+                if op == 3 {
+                    self.write(31, link)
+                }
+                self.delay = true;
+                self.next_pc = (self.pc & 0xf0000000) | (w & 0x3ffffff) << 2
+            }
+            4..=7 | 20..=23 => self.branch(
+                match op & 3 {
+                    0 => a == b,
+                    1 => a != b,
+                    2 => i <= 0,
+                    _ => i > 0,
+                },
+                op >= 20,
+                w,
+            ),
+            8..=15 | 24 | 25 => self.write(
+                rt,
+                match op {
+                    8 => (x as i32).checked_add(imm as i32).ok_or(12)? as u64,
+                    9 => sx(addr),
+                    10 => u64::from(i < imm),
+                    11 => u64::from(a < imm as u64),
+                    12 => a & (w as u16 as u64),
+                    13 => a | (w as u16 as u64),
+                    14 => a ^ (w as u16 as u64),
+                    15 => sx(w << 16),
+                    24 => i.checked_add(imm).ok_or(12)? as u64,
+                    _ => a.wrapping_add(imm as u64),
+                },
+            ),
+            16 => match rs {
+                0 => self.write(rt, sx(self.cop0.regs[rd])),
+                4 => {
+                    let r = &mut self.cop0.regs;
+                    match rd {
+                        15 => (),
+                        13 => r[13] = (r[13] & !0x300) | (y & 0x300),
+                        11 => {
+                            r[13] &= !0x8000;
+                            r[11] = y
+                        }
+                        _ => r[rd] = y,
+                    }
+                }
+                8 => self.branch(bus.condition() == (rt & 1 != 0), rt & 2 != 0, w),
+                16 => {
+                    if let Some(dest) = self.cop0.control(func)? {
+                        self.pc = dest;
+                        self.next_pc = dest.wrapping_add(4)
+                    }
+                }
+                _ => return Err(10),
+            },
+            17 => match rs {
+                0 => self.write(rt, sx(self.fpr[rd])),
+                2 => self.write(rt, sx(if rd == 0 { 0x2e00 } else { self.fcsr })),
+                4 => self.fpr[rd] = y,
+                6 => {
+                    if rd == 31 {
+                        self.fcsr = y
+                    }
+                }
+                8 => self.branch((self.fcsr >> 23 & 1) as usize == rt & 1, rt & 2 != 0, w),
+                16 | 20 => self.floating(w)?,
+                _ => return Err(10),
+            },
+            18 => {
+                let vu = bus.vu0().ok_or(11)?;
+                match rs {
+                    1 => self.gpr[rt] = vu.vector(rd),
+                    2 => self.write(rt, sx(vu.control(rd))),
+                    5 => vu.set_vector(rd, self.gpr[rt]),
+                    6 => vu.set_control(rd, y),
+                    8 => self.branch(vu.running == (rt & 1 != 0), rt & 2 != 0, w),
+                    16..=31 => vu.macro_op(w)?,
+                    _ => return Err(10),
+                }
+            }
+            28 => self.mmi(w, rs, rt, rd)?,
+            47 | 51 => (), // CACHE, PREF
+            26 | 27 | 34 | 38 | 42 | 44..=46 => {
+                let n = if matches!(op, 26 | 27 | 44 | 45) {
+                    8
+                } else {
+                    4
+                };
+                let offset = addr & (n - 1);
+                let left = matches!(op, 26 | 34 | 42 | 44);
+                let k = 8 * if left { n - 1 - offset } else { offset };
+                let p = self.address(addr & !(n - 1), op >= 40, n)?;
+                let m = bus.load(p, n as usize).ok_or(7)? as u64;
+                let mask = if n == 8 { u64::MAX } else { 0xffffffff };
+                if op < 40 {
+                    let val = if left {
+                        m << k | b & !(mask << k)
+                    } else {
+                        m >> k | b & !(mask >> k)
+                    };
+                    self.write(rt, if n == 4 { sx(val as u32) } else { val });
+                } else {
+                    let val = if left {
+                        m & !(mask >> k) | (b & mask) >> k
+                    } else {
+                        m & !(mask << k) | b << k
+                    };
+                    if !bus.store(p, n as usize, val as u128) {
+                        return Err(7);
+                    }
+                }
+            }
+            30..=33 | 35..=37 | 39..=41 | 43 | 49 | 54 | 55 | 57 | 62 | 63 => {
+                self.transfer::<false>(bus, op, rt, addr)?
+            }
+            _ => return Err(10),
+        }
+        Ok(())
+    }
+
+    // For a burst, leave alignment faults, TLB misses and device accesses
+    // completely untouched. The scheduler will retry them with step().
+    pub(crate) fn transfer<const BURST: bool>(
+        &mut self,
+        bus: &mut impl EeBus,
+        op: u32,
+        rt: usize,
+        addr: u32,
+    ) -> Result<(), u8> {
+        let n = match op {
+            32 | 36 | 40 => 1,
+            33 | 37 | 41 => 2,
+            30 | 31 | 54 | 62 => 16,
+            55 | 63 => 8,
+            _ => 4,
+        };
+        let store = matches!(op, 31 | 40 | 41 | 43 | 57 | 62 | 63);
+        let addr = if matches!(op, 30 | 31) {
+            addr & !15
+        } else {
+            addr
+        };
+        let p = if BURST {
+            let p = self.translate_aligned(addr, store, n)?;
+            if !bus.local_ram(p, n as usize) {
+                return Err(7);
+            }
+            p
+        } else {
+            self.address(addr, store, n)?
+        };
+        if store {
+            let val = match op {
+                57 => self.fpr[rt] as u128,
+                62 => bus.vu0().ok_or(11)?.vector(rt),
+                _ => self.gpr[rt],
+            };
+            if !bus.store(p, n as usize, val) {
+                return Err(7);
+            }
+        } else {
+            let value = bus.load(p, n as usize).ok_or(7)?;
+            match op {
+                30 if rt != 0 => self.gpr[rt] = value,
+                49 => self.fpr[rt] = value as u32,
+                54 => bus.vu0().ok_or(11)?.set_vector(rt, value),
+                _ => self.write(
+                    rt,
+                    match op {
+                        32 => value as i8 as u64,
+                        33 => value as i16 as u64,
+                        35 => sx(value as u32),
+                        _ => value as u64,
+                    },
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn trap(op: u32, a: u64, b: u64) -> Result<(), u8> {
+    if match op {
+        0 => (a as i64) >= (b as i64),
+        1 => a >= b,
+        2 => (a as i64) < (b as i64),
+        3 => a < b,
+        4 => a == b,
+        _ => a != b,
+    } {
+        Err(13)
+    } else {
+        Ok(())
+    }
+}

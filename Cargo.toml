@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/audio-spu", "crates/cpu-r3000a", "crates/emu-common", "crates/gpu-hal", "crates/obelisk-abi",
+    "crates/audio-spu", "crates/cpu-r3000a", "crates/cpu-r5900", "crates/emu-common", "crates/gpu-hal", "crates/obelisk-abi",
     "crates/obelisk-core-psx", "crates/obelisk-media",
 ]
 
@@ -15,6 +15,7 @@ repository = "https://github.com/koundinyalanka1/obelisk"
 [workspace.dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 audio-spu = { path = "crates/audio-spu" }
+cpu-r5900 = { path = "crates/cpu-r5900" }
 cpu-r3000a = { path = "crates/cpu-r3000a" }
 emu-common = { path = "crates/emu-common" }
 gpu-hal = { path = "crates/gpu-hal", default-features = false }

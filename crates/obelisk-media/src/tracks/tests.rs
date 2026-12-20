@@ -152,6 +152,21 @@ fn cooked_and_raw_signatures_precede_the_name() {
 }
 
 #[test]
+fn cooked_images_are_dvds_only_with_a_udf_bridge_or_beyond_cd_capacity() {
+    let fs = Files::default();
+    assert!(!open(&fs, c"cd.iso", Image::iso(40 * COOKED)).unwrap().dvd);
+    let bridge = Image::iso(40 * COOKED)
+        .at(17 * COOKED, b"\x00BEA01\x01")
+        .at(18 * COOKED, b"\x00NSR02\x01")
+        .at(19 * COOKED, b"\x00TEA01\x01");
+    assert!(open(&fs, c"dvd.iso", bridge).unwrap().dvd);
+    let large = Image::iso((99 * 60 * 75 + 1) * COOKED);
+    assert!(open(&fs, c"large.iso", large).unwrap().dvd);
+    let raw = Image::blank(40 * RAW).at(0, raw_sector(1, 0));
+    assert!(!open(&fs, c"cd.bin", raw).unwrap().dvd);
+}
+
+#[test]
 fn every_raw_sector_must_match_the_selected_mode_and_form() {
     let mut sync = raw_sector(2, 2);
     sync[1] = 0;

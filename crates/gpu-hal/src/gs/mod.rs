@@ -1,0 +1,471 @@
+//! Portable Graphics Synthesizer. GIF writes, transfers, texturing,
+//! framebuffer operations and CRTC all address a single swizzled 4 MiB RAM.
+mod batch;
+mod draw;
+pub use batch::GS_BUFFER_SIZE;
+#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+pub(crate) use batch::Submission;
+mod swizzle;
+#[cfg(test)]
+mod tests;
+mod worker;
+use emu_common::{PageRam, state_fields};
+pub use swizzle::Surface;
+
+#[derive(Default, Clone, Copy)]
+struct Vertex {
+    x: i32,
+    y: i32,
+    z: u32,
+    rgba: u32,
+    uv: [u16; 2],
+    stq: [u32; 3],
+    fog: u8,
+}
+state_fields!(Vertex,x,y,z,rgba,uv,stq,fog; |v| (-65535..=65535).contains(&v.x)&&(-65535..=65535).contains(&v.y));
+
+/// Upload tracking is host state. Restoring any snapshot invalidates the
+/// GPU copy without changing a byte in the serialized representation.
+struct Dirty([u64; 8]);
+impl emu_common::state::State for Dirty {
+    fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        if s.reading() {
+            self.0.fill(u64::MAX)
+        }
+        Ok(())
+    }
+}
+
+struct Raster {
+    batch: batch::Batch,
+    dirty: Dirty,
+    vram: PageRam<{ 4 << 20 }>,
+    regs: [u64; 128],
+    vertices: [Vertex; 3],
+    count: usize,
+    cursor: usize,
+    pack: u128,
+    held: usize,
+}
+/// Privileged registers stay on the emulation thread. The rasterizer
+/// and its single VRAM allocation move together at command boundaries.
+pub struct Reference {
+    raster: Option<Box<Raster>>,
+    worker: Option<Box<worker::Worker>>,
+    pub display: [u64; 16],
+    pub csr: u64,
+    pub imr: u64,
+    pub busdir: u64,
+    pub siglbl: u64,
+}
+
+impl emu_common::state::State for Reference {
+    fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.finish();
+        let r = self.raster.as_mut().unwrap();
+        if s.reading() {
+            r.batch.clear();
+        } else {
+            r.checkpoint();
+        }
+        r.dirty.state(s)?;
+        r.vram.state(s)?;
+        r.regs.state(s)?;
+        self.display.state(s)?;
+        self.csr.state(s)?;
+        self.imr.state(s)?;
+        self.busdir.state(s)?;
+        self.siglbl.state(s)?;
+        r.vertices.state(s)?;
+        r.count.state(s)?;
+        r.cursor.state(s)?;
+        r.pack.state(s)?;
+        r.held.state(s)?;
+        if r.count >= 3 || r.held >= 64 || r.cursor > 4096 * 4096 {
+            return Err(emu_common::state::InvalidState);
+        }
+        Ok(())
+    }
+}
+
+impl Reference {
+    pub fn new() -> Option<Self> {
+        let mut gs = Self {
+            raster: Some(Box::new(Raster {
+                batch: Default::default(),
+                dirty: Dirty([u64::MAX; 8]),
+                vram: PageRam::new()?,
+                regs: [0; 128],
+                vertices: [Vertex::default(); 3],
+                count: 0,
+                cursor: 0,
+                pack: 0,
+                held: 0,
+            })),
+            worker: None,
+            display: [0; 16],
+            csr: 0,
+            imr: 0,
+            busdir: 0,
+            siglbl: 0,
+        };
+        gs.reset();
+        Some(gs)
+    }
+    pub fn reset(&mut self) {
+        self.finish();
+        let r = self.raster.as_mut().unwrap();
+        r.batch.clear();
+        r.dirty.0.fill(u64::MAX);
+        r.vram.as_mut_slice().fill(0);
+        r.regs.fill(0);
+        r.regs[0x1a] = 1;
+        r.regs[0x46] = 1;
+        r.regs[0x40..=0x41].fill(0x07ff000007ff0000);
+        r.regs[0x4c..=0x4d].fill(10 << 16);
+        r.regs[0x4e..=0x4f].fill(1 << 32);
+        self.display.fill(0);
+        r.count = 0;
+        r.vertices.fill(Vertex::default());
+        self.csr = 0x551b4000;
+        self.imr = 0x7f00;
+        self.busdir = 0;
+        self.siglbl = 0;
+        r.cursor = 0;
+        r.pack = 0;
+        r.held = 0;
+    }
+    /// Local memory after pending work, for `ps2-debug` dumps.
+    #[cfg(feature = "ps2-debug")]
+    pub fn debug_vram(&mut self) -> &[u8] {
+        self.checkpoint();
+        self.raster.as_ref().unwrap().vram.as_slice()
+    }
+    pub fn read(&mut self, s: Surface, x: usize, y: usize) -> u32 {
+        self.checkpoint();
+        self.raster.as_ref().unwrap().raw_read(s, x, y)
+    }
+    pub fn write(&mut self, s: Surface, x: usize, y: usize, v: u32) {
+        self.checkpoint();
+        self.raster.as_mut().unwrap().raw_write(s, x, y, v)
+    }
+    pub fn enable_compute(&mut self) {
+        self.finish();
+        self.raster.as_mut().unwrap().enable_compute();
+    }
+    pub fn checkpoint(&mut self) {
+        self.finish();
+        self.raster.as_mut().unwrap().checkpoint();
+    }
+    pub fn download(&mut self) -> u64 {
+        self.finish();
+        self.raster.as_mut().unwrap().download()
+    }
+    pub fn upload(&mut self, v: u64) {
+        self.submit(worker::IMAGE, v)
+    }
+    pub fn reg(&mut self, id: usize, v: u64) {
+        let id = id & 127;
+        // SIGNAL, FINISH and LABEL are observed synchronously by the EE.
+        // Only their ordinary register images belong in the command queue.
+        match id {
+            0x60 | 0x62 => {
+                let shift = if id == 0x60 {
+                    self.csr |= 1;
+                    0
+                } else {
+                    32
+                };
+                let mask = (v >> 32) << shift;
+                self.siglbl = (self.siglbl & !mask) | ((v << shift) & mask)
+            }
+            0x61 => self.csr |= 2,
+            _ => (),
+        }
+        self.submit(id as u8, v);
+    }
+}
+impl Raster {
+    #[inline(always)]
+    fn raw_read(&self, s: Surface, x: usize, y: usize) -> u32 {
+        let (word, shift, mask) = s.address(x, y);
+        let v = &self.vram.as_slice()[word * 4..][..4];
+        (u32::from_le_bytes(v.try_into().unwrap()) >> shift) & mask
+    }
+    #[inline(always)]
+    fn raw_write(&mut self, s: Surface, x: usize, y: usize, v: u32) {
+        let (word, shift, mask) = s.address(x, y);
+        self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
+        let p = &mut self.vram.as_mut_slice()[word * 4..][..4];
+        let old = u32::from_le_bytes((&*p).try_into().unwrap());
+        p.copy_from_slice(&((old & !(mask << shift)) | ((v & mask) << shift)).to_le_bytes())
+    }
+    fn coord(&self, dst: bool) -> Option<(usize, usize)> {
+        let size = self.regs[0x52];
+        let w = size as usize & 4095;
+        let h = (size >> 32) as usize & 4095;
+        if self.cursor >= w * h {
+            return None;
+        }
+        let pos = self.regs[0x51];
+        let (mut x, mut y) = (self.cursor % w, self.cursor / w);
+        if self.regs[0x53] & 3 == 2 {
+            if pos & (1 << 59) != 0 {
+                y = h - 1 - y
+            }
+            if pos & (1 << 60) != 0 {
+                x = w - 1 - x
+            }
+        }
+        let offset = pos >> (if dst { 32 } else { 0 });
+        Some((
+            (offset as usize + x) & 2047,
+            ((offset >> 16) as usize + y) & 2047,
+        ))
+    }
+    pub fn upload(&mut self, v: u64) {
+        if self.regs[0x53] & 3 != 0 {
+            return;
+        }
+        self.checkpoint();
+        let dst = Surface::transfer(self.regs[0x50] >> 32);
+        self.pack |= (v as u128) << self.held;
+        self.held += 64;
+        while self.held >= dst.bits() {
+            let Some((x, y)) = self.coord(true) else {
+                self.held = 0;
+                self.pack = 0;
+                break;
+            };
+            self.raw_write(dst, x, y, self.pack as u32);
+            self.pack >>= dst.bits();
+            self.held -= dst.bits();
+            self.cursor += 1;
+        }
+    }
+    pub fn download(&mut self) -> u64 {
+        if self.regs[0x53] & 3 != 1 {
+            return 0;
+        }
+        self.checkpoint();
+        let src = Surface::transfer(self.regs[0x50]);
+        while self.held < 64 {
+            let Some((x, y)) = self.coord(false) else {
+                break;
+            };
+            self.pack |= (self.raw_read(src, x, y) as u128) << self.held;
+            self.held += src.bits();
+            self.cursor += 1;
+        }
+        let result = self.pack as u64;
+        self.pack >>= 64;
+        self.held = self.held.saturating_sub(64);
+        result
+    }
+    fn prim(&self) -> u64 {
+        if self.regs[0x1a] & 1 != 0 {
+            self.regs[0]
+        } else {
+            self.regs[0] & 7 | self.regs[0x1b] & !7
+        }
+    }
+    pub fn reg(&mut self, id: usize, v: u64) {
+        let id = id & 127;
+        // ps2-debug: texture and transfer setup. Without the feature the
+        // condition is a constant false.
+        if cfg!(feature = "ps2-debug")
+            && matches!(id, 6 | 7 | 0x53)
+            && std::env::var_os("OBELISK_GS_TRACE").is_some()
+        {
+            if id == 6 || id == 7 {
+                eprintln!(
+                    "GS TEX0 ctx{} tbp={:#x} tbw={} psm={:#x} tw={} th={} tcc={} tfx={} cbp={:#x} cpsm={:#x} csm={} csa={} cld={}",
+                    id - 6,
+                    v & 16383,
+                    (v >> 14) & 63,
+                    (v >> 20) & 63,
+                    (v >> 26) & 15,
+                    (v >> 30) & 15,
+                    (v >> 34) & 1,
+                    (v >> 35) & 3,
+                    (v >> 37) & 16383,
+                    (v >> 51) & 15,
+                    (v >> 55) & 1,
+                    (v >> 56) & 31,
+                    (v >> 61) & 7
+                );
+            }
+            if id == 0x53 {
+                let b = self.regs[0x50];
+                eprintln!(
+                    "GS TRX dir={} sbp={:#x} sbw={} spsm={:#x} dbp={:#x} dbw={} dpsm={:#x} pos={:#x} size={}x{}",
+                    v & 3,
+                    b & 16383,
+                    (b >> 16) & 63,
+                    (b >> 24) & 63,
+                    (b >> 32) & 16383,
+                    (b >> 48) & 63,
+                    (b >> 56) & 63,
+                    self.regs[0x51],
+                    self.regs[0x52] & 4095,
+                    (self.regs[0x52] >> 32) & 4095
+                );
+            }
+        }
+        self.regs[id] = v;
+        match id {
+            0 => self.count = 0,
+            4 | 5 | 12 | 13 => {
+                let offset = self.regs[0x18 + ((self.prim() >> 9) as usize & 1)];
+                let uv = self.regs[3];
+                let st = self.regs[2];
+                let color = self.regs[1];
+                let fog = id & 1 == 0;
+                let vert = Vertex {
+                    x: (v as u16 as i32) - (offset as u16 as i32),
+                    y: ((v >> 16) as u16 as i32) - ((offset >> 32) as u16 as i32),
+                    z: (v >> 32) as u32 & if fog { 0xffffff } else { u32::MAX },
+                    fog: ((if fog { v } else { self.regs[10] }) >> 56) as u8,
+                    rgba: color as u32,
+                    uv: [uv as u16 & 16383, (uv >> 16) as u16 & 16383],
+                    stq: [st as u32, (st >> 32) as u32, (color >> 32) as u32],
+                };
+                self.vertex(vert, id < 8)
+            }
+            0x16 | 0x17 => {
+                // TEX2 updates just the pixel format and palette fields of TEX0.
+                let tex = &mut self.regs[6 + (id & 1)];
+                let mask = (63 << 20) | (u64::MAX << 37);
+                *tex = (*tex & !mask) | (v & mask);
+            }
+            0x53 => {
+                self.cursor = 0;
+                self.held = 0;
+                self.pack = 0;
+                if v & 3 == 2 {
+                    self.checkpoint();
+                    let src = Surface::transfer(self.regs[0x50]);
+                    let dst = Surface::transfer(self.regs[0x50] >> 32);
+                    while let Some((x, y)) = self.coord(false) {
+                        let (u, w) = self.coord(true).unwrap();
+                        self.raw_write(dst, u, w, self.raw_read(src, x, y));
+                        self.cursor += 1;
+                    }
+                }
+            }
+            0x54 => self.upload(v),
+            _ => (),
+        }
+    }
+}
+impl Reference {
+    pub fn size(&self) -> (usize, usize) {
+        let index = if self.display[0] & 1 != 0 { 8 } else { 10 };
+        let d = self.display[index];
+        if d == 0 {
+            return (640, 448);
+        }
+        let w = (((d >> 32) & 4095) + 1) / (((d >> 23) & 15) + 1);
+        let h = (((d >> 44) & 2047) + 1) / (((d >> 27) & 3) + 1);
+        (w.clamp(1, 1280) as usize, h.clamp(1, 1024) as usize)
+    }
+    pub fn scanout(&mut self, out: &mut [u32], bob: bool) {
+        self.checkpoint();
+        let r = self.raster.as_ref().unwrap();
+        let (w, h) = self.size();
+        let pm = self.display[0];
+        let bg = self.display[14] as u32;
+        let fetch = |id: usize, x: usize, y: usize| {
+            let d = self.display[id];
+            let fb = Surface::display(d);
+            let y = if self.display[2] & 3 == 3 {
+                y >> 1
+            } else if self.display[2] & 1 != 0 && bob {
+                y & !1 | ((self.csr >> 13) as usize & 1)
+            } else {
+                y
+            };
+            let raw = r.raw_read(
+                fb,
+                x + ((d >> 32) as usize & 2047),
+                y + ((d >> 43) as usize & 2047),
+            );
+            expand(raw, fb)
+        };
+        for (i, pixel) in out[..w * h].iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let c2 = if pm & 2 != 0 { fetch(9, x, y) } else { bg };
+            let c = if pm & 1 == 0 {
+                c2
+            } else {
+                let c1 = fetch(7, x, y);
+                if pm & 0x82 == 0 {
+                    c1
+                } else {
+                    let alpha = if pm & 32 != 0 {
+                        (pm >> 8) as u8 as u32
+                    } else {
+                        c1 >> 24
+                    };
+                    let b = if pm & 128 != 0 { bg } else { c2 };
+                    channels(|l| (channel(c1, l) * alpha + channel(b, l) * (255 - alpha)) / 255)
+                }
+            };
+            *pixel = 0xff000000 | (c & 255) << 16 | c & 0xff00 | (c >> 16) & 255
+        }
+    }
+}
+fn expand(c: u32, s: Surface) -> u32 {
+    if s.bits() != 16 {
+        return c;
+    }
+    (c & 31) << 3 | (c & 992) << 6 | (c & 31744) << 9 | (c & 32768) << 16
+}
+fn channel(c: u32, l: u32) -> u32 {
+    (c >> (l * 8)) & 255
+}
+fn channels(f: impl Fn(u32) -> u32) -> u32 {
+    (0..4).fold(0, |c, l| c | ((f(l) & 255) << (l * 8)))
+}
+
+#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+impl Reference {
+    /// Stage a fresh device's complete input before replaying the same
+    /// pending commands on the CPU. Used by the headless comparison probe.
+    #[cfg(feature = "ps2-debug")]
+    pub fn debug_submission(&mut self) -> (Vec<u8>, [u32; 2]) {
+        let mut buffer = vec![0; GS_BUFFER_SIZE];
+        let mut submission = Submission::default();
+        submission.stage(self, true, |offset, bytes| {
+            buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
+        });
+        (buffer, submission.grid)
+    }
+
+    /// Upload complete 8 KiB pages, merging adjacent writes. A new context
+    /// gets a complete copy. CRTC parameters occupy a six-word suffix.
+    fn stage(&mut self, full: bool, mut copy: impl FnMut(usize, &[u8])) {
+        self.finish();
+        let r = self.raster.as_mut().unwrap();
+        if full {
+            r.dirty.0.fill(u64::MAX)
+        }
+        let mut start = None;
+        for page in 0..=512 {
+            if page < 512 && r.dirty.0[page / 64] & (1 << (page % 64)) != 0 {
+                start.get_or_insert(page * 8192);
+            } else if let Some(offset) = start.take() {
+                copy(offset, &r.vram.as_slice()[offset..page * 8192]);
+            }
+        }
+        r.dirty.0.fill(0);
+        let mut suffix = [0; 24];
+        for (v, dst) in [self.display[7], self.display[9], self.display[14]]
+            .iter()
+            .zip(suffix.as_chunks_mut::<8>().0.iter_mut())
+        {
+            dst.copy_from_slice(&v.to_le_bytes())
+        }
+        copy(4 << 20, &suffix);
+    }
+}
