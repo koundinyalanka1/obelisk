@@ -60,6 +60,31 @@ fn bilinear([a, b, c, d]: [u32; 4], u: u32, v: u32) -> u32 {
     (sum >> 8) as u32 & 0xff00ff | (sum >> 32) as u32 & 0xff00ff00
 }
 
+// Fetch only contributing texels. A sprite can have a half-pixel
+// displacement along just one axis, and clamping can collapse neighbors.
+// Keep the four addresses explicit so the format-specific reads inline.
+#[inline(always)]
+fn filtered(horizontal: Axis, vertical: Axis, read: impl Fn(usize, usize) -> u32) -> u32 {
+    let x = usize::from(horizontal.first);
+    let y = usize::from(vertical.first);
+    let right = usize::from(horizontal.next);
+    let bottom = usize::from(vertical.next);
+    let u = u32::from(horizontal.weight);
+    let v = u32::from(vertical.weight);
+    let a = read(x, y);
+    if u == 0 || x == right {
+        if v == 0 || y == bottom {
+            return a;
+        }
+        return bilinear([a, 0, read(x, bottom), 0], 0, v);
+    }
+    let b = read(right, y);
+    if v == 0 || y == bottom {
+        return bilinear([a, b, 0, 0], u, 0);
+    }
+    bilinear([a, b, read(x, bottom), read(right, bottom)], u, v)
+}
+
 // For (Cs - Cd) * A / 128 + Cd the terms can be rearranged as a
 // nonnegative weighted sum when A <= 128. Truncating the sum gives the
 // same result as the signed arithmetic shift, including negative deltas.
@@ -486,12 +511,7 @@ impl Raster {
         let x = usize::from(horizontal.first);
         let y = usize::from(vertical.first);
         let color = if horizontal.weight | vertical.weight != 0 {
-            let right = usize::from(horizontal.next);
-            let bottom = usize::from(vertical.next);
-            let u = u32::from(horizontal.weight);
-            let v = u32::from(vertical.weight);
-            let taps = [(x, y), (right, y), (x, bottom), (right, bottom)];
-            let colors = if tex >> 51 & 1023 == 0 && matches!(surface.format, 19 | 20) {
+            if tex >> 51 & 1023 == 0 && matches!(surface.format, 19 | 20) {
                 // CSM1, 32-bit palette, CSA=0. Resolve the palette from
                 // live VRAM so uploads and framebuffer aliases stay visible.
                 let palette = Surface {
@@ -500,7 +520,7 @@ impl Raster {
                     format: 0,
                 };
                 let indexed = |format| {
-                    taps.map(|(x, y)| {
+                    filtered(horizontal, vertical, |x, y| {
                         let index = self.raw_read(Surface { format, ..surface }, x, y) as usize;
                         let col = (index & 7) | (index >> 1 & 8);
                         let row = (index >> 4 & 14) | (index >> 3 & 1);
@@ -516,7 +536,7 @@ impl Raster {
                 // Fix the format before fetching all four neighbors. Keep
                 // the per-texel alpha expansion ahead of the filter.
                 match surface.format {
-                    0 => taps.map(|(x, y)| {
+                    0 => filtered(horizontal, vertical, |x, y| {
                         self.raw_read(
                             Surface {
                                 format: 0,
@@ -528,7 +548,7 @@ impl Raster {
                     }),
                     1 | 2 => {
                         let sample = |format| {
-                            taps.map(|(x, y)| {
+                            filtered(horizontal, vertical, |x, y| {
                                 let fmt = Surface { format, ..surface };
                                 self.expand_texel(self.raw_read(fmt, x, y), fmt)
                             })
@@ -539,10 +559,9 @@ impl Raster {
                             sample(2)
                         }
                     }
-                    _ => taps.map(|(x, y)| self.texel(tex, surface, x, y)),
+                    _ => filtered(horizontal, vertical, |x, y| self.texel(tex, surface, x, y)),
                 }
-            };
-            bilinear(colors, u, v)
+            }
         } else {
             self.texel(tex, surface, x, y)
         };
@@ -813,6 +832,50 @@ fn packed_blends_match_signed_math_including_overbright_factors() {
                     assert_eq!(
                         blend(src, dst, alpha, clamp),
                         blend_general(src, dst, alpha, clamp)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_texels_match_four_reads_at_page_and_clamp_edges() {
+    let mut gs = super::Reference::new().unwrap();
+    let r = gs.raster.as_mut().unwrap();
+    let mut seed = 9u32;
+    for b in r.vram.as_mut_slice().as_chunks_mut::<4>().0 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        b.copy_from_slice(&seed.to_le_bytes());
+    }
+    r.regs[0x3b] = 0xf00000804f;
+    for format in [0, 1, 2, 10, 19, 20, 27, 36, 44] {
+        let tex = (3u64 << 34) | (0x3ffdu64 << 37) | (format << 20) | (4 << 14);
+        let surface = Surface::texture(tex);
+        for (x, y, right, bottom) in [
+            (63, 31, 64, 32),
+            (127, 63, 0, 0),
+            (3, 8, 3, 9),
+            (7, 2, 8, 2),
+        ] {
+            let taps = [(x, y), (right, y), (x, bottom), (right, bottom)]
+                .map(|(a, b)| r.texel(tex, surface, a, b));
+            for u in [0, 1, 8, 15] {
+                for v in [0, 7, 8, 15] {
+                    let h = Axis {
+                        first: x as u16,
+                        next: right as u16,
+                        weight: u,
+                    };
+                    let k = Axis {
+                        first: y as u16,
+                        next: bottom as u16,
+                        weight: v,
+                    };
+                    assert_eq!(
+                        r.sample(tex, 0, h, k),
+                        bilinear(taps, u.into(), v.into()),
+                        "format={format} u={u} v={v}"
                     );
                 }
             }
