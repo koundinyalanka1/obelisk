@@ -1,7 +1,10 @@
 //! EE DMA. Each service grant consumes at most one quadword or tag.
 //! An empty destination FIFO leaves the transfer live for the next turn.
 use super::Board;
-use emu_common::state_fields;
+use emu_common::{
+    state::{self, State, Stream},
+    state_fields,
+};
 #[derive(Default, Clone, Copy)]
 struct Channel {
     regs: [u32; 9],
@@ -17,6 +20,9 @@ pub(super) struct Dmac {
     ch: [Channel; 10],
     global: [u32; 7],
     pub enable: u32,
+    // Derived from CHCR.STR. Usually only a VIF and/or SIF channel
+    // is armed during millions of half-rate bus grants per field.
+    armed: u16,
 }
 impl Default for Dmac {
     fn default() -> Self {
@@ -24,10 +30,36 @@ impl Default for Dmac {
             ch: Default::default(),
             global: [0; 7],
             enable: 0x1201,
+            armed: 0,
         }
     }
 }
-state_fields!(Dmac, ch, global, enable);
+impl State for Dmac {
+    fn state(&mut self, s: &mut Stream<'_>) -> state::Result {
+        self.ch.state(s)?;
+        self.global.state(s)?;
+        self.enable.state(s)?;
+        if s.reading() {
+            self.armed = 0;
+            for (n, c) in self.ch.iter().enumerate() {
+                self.armed |= ((c.regs[0] >> 8 & 1) as u16) << n;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Preserve channel priority, even when several transfers finish together.
+fn channels(mut bits: u16) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let n = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(n)
+    })
+}
 const BASES: [u32; 10] = [
     0x8000, 0x9000, 0xa000, 0xb000, 0xb400, 0xc000, 0xc400, 0xc800, 0xd000, 0xd400,
 ];
@@ -35,9 +67,7 @@ impl Dmac {
     // The two SPR channels use burst mode. Without cycle stealing
     // the DMA master holds the bus until the transfer finishes.
     pub fn spr_burst(&self) -> bool {
-        self.global[0] & 3 == 1
-            && self.enable & 65536 == 0
-            && (self.ch[8].regs[0] | self.ch[9].regs[0]) & 256 != 0
+        self.global[0] & 3 == 1 && self.enable & 65536 == 0 && self.armed & 0x300 != 0
     }
     pub fn poll(&self, at: u32) -> Option<u32> {
         match at {
@@ -52,13 +82,11 @@ impl Dmac {
     pub fn active(&self, sif: &super::sif::Sif, ipu: &super::ipu::Ipu) -> bool {
         self.global[0] & 1 != 0
             && self.enable & 65536 == 0
-            && self.ch.iter().enumerate().any(|(n, c)| {
+            && channels(self.armed).any(|n| {
+                let c = &self.ch[n];
                 // Blocked payloads cannot advance inside a plain EE burst.
                 // A tag fetch, completion or the opposite IPU channel can
                 // still require a bus grant at the next half-rate tick.
-                if c.regs[0] & 256 == 0 {
-                    return false;
-                }
                 let payload = c.regs[2] != 0;
                 match n {
                     // Once the empty event has latched, a stalled MFIFO
@@ -111,6 +139,9 @@ impl Dmac {
         let ch = &mut self.ch[n];
         let i = (at - BASES[n]) as usize / 16;
         if let Some(v) = value {
+            if i == 0 {
+                self.armed = (self.armed & !(1 << n)) | (((v >> 8 & 1) as u16) << n);
+            }
             // Stopping a running chain clears STR but keeps the tag latched
             // in CHCR. The IPU driver saves that tag after stopping DMA.
             if i == 0 && ch.regs[0] & 256 != 0 && v & 256 == 0 {
@@ -213,15 +244,16 @@ impl Board {
         data[..16].copy_from_slice(&v.to_le_bytes())
     }
     pub fn service_dma(&mut self, ticks: u32) {
-        if self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
+        if ticks == 0 || self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
             return;
         }
-        let first = if self.dmac.spr_burst() { 8 } else { 0 };
-        for n in first..10 {
-            let mut ch = self.dmac.ch[n];
-            if ch.regs[0] & 256 == 0 {
+        let mask = if self.dmac.spr_burst() { 0x300 } else { 0x3ff };
+        for n in channels(self.dmac.armed & mask) {
+            // Avoid copying a stalled VIF channel on every bus tick.
+            if n <= 1 && self.vif_blocked(n) {
                 continue;
             }
+            let mut ch = self.dmac.ch[n];
             let mode = ch.regs[0] >> 2 & 3;
             let from = matches!(n, 3 | 5 | 8);
             let sq = self.dmac.global[3];
@@ -377,6 +409,7 @@ impl Board {
                 }
                 if ch.regs[2] == 0 && (mode != 1 || ch.end) {
                     ch.regs[0] &= !256;
+                    self.dmac.armed &= !(1 << n);
                     self.dmac.global[1] |= 1 << n;
                     break;
                 }
@@ -763,4 +796,29 @@ fn masked_vif_interrupts_and_interrupting_marks_allow_following_words() {
     b.vif_word(1, 0x01000203);
     assert_eq!(b.vif[1].regs[4], 0x203);
     assert_eq!(b.regs.stat & 32, 0);
+}
+
+#[test]
+fn armed_channels_follow_stop_restore_and_completion() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xd400, Some(256));
+    b.dmac.reg(0x9000, Some(257));
+    b.dmac.reg(0xa000, Some(257));
+    b.dmac.reg(0xa000, Some(0));
+    assert_eq!(b.dmac.armed, 0x202);
+    let mut bytes = [0; 512];
+    b.dmac.state(&mut Stream::Write(&mut bytes)).unwrap();
+    b.dmac.reg(0xd400, Some(0));
+    assert!(!b.dmac.spr_burst());
+    b.dmac.state(&mut Stream::Read(&bytes)).unwrap();
+    assert!(b.dmac.spr_burst());
+    b.service_dma(0);
+    assert_eq!(b.dmac.armed, 0x202);
+    b.service_dma(2);
+    assert_eq!(b.dmac.armed, 2);
+    b.service_dma(2);
+    assert_eq!(b.dmac.armed, 0);
+    assert_eq!(b.dmac.reg(0xe010, None), 0x202);
 }
