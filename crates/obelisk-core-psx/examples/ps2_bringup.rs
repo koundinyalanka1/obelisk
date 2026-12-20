@@ -105,6 +105,18 @@ fn main() -> Result<(), String> {
     let script = pad::script(args.get(5))?;
     #[cfg(feature = "ps2-debug")]
     let sticks = stick_script(&env::var("OBELISK_PS2_STICKS").unwrap_or_default())?;
+    #[cfg(feature = "ps2-debug")]
+    let (second_buttons, second_sticks) = {
+        let text = env::var("OBELISK_PS2_PAD2").ok();
+        let axes = env::var("OBELISK_PS2_STICKS2").ok();
+        if text.is_some() || axes.is_some() {
+            probe.second_pad = Some((0, [128; 4]));
+        }
+        (
+            pad::script(text.as_ref())?,
+            stick_script(axes.as_deref().unwrap_or_default())?,
+        )
+    };
     println!("ROM0 {:04} {:?}", probe.version, probe.region);
     #[cfg(feature = "ps2-debug")]
     if env::var_os("OBELISK_PS2_GPU_CASE").is_some() {
@@ -164,6 +176,19 @@ fn main() -> Result<(), String> {
         for &(at, axes) in &sticks {
             if at == field {
                 probe.sticks = axes;
+            }
+        }
+        #[cfg(feature = "ps2-debug")]
+        if let Some((mask, axes)) = &mut probe.second_pad {
+            for &(at, value) in &second_buttons {
+                if at == field {
+                    *mask = value;
+                }
+            }
+            for &(at, value) in &second_sticks {
+                if at == field {
+                    *axes = value;
+                }
             }
         }
         #[cfg(feature = "ps2-debug")]

@@ -12,6 +12,8 @@ pub struct Probe<F: ReadAt> {
     pub audio_frames: u64,
     #[cfg(feature = "ps2-debug")]
     pub sticks: [u8; 4],
+    #[cfg(feature = "ps2-debug")]
+    pub second_pad: Option<(u16, [u8; 4])>,
 }
 
 impl<F: ReadAt> Probe<F> {
@@ -54,6 +56,8 @@ impl<F: ReadAt> Probe<F> {
             audio_frames: 0,
             #[cfg(feature = "ps2-debug")]
             sticks: [128; 4],
+            #[cfg(feature = "ps2-debug")]
+            second_pad: None,
         })
     }
 
@@ -77,6 +81,16 @@ impl<F: ReadAt> Probe<F> {
             buttons,
             sticks,
         );
+        #[cfg(feature = "ps2-debug")]
+        match self.second_pad {
+            Some((buttons, axes)) => m.input(
+                1,
+                Some(Controller::DualShock { analog: true }),
+                buttons,
+                axes,
+            ),
+            None => m.input(1, None, 0, [128; 4]),
+        }
         let mut left = m.begin_field();
         while let Some(request) = m.run_budget(&mut left) {
             let mut data = [0; 2352];
