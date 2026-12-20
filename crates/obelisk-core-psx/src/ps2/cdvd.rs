@@ -466,6 +466,18 @@ impl Cdvd {
                 self.count = 0
             }
             7 => {
+                if super::debug_env("OBELISK_PS2_TRACE") {
+                    eprintln!(
+                        "CDVD BREAK pc={:#x} cmd={:#x} lba={:#x} remaining={} cursor={} valid={} t={}",
+                        super::iop_bus::DEBUG_IOP_PC.load(std::sync::atomic::Ordering::Relaxed),
+                        self.cmd,
+                        self.lba,
+                        self.left,
+                        self.cursor,
+                        self.valid,
+                        self.clock
+                    );
+                }
                 self.left = 0;
                 self.valid = 0;
                 self.cursor = 0;

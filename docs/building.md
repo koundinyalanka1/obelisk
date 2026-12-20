@@ -99,7 +99,7 @@ Each trace is enabled by its own environment variable and prints to standard err
 
 | Variable | Output |
 | --- | --- |
-| `OBELISK_PS2_TRACE` | CDVD N and S commands with their parameters, the IOP registers and stack at each N command, SIF register writes, drive DMA starts, unmapped EE loads and stores, and EE kernel console text. The example adds the sector count after each field that read sectors. Passing `--trace` in place of the PNG path sets this variable. |
+| `OBELISK_PS2_TRACE` | CDVD N and S commands with their parameters, BREAK requests with the interrupted sector and remaining count, the IOP registers and stack at each N command, SIF register writes, drive DMA starts, unmapped EE loads and stores, and EE kernel console text. The example adds the sector count after each field that read sectors. Passing `--trace` in place of the PNG path sets this variable. |
 | `OBELISK_PS2_SYSCALL` | EE system calls with their first three arguments, program counter and EE tick count. |
 | `OBELISK_PS2_EXCEPTION` | EE exceptions other than interrupts and system calls. Reports the faulting PC, EPC, BadVAddr, Cause, tick and low 32 bits of each general register before the handler runs. BadVAddr can retain an earlier value for non-address faults. |
 | `OBELISK_PS2_PROFILE` | On shutdown, reports EE cycles, scheduler grant counts (1–2, 3–16, 17–128 and 129–1024 cycles), VU running cycles and the busiest 64-byte EE RAM regions and primary opcodes. Counts visits by the burst decoder, including retries and excluding folded iterations. |

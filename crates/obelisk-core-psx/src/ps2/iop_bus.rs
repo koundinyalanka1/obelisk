@@ -485,7 +485,16 @@ impl Iop {
                 }
             }
             0x1f801480..=0x1f8014ab => {
-                reg(&mut self.wide[a as usize >> 4 & 3][a as usize >> 2 & 3])
+                let index = a as usize >> 2 & 3;
+                let slot = &mut self.wide[a as usize >> 4 & 3][index];
+                let value = reg(slot);
+                if !w && index == 1 {
+                    // A mode read consumes the target and overflow flags.
+                    // Replaying an old overflow advances the kernel's high
+                    // clock word again and expires newly scheduled alarms.
+                    *slot &= !0x1800;
+                }
+                value
             }
             0x1f808200..=0x1f808280 => {
                 if w {
@@ -663,6 +672,28 @@ fn bidirectional_sif_dma_and_master_interrupt_gate() {
     b.iop.sif.write(4, 0x10000, false);
     assert_eq!(b.iop.sif.read(3, false), 0);
     assert!(b.iop.sif.reset);
+}
+
+#[test]
+fn wide_timer_events_are_consumed_by_one_mode_read() {
+    let mut iop = Iop::new(0).unwrap();
+    for base in [0x1f801480, 0x1f801490, 0x1f8014a0] {
+        iop.store(base + 4, 4, 0x70);
+        iop.store(base + 8, 4, 3);
+        iop.store(base, 4, u32::MAX - 1);
+        iop.advance(2, false);
+        assert_eq!(iop.load(base, 4), 0);
+        assert_eq!(iop.load(base + 4, 2), 0x1070);
+        assert_eq!(iop.load(base + 4, 4), 0x70);
+        iop.advance(3, false);
+        assert_eq!(iop.load(base + 8, 4), 3);
+        assert_eq!(iop.load(base + 4, 4), 0x870);
+        assert_eq!(iop.load(base + 4, 4), 0x70);
+        iop.store(base, 4, u32::MAX);
+        iop.advance(5, false);
+        assert_eq!(iop.load(base + 4, 4), 0x1870);
+        assert_eq!(iop.load(base + 4, 4), 0x70);
+    }
 }
 
 #[test]
