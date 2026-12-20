@@ -858,12 +858,11 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
 }
 
 #[test]
-fn vu_lookahead_never_crosses_control_flow_kicks_or_unverified_code() {
+fn vu_lookahead_never_crosses_end_kicks_or_unverified_code() {
     let mut cache = crate::vu::AccessCache::default();
     let mut vu = Vu1::default();
     for (lo, hi) in [
         (0x800006fc, 0x2ff),      // XGKICK
-        (0x40000000, 0x2ff),      // branch
         (0x8000033c, 0x400002ff), // E
         (0x8000033c, 0x1e00030),  // reserved upper
         (0xfe000000, 0x2ff),      // reserved lower
@@ -873,11 +872,7 @@ fn vu_lookahead_never_crosses_control_flow_kicks_or_unverified_code() {
         let _ = vu.step_cached(&mut cache);
         assert_eq!(
             vu.local_cycles(&cache, 8),
-            if lo == 0x40000000 || hi == 0x400002ff {
-                0
-            } else {
-                8
-            }
+            if hi == 0x400002ff { 0 } else { 8 }
         );
         vu.start(0);
         assert_eq!(vu.local_cycles(&cache, 8), 0);
@@ -890,4 +885,38 @@ fn vu_lookahead_never_crosses_control_flow_kicks_or_unverified_code() {
     assert_eq!(vu.local_cycles(&cache, 8), 8);
     vu.code[7] = 0;
     assert_eq!(vu.local_cycles(&cache, 8), 0);
+}
+
+#[test]
+fn vu_lookahead_checks_both_delay_slots_and_latched_targets() {
+    let mut cache = crate::vu::AccessCache::default();
+    let mut vu = Vu1::default();
+    // Branch to pair 5, bypassing a kick at pair 2. The next kick at
+    // pair 7 must bound the grant after the branch has issued.
+    let branch = program(&[0x40000004, 0x2ff]);
+    let kick = program(&[0x800006fc, 0x2ff]);
+    vu.code[..8].copy_from_slice(&branch.0[..8]);
+    vu.code[16..24].copy_from_slice(&kick.0[..8]);
+    vu.code[56..64].copy_from_slice(&kick.0[..8]);
+    vu.start(0);
+    assert_eq!(vu.step_cached(&mut cache), Ok(None));
+    assert_eq!(vu.local_cycles(&cache, 0), 0);
+    assert_eq!(vu.local_cycles(&cache, 8), 3);
+    vu.start(0);
+    assert_eq!(vu.local_cycles(&cache, 1), 1);
+    assert_eq!(vu.local_cycles(&cache, 8), 2);
+    vu.code[8..16].copy_from_slice(&kick.0[..8]);
+    assert_eq!(vu.local_cycles(&cache, 8), 1);
+    vu.step_cached(&mut cache).unwrap();
+    assert_eq!(vu.local_cycles(&cache, 8), 0);
+    assert_eq!(vu.step_cached(&mut cache), Ok(Some(0)));
+    assert_eq!(vu.pc, 5);
+    // A previously decoded branch in a delay slot cannot be treated
+    // as a sequential instruction at its predecessor's destination.
+    vu.code[8..16].copy_from_slice(&branch.0[..8]);
+    vu.start(1);
+    vu.step_cached(&mut cache).unwrap();
+    vu.start(0);
+    vu.step_cached(&mut cache).unwrap();
+    assert_eq!(vu.local_cycles(&cache, 8), 1);
 }

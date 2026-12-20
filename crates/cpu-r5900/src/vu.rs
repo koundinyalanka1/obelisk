@@ -23,6 +23,7 @@ struct Access {
     lower: u8,
     discard: bool,
     local: bool,
+    branch: bool,
 }
 
 impl Access {
@@ -32,8 +33,8 @@ impl Access {
         // disjoint masks. Other lower effects (e.g. address updates) remain.
         let discard = upper.0 != 0 && upper.0 == lower.0;
         let write = fields(upper.0, upper.1) | if discard { 0 } else { fields(lower.0, lower.1) };
-        // Only known straight-line pairs can extend a VIF wait. Exclude
-        // E, branches, XGKICK and reserved encodings even in a delay slot.
+        // Only known local pairs can extend a VIF wait. Exclude E,
+        // XGKICK and reserved encodings even in a delay slot.
         let hi = (pair >> 32) as u32;
         let lo = pair as u32;
         let local = hi & (1 << 30) == 0
@@ -41,6 +42,7 @@ impl Access {
             && (hi >> 31 != 0
                 || match lo >> 25 {
                     0 | 1 | 4 | 5 | 8 | 9 | 0x10..=0x18 | 0x1a..=0x1c => true,
+                    0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c..=0x2f => true,
                     0x40 if lo & 63 >= 60 => {
                         matches!(special(lo), 0x30 | 0x31 | 0x34..=0x43 | 0x64 | 0x68 | 0x69)
                     }
@@ -50,6 +52,7 @@ impl Access {
         Self {
             read,
             local,
+            branch: hi >> 31 == 0 && (0x20..=0x2f).contains(&(lo >> 25)),
             write: write & !15,
             pair,
             lower: lower.0 as u8,
@@ -562,20 +565,42 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// a waiting VIF or initiate a GIF transfer. A data hazard can only
     /// lengthen the interval. Code must stay unchanged during the grant.
     pub fn local_cycles(&self, cache: &AccessCache, limit: u32) -> u32 {
-        if !self.running || self.end || self.branch.is_some() {
+        if !self.running || self.end || limit == 0 {
             return 0;
         }
         let pairs = self.code.as_chunks::<8>().0;
-        let index = self.pc as usize % pairs.len();
+        let mut index = self.pc as usize % pairs.len();
+        let verified = |index: usize| {
+            let entry = &cache.0[index % 512];
+            (entry.local && entry.pair == u64::from_le_bytes(pairs[index])).then_some(entry)
+        };
         let mut n = 0;
-        for pair in pairs[index..].iter().take(limit as usize) {
-            let entry = &cache.0[(index + n) % 512];
-            if !entry.local || entry.pair != u64::from_le_bytes(*pair) {
+        if let Some(target) = self.branch {
+            // This slot already has a latched destination. A nested
+            // branch could redirect again, so stop at the slot itself.
+            let Some(slot) = verified(index) else {
+                return 0;
+            };
+            if slot.branch {
+                return 1;
+            }
+            n = 1;
+            index = target as usize % pairs.len();
+        }
+        while n < limit && index < pairs.len() {
+            let Some(entry) = verified(index) else { break };
+            n += 1;
+            index += 1;
+            if entry.branch {
+                // Both paths execute the same slot. Do not predict the
+                // result from VI registers still being updated by this run.
+                if n < limit && index < pairs.len() && verified(index).is_some() {
+                    n += 1;
+                }
                 break;
             }
-            n += 1;
         }
-        n as u32
+        n
     }
 
     /// Issue one cycle with cached register masks. Pipeline contents,
