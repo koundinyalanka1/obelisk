@@ -637,3 +637,74 @@ fn sprite_spans_and_depth_clears_match_scalar_writes_with_feedback() {
         assert_eq!(a.dirty.0, b.dirty.0);
     }
 }
+
+#[test]
+fn scanout_matches_per_pixel_mix_across_fields_and_odd_rows() {
+    let mut gs = Reference::new().unwrap();
+    const W: usize = 7;
+    const H: usize = 5;
+    gs.display[8] = ((W - 1) as u64) << 32 | ((H - 1) as u64) << 44;
+    gs.display[10] = gs.display[8];
+    gs.display[14] = 0x735129;
+    for format in [0, 1, 2, 10] {
+        gs.display[7] = 511 | (2 << 9) | (format << 15) | (62 << 32) | (30 << 43);
+        gs.display[9] = 9 | (3 << 9) | (format << 15) | (126 << 32) | (62 << 43);
+        let mut colors = [[[0; W]; 6]; 2];
+        for (i, rows) in colors.iter_mut().enumerate() {
+            let d = gs.display[7 + 2 * i];
+            let fb = Surface::display(d);
+            for (y, row) in rows.iter_mut().enumerate() {
+                for (x, color) in row.iter_mut().enumerate() {
+                    let sx = x + (d >> 32) as usize % 2048;
+                    let sy = y + (d >> 43) as usize % 2048;
+                    let raw = (i * 87 + x * 13 + y + 7) as u32;
+                    gs.write(fb, sx, sy, raw.wrapping_mul(0x2357abc1));
+                    *color = expand(gs.read(fb, sx, sy), fb);
+                }
+            }
+        }
+        for mode in [0, 1, 3] {
+            gs.display[2] = mode;
+            for (bob, parity) in [(false, 0), (true, 0), (true, 1)] {
+                gs.csr = parity << 13;
+                for enable in 0..4 {
+                    for flags in [0, 32, 128, 160] {
+                        for mix in [0, 71, 255] {
+                            gs.display[0] = enable | flags | (mix << 8);
+                            let mut out = [0; W * H + 1];
+                            gs.scanout(&mut out, bob);
+                            assert_eq!(out[W * H], 0);
+                            for (i, &pixel) in out[..W * H].iter().enumerate() {
+                                let (x, y) = (i % W, i / W);
+                                let sy = match mode {
+                                    3 => y / 2,
+                                    1 if bob => y & !1 | parity as usize,
+                                    _ => y,
+                                };
+                                let a = colors[0][sy][x];
+                                let b = if enable & 2 == 0 {
+                                    0x735129
+                                } else {
+                                    colors[1][sy][x]
+                                };
+                                let c = if enable & 1 == 0 {
+                                    b
+                                } else if enable & 2 == 0 && flags & 128 == 0 {
+                                    a
+                                } else {
+                                    let b = if flags & 128 != 0 { 0x735129 } else { b };
+                                    let alpha = if flags & 32 != 0 { mix as u32 } else { a >> 24 };
+                                    channels(|l| {
+                                        (channel(a, l) * alpha + channel(b, l) * (255 - alpha))
+                                            / 255
+                                    })
+                                };
+                                assert_eq!(pixel, 0xff000000 | (c.swap_bytes() >> 8));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

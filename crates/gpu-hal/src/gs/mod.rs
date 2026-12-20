@@ -375,43 +375,73 @@ impl Reference {
         let (w, h) = self.size();
         let pm = self.display[0];
         let bg = self.display[14] as u32;
-        let fetch = |id: usize, x: usize, y: usize| {
-            let d = self.display[id];
-            let fb = Surface::display(d);
-            let y = if self.display[2] & 3 == 3 {
-                y >> 1
-            } else if self.display[2] & 1 != 0 && bob {
-                y & !1 | ((self.csr >> 13) as usize & 1)
-            } else {
-                y
-            };
-            let raw = r.raw_read(
-                fb,
-                x + ((d >> 32) as usize & 2047),
-                y + ((d >> 43) as usize & 2047),
-            );
-            expand(raw, fb)
+        let field = self.display[2] & 3 == 3;
+        let bob = self.display[2] & 1 != 0 && bob;
+        let repeat = field || bob;
+        let stride = if repeat { 2 * w } else { w };
+        let xrgb = |c: u32| 0xff000000 | (c & 255) << 16 | c & 0xff00 | (c >> 16) & 255;
+        // Resolve constant-alpha endpoints before touching VRAM. Select
+        // one display circuit when possible, leaving variable alpha and
+        // intermediate blends on the two-source path.
+        let fixed = pm & 32 != 0;
+        let mix = (pm >> 8) as u8 as u32;
+        let second = pm & 2 != 0 && (pm & 1 == 0 || pm & 128 == 0);
+        let single = if pm & 1 == 0 || pm & 0x82 != 0 && fixed && mix == 0 {
+            if !second {
+                out[..w * h].fill(xrgb(bg));
+                return;
+            }
+            Some(self.display[9])
+        } else if pm & 0x82 == 0 || fixed && mix == 255 {
+            Some(self.display[7])
+        } else {
+            None
         };
-        for (i, pixel) in out[..w * h].iter_mut().enumerate() {
-            let (x, y) = (i % w, i / w);
-            let c2 = if pm & 2 != 0 { fetch(9, x, y) } else { bg };
-            let c = if pm & 1 == 0 {
-                c2
+        for (line, rows) in out[..w * h].chunks_mut(stride).enumerate() {
+            let (row, duplicate) = rows.split_at_mut(w);
+            let y = if bob && !field {
+                2 * line + ((self.csr >> 13) as usize & 1)
             } else {
-                let c1 = fetch(7, x, y);
-                if pm & 0x82 == 0 {
-                    c1
-                } else {
-                    let alpha = if pm & 32 != 0 {
-                        (pm >> 8) as u8 as u32
-                    } else {
-                        c1 >> 24
-                    };
-                    let b = if pm & 128 != 0 { bg } else { c2 };
-                    channels(|l| (channel(c1, l) * alpha + channel(b, l) * (255 - alpha)) / 255)
-                }
+                line
             };
-            *pixel = 0xff000000 | (c & 255) << 16 | c & 0xff00 | (c >> 16) & 255
+            if let Some(d) = single {
+                let fb = Surface::display(d);
+                let ox = (d >> 32) as usize & 2047;
+                let sy = y + ((d >> 43) as usize & 2047);
+                let mut draw = |format| {
+                    let s = Surface { format, ..fb };
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        *pixel = xrgb(expand(r.raw_read(s, ox + x, sy), s));
+                    }
+                };
+                // PSMCT24 and PSMCT32 share addresses. The host alpha
+                // byte is opaque in both cases.
+                match fb.format {
+                    0 | 1 => draw(0),
+                    2 => draw(2),
+                    format => draw(format),
+                }
+            } else {
+                let fetch = |id: usize, x: usize| {
+                    let d = self.display[id];
+                    let fb = Surface::display(d);
+                    let sx = x + ((d >> 32) as usize & 2047);
+                    let sy = y + ((d >> 43) as usize & 2047);
+                    expand(r.raw_read(fb, sx, sy), fb)
+                };
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let c1 = fetch(7, x);
+                    let alpha = if fixed { mix } else { c1 >> 24 };
+                    let b = if second { fetch(9, x) } else { bg };
+                    *pixel = xrgb(channels(|l| {
+                        (channel(c1, l) * alpha + channel(b, l) * (255 - alpha)) / 255
+                    }));
+                }
+            }
+            // An odd display height ends with one unpaired row.
+            if !duplicate.is_empty() {
+                duplicate.copy_from_slice(row);
+            }
         }
     }
 }
