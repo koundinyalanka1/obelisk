@@ -34,6 +34,55 @@ fn program(code: &[u32]) -> Ram {
 }
 
 #[test]
+fn performance_counter_selects_are_independent_and_clock_plain_bursts() {
+    use emu_common::state::{State, Stream};
+    let mut cpu = Cpu::new(0);
+    let mut bus = program(&[
+        0x4081c801, 0x4082c803, 0x4083c800, 0, 0, 0, 0x4004c801, 0x4005c803, 0x4006c800,
+    ]);
+    cpu.write(1, 10);
+    cpu.write(2, 50);
+    cpu.write(3, 0x80000000 | 0x24 | (0x30 << 10));
+    for _ in 0..3 {
+        assert_eq!(cpu.step(&mut bus), Step::Retired);
+    }
+    let mut scalar = cpu.clone();
+    assert_eq!(cpu.run_plain_until_scalar(&mut bus, 40), 3);
+    for _ in 0..3 {
+        scalar.step(&mut bus);
+    }
+    assert!(scalar == cpu);
+    let mut bytes = [0; 4096];
+    cpu.state(&mut Stream::Write(&mut bytes)).unwrap();
+    let mut restored = Cpu::new(0);
+    restored.state(&mut Stream::Read(&bytes)).unwrap();
+    assert!(restored == cpu);
+    restored.cop0.regs[12] = 16;
+    restored.cop0.tick(7);
+    for _ in 0..3 {
+        restored.step(&mut bus);
+    }
+    assert_eq!(restored.gpr[4], 14);
+    assert_eq!(restored.gpr[5], 58);
+    assert_eq!(restored.gpr[6] as u32, cpu.gpr[3] as u32);
+}
+
+#[test]
+fn performance_cycles_respect_exception_mode_and_counter_enable() {
+    let mut cp = Cpu::new(0).cop0;
+    cp.regs[25] = 0x8000_0000 | 0x22 | (0x28 << 10);
+    for status in [0, 8, 16, 2, 6] {
+        cp.regs[12] = status;
+        cp.tick(status + 1);
+    }
+    assert_eq!(cp.pcr, [3, 9]);
+    cp.regs[12] = 2;
+    cp.regs[25] &= 0x7fff_ffff;
+    cp.tick(512);
+    assert_eq!(cp.pcr, [3, 9]);
+}
+
+#[test]
 fn local_loads_and_stores_match_steps_at_every_deadline() {
     let ops = [31, 30, 32, 33, 35, 36, 37, 39, 40, 41, 43, 49, 55, 57, 63];
     for op in ops {

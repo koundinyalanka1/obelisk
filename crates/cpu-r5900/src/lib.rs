@@ -102,8 +102,26 @@ pub struct Cop0 {
     tlb: [Entry; 48],
     pub direct: bool,
     translations: Translations,
+    // Register 25 select 0 holds PCCR. Selects 1 and 3 access PCR0/1.
+    pcr: [u32; 2],
 }
-state_fields!(Cop0, translations, regs, tlb, direct);
+impl emu_common::state::State for Cop0 {
+    fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.translations.state(s)?;
+        self.regs.state(s)?;
+        self.tlb.state(s)?;
+        // Old snapshots end this record with the direct-mapping boolean.
+        let mut flags = u8::from(self.direct) | (u8::from(self.pcr != [0; 2]) << 1);
+        flags.state(s)?;
+        self.direct = flags & 1 != 0;
+        match flags {
+            0 | 1 => self.pcr = [0; 2],
+            2 | 3 => self.pcr.state(s)?,
+            _ => return Err(emu_common::state::InvalidState),
+        }
+        Ok(())
+    }
+}
 impl Cop0 {
     #[inline]
     fn cached(&mut self, addr: u32, store: bool) -> Result<u32, u8> {
@@ -164,6 +182,24 @@ impl Cop0 {
             r[13] |= 0x8000
         }
         r[9] = r[9].wrapping_add(n);
+        let pccr = r[25];
+        if pccr >> 31 != 0 && r[12] & 4 == 0 {
+            // Processor-cycle event. EXL has its own mask, and level 2
+            // exception handlers never count, regardless of KSU.
+            let mode = match r[12] & 0x1a {
+                0 => 4,
+                8 => 8,
+                16 => 16,
+                24 => 0,
+                _ => 2,
+            };
+            for (i, counter) in self.pcr.iter_mut().enumerate() {
+                let control = pccr >> (10 * i);
+                if control >> 5 & 31 == 1 && control & mode != 0 {
+                    *counter = counter.wrapping_add(n) | (*counter & 0x8000_0000);
+                }
+            }
+        }
     }
     fn control(&mut self, op: u32) -> Result<Option<u32>, u8> {
         let r = &mut self.regs;
@@ -304,6 +340,7 @@ impl Cpu {
                 tlb: [Entry::default(); 48],
                 direct: true,
                 translations: Translations::EMPTY,
+                pcr: [0; 2],
             },
             fpr: [0; 32],
             acc: 0,

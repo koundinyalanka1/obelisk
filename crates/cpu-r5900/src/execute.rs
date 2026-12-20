@@ -141,6 +141,12 @@ impl Cpu {
                 },
             ),
             16 => match rs {
+                0 if rd == 25 && matches!(w & 0x7ff, 1 | 3) => {
+                    self.write(rt, sx(self.cop0.pcr[(w >> 1 & 1) as usize]))
+                }
+                4 if rd == 25 && matches!(w & 0x7ff, 1 | 3) => {
+                    self.cop0.pcr[(w >> 1 & 1) as usize] = y
+                }
                 0 => self.write(rt, sx(self.cop0.regs[rd])),
                 4 => {
                     let r = &mut self.cop0.regs;
