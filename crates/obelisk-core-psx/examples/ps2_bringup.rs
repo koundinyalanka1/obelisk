@@ -14,6 +14,24 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "ps2-debug")]
+fn stick_script(text: &str) -> Result<Vec<(u32, [u8; 4])>, &'static str> {
+    let mut events = Vec::new();
+    if text.is_empty() {
+        return Ok(events);
+    }
+    for event in text.split(',') {
+        let (at, value) = event.split_once(':').ok_or("expected FIELD:RXRYLXLY")?;
+        let field = at.parse().map_err(|_| "invalid stick field")?;
+        if value.len() != 8 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("expected four hexadecimal stick bytes");
+        }
+        let axes = u32::from_str_radix(value, 16).map_err(|_| "invalid stick values")?;
+        events.push((field, axes.to_be_bytes()));
+    }
+    Ok(events)
+}
+
 struct Files {
     trace_reads: bool,
 }
@@ -85,6 +103,8 @@ fn main() -> Result<(), String> {
         .map_or(Ok(600), |s| s.parse())
         .map_err(|_| "Invalid field count")?;
     let script = pad::script(args.get(5))?;
+    #[cfg(feature = "ps2-debug")]
+    let sticks = stick_script(&env::var("OBELISK_PS2_STICKS").unwrap_or_default())?;
     println!("ROM0 {:04} {:?}", probe.version, probe.region);
     #[cfg(feature = "ps2-debug")]
     if env::var_os("OBELISK_PS2_GPU_CASE").is_some() {
@@ -138,6 +158,12 @@ fn main() -> Result<(), String> {
         for &(at, mask) in &script {
             if at == field {
                 buttons = mask;
+            }
+        }
+        #[cfg(feature = "ps2-debug")]
+        for &(at, axes) in &sticks {
+            if at == field {
+                probe.sticks = axes;
             }
         }
         #[cfg(feature = "ps2-debug")]
@@ -202,6 +228,10 @@ struct Benchmark {
     audio: [[i16; 2]; 1024],
     milliseconds: Vec<f64>,
     video_hash: u64,
+    previous: Option<(usize, u64)>,
+    changes: usize,
+    repeats: usize,
+    longest_repeat: usize,
     audio_hash: u64,
     samples: usize,
     audible: usize,
@@ -218,6 +248,10 @@ impl Benchmark {
             audio: [[0; 2]; 1024],
             milliseconds: Vec::new(),
             video_hash: 0,
+            previous: None,
+            changes: 0,
+            repeats: 0,
+            longest_repeat: 0,
             audio_hash: 0,
             samples: 0,
             audible: 0,
@@ -234,8 +268,20 @@ impl Benchmark {
         self.samples += samples;
         // Fingerprint each field outside the measured interval.
         let mix = |h: u64, x: u32| (h ^ u64::from(x)).wrapping_mul(0x100000001b3);
+        let mut frame = 0u64;
         for &p in &self.pixels[..pixels] {
             self.video_hash = mix(self.video_hash, p);
+            frame = mix(frame, p);
+        }
+        let current = (pixels, frame);
+        if let Some(previous) = self.previous.replace(current) {
+            if previous == current {
+                self.repeats += 1;
+                self.longest_repeat = self.longest_repeat.max(self.repeats);
+            } else {
+                self.changes += 1;
+                self.repeats = 0;
+            }
         }
         for &[l, r] in &self.audio[..samples] {
             self.audio_hash = mix(self.audio_hash, l as u16 as u32 | (r as u32) << 16);
@@ -252,6 +298,12 @@ impl Benchmark {
         let total: f64 = self.milliseconds.iter().sum();
         let percentile = |q: usize| self.milliseconds[(q * n).div_ceil(100) - 1];
         println!(
+            "scanout transitions={} changed={} longest_repeat={}",
+            n - 1,
+            self.changes,
+            self.longest_repeat
+        );
+        println!(
             "bench fields={n} fields/s={:.2} speed={:.1}% p50_ms={:.2} p95_ms={:.2} late={} audio_frames={} nonzero={} peak={} video={:016x} audio={:016x}",
             n as f64 * 1000. / total,
             100. * self.budget / total,
@@ -265,4 +317,27 @@ impl Benchmark {
             self.audio_hash
         );
     }
+}
+
+#[cfg(all(test, feature = "ps2-debug"))]
+#[test]
+fn analog_events_preserve_wire_order_and_reject_incomplete_axes() {
+    assert_eq!(
+        stick_script("12:00ff80a0,20:80808080").unwrap(),
+        [(12, [0, 255, 128, 160]), (20, [128; 4])]
+    );
+    for bad in ["12:00ff", "12:1ff000000", "x:00000000", "10:+1111111"] {
+        assert!(stick_script(bad).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "ps2-debug"))]
+#[test]
+fn repeated_scanouts_exclude_the_first_observation() {
+    let mut stats = Benchmark::new();
+    for p in [0, 0, 0, 1, 1, 0] {
+        stats.pixels[0] = p;
+        stats.record(std::time::Duration::ZERO, 1, 0, 50.);
+    }
+    assert_eq!((stats.changes, stats.longest_repeat), (2, 2));
 }

@@ -123,6 +123,7 @@ The example also reads snapshot variables. A snapshot holds the complete machine
 | `OBELISK_PS2_EVERY=N:DIR` | Writes `fFIELD.state` and `fFIELD.png` to the directory every N fields. |
 | `OBELISK_PS2_SAVE=FIELD:PATH` | Writes one snapshot before the given zero-based field runs. |
 | `OBELISK_PS2_LOAD=FIELD:PATH` | Loads the snapshot and continues from the given field, which should be the one it was written before. Use the same ROM0 and disc. The field count still gives the last field. |
+| `OBELISK_PS2_STICKS=FIELD:RXRYLXLY,...` | Sets four hexadecimal DualShock bytes in wire order (right X, right Y, left X, left Y). Axes start centered and hold until changed. For example, `1200:80808000,1240:80808080` holds the left stick up for 40 fields. Button masks are independent. Start the script at the first replay field when resuming with a held stick. |
 | `OBELISK_PS2_DUMP=DIR` | After the run, writes EE RAM, IOP RAM, scratchpad, GS memory, both vector units’ code and data, and a register report to the directory. The printed report includes VU, VIF, GS and SPU2 registers, active voices and the pending XGKICK address. |
 | `OBELISK_PS2_GPU_CASE` | Enable deferred draws for the headless probe. With `OBELISK_PS2_DUMP`, write the full GPU input to `gs_buffer.bin` and report its tile grid. The first 4 MiB after running the bin and draw kernels should match the CPU replay in `gs_vram.bin`. A zero grid means no draws remained at the dump. Omit the benchmark option for this test because software scanout drains pending draws. |
 
@@ -140,6 +141,8 @@ unset OBELISK_PS2_LOAD
 ```
 
 The example measures 40 fields starting at field 1,200. It reports fields per second, speed relative to the active video mode, median and 95th percentile times, missed field deadlines, stereo frame counts, nonzero frames and peak magnitude. Compare the video and audio fingerprints to check for changes in output. Fingerprinting and snapshot I/O are outside the timed interval. Leave tracing off during performance runs.
+
+The `scanout` line compares adjacent field images using their pixel counts and fingerprints. For 40 fields there are 39 transitions. A still image produces zero changes and a longest repeat of 39. A change can come from interlacing, a menu animation or a moving camera. Verify control by replaying the same interval with and without input and checking the resulting scene.
 
 A field can repeat the previous picture. The native budgets are about 16.68 ms at 59.94 Hz and 20 ms at 50 Hz. Check visual progress and audio as well as timing. A fast idle loop may indicate a stalled guest. The headless timings exclude frontend presentation, GPU execution and the audio device.
 
