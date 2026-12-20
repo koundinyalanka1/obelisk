@@ -36,10 +36,16 @@ impl crate::Cpu {
         let d = (w >> 6 & 31) as usize;
         let s = (w >> 11 & 31) as usize;
         let t = (w >> 16 & 31) as usize;
+        let op = w & 63;
+        // MOV.S also copies packed integer fields between LWC1 and SWC1.
+        // Arithmetic conversion would flush small bit patterns to zero.
+        if op == 6 {
+            self.fpr[d] = self.fpr[s];
+            return Ok(());
+        }
         let a = unpack(self.fpr[s]);
         let b = unpack(self.fpr[t]);
         let acc = unpack(self.acc);
-        let op = w & 63;
         if w >> 21 & 31 == 20 && op == 32 {
             self.fpr[d] = pack(self.fpr[s] as i32 as f64);
             return Ok(());
@@ -67,7 +73,6 @@ impl crate::Cpu {
                 sqrt(b)
             }
             5 => a.abs(),
-            6 => a,
             7 => -a,
             28 | 30 => acc + a * b,
             29 | 31 => acc - a * b,

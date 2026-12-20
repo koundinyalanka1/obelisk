@@ -634,3 +634,93 @@ fn repeated_registers_do_not_hide_memory_or_coprocessor_updates() {
         assert_eq!(ram.0, scalar_ram.0);
     }
 }
+
+#[test]
+fn register_streams_match_scalar_at_every_budget_and_base_writeback() {
+    for op in [30, 31, 49, 57] {
+        let step = if op <= 31 { 16 } else { 4 };
+        let code: [u32; 32] =
+            core::array::from_fn(|i| (op << 26) | (9 << 21) | (i as u32) << 16 | (i as u32 * step));
+        let mut ram = program(&code);
+        for (i, b) in ram.0[512..].iter_mut().enumerate() {
+            *b = (i ^ 73) as u8;
+        }
+        // Loading r9 changes the effective address of the next LQ.
+        ram.store(512 + 9 * 16, 16, 496);
+        let mut initial = Cpu::new(0);
+        initial.gpr[1..].fill(u128::MAX);
+        initial.fpr.fill(0x80402010);
+        initial.gpr[9] = if op <= 31 { 519 } else { 512 };
+        let mut scalar = initial.clone();
+        let mut expected = Ram(ram.0);
+        for budget in 0..=32 {
+            let mut fast = initial.clone();
+            let mut actual = Ram(ram.0);
+            let mut visits = 0;
+            let ran = fast.run_observed(&mut actual, budget, |pc, word| {
+                assert_eq!(pc, visits * 4);
+                assert_eq!(word, code[visits as usize]);
+                visits += 1;
+            });
+            assert_eq!((ran, visits), (budget, budget));
+            assert!(fast == scalar, "op {op}, deadline {budget}");
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(scalar.step(&mut expected), Step::Retired);
+        }
+    }
+}
+
+#[test]
+fn register_stream_fetches_after_stores_and_defers_nonlocal_data() {
+    let stores = [0x7c22_0000, 0x7c23_0010, 0x7c24_0020, 0x7c25_0030];
+    let mut ram = program(&[]);
+    for (i, word) in stores.iter().enumerate() {
+        ram.store(512 + 4 * i as u32, 4, *word as u128);
+    }
+    let mut cpu = Cpu::new(512);
+    cpu.write(1, 512);
+    cpu.gpr[2] = 0x2405_0011 << 32;
+    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 4), 4);
+    assert_eq!(cpu.gpr[5], 17);
+    assert_eq!(ram.load(528, 16), Some(0));
+
+    let mut ram = program(&stores);
+    let mut cpu = Cpu::new(0);
+    cpu.write(1, 992);
+    cpu.gpr[2] = 7;
+    cpu.gpr[3] = 9;
+    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 4), 2);
+    assert_eq!(cpu.pc, 8);
+    assert_eq!(ram.load(992, 16), Some(7));
+    assert_eq!(ram.load(1008, 16), Some(9));
+}
+
+#[test]
+fn mov_s_preserves_packed_fields_including_self_copies() {
+    for value in [0x007f0017u32, 1, 0x80001234, 0x7fffffff, 0xffffffff] {
+        for dst in [0, 7] {
+            let mut ram = program(&[
+                0xc4200000, // LWC1 f0,0(r1)
+                0x46000006 | dst << 6,
+                0xe4200004 | dst << 16,
+            ]);
+            let mut initial = Cpu::new(0);
+            initial.write(1, 512);
+            initial.fcsr |= 0xc000;
+            ram.store(512, 4, u128::from(value));
+            for burst in [false, true] {
+                let mut cpu = initial.clone();
+                ram.store(516, 4, 0);
+                if burst {
+                    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 3), 3);
+                } else {
+                    for _ in 0..3 {
+                        assert_eq!(cpu.step(&mut ram), Step::Retired);
+                    }
+                }
+                assert_eq!(ram.load(516, 4), Some(u128::from(value)));
+                assert_eq!(cpu.fcsr, initial.fcsr);
+            }
+        }
+    }
+}

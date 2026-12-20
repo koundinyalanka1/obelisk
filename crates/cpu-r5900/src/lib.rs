@@ -475,6 +475,81 @@ impl Cpu {
         Some(left / period * period)
     }
 
+    // Context switches often move a whole register file to or from a
+    // stack frame. Decode adjacent transfers with one translation, staying
+    // on both original pages. Fetch the next word *after* each store so
+    // writes to later instructions remain visible.
+    fn register_stream(
+        &mut self,
+        bus: &mut impl EeBus,
+        pc: u32,
+        word: u32,
+        left: u32,
+        visit: &mut impl FnMut(u32, u32),
+    ) -> u32 {
+        let op = word >> 26;
+        let rs = (word >> 21 & 31) as usize;
+        let rt = (word >> 16 & 31) as usize;
+        let width = if op <= 31 { 16 } else { 4 };
+        let store = matches!(op, 31 | 57);
+        let addr = (self.gpr[rs] as u32).wrapping_add_signed(word as i16 as i32);
+        if width == 4 && addr & 3 != 0 {
+            return 0;
+        }
+        let addr = addr & !(width - 1);
+        let Ok(base) = self.cop0.cached(addr, store) else {
+            return 0;
+        };
+        let mut n = 0;
+        let limit = left
+            .min(32 - rt as u32)
+            .min((4096 - (pc & 4095)) / 4)
+            .min((4096 - (base & 4095)) / width);
+        while n < limit {
+            let index = rt + n as usize;
+            let p = base + n * width;
+            if !bus.local_ram(p, width as usize) {
+                break;
+            }
+            if n != 0 {
+                let Some(offset) = (word as i16).checked_add((n * width) as i16) else {
+                    break;
+                };
+                let expected = ((word & !65535) + (n << 16)) | u32::from(offset as u16);
+                if bus.yield_requested() || bus.plain(pc + 4 * n) != Some(expected) {
+                    break;
+                }
+                visit(pc + 4 * n, expected);
+            }
+            if store {
+                let value = if op == 31 {
+                    self.gpr[index]
+                } else {
+                    self.fpr[index] as u128
+                };
+                if !bus.store(p, width as usize, value) {
+                    break;
+                }
+            } else {
+                let Some(value) = bus.load(p, width as usize) else {
+                    break;
+                };
+                if op == 49 {
+                    self.fpr[index] = value as u32;
+                } else if index != 0 {
+                    self.gpr[index] = value;
+                }
+            }
+            n += 1;
+            if op == 30 && rs == index {
+                break;
+            }
+        }
+        self.pc = self.pc.wrapping_add(n * 4);
+        self.next_pc = self.pc.wrapping_add(4);
+        n
+    }
+
     /// Skip only complete iterations. All loop detectors stop before a Count
     /// interrupt, bus deadline, unmodelled delay slot or instruction page end.
     pub fn run_plain_until_scalar(&mut self, bus: &mut impl EeBus, budget: u32) -> u32 {
@@ -617,6 +692,21 @@ impl Cpu {
                 30..=33 | 35..=37 | 39..=41 | 43 | 49 | 55 | 57 | 63 => {
                     if matches!(op, 31 | 40 | 41 | 43 | 49 | 57 | 63) {
                         sample = None;
+                    }
+                    if matches!(op, 30 | 31 | 49 | 57)
+                        && left >= 3
+                        && !self.delay
+                        && self.next_pc == pc.wrapping_add(4)
+                        && a & 4095 <= 4088
+                        && bus.plain(a + 4)
+                            == Some(w.wrapping_add(65536 + if op <= 31 { 16 } else { 4 }))
+                    {
+                        let n = self.register_stream(bus, a, w, left, &mut visit);
+                        if n == 0 {
+                            break;
+                        }
+                        elapsed += n;
+                        continue;
                     }
                     let base = self.gpr[(w >> 21 & 31) as usize] as u32;
                     let addr = base.wrapping_add_signed(w as i16 as i32);
