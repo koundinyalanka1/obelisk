@@ -662,8 +662,115 @@ impl Raster {
         }
     }
 
+    // PSMT8H samples the high byte of a 32-bit surface. An unscaled
+    // lookup shares the destination's intra-block word order. Require
+    // disjoint page ranges before changing the order of pixel visits.
+    fn indexed_blocks(
+        &mut self,
+        a: Vertex,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+    ) -> bool {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let frame = self.regs[0x4c + ctx];
+        let fb = Surface::frame(frame);
+        let mask = (frame >> 32) as u32;
+        let tex = self.regs[6 + ctx];
+        let src = Surface::texture(tex);
+        if src.format != 27
+            || !matches!(fb.format, 0 | 2 | 10)
+            || fb.bits() == 16 && self.regs[0x45] & 1 != 0
+            || tex >> 51 & 1023 != 0
+            || !(tex >> 34 & 7 == 3 || tex >> 34 & 7 == 1 && b.rgba == 0x80808080)
+            || self.regs[0x14 + ctx] & 32 != 0
+            || self.regs[8 + ctx] & 10 != 0
+            || (xs.start | xs.end | ys.start | ys.end) & 7 != 0
+            || xs.end as usize > src.width.min(fb.width) * 64
+            || xs.end > 1 << (tex >> 26 & 15)
+            || ys.end > 1 << (tex >> 30 & 15)
+        {
+            return false;
+        }
+        for (i, start, end) in [(0, a.x, b.x), (1, a.y, b.y)] {
+            let u = i32::from(a.uv[i]) - start;
+            if !(0..16).contains(&u) || i32::from(b.uv[i]) - end != u {
+                return false;
+            }
+        }
+        let palette = Surface {
+            base: (tex >> 37) as usize & 16383,
+            width: 1,
+            format: 0,
+        };
+        let end = |s: Surface| {
+            let height = if s.bits() == 16 { 64 } else { 32 };
+            s.base + (ys.end as usize).div_ceil(height) * s.width * 32
+        };
+        if end(fb).max(end(src)).max(palette.base + 4) > 16384
+            || end(fb) > src.base && end(src) > fb.base
+            || end(fb) > palette.base && palette.base + 4 > fb.base
+        {
+            return false;
+        }
+        if mask == u32::MAX {
+            return true;
+        }
+        let fba = (self.regs[0x4a + ctx] as u32) << 31;
+        let colors: [u32; 256] = std::array::from_fn(|n| {
+            self.raw_read(
+                palette,
+                (n & 7) | (n >> 1 & 8),
+                (n >> 4 & 14) | (n >> 3 & 1),
+            )
+        });
+        let blend_rgb = prim & 64 != 0 && mask & 0xffffff != 0xffffff;
+        let pabe = self.regs[0x49] & 1 != 0;
+        let alpha = self.regs[0x42 + ctx];
+        let clamp = self.regs[0x46] & 1 != 0;
+        let color = |c: u32, old: u32| {
+            let c = if blend_rgb && (!pabe || c >> 31 != 0) {
+                blend(c, old, alpha, clamp)
+            } else {
+                c
+            };
+            (c | fba) & !mask | old & mask
+        };
+        for y in ys.step_by(8) {
+            for x in xs.clone().step_by(8) {
+                let (dest, shift, _) = fb.address(x as usize, y as usize);
+                let (source, _, _) = src.address(x as usize, y as usize);
+                self.dirty.0[dest >> 17] |= 1 << ((dest >> 11) & 63);
+                let vram = self.vram.as_mut_slice().as_chunks_mut::<256>().0;
+                let [dst, indices] = vram.get_disjoint_mut([dest / 64, source / 64]).unwrap();
+                let pairs = dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(indices.as_chunks::<4>().0);
+                if fb.bits() == 16 {
+                    // The two 8-wide halves of a 16-bit block share
+                    // word offsets. The high half starts at x + 8.
+                    for (d, index) in pairs {
+                        let bytes = &mut d[shift / 8..][..2];
+                        let old = u16::from_le_bytes([bytes[0], bytes[1]]);
+                        let c = color(colors[usize::from(index[3])], expand(u32::from(old), fb));
+                        bytes.copy_from_slice(&(pack16(c) as u16).to_le_bytes());
+                    }
+                } else {
+                    for (d, index) in pairs {
+                        *d = color(colors[usize::from(index[3])], u32::from_le_bytes(*d))
+                            .to_le_bytes();
+                    }
+                }
+            }
+        }
+        true
+    }
+
     // UV interpolation is separable for fixed-coordinate sprites. Cache
-    // only coordinates, never texels. Framebuffer feedback, palettes and
+    // only coordinates for the general case. Framebuffer feedback, palettes and
     // wrapping still observe every earlier write in guest raster order.
     fn textured_sprite(
         &mut self,
@@ -681,6 +788,9 @@ impl Raster {
             || test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0)
         {
             return false;
+        }
+        if self.indexed_blocks(a, b, xs.clone(), ys.clone()) {
+            return true;
         }
         let frame = self.regs[0x4c + ctx];
         let fb = Surface::frame(frame);
@@ -994,6 +1104,83 @@ impl Raster {
         }
         self.raw_write(fb, x, y, src & !mask | old & mask)
     }
+}
+
+#[test]
+fn high_byte_palette_blocks_match_the_pixel_pipeline() {
+    let mut fast = super::Reference::new().unwrap();
+    let mut slow = super::Reference::new().unwrap();
+    let r = fast.raster.as_mut().unwrap();
+    let reference = slow.raster.as_mut().unwrap();
+    let tex = 257 | 2 << 14 | 27 << 20 | 7 << 26 | 7 << 30 | 3 << 34 | 1023 << 37;
+    let a = Vertex {
+        uv: [8, 8],
+        ..Vertex::default()
+    };
+    let b = Vertex {
+        x: 2048,
+        y: 1536,
+        uv: [2056, 1544],
+        rgba: 0x80808080,
+        ..Vertex::default()
+    };
+    for gs in [&mut *r, &mut *reference] {
+        for (i, v) in gs.vram.as_mut_slice().iter_mut().enumerate() {
+            *v = (i ^ (i >> 2) ^ (i >> 9) ^ (i >> 15)) as u8;
+        }
+        gs.regs[0x1a] = 1;
+        gs.regs[0] = 0x156;
+        gs.regs[6] = tex;
+        gs.regs[0x40] = 127 << 16 | 95 << 48;
+        gs.regs[0x47] = 0x30000;
+        gs.regs[0x4e] = 1 << 32;
+    }
+    for fmt in [0, 2, 10] {
+        for (mask, alpha, pabe, clamp) in [
+            (0, 0x44, 0, 0),
+            (0xffffff, 0x48, 0, 1),
+            (0x40ff0329, 0x8000000062, 1, 1),
+            (0xff000000, 0x54, 0, 1),
+            (0xffffffff, 0, 0, 0),
+        ] {
+            for gs in [&mut *r, &mut *reference] {
+                gs.dirty.0.fill(0);
+                gs.regs[0x4c] = 2 << 16 | fmt << 24 | mask << 32;
+                gs.regs[0x42] = alpha;
+                gs.regs[0x46] = clamp;
+                gs.regs[0x49] = pabe;
+                gs.regs[0x4a] = pabe;
+            }
+            assert!(r.indexed_blocks(a, b, 8..120, 8..88));
+            for y in 8..88 {
+                for x in 8..120 {
+                    reference.pixel(
+                        x,
+                        y,
+                        Vertex {
+                            uv: [(16 * x + 8) as u16, (16 * y + 8) as u16],
+                            ..b
+                        },
+                    );
+                }
+            }
+            assert_eq!(r.dirty.0, reference.dirty.0);
+            assert!(
+                r.vram.as_slice() == reference.vram.as_slice(),
+                "{fmt} {mask:x} {alpha:x}"
+            );
+        }
+    }
+    // A draw may modify its own indices or palette, even across VRAM wrap.
+    for base in [8, 31, 511] {
+        r.regs[0x4c] = base | 2 << 16;
+        assert!(!r.indexed_blocks(a, b, 8..120, 8..88));
+    }
+    r.regs[0x4c] = 2 << 16;
+    assert!(!r.indexed_blocks(a, b, 9..120, 8..88));
+    assert!(!r.indexed_blocks(Vertex { uv: [16, 8], ..a }, b, 8..120, 8..88));
+    r.regs[0x14] = 32;
+    assert!(!r.indexed_blocks(a, b, 8..120, 8..88));
 }
 
 #[test]
