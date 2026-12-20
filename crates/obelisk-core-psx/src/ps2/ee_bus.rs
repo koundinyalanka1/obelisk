@@ -17,12 +17,13 @@ impl Board {
         })
     }
     pub fn vif_word(&mut self, n: usize, w: u32) {
+        let asserted = self.vif[n].irq;
         if n == 0 {
             self.vif[0].word(&mut self.vu0, &mut self.gif, &mut self.gs, w)
         } else {
             self.vif[1].word(&mut self.vu1, &mut self.gif, &mut self.gs, w)
         }
-        if self.vif[n].irq {
+        if self.vif[n].irq && !asserted {
             self.regs.stat |= 1 << (4 + n)
         }
     }
@@ -183,7 +184,7 @@ impl Board {
                     }
                     if v & 8 != 0 {
                         vif.irq = false;
-                        vif.regs[0] &= !(1 << 11)
+                        vif.regs[0] &= !0x3f00
                     }
                 }
                 let Some(r) = vif.regs.get_mut(ix) else {

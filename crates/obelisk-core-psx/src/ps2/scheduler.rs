@@ -104,6 +104,18 @@ impl Machine {
                         if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
                             && let Step::Exception(code) = self.cpu.step(b)
                         {
+                            #[cfg(feature = "ps2-debug")]
+                            if !matches!(code, 0 | 8) && super::debug_env("OBELISK_PS2_EXCEPTION") {
+                                let cp0 = &self.cpu.cop0.regs;
+                                eprintln!(
+                                    "EE exception {code} pc={pc:#010x} epc={:#010x} badvaddr={:#010x} cause={:#010x} t={} gpr={:08x?}",
+                                    cp0[14],
+                                    cp0[8],
+                                    cp0[13],
+                                    self.ticks,
+                                    self.cpu.gpr.map(|r| r as u32)
+                                );
+                            }
                             // ps2-debug: EE kernel calls with their arguments.
                             if code == 8 && super::debug_env("OBELISK_PS2_SYSCALL") {
                                 eprintln!(

@@ -23,6 +23,11 @@ impl Vif {
         self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
     }
     pub fn waiting(&self, running: bool, gif: &Gif) -> bool {
+        // VIS stalls the stream at the next word, including in the
+        // middle of a DMA quadword, until the EE writes FBRST.STC.
+        if self.regs[0] & (1 << 10) != 0 {
+            return true;
+        }
         self.left == 0
             && match self.code >> 24 & 127 {
                 0x10 | 0x14 | 0x15 | 0x17 => running,
@@ -139,9 +144,13 @@ impl Vif {
     }
     fn complete(&mut self) {
         self.regs[6] = self.left & 255;
-        if self.left == 0 && self.code >> 31 != 0 {
+        if self.left == 0 && self.code >> 31 != 0 && self.regs[2] & 1 == 0 {
             self.irq = true;
-            self.regs[0] |= 1 << 11
+            self.regs[0] |= 1 << 11;
+            // MARK can signal without stopping the following transfer.
+            if self.code >> 24 & 127 != 7 {
+                self.regs[0] |= 1 << 10;
+            }
         }
     }
     fn unpack<const C: usize, const D: usize>(&mut self, v: &mut VuCore<C, D>, word: u32) {

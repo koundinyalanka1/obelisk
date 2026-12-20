@@ -696,3 +696,57 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
     assert_eq!(b.dmac.reg(0x9010, None), 0x220);
     assert_eq!(b.dmac.reg(0x9000, None) & 256, 0);
 }
+
+#[test]
+fn vif_interrupt_stops_the_dma_lane_until_stall_cancel() {
+    use cpu_r5900::EeBus;
+    for (channel, dma, vif) in [(0, 0x8000, 0x10003800), (1, 0x9000, 0x10003c00)] {
+        let mut m = super::Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        // STMASK with I set, mask payload, STCYCL and NOP.
+        b.dma_write(0x100, 0x01000102_11112222_a0000000);
+        b.dmac.reg(dma + 16, Some(0x100));
+        b.dmac.reg(dma + 32, Some(1));
+        b.dmac.reg(dma, Some(0x101));
+        b.service_dma(16);
+        assert_eq!(b.vif[channel].regs[7], 0x11112222);
+        assert_eq!(b.vif[channel].regs[4], 0);
+        assert_eq!(b.vif[channel].regs[0] & 0xc00, 0xc00);
+        assert_eq!(b.dmac.ch[channel].lane, 2);
+        let bit = 1 << (4 + channel);
+        assert_ne!(b.regs.stat & bit, 0);
+        assert!(b.store(0x1000f000, 4, u128::from(bit)));
+        b.service_dma(16);
+        assert_eq!(b.dmac.ch[channel].lane, 2);
+        assert_eq!(b.regs.stat & bit, 0);
+        assert!(b.store(vif + 16, 4, 8));
+        b.service_dma(2);
+        assert_eq!(b.vif[channel].regs[0] & 0xc00, 0);
+        assert_eq!(b.vif[channel].regs[4], 0x102);
+        assert_eq!(b.dmac.reg(dma, None) & 256, 0);
+        assert_ne!(b.dmac.reg(0xe010, None) & (1 << channel), 0);
+    }
+}
+
+#[test]
+fn masked_vif_interrupts_and_interrupting_marks_allow_following_words() {
+    use cpu_r5900::EeBus;
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    assert!(b.store(0x10003c20, 4, 1));
+    b.vif_word(1, 0x81000101);
+    assert_eq!(b.vif[1].regs[4], 0x101);
+    assert_eq!(b.vif[1].regs[0] & 0xc00, 0);
+    assert_eq!(b.regs.stat & 32, 0);
+    assert!(b.store(0x10003c20, 4, 0));
+    b.vif_word(1, 0x87000023);
+    assert_eq!(b.vif[1].regs[3], 0x23);
+    assert_eq!(b.vif[1].regs[0] & 0xc00, 0x800);
+    assert_ne!(b.regs.stat & 32, 0);
+    assert!(!b.vif_blocked(1));
+    assert!(b.store(0x1000f000, 4, 32));
+    b.vif_word(1, 0x01000203);
+    assert_eq!(b.vif[1].regs[4], 0x203);
+    assert_eq!(b.regs.stat & 32, 0);
+}
