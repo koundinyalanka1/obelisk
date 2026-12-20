@@ -98,7 +98,7 @@ impl Raster {
         let src = Surface::texture(tex);
         if prim & (7 | 16 | 32 | 128 | 256) != 6 | 16 | 256
             || (a.x | a.y | b.x | b.y) & 15 != 0
-            || Surface::frame(frame).format > 1
+            || !matches!(Surface::frame(frame).format, 0 | 1 | 2 | 10)
             || src.format != 0
             || src.base & 31 != 0
             || self.regs[0x22] & 2 != 0
@@ -170,7 +170,10 @@ impl Raster {
         let prim = self.prim();
         let ctx = (prim >> 9) as usize & 1;
         let preserve = (self.regs[0x4c + ctx] >> 32) as u32;
-        let direct = preserve == 0 && prim & 64 == 0 && self.regs[0x4a + ctx] & 1 == 0;
+        let direct = preserve == 0
+            && prim & 64 == 0
+            && self.regs[0x4a + ctx] & 1 == 0
+            && (fb.bits() != 16 || self.regs[0x45] & 1 == 0);
         for y in ys {
             let v = y0 + (y - a.y / 16) as usize * (stride >> 16) as usize;
             for x in xs.clone() {
@@ -178,7 +181,12 @@ impl Raster {
                 let color = (self.raw_read(src, u, v) & mask) | (b.rgba & !mask);
                 let (x, y) = (x as usize, y as usize);
                 if direct {
-                    self.raw_write(fb, x, y, color);
+                    let output = if fb.bits() == 16 {
+                        super::draw::pack16(color)
+                    } else {
+                        color
+                    };
+                    self.raw_write(fb, x, y, output);
                 } else {
                     let old = self.raw_read(fb, x, y);
                     self.write_color(x, y, color, old, preserve);

@@ -540,6 +540,52 @@ fn compute_rejects_feedback_and_fractional_texture_samples() {
 }
 
 #[test]
+fn sprite_alpha_blocks_and_16_bit_copies_match_individual_pixels() {
+    let mut fast = Reference::new().unwrap();
+    let mut scalar = Reference::new().unwrap();
+    for gs in [&mut fast, &mut scalar] {
+        let r = gs.raster.as_mut().unwrap();
+        for (i, v) in r.vram.as_mut_slice().iter_mut().enumerate() {
+            *v = (i ^ (i >> 3) ^ (i >> 11)) as u8;
+        }
+        r.dirty.0.fill(0);
+    }
+    // Clip to a nonzero block origin and wrap from page 511 to page 0.
+    for (src, dst, mask, dither, texa, pabe) in [
+        (2, 0, 0x50000000, 0, 0x3800000038, 0),
+        (10, 0, 0, 0, 0x8000000080, 0),
+        (2, 0, 0, 0, 0x8000000020, 0),
+        (2, 0, 0, 0, 0x3800000038, 1),
+        (0, 2, 0, 0, 0, 0),
+        (0, 10, 0, 0, 0, 0),
+        (0, 2, 0x00ff0000, 1, 0, 0),
+    ] {
+        for (gs, test) in [(&mut fast, 0x30000), (&mut scalar, 0x3000b)] {
+            gs.reg(0, if dst == 0 { 0x156 } else { 0x116 });
+            gs.reg(0x40, 8 | 71 << 16 | 8 << 32 | 71 << 48);
+            gs.reg(0x4c, 511 | 2 << 16 | dst << 24 | mask << 32);
+            gs.reg(0x47, test);
+            gs.reg(0x42, 0x64);
+            gs.reg(0x49, pabe);
+            gs.reg(0x45, dither);
+            gs.reg(0x44, 0x123456789abcdeff);
+            gs.reg(6, 2 << 14 | src << 20 | 7 << 26 | 7 << 30 | 1 << 34);
+            gs.reg(0x14, 32);
+            gs.reg(0x3b, texa);
+            gs.reg(1, 0x80808080);
+            gs.reg(3, 8 | 8 << 16);
+            gs.reg(5, 0);
+            gs.reg(3, 1288 | 1288 << 16);
+            gs.reg(5, 1280 | 1280 << 16);
+        }
+        let a = fast.raster.as_ref().unwrap();
+        let b = scalar.raster.as_ref().unwrap();
+        assert!(a.vram.as_slice() == b.vram.as_slice(), "{src} -> {dst}");
+        assert_eq!(a.dirty.0, b.dirty.0);
+    }
+}
+
+#[test]
 fn sprite_spans_and_depth_clears_match_scalar_writes_with_feedback() {
     let mut fast = Reference::new().unwrap();
     let mut reference = Reference::new().unwrap();

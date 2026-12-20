@@ -112,6 +112,19 @@ struct Axis {
     weight: u8,
 }
 
+#[inline]
+pub(super) fn pack16(v: u32) -> u32 {
+    (v >> 3) & 31 | (v >> 6) & 992 | (v >> 9) & 31744 | (v >> 16) & 32768
+}
+
+// Interpolating the ratio first can round a source row just below a
+// texel boundary (e.g. 61/448 * 448). Divide the combined numerator once.
+fn sprite_uv(a: u16, b: u16, offset: i32, span: i32) -> u16 {
+    let start = i64::from(a);
+    let delta = i64::from(b) - start;
+    ((start * i64::from(span) + delta * i64::from(offset)) / i64::from(span)) as u16
+}
+
 impl Axis {
     #[inline]
     fn new(tex: u64, clamp: u64, linear: bool, i: usize, fixed: i32) -> Self {
@@ -137,6 +150,31 @@ impl Axis {
 }
 
 impl Raster {
+    // A covered 8x8 PSMCT32 block is contiguous in VRAM. With an
+    // invariant source and mask, the intra-block write order is immaterial.
+    fn masked_blocks(
+        &mut self,
+        fb: Surface,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+        color: u32,
+        mask: u32,
+    ) {
+        debug_assert_eq!(fb.format, 0);
+        debug_assert_eq!((xs.start | xs.end | ys.start | ys.end) & 7, 0);
+        let color = color & !mask;
+        for y in ys.step_by(8) {
+            for x in xs.clone().step_by(8) {
+                let (word, _, _) = fb.address(x as usize, y as usize);
+                self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
+                let block = &mut self.vram.as_mut_slice()[word * 4..][..256];
+                for dst in block.as_chunks_mut::<4>().0 {
+                    *dst = (u32::from_le_bytes(*dst) & mask | color).to_le_bytes();
+                }
+            }
+        }
+    }
+
     pub(super) fn vertex(&mut self, v: Vertex, kick: bool) {
         let kind = self.prim() & 7;
         let want = match kind {
@@ -260,11 +298,10 @@ impl Raster {
                         for (i, dx, len) in
                             [(0, x * 16 - a.x, b.x - a.x), (1, y * 16 - a.y, b.y - a.y)]
                         {
-                            let t = dx as f64 / len as f64;
                             if prim & 256 != 0 {
-                                p.uv[i] =
-                                    (a.uv[i] as f64 + (b.uv[i] as f64 - a.uv[i] as f64) * t) as u16;
+                                p.uv[i] = sprite_uv(a.uv[i], b.uv[i], dx, len);
                             } else {
+                                let t = dx as f64 / len as f64;
                                 let u = f32::from_bits(a.stq[i]);
                                 p.stq[i] = (u + (f32::from_bits(b.stq[i]) - u) * t as f32).to_bits()
                             }
@@ -379,12 +416,31 @@ impl Raster {
         let fb = Surface::frame(frame);
         let mask = (frame >> 32) as u32;
         let tex = self.regs[6 + ctx];
+        let alpha = self.regs[0x42 + ctx];
+        // (A-B)*0 + Cd leaves RGB unchanged. With equal 16-bit texture
+        // alpha values, filtering also cannot change the source alpha.
+        // Restrict this to identity modulation and whole framebuffer blocks.
+        let texa = self.regs[0x3b];
+        if fb.format == 0
+            && (xs.start | xs.end | ys.start | ys.end) & 7 == 0
+            && prim & 64 != 0
+            && alpha & 0xf0 == 0x60
+            && alpha >> 32 & 255 == 0
+            && self.regs[0x49] & 1 == 0
+            && matches!(Surface::texture(tex).format, 2 | 10)
+            && tex >> 34 & 7 == 1
+            && b.rgba == 0x80808080
+            && texa & 0x8000 == 0
+            && texa as u8 == (texa >> 32) as u8
+        {
+            let color = (texa as u32) << 24 | (self.regs[0x4a + ctx] as u32) << 31;
+            self.masked_blocks(fb, xs, ys, color, mask | 0xffffff);
+            return true;
+        }
         let clamp = self.regs[8 + ctx];
         let linear = self.regs[0x14 + ctx] & 32 != 0;
         let axis = |i: usize, pos: i32, start: i32, end: i32| {
-            let t = (pos * 16 - start) as f64 / (end - start) as f64;
-            let origin = f64::from(a.uv[i]);
-            let fixed = (origin + (f64::from(b.uv[i]) - origin) * t) as u16;
+            let fixed = sprite_uv(a.uv[i], b.uv[i], pos * 16 - start, end - start);
             Axis::new(tex, clamp, linear, i, i32::from(fixed))
         };
         // The scissor limits the horizontal range to 2048 columns.
@@ -669,12 +725,20 @@ impl Raster {
                     }
                 })
             }
-            let pack =
-                |v: u32| (v >> 3) & 31 | (v >> 6) & 992 | (v >> 9) & 31744 | (v >> 16) & 32768;
-            src = pack(src);
-            mask = pack(mask)
+            src = pack16(src);
+            mask = pack16(mask)
         }
         self.raw_write(fb, x, y, src & !mask | old & mask)
+    }
+}
+
+#[test]
+fn fixed_sprite_coordinates_hit_exact_rows_in_both_directions() {
+    for y in 0..448 {
+        let row = (y * 16) as u16;
+        assert_eq!(sprite_uv(0, 7168, y * 16, 7168), row);
+        assert_eq!(sprite_uv(7168, 0, y * 16 - 7168, -7168), row);
+        assert_eq!(sprite_uv(8, 7176, y * 16, 7168), row + 8);
     }
 }
 
