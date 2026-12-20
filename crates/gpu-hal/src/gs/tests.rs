@@ -507,7 +507,65 @@ fn blended_sprite_from_lower_pages_matches_scalar_through_a_later_wrap() {
 }
 
 #[test]
-fn compute_rejects_feedback_and_fractional_texture_samples() {
+fn scaled_copies_match_scalar_across_scissor_and_filter_modes() {
+    let mut gpu = Reference::new().unwrap();
+    gpu.enable_compute();
+    let mut scalar = Reference::new().unwrap();
+    let tex = (2 << 14) | (7 << 26) | (6 << 30) | (3 << 34);
+    for (format, linear, blend) in [(0, 0, 0), (1, 32, 0), (0, 32, 64)] {
+        for (gs, test) in [(&mut gpu, 3), (&mut scalar, 11)] {
+            let src = Surface::texture(tex);
+            for y in 0..64 {
+                for x in 0..128 {
+                    gs.write(src, x, y, ((y * 128 + x) as u32).wrapping_mul(0x997bad15));
+                }
+            }
+            gs.reg(0x40, 7 | 58 << 16 | 6 << 32 | 39 << 48);
+            gs.reg(0x4c, 4 | 1 << 16 | format << 24 | 0x3000 << 32);
+            gs.reg(0x42, 0x44);
+            gs.reg(0x47, test);
+            gs.reg(0x14, linear);
+            gs.reg(6, tex);
+            gs.reg(0, 0x116 | blend);
+            gs.reg(3, 11 | 13 << 16);
+            gs.reg(5, 32 | 48 << 16);
+            gs.reg(3, 1604 | 788 << 16);
+            gs.reg(5, 1024 | 768 << 16);
+            gs.finish();
+        }
+        let mut submission = Submission::default();
+        submission.stage(&mut gpu, true, |_, _| {});
+        assert_eq!(submission.grid, [4, 3]);
+        let actual = gpu.raster.as_mut().unwrap();
+        actual.checkpoint();
+        let expected = scalar.raster.as_ref().unwrap();
+        assert!(actual.vram.as_slice() == expected.vram.as_slice());
+    }
+}
+
+#[test]
+fn last_bilinear_tap_can_alias_target_or_require_clamp() {
+    let mut gs = Reference::new().unwrap();
+    gs.enable_compute();
+    gs.reg(0x40, 63 << 16 | 31 << 48);
+    gs.reg(0x14, 32);
+    gs.reg(0, 0x116);
+    let mut submission = Submission::default();
+    for (target, height, expected) in [(1, 6, [0, 0]), (2, 5, [0, 0]), (2, 6, [4, 2])] {
+        gs.reg(0x4c, target | 1 << 16);
+        gs.reg(6, 1 << 14 | 6 << 26 | height << 30 | 3 << 34);
+        // Last row uses texels 31 and 32. Only the latter is on page one.
+        gs.reg(3, 8 | 9 << 16);
+        gs.reg(5, 0);
+        gs.reg(3, 1032 | 521 << 16);
+        gs.reg(5, 1024 | 512 << 16);
+        submission.stage(&mut gs, true, |_, _| {});
+        assert_eq!(submission.grid, expected);
+    }
+}
+
+#[test]
+fn compute_rejects_feedback_and_out_of_bounds_texture_samples() {
     let mut gs = Reference::new().unwrap();
     gs.enable_compute();
     gs.reg(0x40, 127 << 16 | 127 << 48);

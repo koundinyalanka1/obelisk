@@ -86,10 +86,11 @@ impl Submission {
 }
 
 impl Raster {
-    /// Exact, integer-stride PSMCT32 sprite copies, including alternate
-    /// video lines. A linear sample at the texel center has one nonzero tap.
-    /// Return the four additional record words shared with gs_draw.
-    pub(super) fn sprite_copy(&self, a: Vertex, b: Vertex) -> Option<[u32; 4]> {
+    /// PSMCT32 copies with an in-bounds, increasing texture footprint.
+    /// Word 15 selects integer texel strides (0), fixed-point nearest (1)
+    /// or fixed-point bilinear (2). Scaled copies retain the full UV delta
+    /// so clipped draws can divide once using the original sprite extent.
+    pub(super) fn sprite_copy(&self, a: Vertex, b: Vertex) -> Option<[u32; 5]> {
         let prim = self.prim();
         let ctx = (prim >> 9) as usize & 1;
         let frame = self.regs[0x4c + ctx];
@@ -115,20 +116,22 @@ impl Raster {
             3 => u32::MAX,
             _ => return None,
         };
+        let linear = self.regs[0x14 + ctx] & 32 != 0;
+        let mut scaled = false;
         let mut origin = 0;
         let mut stride = 0;
+        let mut fixed = 0;
+        let mut extent = 0;
         for (i, span) in [b.x - a.x, b.y - a.y].into_iter().enumerate() {
-            let start = i32::from(a.uv[i]);
-            let delta = i32::from(b.uv[i]) - start;
-            if span <= 0
-                || delta < 0
-                || delta % span != 0
-                || self.regs[0x14 + ctx] & 32 != 0 && start & 15 != 8
-            {
+            let start = i32::from(a.uv[i]) - if linear { 8 } else { 0 };
+            let delta = i32::from(b.uv[i]) - i32::from(a.uv[i]);
+            if span <= 0 || start < 0 || delta < 0 {
                 return None;
             }
-            let step = delta / span;
-            let end = (start >> 4) + (span / 16 - 1) * step;
+            scaled |= delta % span != 0 || linear && start & 15 != 0;
+            let pixels = span / 16;
+            let last = start + (pixels - 1) * delta / pixels;
+            let end = (last + if linear { 15 } else { 0 }) >> 4;
             let clamp = self.regs[8 + ctx];
             let (min, max) = match clamp >> (2 * i) & 3 {
                 0 | 1 => (0, (1 << (tex >> (26 + 4 * i) & 15)) - 1),
@@ -147,51 +150,14 @@ impl Raster {
                 return None;
             }
             origin |= (start as u32 >> 4) << (16 * i);
-            stride |= (step as u32) << (16 * i);
+            stride |= ((delta / span) as u32) << (16 * i);
+            fixed |= (start as u32) << (16 * i);
+            extent |= (delta as u32) << (16 * i);
         }
-        Some([tex as u32, origin, stride, mask])
-    }
-
-    pub(super) fn copy_sprite(
-        &mut self,
-        fb: Surface,
-        a: Vertex,
-        b: Vertex,
-        xs: std::ops::Range<i32>,
-        ys: std::ops::Range<i32>,
-        [tex, origin, stride, mask]: [u32; 4],
-    ) {
-        let src = Surface {
-            format: 0,
-            ..Surface::texture(tex as u64)
-        };
-        let x0 = (origin & 65535) as usize;
-        let y0 = (origin >> 16) as usize;
-        let prim = self.prim();
-        let ctx = (prim >> 9) as usize & 1;
-        let preserve = (self.regs[0x4c + ctx] >> 32) as u32;
-        let direct = preserve == 0
-            && prim & 64 == 0
-            && self.regs[0x4a + ctx] & 1 == 0
-            && (fb.bits() != 16 || self.regs[0x45] & 1 == 0);
-        for y in ys {
-            let v = y0 + (y - a.y / 16) as usize * (stride >> 16) as usize;
-            for x in xs.clone() {
-                let u = x0 + (x - a.x / 16) as usize * (stride & 65535) as usize;
-                let color = (self.raw_read(src, u, v) & mask) | (b.rgba & !mask);
-                let (x, y) = (x as usize, y as usize);
-                if direct {
-                    let output = if fb.bits() == 16 {
-                        super::draw::pack16(color)
-                    } else {
-                        color
-                    };
-                    self.raw_write(fb, x, y, output);
-                } else {
-                    let old = self.raw_read(fb, x, y);
-                    self.write_color(x, y, color, old, preserve);
-                }
-            }
+        if scaled {
+            Some([tex as u32, fixed, extent, mask, 1 + u32::from(linear)])
+        } else {
+            Some([tex as u32, origin, stride, mask, 0])
         }
     }
 
@@ -273,7 +239,15 @@ impl Raster {
         let write_end = fb.base / 32 + y1.div_ceil(32) as usize * fb.width;
         let read_start = copy.map(|r| {
             let src = Surface::texture(r[0] as u64);
-            let last_row = (r[1] >> 16) + (y1 - 1 - v[0].y as u32 / 16) * (r[2] >> 16);
+            let offset = y1 - 1 - v[0].y as u32 / 16;
+            let advance = offset * (r[2] >> 16);
+            let last_row = if r[4] == 0 {
+                (r[1] >> 16) + advance
+            } else {
+                // A fractional bottom sample may cross into the next page.
+                let rows = (v[1].y - v[0].y) as u32 / 16;
+                ((r[1] >> 16) + advance / rows + if r[4] == 2 { 15 } else { 0 }) >> 4
+            };
             let end = src.base / 32 + (last_row as usize / 32 + 1) * src.width;
             if end <= fb.base / 32 {
                 512
@@ -318,7 +292,7 @@ impl Raster {
             *xy = p.x as u32 | (p.y as u32) << 16;
         }
         if let Some(copy) = copy {
-            record[11..15].copy_from_slice(&copy);
+            record[11..16].copy_from_slice(&copy);
         }
         self.batch.records.push(record);
         true
@@ -366,7 +340,7 @@ impl Raster {
                     v[1],
                     range(0),
                     range(16),
-                    r[11..15].try_into().unwrap(),
+                    r[11..16].try_into().unwrap(),
                 );
             } else {
                 self.primitive(prim & 7, v);

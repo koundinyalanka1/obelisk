@@ -417,6 +417,77 @@ impl Raster {
         }
         p
     }
+    pub(super) fn copy_sprite(
+        &mut self,
+        fb: Surface,
+        a: Vertex,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+        [tex, origin, stride, mask, mode]: [u32; 5],
+    ) {
+        let src = Surface {
+            format: 0,
+            ..Surface::texture(tex as u64)
+        };
+        let x0 = (origin & 65535) as usize;
+        let y0 = (origin >> 16) as usize;
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let preserve = (self.regs[0x4c + ctx] >> 32) as u32;
+        let direct = preserve == 0
+            && prim & 64 == 0
+            && self.regs[0x4a + ctx] & 1 == 0
+            && (fb.bits() != 16 || self.regs[0x45] & 1 == 0);
+        let put = |gs: &mut Self, x: i32, y: i32, sample: u32| {
+            let color = (sample & mask) | (b.rgba & !mask);
+            let (x, y) = (x as usize, y as usize);
+            if direct {
+                let output = if fb.bits() == 16 {
+                    pack16(color)
+                } else {
+                    color
+                };
+                gs.raw_write(fb, x, y, output);
+            } else {
+                let old = gs.raw_read(fb, x, y);
+                gs.write_color(x, y, color, old, preserve);
+            }
+        };
+        if mode == 0 {
+            for y in ys {
+                let v = y0 + (y - a.y / 16) as usize * (stride >> 16) as usize;
+                for x in xs.clone() {
+                    let u = x0 + (x - a.x / 16) as usize * (stride & 65535) as usize;
+                    put(self, x, y, self.raw_read(src, u, v));
+                }
+            }
+            return;
+        }
+        let axis = |pos: i32, start: i32, end: i32, fixed: usize, delta: u32| {
+            let offset = (pos - start / 16) as usize;
+            let uv = fixed + offset * delta as usize / ((end - start) / 16) as usize;
+            let first = (uv >> 4) as u16;
+            Axis {
+                first,
+                next: first + 1,
+                weight: if mode == 2 { uv as u8 & 15 } else { 0 },
+            }
+        };
+        let mut columns = [Axis::default(); 2048];
+        let columns = &mut columns[..xs.len()];
+        for (x, u) in xs.clone().zip(columns.iter_mut()) {
+            *u = axis(x, a.x, b.x, x0, stride & 65535);
+        }
+        for y in ys {
+            let v = axis(y, a.y, b.y, y0, stride >> 16);
+            for (x, &u) in xs.clone().zip(columns.iter()) {
+                let sample = filtered(u, v, |x, y| self.raw_read(src, x, y));
+                put(self, x, y, sample);
+            }
+        }
+    }
+
     // UV interpolation is separable for fixed-coordinate sprites. Cache
     // only coordinates, never texels. Framebuffer feedback, palettes and
     // wrapping still observe every earlier write in guest raster order.

@@ -34,6 +34,35 @@ ivec3 rgb(uint c) {return ivec3(c,c>>8,c>>16)&255;}
 ivec3 selectColor(uint sel,ivec3 src,ivec3 dst) {
     return (sel&3u)==0u ? src : ((sel&3u)==1u ? dst : ivec3(0));
 }
+uint texel32(uint tex, uvec2 uv) {
+    return words[gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y)];
+}
+uvec2 lanes(uint c) {
+    return uvec2(c,c>>8)&0xff00ffu;
+}
+uint spriteSample(uint r,uvec2 p) {
+    uint tex=words[r+11u], mode=words[r+15u];
+    uvec2 start=xy(words[r+9u])>>4;
+    uvec2 advance=(p-start)*xy(words[r+13u]);
+    uvec2 uv=xy(words[r+12u]);
+    if(mode==0u) return texel32(tex,uv+advance);
+    uv+=advance/((xy(words[r+10u])>>4)-start);
+    uvec2 w=uv&15u;
+    uv>>=4;
+    uint a=texel32(tex,uv);
+    if(mode==1u || (w.x|w.y)==0u) return a;
+    // Only contributing taps are proven disjoint from all render targets.
+    // Each lane can hold 255 * 256. Round only after both axes.
+    uvec2 top=lanes(a)*(16u-w.x);
+    if(w.x!=0u) top+=lanes(texel32(tex,uv+uvec2(1,0)))*w.x;
+    uvec2 sum=top*(16u-w.y);
+    if(w.y!=0u) {
+        uvec2 bottom=lanes(texel32(tex,uv+uvec2(0,1)))*(16u-w.x);
+        if(w.x!=0u) bottom+=lanes(texel32(tex,uv+uvec2(1,1)))*w.x;
+        sum+=bottom*w.y;
+    }
+    return ((sum.x>>8)&0xff00ffu)|(sum.y&0xff00ff00u);
+}
 uint apply(uint r, uvec2 p, uint old, bool rgb24) {
     if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) return old;
     uint f=words[r+4u], prim=f&7u;
@@ -44,10 +73,8 @@ uint apply(uint r, uvec2 p, uint old, bool rgb24) {
     // entire batch of render targets. Integer UV strides include field
     // copies that sample every second source scanline.
     if((f&16u)!=0u) {
-        uint tex=words[r+11u], keep=words[r+14u];
-        uvec2 uv=xy(words[r+12u])+(p-(xy(words[r+9u])>>4))*xy(words[r+13u]);
-        uint address=gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y);
-        src=(words[address]&keep)|(src&~keep);
+        uint keep=words[r+14u];
+        src=(spriteSample(r,p)&keep)|(src&~keep);
     }
     uint dst=rgb24 ? old&0xffffffu : old;
     if(!rgb24 && (test&16384u)!=0u && (dst>>31)!=((test>>15)&1u)) return old;
