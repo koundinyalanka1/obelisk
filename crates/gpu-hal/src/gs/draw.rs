@@ -3,6 +3,37 @@ use super::{Raster, Surface, Vertex, channel, channels, expand};
 fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
     (b.x - a.x) as i64 * (y - a.y) as i64 - (b.y - a.y) as i64 * (x - a.x) as i64
 }
+// Intersect a horizontal span with all three half planes using the
+// top-left rule. The unbiased edge values still drive interpolation.
+fn triangle_span(
+    [a, b, c]: [Vertex; 3],
+    area: i64,
+    xs: std::ops::Range<i32>,
+    y: i32,
+) -> std::ops::Range<i32> {
+    let mut lo = i64::from(xs.start);
+    let mut hi = i64::from(xs.end);
+    for (u, v) in [(b, c), (c, a), (a, b)] {
+        let (u, v) = if area < 0 { (v, u) } else { (u, v) };
+        let bias = i64::from(v.y > u.y || v.y == u.y && v.x < u.x);
+        let intercept = edge(u, v, 0, y * 16) - bias;
+        let slope = i64::from(u.y - v.y) * 16;
+        // intercept + slope * x >= 0. Keep the quotient wide until
+        // clipping, as a nearly horizontal edge can cross far off screen.
+        if slope > 0 {
+            lo = lo.max(-intercept.div_euclid(slope));
+        } else if slope < 0 {
+            hi = hi.min(intercept.div_euclid(-slope) + 1);
+        } else if intercept < 0 {
+            return 0..0;
+        }
+        if lo >= hi {
+            return 0..0;
+        }
+    }
+    lo as i32..hi as i32
+}
+
 fn alpha_pass(test: u64, src: u32) -> bool {
     let a = src >> 24;
     let r = (test >> 4) as u8 as u32;
@@ -27,6 +58,82 @@ fn bilinear([a, b, c, d]: [u32; 4], u: u32, v: u32) -> u32 {
     let row = |a, b| wide(a) * (16 - u) as u64 + wide(b) * u as u64;
     let sum = row(a, b) * (16 - v) as u64 + row(c, d) * v as u64;
     (sum >> 8) as u32 & 0xff00ff | (sum >> 32) as u32 & 0xff00ff00
+}
+
+// For (Cs - Cd) * A / 128 + Cd the terms can be rearranged as a
+// nonnegative weighted sum when A <= 128. Truncating the sum gives the
+// same result as the signed arithmetic shift, including negative deltas.
+// Red and blue have 16-bit lanes. Green fits between bits 8 and 22.
+#[inline]
+fn blend(src: u32, dst: u32, alpha: u64, clamp: bool) -> u32 {
+    if alpha & 0xcf == 0x44 {
+        let a = match alpha >> 4 & 3 {
+            0 => src >> 24,
+            1 => dst >> 24,
+            _ => (alpha >> 32) as u8 as u32,
+        };
+        if a <= 128 {
+            let b = 128 - a;
+            let mix = |mask| (((src & mask) * a + (dst & mask) * b) >> 7) & mask;
+            return (src & 0xff000000) | mix(0xff00ff) | mix(0xff00);
+        }
+    }
+    blend_general(src, dst, alpha, clamp)
+}
+
+fn blend_general(src: u32, dst: u32, alpha: u64, clamp: bool) -> u32 {
+    let factor = match alpha >> 4 & 3 {
+        0 => src >> 24,
+        1 => dst >> 24,
+        _ => (alpha >> 32) as u8 as u32,
+    };
+    channels(|l| {
+        if l == 3 {
+            return src >> 24;
+        }
+        let get = |n: u32| match alpha >> n & 3 {
+            0 => channel(src, l) as i32,
+            1 => channel(dst, l) as i32,
+            _ => 0,
+        };
+        let v = (((get(0) - get(2)) * factor as i32) >> 7) + get(6);
+        if clamp {
+            v.clamp(0, 255) as u32
+        } else {
+            v as u32
+        }
+    })
+}
+
+#[derive(Default, Clone, Copy)]
+struct Axis {
+    first: u16,
+    next: u16,
+    weight: u8,
+}
+
+impl Axis {
+    #[inline]
+    fn new(tex: u64, clamp: u64, linear: bool, i: usize, fixed: i32) -> Self {
+        let size = 1 << ((tex >> (26 + 4 * i)) & 15);
+        let value = fixed.saturating_sub(if linear { 8 } else { 0 });
+        let coord = |offset| {
+            let u: i32 = (value >> 4) + offset;
+            let lo = (clamp >> (4 + i * 20)) as i32 & 1023;
+            let hi = (clamp >> (14 + i * 20)) as i32 & 1023;
+            (match (clamp >> (i * 2)) & 3 {
+                0 => u & (size - 1),
+                1 => u.clamp(0, size - 1),
+                2 => u.max(lo).min(hi),
+                _ => (u & lo) | hi,
+            }) as u16
+        };
+        Self {
+            first: coord(0),
+            next: coord(1),
+            weight: if linear { value as u8 & 15 } else { 0 },
+        }
+    }
 }
 
 impl Raster {
@@ -118,72 +225,50 @@ impl Raster {
                     self.copy_sprite(Surface::frame(self.regs[0x4c + ctx]), a, b, xs, ys, copy);
                     return;
                 }
-                // A solid sprite needs no texture interpolation or destination
-                // read. Keep the normal swizzle and dirty tracking, including
-                // the shared high byte of PSMCT24 and VRAM wraparound.
-                if kind == 6 && prim & (16 | 32 | 64) == 0 && self.regs[0x22] & 2 == 0 {
-                    let frame = self.regs[0x4c + ctx];
-                    let fb = Surface::frame(frame);
-                    let test = self.regs[0x47 + ctx];
-                    let z_pass = test & 65536 == 0
-                        || test >> 17 & 3 == 1 && self.regs[0x4e + ctx] >> 32 & 1 != 0;
-                    if frame >> 32 == 0 && fb.format <= 1 && test & 0x4001 == 0 && z_pass {
-                        let color = b.rgba | ((self.regs[0x4a + ctx] as u32 & 1) << 31);
-                        for y in ys {
-                            for x in xs.clone() {
-                                self.raw_write(fb, x as usize, y as usize, color);
-                            }
+                if kind == 6
+                    && prim & (16 | 32 | 256) == (16 | 256)
+                    && ys.len() >= 4
+                    && xs.len() * ys.len() >= 512
+                    && self.textured_sprite(a, b, xs.clone(), ys.clone())
+                {
+                    return;
+                }
+                if kind == 6 && prim & (16 | 32) == 0 && self.fill_sprite(b, xs.clone(), ys.clone())
+                {
+                    return;
+                }
+                if kind != 6 {
+                    for y in ys {
+                        for x in triangle_span([a, b, c], area, xs.clone(), y) {
+                            let p = self.interpolate(
+                                [a, b, c],
+                                edge(c, a, x * 16, y * 16) as f64 / area as f64,
+                                edge(a, b, x * 16, y * 16) as f64 / area as f64,
+                            );
+                            self.pixel(x, y, p);
                         }
-                        return;
                     }
+                    return;
                 }
                 for y in ys {
                     for x in xs.clone() {
-                        let p = if kind == 6 {
-                            let mut p = b;
-                            if prim & 16 == 0 {
-                                self.pixel(x, y, p);
-                                continue;
+                        let mut p = b;
+                        if prim & 16 == 0 {
+                            self.pixel(x, y, p);
+                            continue;
+                        }
+                        for (i, dx, len) in
+                            [(0, x * 16 - a.x, b.x - a.x), (1, y * 16 - a.y, b.y - a.y)]
+                        {
+                            let t = dx as f64 / len as f64;
+                            if prim & 256 != 0 {
+                                p.uv[i] =
+                                    (a.uv[i] as f64 + (b.uv[i] as f64 - a.uv[i] as f64) * t) as u16;
+                            } else {
+                                let u = f32::from_bits(a.stq[i]);
+                                p.stq[i] = (u + (f32::from_bits(b.stq[i]) - u) * t as f32).to_bits()
                             }
-                            for (i, dx, len) in
-                                [(0, x * 16 - a.x, b.x - a.x), (1, y * 16 - a.y, b.y - a.y)]
-                            {
-                                let t = dx as f64 / len as f64;
-                                if prim & 256 != 0 {
-                                    p.uv[i] = (a.uv[i] as f64
-                                        + (b.uv[i] as f64 - a.uv[i] as f64) * t)
-                                        as u16;
-                                } else {
-                                    let u = f32::from_bits(a.stq[i]);
-                                    p.stq[i] =
-                                        (u + (f32::from_bits(b.stq[i]) - u) * t as f32).to_bits()
-                                }
-                            }
-                            p
-                        } else {
-                            let edges = [(b, c), (c, a), (a, b)];
-                            let mut edges_at_pixel = [0; 3];
-                            let mut inside = true;
-                            for (i, (u, v)) in edges.into_iter().enumerate() {
-                                let e = edge(u, v, x * 16, y * 16);
-                                let (u, v) = if area < 0 { (v, u) } else { (u, v) };
-                                if e * area.signum() < 0
-                                    || e == 0 && (v.y > u.y || v.y == u.y && v.x < u.x)
-                                {
-                                    inside = false;
-                                    break;
-                                }
-                                edges_at_pixel[i] = e;
-                            }
-                            if !inside {
-                                continue;
-                            }
-                            self.interpolate(
-                                [a, b, c],
-                                edges_at_pixel[1] as f64 / area as f64,
-                                edges_at_pixel[2] as f64 / area as f64,
-                            )
-                        };
+                        }
                         self.pixel(x, y, p)
                     }
                 }
@@ -191,6 +276,55 @@ impl Raster {
             _ => (),
         }
     }
+    // Resolve constant color, alpha and depth decisions once per clear.
+    // Write in pixel order because the two surfaces can alias, including
+    // a 24-bit depth target sharing a word with a high-byte texture.
+    fn fill_sprite(
+        &mut self,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+    ) -> bool {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let frame = self.regs[0x4c + ctx];
+        let fb = Surface::frame(frame);
+        let test = self.regs[0x47 + ctx];
+        let zbuf = self.regs[0x4e + ctx];
+        let alpha = self.regs[0x42 + ctx];
+        if fb.format > 1
+            || self.regs[0x22] & 2 != 0
+            || test & 0x4001 != 0
+            || test & 65536 != 0 && test >> 17 & 3 != 1
+        {
+            return false;
+        }
+        // A=B and D=Cs gives Cs for every factor, even when PABE is set.
+        let blend_identity = alpha & 3 == (alpha >> 2) & 3 && alpha & 0xc0 == 0;
+        let masked = frame >> 32 == u64::from(u32::MAX);
+        if !masked && (frame >> 32 != 0 || prim & 64 != 0 && !blend_identity) {
+            return false;
+        }
+        let write_z = test & 65536 != 0 && zbuf >> 32 & 1 == 0;
+        let color = b.rgba | ((self.regs[0x4a + ctx] as u32 & 1) << 31);
+        let zb = Surface {
+            base: (zbuf as usize & 511) * 32,
+            width: fb.width,
+            format: 0x30 | ((zbuf >> 24) as u8 & 15),
+        };
+        for y in ys {
+            for x in xs.clone() {
+                if write_z {
+                    self.raw_write(zb, x as usize, y as usize, b.z);
+                }
+                if !masked {
+                    self.raw_write(fb, x as usize, y as usize, color);
+                }
+            }
+        }
+        true
+    }
+
     fn interpolate(&self, v: [Vertex; 3], wb: f64, wc: f64) -> Vertex {
         // Interpolate differences so constant alpha and depth stay exact.
         // Independently rounded weights can otherwise sum to just under 1,
@@ -221,40 +355,85 @@ impl Raster {
         }
         p
     }
-    fn texture(&self, ctx: usize, p: Vertex) -> u32 {
+    // UV interpolation is separable for fixed-coordinate sprites. Cache
+    // only coordinates, never texels. Framebuffer feedback, palettes and
+    // wrapping still observe every earlier write in guest raster order.
+    fn textured_sprite(
+        &mut self,
+        a: Vertex,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+    ) -> bool {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let test = self.regs[0x47 + ctx];
+        let zbuf = self.regs[0x4e + ctx];
+        if self.regs[0x22] & 2 != 0
+            || test & 0x4001 != 0
+            || test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0)
+        {
+            return false;
+        }
+        let frame = self.regs[0x4c + ctx];
+        let fb = Surface::frame(frame);
+        let mask = (frame >> 32) as u32;
         let tex = self.regs[6 + ctx];
-        let surface = Surface::texture(tex);
         let clamp = self.regs[8 + ctx];
         let linear = self.regs[0x14 + ctx] & 32 != 0;
-        let size = |i: usize| 1i32 << ((tex >> (26 + 4 * i)) & 15);
-        let mut uv = [0; 2];
-        for (i, u) in uv.iter_mut().enumerate() {
+        let axis = |i: usize, pos: i32, start: i32, end: i32| {
+            let t = (pos * 16 - start) as f64 / (end - start) as f64;
+            let origin = f64::from(a.uv[i]);
+            let fixed = (origin + (f64::from(b.uv[i]) - origin) * t) as u16;
+            Axis::new(tex, clamp, linear, i, i32::from(fixed))
+        };
+        // The scissor limits the horizontal range to 2048 columns.
+        let mut columns = [Axis::default(); 2048];
+        let columns = &mut columns[..xs.len()];
+        for (x, u) in xs.clone().zip(columns.iter_mut()) {
+            *u = axis(0, x, a.x, b.x);
+        }
+        for y in ys {
+            let v = axis(1, y, a.y, b.y);
+            for (x, &u) in xs.clone().zip(columns.iter()) {
+                let (x, y) = (x as usize, y as usize);
+                let src = self.sample(tex, b.rgba, u, v);
+                let old = if prim & 64 != 0 || mask != 0 {
+                    self.raw_read(fb, x, y)
+                } else {
+                    0
+                };
+                self.write_color(x, y, src, old, mask);
+            }
+        }
+        true
+    }
+
+    fn texture(&self, ctx: usize, p: Vertex) -> u32 {
+        let tex = self.regs[6 + ctx];
+        let clamp = self.regs[8 + ctx];
+        let linear = self.regs[0x14 + ctx] & 32 != 0;
+        let axis = |i: usize| {
             let fixed = if self.prim() & 256 != 0 {
                 p.uv[i] as i32
             } else {
-                (f32::from_bits(p.stq[i]) * (size(i) * 16) as f32 / f32::from_bits(p.stq[2])) as i32
+                let size = 1i32 << ((tex >> (26 + 4 * i)) & 15);
+                (f32::from_bits(p.stq[i]) * (size * 16) as f32 / f32::from_bits(p.stq[2])) as i32
             };
-            *u = fixed.saturating_sub(if linear { 8 } else { 0 });
-        }
-        let coord = |i: usize, offset: i32| {
-            let u = (uv[i] >> 4) + offset;
-            let size = size(i);
-            let lo = (clamp >> (4 + i * 20)) as i32 & 1023;
-            let hi = (clamp >> (14 + i * 20)) as i32 & 1023;
-            (match (clamp >> (i * 2)) & 3 {
-                0 => u & (size - 1),
-                1 => u.clamp(0, size - 1),
-                2 => u.max(lo).min(hi),
-                _ => (u & lo) | hi,
-            }) as usize
+            Axis::new(tex, clamp, linear, i, fixed)
         };
-        // Expand each palette sample before interpolation.
-        let x = coord(0, 0);
-        let y = coord(1, 0);
-        let color = if linear && (uv[0] | uv[1]) & 15 != 0 {
-            let right = coord(0, 1);
-            let bottom = coord(1, 1);
-            let [u, v] = uv.map(|n| n as u32 & 15);
+        self.sample(tex, p.rgba, axis(0), axis(1))
+    }
+
+    fn sample(&self, tex: u64, rgba: u32, horizontal: Axis, vertical: Axis) -> u32 {
+        let surface = Surface::texture(tex);
+        let x = usize::from(horizontal.first);
+        let y = usize::from(vertical.first);
+        let color = if horizontal.weight | vertical.weight != 0 {
+            let right = usize::from(horizontal.next);
+            let bottom = usize::from(vertical.next);
+            let u = u32::from(horizontal.weight);
+            let v = u32::from(vertical.weight);
             let taps = [(x, y), (right, y), (x, bottom), (right, bottom)];
             let colors = if tex >> 51 & 1023 == 0 && matches!(surface.format, 19 | 20) {
                 // CSM1, 32-bit palette, CSA=0. Resolve the palette from
@@ -278,17 +457,48 @@ impl Raster {
                     indexed(20)
                 }
             } else {
-                taps.map(|(x, y)| self.texel(tex, surface, x, y))
+                // Fix the format before fetching all four neighbors. Keep
+                // the per-texel alpha expansion ahead of the filter.
+                match surface.format {
+                    0 => taps.map(|(x, y)| {
+                        self.raw_read(
+                            Surface {
+                                format: 0,
+                                ..surface
+                            },
+                            x,
+                            y,
+                        )
+                    }),
+                    1 | 2 => {
+                        let sample = |format| {
+                            taps.map(|(x, y)| {
+                                let fmt = Surface { format, ..surface };
+                                self.expand_texel(self.raw_read(fmt, x, y), fmt)
+                            })
+                        };
+                        if surface.format == 1 {
+                            sample(1)
+                        } else {
+                            sample(2)
+                        }
+                    }
+                    _ => taps.map(|(x, y)| self.texel(tex, surface, x, y)),
+                }
             };
             bilinear(colors, u, v)
         } else {
             self.texel(tex, surface, x, y)
         };
-        if tex >> 34 & 7 == 3 {
-            return color;
+        match tex >> 34 & 7 {
+            3 => return color,
+            2 => return color & 0xffffff | rgba & 0xff000000,
+            1 if rgba == 0x80808080 => return color,
+            0 if rgba & 0xffffff == 0x808080 => return color & 0xffffff | rgba & 0xff000000,
+            _ => (),
         }
         channels(|l| {
-            let (v, t) = (channel(p.rgba, l), channel(color, l));
+            let (v, t) = (channel(rgba, l), channel(color, l));
             if l == 3 && tex & (1 << 34) == 0 {
                 return v;
             }
@@ -296,7 +506,7 @@ impl Raster {
                 (0, _) => (v * t / 128).min(255),
                 (1, _) | (3, 3) => t,
                 (2, 3) => (v + t).min(255),
-                _ => (v * t / 128 + (p.rgba >> 24)).min(255),
+                _ => (v * t / 128 + (rgba >> 24)).min(255),
             }
         })
     }
@@ -323,6 +533,11 @@ impl Raster {
                 raw = self.raw_read(fmt, idx % 16, idx / 16)
             }
         }
+        self.expand_texel(raw, fmt)
+    }
+
+    #[inline]
+    fn expand_texel(&self, raw: u32, fmt: Surface) -> u32 {
         let mut color = expand(raw, fmt);
         if fmt.bits() == 16 || fmt.bits() == 24 {
             let a = self.regs[0x3b];
@@ -372,8 +587,10 @@ impl Raster {
             }
         }
         let old = self.raw_read(fb, x, y);
-        let dst = expand(old, fb);
-        if test & 0x4000 != 0 && fb.bits() != 24 && (dst >> 31) != ((test >> 15) as u32 & 1) {
+        if test & 0x4000 != 0
+            && fb.bits() != 24
+            && (expand(old, fb) >> 31) != ((test >> 15) as u32 & 1)
+        {
             return;
         }
         let mut src = if prim & 16 != 0 {
@@ -407,32 +624,24 @@ impl Raster {
         if write_z {
             self.raw_write(zb, x, y, p.z)
         }
+        self.write_color(x, y, src, old, mask);
+    }
+
+    #[inline(always)]
+    fn write_color(&mut self, x: usize, y: usize, mut src: u32, old: u32, mut mask: u32) {
         if mask == u32::MAX {
             return;
         }
-        if prim & 64 != 0 && (self.regs[0x49] & 1 == 0 || src >> 31 != 0) {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let fb = Surface::frame(self.regs[0x4c + ctx]);
+        let dst = expand(old, fb);
+        if prim & 64 != 0
+            && mask & 0xffffff != 0xffffff
+            && (self.regs[0x49] & 1 == 0 || src >> 31 != 0)
+        {
             let alpha = self.regs[0x42 + ctx];
-            let factor = match alpha >> 4 & 3 {
-                0 => src >> 24,
-                1 => dst >> 24,
-                _ => (alpha >> 32) as u8 as u32,
-            };
-            src = channels(|l| {
-                if l == 3 {
-                    return src >> 24;
-                }
-                let get = |n: u32| match alpha >> n & 3 {
-                    0 => channel(src, l) as i32,
-                    1 => channel(dst, l) as i32,
-                    _ => 0,
-                };
-                let v = (((get(0) - get(2)) * factor as i32) >> 7) + get(6);
-                if self.regs[0x46] & 1 != 0 {
-                    v.clamp(0, 255) as u32
-                } else {
-                    v as u32
-                }
-            })
+            src = blend(src, dst, alpha, self.regs[0x46] & 1 != 0);
         }
         if self.regs[0x4a + ctx] & 1 != 0 {
             src |= 1 << 31
@@ -477,6 +686,64 @@ fn packed_bilinear_matches_four_independent_channels() {
                     ((a * (16 - u) + b * u) * (16 - v) + (c * (16 - u) + d * u) * v) >> 8
                 });
                 assert_eq!(bilinear(taps, u, v), independent);
+            }
+        }
+    }
+}
+
+#[test]
+fn spans_match_individual_edge_tests_for_both_windings() {
+    let mut seed = 103u32;
+    let mut coord = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 >> 22) + 256
+    };
+    for n in 0..640 {
+        let [a, mut b, c] = core::array::from_fn(|_| Vertex {
+            x: coord(),
+            y: coord(),
+            ..Vertex::default()
+        });
+        if n % 4 == 0 {
+            b.y = a.y;
+        }
+        if n % 4 == 1 {
+            b.x = a.x;
+        }
+        let area = edge(a, b, c.x, c.y);
+        if area == 0 {
+            continue;
+        }
+        for y in 0..32 {
+            let span = triangle_span([a, b, c], area, 3..32, y);
+            for x in 3..32 {
+                let inside = [(b, c), (c, a), (a, b)].into_iter().all(|(u, v)| {
+                    let e = edge(u, v, x * 16, y * 16) * area.signum();
+                    let (u, v) = if area < 0 { (v, u) } else { (u, v) };
+                    e > 0 || e == 0 && (v.y < u.y || v.y == u.y && v.x >= u.x)
+                });
+                assert_eq!(span.contains(&x), inside);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_blends_match_signed_math_including_overbright_factors() {
+    let mut seed = 79u32;
+    for _ in 0..128 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        for a in 0..=255u32 {
+            let src = seed & 0xffffff | a << 24;
+            let dst = seed.rotate_right(12) & 0xffffff | (255 - a) << 24;
+            for control in [0x44, 0x54, 0x64, 0x74] {
+                let alpha = control | u64::from(a) << 32;
+                for clamp in [false, true] {
+                    assert_eq!(
+                        blend(src, dst, alpha, clamp),
+                        blend_general(src, dst, alpha, clamp)
+                    );
+                }
             }
         }
     }

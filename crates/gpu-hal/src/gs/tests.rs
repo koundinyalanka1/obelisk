@@ -484,3 +484,56 @@ fn compute_rejects_feedback_and_fractional_texture_samples() {
     submission.stage(&mut gs, true, |_, _| {});
     assert_eq!(submission.grid, [0; 2]);
 }
+
+#[test]
+fn sprite_spans_and_depth_clears_match_scalar_writes_with_feedback() {
+    let mut fast = Reference::new().unwrap();
+    let mut reference = Reference::new().unwrap();
+    for gs in [&mut fast, &mut reference] {
+        let r = gs.raster.as_mut().unwrap();
+        for (i, byte) in r.vram.as_mut_slice().iter_mut().enumerate() {
+            *byte = (i ^ (i >> 4) ^ (i >> 13)) as u8;
+        }
+        r.dirty.0.fill(0);
+    }
+    for (prim, src, dst, mask, alpha, clamp) in [
+        (0x156, 0, 0, 0xff000000, 0x44, 0),
+        (0x156, 2, 0, 0, 0x4000000064, 5),
+        (0x156, 1, 0, 0, 0x54, 0x8203a),
+        (0x156, 19, 1, 0, 0x44, 15),
+        (0x116, 0, 2, 0, 0, 5),
+        (0x156, 27, 0, 0xffffff, 0x44, 0),
+        (0x46, 0, 0, 0, 0xff0000002a, 0),
+        (6, 0, 1, 0xffffffff, 0, 0),
+    ] {
+        for (gs, force_scalar) in [(&mut fast, 0), (&mut reference, 3)] {
+            gs.reg(0, prim);
+            gs.reg(0x40, 0x00410003_00870005);
+            gs.reg(0x4c, 511 | 3 << 16 | dst << 24 | mask << 32);
+            gs.reg(0x4e, 511 | 1 << 24 | u64::from(prim & 16 != 0) << 32);
+            gs.reg(0x47, 0x30000 | force_scalar);
+            gs.reg(0x42, alpha);
+            gs.reg(0x45, 1);
+            gs.reg(0x44, 0x123456789abcdeff);
+            gs.reg(
+                6,
+                (511 * 32) | (3 << 14) | src << 20 | 8 << 26 | 7 << 30 | 1 << 34,
+            );
+            gs.reg(8, clamp);
+            gs.reg(0x14, 32);
+            gs.reg(0x3b, 0x8000008010);
+            gs.reg(1, 0x80808080);
+            gs.reg(3, 2291 | 880 << 16);
+            gs.reg(5, (70 << 20) | (142 << 4) | 5);
+            gs.reg(3, 24 | 8 << 16);
+            gs.reg(5, 1 | 0x7abcde << 32);
+        }
+        let a = fast.raster.as_ref().unwrap();
+        let b = reference.raster.as_ref().unwrap();
+        assert!(
+            a.vram.as_slice() == b.vram.as_slice(),
+            "prim {prim:x} format {src}"
+        );
+        assert_eq!(a.dirty.0, b.dirty.0);
+    }
+}
