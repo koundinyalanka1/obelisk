@@ -1,6 +1,6 @@
-# Running PS1 software
+# Firmware and media
 
-## Choose the boot path
+## PS1 boot
 
 A standalone PS-X executable starts at its declared entry point and needs no firmware. A disc boots through the console firmware. A frontend that offers a no-content launch can open the firmware with an empty tray.
 
@@ -15,18 +15,68 @@ For disc boot, the frontend must expose its system directory and grant read acce
 
 Automatic selection prefers a recognized Sony image matching the disc region. It can fall back to the recognized OpenBIOS build. An explicit firmware choice restricts the search to that type. If loading fails, the frontend message can distinguish an inaccessible file, an incorrect size, an unknown image and a region mismatch.
 
+## Experimental PS2 boot
+
+A standalone little-endian 32-bit MIPS ELF starts directly without firmware. The loader checks segment bounds and the executable entry point. Direct boot has limited kernel calls and no running IOP firmware. Programs that rely on system modules may stop or wait indefinitely.
+
+The [playable example](building.md#playable-ps2-example) can also boot from a generated 40-sector ISO. Its dedicated reset program lives in `target/ps2-examples/test-system/` and only handles the example disc layout. Use that directory only for the example disc.
+
+Place a 4 MiB ROM0 dump from your console in the frontend system directory. The loader checks the reset instruction, ROM directory and ROMVER. It accepts branch stubs and processor identification reads at reset, and both 14-byte and padded 16-byte ROMVER records.
+
+The loader searches these groups in order and prefers a match for the disc region.
+
+| Region | Filenames in search order |
+| --- | --- |
+| RetroPal import | `PS2_BIOS.bin` |
+| North America | `scph39001.bin`, `scph70012.bin` |
+| Europe | `scph39004.bin`, `scph70004.bin`, `scph30004r.bin`, `SCPH-70004_BIOS_V12_PAL_200.BIN`, `PS2 Bios 30004R V6 Pal.bin` |
+| Japan | `scph39000.bin`, `scph70000.bin`, `scph10000.bin` |
+| Any | `ps2-bios.bin` |
+
+In RetroPal, import the dump in the PlayStation 2 BIOS settings. The optional **PlayStation 2 settings** slot stores the matching console's 1 KiB preferences as `PS2_BIOS.NVM`. Without that file the BIOS may start its language and time-zone setup.
+
+The optional companion file has the same stem and a `.NVM` or `.nvm` extension. For example, name the settings for `scph39001.bin` as `scph39001.NVM`. The core reads configuration blocks from an exact 1,024-byte file. Settings changes survive a console reset in the current session and are included in save states. The core never writes to the companion file.
+
+Automatic selection uses the product region when recognized. Strict mode requires a known region that matches the firmware for the initial disc, every playlist entry and every replacement. Any-region mode prefers a match and allows another valid image as a fallback.
+
+For a firmware-only boot in the production core, select **ps2** under **Console for no-content launch** and start without content. This uses the first valid ROM0 and initializes an empty drive. The diagnostic build reserves no-content launch for graphics tests.
+
+Manual tests reached the Browser and System Configuration menu with North American 1.60 and European 2.00 firmware. For menu navigation, select **DualShock** on port 1 and set **DualShock mode at power-on** to **analog**. The tested menus accepted directional input with this setup. The default digital pad did not move the North American menu selection. Entering Browser with Cross produced a black screen on the North American firmware. The main menu is the last verified interactive screen for that firmware with an empty drive.
+
+### Retail disc tests
+
+The [headless probe](building.md#local-ps2-firmware-test) booted eight disc images from reset with matching ROM0 images. Each run used an analog DualShock on port 1 and a formatted memory card in slot 1. Longer playback and input tests resumed from local snapshots. These observations cover the tested scenes only.
+
+| Disc | Firmware | Observed result |
+| --- | --- | --- |
+| Dragon Ball Z Budokai Tenkaichi 3 (US) | North American 1.60 | Accepted the card. New Game led to Dragon History and the first battle. Square produced a kick where an idle replay stayed in stance. Start paused the fight. Some character geometry disappeared during attacks. |
+| Naruto Shippuden Ultimate Ninja 5 (Europe) | European 1.60 | Accepted the card and language selection. New Game and a scripted skip reached village dialogue. Cross advanced the conversation and triggered jumps after the tutorial. The ground and parts of the scenery were missing. |
+| Robot Wars Arenas of Destruction (UK) | European 1.60 | Reached the title screen and played the attract movie from CD. |
+| Grand Theft Auto Vice City (Europe 3.00) | European 2.00 | Finished the credits and loading screen. Disc reads continued, but the Marco’s Bistro caption stayed on screen through field 13,500 even with scripted input. |
+| Grand Theft Auto San Andreas (Europe 2.01) | European 2.00 | Played the credits and reached the airport scene with subtitles. Skipping the scene led to the bicycle tutorial in Jefferson. Square made CJ jump. Start opened the map and resumed play. Two longer replays stopped at an EE load exception at `0x001cccd8` near the bicycle. |
+| The Simpsons Hit & Run (US) | North American 1.60 | Showed the legal screen and publisher logos, then played the opening movie. The legal screen draws repeatedly and runs particularly slowly. |
+| Tenchu Wrath of Heaven (Europe) | European 1.60 | Played the Activision logo. A streaming request reached the end of the disc. After a black transition the next movie played. |
+| Fullmetal Alchemist 3 (English v1.1, co-op story variant) | Japanese 1.00 | Played the opening movie with English subtitles and nonzero stereo output. |
+
+In an earlier 3,000-field run without input, the Vice City and San Andreas runs had requested 11,062 and 11,249 sectors respectively. Both were reading their second movie. Vice City had a black transition at that field and a visible picture again by field 3,300. Robot Wars requested 49,584 sectors over the same interval.
+
+The eight short [replay benchmarks](building.md#ps2-replay-benchmarks) used 40 fields each. The serial renderer, the graphics worker and CPU replay of deferred draws produced identical pixel and stereo fingerprints for each scene. The same windows on a physical Android phone matched those fingerprints. Every commercial scene ran below its native field rate. The San Andreas street scene and the Simpsons legal screen produced silence during those windows. A count of audio frames alone cannot establish that the game was audible.
+
+The core reports the first unsupported drive command to the frontend once after each mount or reset. The [headless probe](building.md#local-ps2-firmware-test) reports the command and separates guest sector requests from the initial media identification reads.
+
 ## Choose the content file
 
 | Input | Use |
 | --- | --- |
 | `.exe` | A complete PS-X EXE with valid load addresses and payload |
+| `.elf` | A standalone PS2 executable with loadable EE segments |
 | `.cue` | A cue sheet with its binary tracks accessible alongside it |
 | `.bin` | A complete raw data image with 2,352-byte sectors |
 | `.iso` | A cooked image with 2,048-byte sectors |
 | `.chd` | A standalone version 5 optical image with a supported codec |
 | `.m3u` | A playlist with a relative disc path on each line |
 
-The core inspects boot records and executable bytes to determine the machine. A PS2 disc can be identified but cannot run. For a playlist, use the frontend's disc controls to eject, select another disc and close the tray.
+The core inspects boot records and executable bytes to determine the machine. Keep each playlist to one console. For a playlist, use the frontend's disc controls to eject, select another disc and close the tray.
 
 Keep all tracks of a mixed-mode game together. If a single BIN is rejected as incomplete, open the CUE sheet and check each referenced file. On mobile, grant access to the related files through the frontend. Enabling the incomplete-disc option cannot recover missing data or audio tracks.
 
@@ -36,12 +86,17 @@ The frontend supplies these values when loading content. Reload after changing a
 
 | Key | Default | Other values | Effect |
 | --- | --- | --- | --- |
+| `obelisk_no_game` | `ps1` | `ps2` | Select the console for firmware-only launch |
+| `obelisk_ps2_bios` | `auto` | `strict_region`, `any_region` | Select PS2 firmware by region |
+| `obelisk_ps2_deinterlace` | `auto` | `weave`, `bob` | Auto weaves full-height buffers. Bob duplicates the current field’s lines. Half-height interlaced buffers always double lines |
 | `obelisk_ps1_bios` | `auto` | `sony`, `openbios` | Choose the firmware search policy |
 | `obelisk_ps1_analog` | `digital` | `analog` | Set the power-on mode of a DualShock |
 | `obelisk_ps1_filter` | `native` | `pixel`, `sharp`, `smooth`, `enhanced` | Filter the picture at scanout |
 | `obelisk_ps1_incomplete_disc` | `disabled` | `enabled` | Allow a verified PS1 boot from certain incomplete images |
 | `obelisk_ps1_trace` | `disabled` | `enabled` | Send diagnostic counters to the frontend log |
 
-Pixel doubles each source pixel in both directions. Sharp reconstructs diagonal edges. Smooth reduces small color steps in dithered areas. Enhanced combines Sharp and Smooth. Doubling applies to 15-bit pictures up to 512×312. Larger pictures can still use smoothing. Packed 24-bit video passes through unchanged. The filters preserve the guest drawing resolution and the 4:3 display aspect ratio.
+For PS1, Pixel doubles each source pixel in both directions. Sharp reconstructs diagonal edges. Smooth reduces small color steps in dithered areas. Enhanced combines Sharp and Smooth. Doubling applies to 15-bit pictures up to 512×312. Larger pictures can still use smoothing. Packed 24-bit video passes through unchanged. The filters preserve the guest drawing resolution and the 4:3 display aspect ratio.
 
 The frontend persists memory card 1 through Libretro save RAM. Save states capture a field boundary and check the machine, disc and controller configuration on restore. Use in-game saves for long-term progress.
+
+PS2 uses the existing filter, analog-mode and trace options. Hardware filters can double progressive sources up to 640×512. The software fallback supports nearest-neighbor doubling. PS2 save RAM contains 8 MiB of data without interleaved spare bytes. Keep it separate from PS1 saves and from raw card dumps that include spare bytes.
