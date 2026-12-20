@@ -62,9 +62,24 @@ In an earlier 3,000-field run without input, the Vice City and San Andreas runs 
 
 The initial eight short [replay benchmarks](building.md#ps2-replay-benchmarks) used 40 fields each. The serial renderer, the graphics worker and CPU replay of deferred draws produced identical pixel and stereo fingerprints for each scene. The same windows on a physical Android phone matched those fingerprints before the vector timing and sprite coordinate corrections. Every commercial scene ran below its native field rate. The San Andreas street scene and the Simpsons legal screen produced silence during those windows. A count of audio frames alone cannot establish that the game was audible.
 
-A separate set of 40-field local gameplay replays exercised the first battle, village, arena, car, bicycle tutorial, yard, split-screen match and movement tutorial respectively. Each produced nonzero stereo samples. Between 19 and 39 of the 39 consecutive scanout comparisons per scene changed. Those counts include interlaced field differences. They do not establish a distinct game frame on every field, sustained performance or audible quality.
-
 The core reports the first unsupported drive command to the frontend once after each mount or reset. The [headless probe](building.md#local-ps2-firmware-test) reports the command and separates guest sector requests from the initial media identification reads.
+
+### Gameplay benchmark on Android
+
+On 20 December 2026 the headless probe replayed 40 fields of scripted gameplay per title on an arm64 Moto G60. Both runs used the graphics worker and software scanout. The baseline used the four-buffer queue at `df6e4ff`. The second run used 64 packed buffers at `1498a29`. Rates measure guest fields per wall-clock second. The final three columns describe the second run.
+
+| Scene | Native Hz | Baseline fields/s | Packed fields/s | p95 ms | Changed scanouts / 39 | Nonzero stereo frames / total |
+|---|---:|---:|---:|---:|---:|---:|
+| Dragon Ball Z, first battle | 59.94 | 2.45 | 3.76 | 527 | 19 | 32,032 / 32,032 |
+| Naruto, village | 50 | 3.41 | 4.32 | 476 | 19 | 38,400 / 38,400 |
+| Robot Wars, arena | 50 | 1.59 | 1.95 | 531 | 39 | 38,384 / 38,400 |
+| Vice City, driving | 50 | 2.44 | 2.72 | 476 | 38 | 38,400 / 38,400 |
+| San Andreas, bicycle tutorial | 50 | 1.95 | 2.36 | 715 | 19 | 38,395 / 38,400 |
+| The Simpsons, yard | 59.94 | 1.14 | 1.65 | 709 | 36 | 32,032 / 32,032 |
+| Tenchu, split-screen Versus | 50 | 2.67 | 3.82 | 295 | 39 | 38,400 / 38,400 |
+| Fullmetal Alchemist 3, movement tutorial | 59.94 | 2.82 | 3.51 | 461 | 20 | 32,032 / 32,032 |
+
+All eight pixel and stereo fingerprints matched the host for both builds. The host also produced identical saved states across the queue change after eight fields per scene. The phone missed at least 32 of 40 native field deadlines in every scene. These short windows cover less than a second of guest time. Interlacing can change a scanout even when the game repeats a frame. The measurements exclude frontend presentation and speaker playback. Sustained real-time play, input latency and continuous audible output remain unverified.
 
 ## Choose the content file
 
