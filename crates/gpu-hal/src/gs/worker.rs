@@ -9,8 +9,17 @@ use std::{
 
 pub(super) const IMAGE: u8 = 128;
 const WORDS: usize = 2048;
-const BUFFERS: usize = 4;
-type Commands = Vec<(u8, u64)>;
+// Texture uploads and a preceding draw can occupy many buffers at
+// once. Keep these bursts off the producer's critical path. Commands
+// are passed by value, so no reference to an unaligned field escapes.
+const BUFFERS: usize = 64;
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct Command {
+    id: u8,
+    value: u64,
+}
+type Commands = Vec<Command>;
 
 // One buffer is always held by the producer. Every other buffer is
 // either free, waiting for the worker, or being executed outside the lock.
@@ -85,8 +94,8 @@ impl Raster {
         }
     }
     fn execute(&mut self, commands: &mut Commands) {
-        for &(id, v) in commands.iter() {
-            self.command(id, v);
+        for &Command { id, value } in commands.iter() {
+            self.command(id, value);
         }
         commands.clear();
     }
@@ -148,7 +157,7 @@ impl Reference {
     #[inline]
     pub(super) fn submit(&mut self, id: u8, value: u64) {
         if let Some(worker) = &mut self.worker {
-            worker.pending.push((id, value));
+            worker.pending.push(Command { id, value });
             if worker.pending.len() == WORDS {
                 // Wait for a recycled buffer only when the worker falls behind.
                 let mut q = worker.shared.wait_for_buffers(1);

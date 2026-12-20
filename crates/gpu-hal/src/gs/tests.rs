@@ -357,14 +357,16 @@ fn compiled_offsets_match_scalar_for_aliases_depth_and_wraparound() {
 #[test]
 fn threaded_transfers_registers_interrupts_and_states_match_serial_execution() {
     use emu_common::state::{State, Stream};
+    // Force the producer to recycle buffers before the first checkpoint.
+    const WORDS: u64 = 768 * 513 / 2;
     let mut serial = Reference::new().unwrap();
     let mut threaded = Reference::new().unwrap();
     assert!(threaded.enable_threaded());
     for gs in [&mut serial, &mut threaded] {
-        gs.reg(0x50, (4 << 16 | 64) << 32);
-        gs.reg(0x52, 256 | (96 << 32));
+        gs.reg(0x50, (12 << 16 | 64) << 32);
+        gs.reg(0x52, 768 | (513 << 32));
         gs.reg(0x53, 0);
-        for i in 0..12288u64 {
+        for i in 0..WORDS {
             gs.upload(i | (!i << 32));
         }
         flat_scene(gs);
@@ -388,10 +390,10 @@ fn threaded_transfers_registers_interrupts_and_states_match_serial_execution() {
     threaded.state(&mut Stream::Read(&expected)).unwrap();
     assert!(snapshot(&mut threaded) == expected);
     for gs in [&mut serial, &mut threaded] {
-        gs.reg(0x50, 4 << 16 | 64);
+        gs.reg(0x50, 12 << 16 | 64);
         gs.reg(0x53, 1);
     }
-    for _ in 0..12288 {
+    for _ in 0..WORDS {
         assert_eq!(serial.download(), threaded.download());
     }
     for _ in 0..500 {
