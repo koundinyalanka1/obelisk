@@ -49,6 +49,11 @@ impl Gif {
     pub fn can_drain(&self) -> bool {
         self.fifo.len != 0 && self.ready(3)
     }
+    // The next four half-rate transfers must keep the same path and
+    // never reach a new GIF tag or an address/data register write.
+    pub fn image_stream(&self) -> bool {
+        self.path == 3 && self.fifo.len != 0 && self.tag >> 59 & 1 != 0 && self.left > 4
+    }
     pub fn flush_pending(&self, all: bool) -> bool {
         // Masked data in the FIFO cannot request PATH3 until unmasked.
         // An in-flight packet retains ownership through its EOP.

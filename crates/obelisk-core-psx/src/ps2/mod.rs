@@ -110,6 +110,8 @@ struct Board {
     kick: Option<u16>,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
     dma_writes: u64,
+    // Host-only guard for local EE bursts overlapping a PATH3 upload.
+    image_source: Option<u32>,
     dmac: dmac::Dmac,
     vif: [vif::Vif; 2],
     gif: gif::Gif,
@@ -245,6 +247,7 @@ impl Machine {
             vu1_cache: Box::default(),
             kick: None,
             dma_writes: 0,
+            image_source: None,
             dmac: Default::default(),
             gif: Default::default(),
             vif: Default::default(),

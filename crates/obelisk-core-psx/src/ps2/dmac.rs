@@ -131,6 +131,21 @@ impl Dmac {
         };
         armed == 2 || armed == 0x22 && self.ch[5].sif_wait(sif)
     }
+    // The FIFO drains and refills at the same rate during linear image
+    // uploads. Stay before QWC completion, tags and any address wrap.
+    pub fn image_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<u32> {
+        if self.global[0] & 1 == 0
+            || self.enable & 65536 != 0
+            || self.global[0] >> 2 & 3 == 3
+            || self.armed & !0x22 != 4
+            || self.armed & 2 != 0 && !vif_blocked
+            || self.armed & 0x20 != 0 && !self.ch[5].sif_wait(sif)
+        {
+            return None;
+        }
+        let [ctrl, addr, count, ..] = self.ch[2].regs;
+        (ctrl & 8 == 0 && addr <= 0x1ffffc0 && count > 4).then_some(addr & !15)
+    }
     pub fn irq(&self) -> bool {
         let status = self.global[1];
         status & (status >> 16) & 0x7fff != 0 || status & 0x8000 != 0
@@ -248,7 +263,7 @@ impl Channel {
     }
 }
 impl Board {
-    fn vif_blocked(&self, n: usize) -> bool {
+    pub(super) fn vif_blocked(&self, n: usize) -> bool {
         let running = if n == 0 {
             self.vu0.running
         } else {
@@ -273,6 +288,21 @@ impl Board {
         };
         data[..16].copy_from_slice(&v.to_le_bytes())
     }
+    // No other channel can advance before this image grant expires.
+    // Even a one-word FIFO must drain before each corresponding refill.
+    pub fn stream_image(&mut self, grants: u32) {
+        debug_assert!(grants <= 4 && self.gif.image_stream());
+        let addr = self.dmac.ch[2].regs[1];
+        for i in 0..grants {
+            self.gif.drain_one(&mut self.gs);
+            let word = self.dma_read(addr + 16 * i);
+            let queued = self.gif.enqueue(word);
+            debug_assert!(queued);
+        }
+        self.dmac.ch[2].regs[1] += grants * 16;
+        self.dmac.ch[2].regs[2] -= grants;
+    }
+
     pub fn service_dma(&mut self, ticks: u32) {
         if ticks == 0 || self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
             return;

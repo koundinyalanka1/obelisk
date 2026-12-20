@@ -294,12 +294,20 @@ impl EeBus for Board {
         ))
     }
     fn local_ram(&self, a: u32, n: usize) -> bool {
-        // Naturally aligned accesses cannot cross either aperture.
+        // Naturally aligned accesses cannot straddle the ends of the
+        // apertures or the four quadwords about to reach PATH3. Let a
+        // conflicting store retire at its own bus boundary.
         debug_assert_eq!(a as usize & (n - 1), 0);
         matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
+            && self
+                .image_source
+                .is_none_or(|src| a.wrapping_sub(src) >= 64)
     }
     fn burst_word(&self, a: u32) -> Option<u32> {
-        // DMA registers change only on a grant or an EE write. Both
+        if self.image_source.is_some() && matches!(a, 0x1000a010 | 0x1000a020) {
+            return None;
+        }
+        // Other DMA registers change only on a grant or an EE write. Both
         // terminate the burst, even when an MFIFO wait spans a branch.
         if (0x10008000..=0x1000e010).contains(&a) {
             return self.dmac.poll(a & 65535);
@@ -311,7 +319,7 @@ impl EeBus for Board {
             0x10003020 => Some(self.gif.status()),
             0x10003800 => Some(self.vif[0].regs[0]),
             0x10003c00 => Some(self.vif[1].regs[0]),
-            0x10008000..=0x1000e010 => self.dmac.poll(a & 65535),
+            0x10008000..=0x1000e010 => self.burst_word(a),
             0x1000f000 => Some(self.regs.stat),
             0x1000f010 => Some(self.regs.mask),
             0x1000f200..=0x1000f270 if a & 15 == 0 => {

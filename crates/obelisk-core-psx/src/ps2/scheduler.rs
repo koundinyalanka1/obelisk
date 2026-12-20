@@ -308,15 +308,40 @@ impl Board {
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
         self.regs.stat |= 1 << 3;
     }
+    // During a PATH3 image transfer, the FIFO can keep its occupancy
+    // through four consecutive bus grants. A pending XGKICK cannot take
+    // PATH1 here. Stop before a running VU can end or issue another kick.
+    fn image_grant(&mut self, bus: u32, mut limit: u32) -> u32 {
+        if limit <= bus
+            || !self.gif.image_stream()
+            || self.vu0.running
+            || self.ipu.irq
+            || self.iop.sif.reset
+        {
+            return bus;
+        }
+        let Some(src) = self.dmac.image_source(&self.iop.sif, self.vif_blocked(1)) else {
+            return bus;
+        };
+        if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
+            limit = self.vu1.local_cycles(&self.vu1_cache, limit);
+        }
+        if limit > bus {
+            self.image_source = Some(src);
+        }
+        bus.max(limit)
+    }
+
     /// Upper bound on the next observable event in EE ticks. The IOP
     /// fractional clock also contains the half-rate DMA bus phase.
-    fn deadline(&self, mut limit: u32, credit: u32) -> u32 {
+    fn deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
+        self.image_source = None;
         if self.regs.blank_ticks != 0 {
             limit = limit.min(self.regs.blank_ticks);
         }
         let bus = 2 - (credit & 1);
         if self.gif.can_drain() {
-            limit = limit.min(bus);
+            limit = limit.min(self.image_grant(bus, (8 - credit).min(limit)));
         } else if self.dmac.active(&self.iop.sif, &self.ipu) {
             // A VIF1 launch or flush holds the current word until VU1
             // stops. Combine empty grants only up to the next IOP tick
@@ -446,10 +471,13 @@ impl Board {
                 }
             }
         }
-        if ticks + dma_phase >= 2 {
+        let dma_ticks = (ticks + dma_phase) & !1;
+        if self.image_source.take().is_some() && dma_ticks >= 4 {
+            self.stream_image(dma_ticks / 2);
+        } else if dma_ticks != 0 {
             self.gif.drain_one(&mut self.gs);
+            self.service_dma(dma_ticks);
         }
-        self.service_dma((ticks + dma_phase) & !1);
         self.sample_gs_irq();
         if std::mem::take(&mut self.ipu.irq) {
             self.regs.stat |= 1 << 8;
@@ -754,6 +782,89 @@ fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
     b.advance(2, false, 0);
     assert!(!b.vu1.running);
     assert_eq!(b.dmac.reg(0x9000, None), 1);
+}
+
+#[test]
+fn path3_image_stream_preserves_fifo_order_and_ee_observation_points() {
+    use cpu_r5900::EeBus;
+
+    // Both FIFO extremes occur during an upload. The word at the
+    // front must reach the GS before DMA reuses its storage.
+    for depth in [1, 16] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.gs.reg(0x50, 2 << 48);
+        b.gs.reg(0x52, 80 | 1 << 32);
+        b.gs.reg(0x53, 0);
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8020));
+        let word = |n: u128| (2 * n) | ((2 * n + 1) << 64);
+        for i in 0..depth {
+            assert!(b.gif.enqueue(word(i)));
+        }
+        for i in 0..4 {
+            assert!(b.store(0x80 + 16 * i, 16, word(depth + u128::from(i))));
+        }
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0xa010, Some(0x80));
+        b.dmac.reg(0xa020, Some(8));
+        b.dmac.reg(0xa000, Some(257));
+        let status = b.gif.status();
+        assert_eq!(b.deadline(1024, 0), 8);
+        assert!(b.local_ram(0x70, 16));
+        assert!(!b.local_ram(0x80, 16));
+        assert!(!b.local_ram(0xbf, 1));
+        assert!(b.local_ram(0xc0, 16));
+        assert_eq!(b.burst_word(0x1000a010), None);
+        assert_eq!(b.poll_word(0x1000a020), None);
+        b.advance(8, false, 0);
+        assert!(b.local_ram(0x80, 16));
+        assert_eq!(b.burst_word(0x1000a010), Some(0xc0));
+        assert_eq!(b.poll_word(0x1000a020), Some(4));
+        assert_eq!(b.gif.status(), status);
+        assert_eq!(b.deadline(1024, 0), 2); // stay before completion
+        for _ in 0..depth {
+            b.gif.drain_one(&mut b.gs);
+        }
+        b.gs.reg(0x50, 2 << 16);
+        b.gs.reg(0x53, 1);
+        for i in 0..2 * (depth as u64 + 4) {
+            assert_eq!(b.gs.download(), i);
+        }
+    }
+}
+
+#[test]
+fn path3_image_grants_stop_for_other_channels_and_packet_boundaries() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xa020, Some(8));
+    b.dmac.reg(0xa000, Some(0x105));
+    for (tag, limit) in [
+        (0xe << 64 | 1 << 60 | 8, 2), // packed A+D
+        (2 << 58 | 4, 2),             // last four image words
+        (2 << 58 | 5, 8),
+    ] {
+        b.gif = Default::default();
+        b.gif.push(&mut b.gs, 3, tag);
+        b.gif.enqueue(0);
+        assert_eq!(b.deadline(1024, 0), limit);
+    }
+    b.dmac.reg(0xe000, Some(13)); // MFIFO
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xa000, Some(0x109)); // interleave
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.dmac.reg(0xa000, Some(0x101));
+    b.dmac.reg(0x9000, Some(0x101));
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.vif_word(1, 0x14000000);
+    b.dmac.reg(0xc000, Some(0x104));
+    assert_eq!(b.deadline(1024, 3), 5);
+    b.vu1.code[3 * 8 + 7] = 0x40; // E
+    assert_eq!(b.deadline(1024, 0), 3);
+    assert!(b.iop.sif.to_ee.push(0));
+    assert_eq!(b.deadline(1024, 0), 2);
 }
 
 #[test]
