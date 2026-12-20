@@ -412,10 +412,18 @@ impl Iop {
                     return 0;
                 }
                 let channel = &mut self.dma[ch];
+                // libsd cancels a running block transfer by clearing STR.
+                // No more words will reach transfer(), so retire SPU2's
+                // busy indication here without raising a completion IRQ.
+                if w && r == 2
+                    && matches!(ch, 4 | 7)
+                    && lanes & 0x1000000 != 0
+                    && (channel[2] ^ v) & 0x1000000 != 0
+                {
+                    self.spu
+                        .dma_active(usize::from(ch == 7), v & 0x1000000 != 0);
+                }
                 if w && r == 2 && v & lanes & 0x1000000 != 0 {
-                    if matches!(ch, 4 | 7) {
-                        self.spu.dma_active(usize::from(ch == 7), true);
-                    }
                     let b = channel[1];
                     if matches!(ch, 9 | 10) {
                         self.left[ch] = 0;
@@ -668,6 +676,29 @@ fn spu_dma_status_tracks_each_channel() {
         iop.advance(1, false);
         assert_eq!(iop.spu.read(stat) & 0x480, 0x80);
         assert_eq!(iop.io(dma + 8, None) & 0x1000000, 0);
+    }
+}
+
+#[test]
+fn cancelling_spu_dma_releases_the_selected_core_without_completion() {
+    let mut iop = Iop::new(0).unwrap();
+    for (dma, stat, bank, bit) in [(0x1f8010c0, 0x344, 0, 4), (0x1f801500, 0x744, 1, 0)] {
+        iop.dicr[bank] = 1 << (16 + bit);
+        iop.store(dma + 4, 4, 0x1000010);
+        iop.store(dma + 8, 4, 0x01000201);
+        iop.advance(8, false);
+        iop.store(dma + 8, 2, 0x201);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x400);
+        let address = iop.load(dma, 4);
+        iop.store(dma + 10, 2, 0);
+        iop.advance(512, false);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x80);
+        assert_eq!(iop.load(dma, 4), address);
+        assert_eq!(iop.dicr[bank] & (1 << (24 + bit)), 0);
+        iop.store(dma + 8, 4, 0x01000201);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x400);
+        iop.store(dma + 8, 4, 0x201);
+        assert_eq!(iop.spu.read(stat) & 0x480, 0x80);
     }
 }
 

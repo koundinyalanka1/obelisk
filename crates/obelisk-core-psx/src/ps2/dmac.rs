@@ -61,6 +61,23 @@ impl Dmac {
                 }
                 let payload = c.regs[2] != 0;
                 match n {
+                    // Once the empty event has latched, a stalled MFIFO
+                    // drain cannot advance until SPR_FROM moves MADR or
+                    // the EE changes a register. An active producer still
+                    // requests its own bus grant below.
+                    1 | 2
+                        if self.global[1] & (1 << 14) != 0
+                            && self.global[0] >> 2 & 3 == n as u32 + 1
+                            && c.regs[0] & 12 == 4
+                            && c.lane != TAG_WORD =>
+                    {
+                        let producer = self.ch[8].regs[1];
+                        if payload {
+                            c.reference_tag() || c.regs[1] != producer
+                        } else {
+                            c.end || c.regs[3] != producer
+                        }
+                    }
                     3 if payload => !ipu.output_empty(),
                     4 if payload => !ipu.input_full(),
                     5 if payload || c.regs[0] & 12 == 4 && !c.end => !sif.to_ee.empty(),
@@ -643,9 +660,12 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
     b.dmac.reg(0xd010, Some(0x130));
     b.dmac.reg(0x9030, Some(0x130));
     b.dmac.reg(0x9000, Some(0x105));
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
     b.service_dma(2);
     assert_ne!(b.dmac.reg(0xe010, None) & (1 << 14), 0);
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
     b.dmac.reg(0xe010, Some(1 << 14));
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
 
     // A CNT tag in the last slot points to one quadword at the start.
     b.dma_write(0x80000000, 0x10000001);
@@ -660,12 +680,17 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
     assert_eq!(b.dmac.reg(0x9010, None), 0x100);
     assert_eq!(b.dmac.reg(0x9020, None), 1);
     assert_eq!(b.vif[1].regs[4], 0);
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
 
     b.dmac.reg(0xd020, Some(2));
     b.dmac.reg(0xd000, Some(256));
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
     b.service_dma(4);
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
     b.service_dma(2);
     assert_eq!(b.vif[1].regs[4], 0x102);
+    b.service_dma(2);
+    assert!(b.dmac.active(&b.iop.sif, &b.ipu));
     b.service_dma(6);
     assert_eq!(b.vif[1].regs[4], 0x506);
     assert_eq!(b.dmac.reg(0x9010, None), 0x220);
