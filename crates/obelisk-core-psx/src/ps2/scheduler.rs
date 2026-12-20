@@ -53,6 +53,8 @@ impl Machine {
                 )
             })
             .collect();
+        let mut wait = cpu_r5900::WaitLoop::default();
+        let mut generation = b.dma_writes;
         while *left > 0 {
             let beam_rate = if b.regs.pal { 15625 * 1001 } else { 15750000 };
             let hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
@@ -83,22 +85,36 @@ impl Machine {
                 if b.rom.is_none() && b.dispatch(&mut self.cpu, &mut self.interrupted) {
                     spent = 1;
                 } else if b.regs.waiting == 0 || self.interrupted.is_some() {
-                    #[cfg(feature = "ps2-debug")]
-                    {
-                        spent = if let Some(p) = &mut self.profile {
-                            self.cpu.run_observed(b, budget, |a, w| p.visit(a, w))
-                        } else {
-                            self.cpu.run_plain_until_scalar(b, budget)
-                        };
+                    // Only ROM boots have an uninterrupted EE register file
+                    // outside scalar dispatch. No hint crosses run_budget.
+                    if generation != b.dma_writes {
+                        wait.clear();
+                        generation = b.dma_writes;
                     }
-                    #[cfg(not(feature = "ps2-debug"))]
-                    {
-                        spent = self.cpu.run_plain_until_scalar(b, budget);
+                    spent = if b.rom.is_some() {
+                        wait.run(&mut self.cpu, b, budget)
+                    } else {
+                        0
+                    };
+                    if spent == 0 {
+                        #[cfg(feature = "ps2-debug")]
+                        {
+                            spent = if let Some(p) = &mut self.profile {
+                                self.cpu.run_observed(b, budget, |a, w| p.visit(a, w))
+                            } else {
+                                self.cpu.run_plain_until_scalar(b, budget)
+                            };
+                        }
+                        #[cfg(not(feature = "ps2-debug"))]
+                        {
+                            spent = self.cpu.run_plain_until_scalar(b, budget);
+                        }
                     }
                     self.skipped = self.skipped.wrapping_add(spent as u64);
                     // Commit a plain burst before the following MMIO write.
                     // Newly armed DMA must not inherit cycles prior to STR.
                     if spent == 0 {
+                        wait.clear();
                         let pc = self.cpu.pc;
                         let regs_before = [3usize, 4, 5, 6].map(|r| self.cpu.gpr[r] as u32);
                         if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
@@ -687,6 +703,41 @@ fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
     b.advance(2, false, 0);
     assert!(!b.vu1.running);
     assert_eq!(b.dmac.reg(0x9000, None), 1);
+}
+
+#[test]
+fn a_vif_download_invalidates_a_repeating_ee_load_in_the_same_budget() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    m.cpu = Cpu::new(0);
+    let b = &mut m.board;
+    b.rom = Some(super::firmware::Rom::new().unwrap());
+    for (i, word) in [
+        0x8c010040u32, // LW r1,64(r0)
+        0x1420fffe,    // BNE r1,r0,loop
+        0,
+        0x24020001, // ADDIU r2,r0,1
+        0x1000ffff,
+        0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(b.store(i as u32 * 4, 4, word.into()));
+    }
+    assert!(b.store(64, 4, 1));
+    // Hold a reverse DMA while local VU1 pairs run. This gives the EE
+    // enough short grants to recognize the loop before RAM changes.
+    b.vu1.code[768 * 8 + 7] = 0x40;
+    b.vif_word(1, 0x14000000);
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9010, Some(64));
+    b.dmac.reg(0x9020, Some(1));
+    b.dmac.reg(0x9000, Some(256));
+    let mut left = 1024;
+    assert!(m.run_budget(&mut left).is_none());
+    assert_eq!(m.board.load(64, 4), Some(0));
+    assert_eq!(m.cpu.gpr[2], 1);
 }
 
 #[test]

@@ -108,6 +108,8 @@ struct Board {
     vu1: Box<Vu1>,
     vu1_cache: Box<cpu_r5900::vu::AccessCache>,
     kick: Option<u16>,
+    // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
+    dma_writes: u64,
     dmac: dmac::Dmac,
     vif: [vif::Vif; 2],
     gif: gif::Gif,
@@ -242,6 +244,7 @@ impl Machine {
             vu1: Box::default(),
             vu1_cache: Box::default(),
             kick: None,
+            dma_writes: 0,
             dmac: Default::default(),
             gif: Default::default(),
             vif: Default::default(),

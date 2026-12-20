@@ -8,8 +8,10 @@ mod mmi;
 #[cfg(test)]
 mod tests;
 pub mod vu;
+mod wait;
 use emu_common::state_fields;
 pub use vu::{Vu0, Vu1};
+pub use wait::WaitLoop;
 
 pub trait EeBus {
     fn load(&mut self, address: u32, bytes: usize) -> Option<u128>;
@@ -180,6 +182,16 @@ impl Cop0 {
     pub fn pending(&self) -> bool {
         let s = self.regs[12];
         s & 0x10007 == 0x10001 && s & self.regs[13] & 0x8c00 != 0
+    }
+    // Plain instructions cannot change interrupt masks. Only an enabled
+    // Compare can stop a burst early. Equality means a full wrap remains.
+    fn plain_budget(&self, budget: u32) -> u32 {
+        let until = self.regs[11].wrapping_sub(self.regs[9]);
+        if until != 0 && self.regs[12] & 0x18007 == 0x18001 {
+            budget.min(until)
+        } else {
+            budget
+        }
     }
     /// Advance Count and Compare, including cycles spent waiting for the bus.
     pub fn tick(&mut self, n: u32) {
@@ -621,17 +633,10 @@ impl Cpu {
         if self.cop0.pending() {
             return 0;
         }
-        // No plain instruction observes Count or changes interrupt masks.
-        // Only an enabled Compare can stop this burst early. Equal values
-        // at entry mean the next match is a full counter wrap away.
         let before_compare = self.cop0.regs[11]
             .wrapping_sub(self.cop0.regs[9])
             .wrapping_sub(1);
-        let budget = if self.cop0.regs[12] & 0x18007 == 0x18001 {
-            budget.min(before_compare.saturating_add(1))
-        } else {
-            budget
-        };
+        let budget = self.cop0.plain_budget(budget);
         let mut elapsed = 0;
         let mut sample = None;
         // Plain instructions cannot modify CP0. Keep the current 4 KiB

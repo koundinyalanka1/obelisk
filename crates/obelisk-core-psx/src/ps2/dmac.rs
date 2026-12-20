@@ -265,6 +265,7 @@ impl Board {
         u128::from_le_bytes(data[..16].try_into().unwrap())
     }
     fn dma_write(&mut self, addr: u32, v: u128) {
+        self.dma_writes = self.dma_writes.wrapping_add(1);
         let data = if addr >> 31 != 0 {
             &mut self.scratch.as_mut_slice()[addr as usize & 0x3ff0..]
         } else {
