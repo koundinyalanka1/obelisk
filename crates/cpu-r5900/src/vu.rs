@@ -249,10 +249,10 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             0x38 => self.start((w >> 6 & 0x7fff) as u16),
             0x39 => self.start(self.cmsar0),
             0x30..=0x35 => {
-                self.lower(w & 0x1ffffff | 0x80000000, self.flags())?;
+                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags())?;
             }
             60..=63 if special(w) >= 0x30 => {
-                self.lower(w & 0x1ffffff | 0x80000000, self.flags())?;
+                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags())?;
                 if let Some((_, q)) = self.division.take() {
                     self.q = q
                 }
@@ -376,7 +376,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let addr = n as usize * 16 % D;
         u128::from_le_bytes(self.data[addr..addr + 16].try_into().unwrap())
     }
-    fn lower(&mut self, w: u32, visible: Flags) -> Result<Option<u16>, u8> {
+    fn lower<const FAST: bool>(&mut self, w: u32, visible: Flags) -> Result<Option<u16>, u8> {
         let op = w >> 25;
         let s = (w >> 11 & 31) as usize;
         let t = (w >> 16 & 31) as usize;
@@ -405,6 +405,18 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             } else {
                 self.vi[base].wrapping_add(imm)
             };
+            if FAST && lanes == 15 {
+                // Load or store an entire quadword. Keep byte order explicit
+                // and leave partial masks to the individual lane path.
+                let at = addr as usize * 16 % D;
+                let words = self.data[at..at + 16].as_chunks_mut::<4>().0;
+                if store {
+                    words.copy_from_slice(&self.vf[reg].map(u32::to_le_bytes));
+                } else {
+                    self.vf[reg] = core::array::from_fn(|i| u32::from_le_bytes(words[i]));
+                }
+                return Ok(None);
+            }
             for l in 0..4 {
                 if lanes & (8 >> l) == 0 {
                     continue;
@@ -657,27 +669,35 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         self.m_bit = hi & (1 << 29) != 0;
         let branch = self.branch.take();
         self.pc = self.pc.wrapping_add(1);
+        // The lower NOP is MOVE with an empty mask. When the upper
+        // half is a NOP there is no competing VF read or flag write.
+        let lower = hi >> 31 == 0 && (!FAST || lo != 0x8000033c);
+        let upper = !FAST || hi & 0x7ff != 0x2ff;
         let dst = access.lower as usize;
         let old = self.vf[dst];
-        let kick = if hi >> 31 == 0 {
-            self.lower(lo, visible)?
+        let kick = if lower {
+            self.lower::<FAST>(lo, visible)?
         } else {
             None
         };
-        let after = self.vf[dst];
-        self.vf[dst] = old;
-        let lower_flags = self.flags();
-        self.upper::<FAST>(hi)?;
-        // An explicit flag setter takes priority over the paired upper op.
-        if hi >> 31 == 0 {
-            match lo >> 25 {
-                0x11 => self.clip = lower_flags.clip,
-                0x15 => self.status = lower_flags.status,
-                _ => (),
+        if upper {
+            let after = self.vf[dst];
+            if lower {
+                self.vf[dst] = old;
             }
-        }
-        if !access.discard && dst != 0 {
-            self.vf[dst] = after;
+            let lower_flags = self.flags();
+            self.upper::<FAST>(hi)?;
+            // An explicit flag setter takes priority over the paired upper op.
+            if lower {
+                match lo >> 25 {
+                    0x11 => self.clip = lower_flags.clip,
+                    0x15 => self.status = lower_flags.status,
+                    _ => (),
+                }
+                if !access.discard && dst != 0 {
+                    self.vf[dst] = after;
+                }
+            }
         }
         if hi >> 31 != 0 {
             self.i = lo

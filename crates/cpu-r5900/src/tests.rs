@@ -835,6 +835,14 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
         (0, 0x010108e8, 0x8000033c),
         (0, 0x008108e8, 0x8000033c),
         (0, 0x008108e8, 0x8021133c),
+        (0, 0x000002ff, 0x01e103ff), // LQ at the last quadword
+        (0, 0x000002ff, 0x03e00801), // SQ with upper NOP
+        (0, 0x000002ff, 0x8000033c), // two NOPs
+        (0, 0x800002ff, 0x8000033c), // immediate, not a lower NOP
+        (0, 0x01e108e8, 0x01e203ff), // LQ with active upper
+        (0, 0x01e108e8, 0x01e303ff), // both target VF3
+        (0, 0x01e108e8, 0x81e1037c), // LQI
+        (0, 0x01e108e8, 0x81e00bbf), // SQD
         (512, 0x010108e8, 0x8000033c),
         (0, 0, 0),
     ] {
@@ -843,6 +851,7 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
         for vu in [&mut slow, &mut fast] {
             vu.code[at..at + 24].copy_from_slice(&code.0[..24]);
             vu.vf[1] = [2f32.to_bits(); 4];
+            vu.data[16368..].copy_from_slice(&0x709324095ab32u128.to_le_bytes());
             vu.start(pc);
         }
         for _ in 0..12 {
