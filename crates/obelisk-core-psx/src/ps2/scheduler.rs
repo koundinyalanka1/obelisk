@@ -295,8 +295,28 @@ impl Board {
         if self.regs.blank_ticks != 0 {
             limit = limit.min(self.regs.blank_ticks);
         }
-        if self.gif.can_drain() || self.dmac.active(&self.iop.sif, &self.ipu) {
-            limit = limit.min(2 - (credit & 1));
+        let bus = 2 - (credit & 1);
+        if self.gif.can_drain() {
+            limit = limit.min(bus);
+        } else if self.dmac.active(&self.iop.sif, &self.ipu) {
+            // A VIF1 launch or flush holds the current word until VU1
+            // stops. Combine empty grants only up to the next IOP tick
+            // and only when no other device can release the wait.
+            let until_iop = (8 - credit).min(limit);
+            let local = if until_iop > bus
+                && self.vu1.running
+                && !self.vu0.running
+                && self.kick.is_none()
+                && self.dmac.only_vif1(&self.iop.sif, &self.gif)
+                && self.vif[1].waiting(true, &self.gif)
+                && !self.ipu.irq
+                && !self.iop.sif.reset
+            {
+                self.vu1.local_cycles(&self.vu1_cache, until_iop)
+            } else {
+                0
+            };
+            limit = limit.min(bus.max(local));
         }
         if self.vu0.running || self.vu1.running || self.kick.is_some() {
             limit = limit.min(16);
@@ -620,4 +640,76 @@ fn timer_dividers_preserve_phase_after_short_bus_grants() {
         assert_ne!(b.regs.stat & 512, 0);
         b.regs.stat &= !512;
     }
+}
+
+#[test]
+fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0x14000000);
+    // The zero pairs access only VU-local data. The VIF channel cannot
+    // finish the pending transfer until its microprogram stops.
+    for credit in 0..8 {
+        assert_eq!(b.deadline(1024, credit), 8 - credit);
+    }
+    b.dmac.reg(0xc000, Some(0x104));
+    assert_eq!(b.deadline(1024, 0), 8);
+    assert!(b.iop.sif.to_ee.push(0));
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.iop.sif.to_ee.pop();
+    b.dmac.reg(0xc000, Some(256)); // immediate completion
+    assert_eq!(b.deadline(1024, 1), 1);
+    b.dmac.reg(0xc000, Some(0));
+    b.dmac.reg(0xa000, Some(257));
+    b.gif.mask = true;
+    assert_eq!(b.deadline(1024, 0), 2);
+    for _ in 0..16 {
+        assert!(b.gif.enqueue(0));
+    }
+    assert_eq!(b.deadline(1024, 0), 8);
+    b.gif.mask = false;
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.dmac.reg(0xa000, Some(0));
+    b.gif = Default::default();
+    b.kick = Some(10);
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.kick = None;
+    b.vu1.code[4 * 8 + 7] = 0x40; // E
+    assert_eq!(b.deadline(1024, 0), 4);
+    b.advance(4, false, 0);
+    assert_eq!(b.dmac.reg(0x9000, None), 257);
+    assert_eq!(b.deadline(1024, 4), 2);
+    b.advance(2, false, 0);
+    assert!(!b.vu1.running);
+    assert_eq!(b.dmac.reg(0x9000, None), 1);
+}
+
+#[test]
+fn dma_pointer_loads_retire_in_bursts_but_never_pop_a_fifo() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(9));
+    b.dmac.reg(0x9010, Some(0x80001230));
+    b.dmac.reg(0x9020, Some(2));
+    b.dmac.reg(0x9030, Some(0x80001250));
+    b.dmac.reg(0x9000, Some(0x10000105));
+    b.dmac.reg(0xd010, Some(0x80002220));
+    let mut cpu = Cpu::new(0);
+    cpu.gpr[1] = 0x10009000;
+    cpu.gpr[2] = 0x1000d000;
+    cpu.gpr[3] = 0x10007000;
+    for (index, word) in [0x8c240030u32, 0x8c450010, 0x8c660000]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(b.store(index as u32 * 4, 4, word.into()));
+    }
+    assert_eq!(cpu.run_plain_until_scalar(b, 3), 2);
+    assert_eq!(cpu.pc, 8);
+    assert_eq!(cpu.gpr[4] as u64, 0xffff_ffff_8000_1230);
+    assert_eq!(cpu.gpr[5] as u64, 0xffff_ffff_8000_2220);
+    assert_eq!(b.dmac.reg(0x9030, None), 0x80001230);
 }

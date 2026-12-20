@@ -64,6 +64,11 @@ const BASES: [u32; 10] = [
     0x8000, 0x9000, 0xa000, 0xb000, 0xb400, 0xc000, 0xc400, 0xc800, 0xd000, 0xd400,
 ];
 impl Dmac {
+    #[cfg(feature = "ps2-debug")]
+    pub fn armed_mask(&self) -> u16 {
+        self.armed
+    }
+
     // The two SPR channels use burst mode. Without cycle stealing
     // the DMA master holds the bus until the transfer finishes.
     pub fn spr_burst(&self) -> bool {
@@ -73,10 +78,11 @@ impl Dmac {
         match at {
             0xe000 => Some(self.global[0]),
             0xe010 => Some(self.global[1]),
-            _ => BASES
+            _ if at & 15 == 0 => BASES
                 .iter()
-                .position(|&base| base == at)
-                .map(|n| self.ch[n].regs[0]),
+                .position(|&base| at.wrapping_sub(base) < 0x40)
+                .map(|n| self.channel_read(n, (at - BASES[n]) as usize / 16)),
+            _ => None,
         }
     }
     pub fn active(&self, sif: &super::sif::Sif, ipu: &super::ipu::Ipu) -> bool {
@@ -108,10 +114,22 @@ impl Dmac {
                     }
                     3 if payload => !ipu.output_empty(),
                     4 if payload => !ipu.input_full(),
-                    5 if payload || c.regs[0] & 12 == 4 && !c.end => !sif.to_ee.empty(),
+                    5 => !c.sif_wait(sif),
                     _ => true,
                 }
             })
+    }
+    // The SIF destination can remain armed while it waits for the IOP.
+    // A zero-length completion still needs the next bus grant.
+    pub fn only_vif1(&self, sif: &super::sif::Sif, gif: &super::gif::Gif) -> bool {
+        // PATH3 DMA also sleeps while a full FIFO cannot drain. A
+        // VIF command, XGKICK or EE register write ends this interval.
+        let armed = if gif.full() && !gif.can_drain() {
+            self.armed & !4
+        } else {
+            self.armed
+        };
+        armed == 2 || armed == 0x22 && self.ch[5].sif_wait(sif)
     }
     pub fn irq(&self) -> bool {
         let status = self.global[1];
@@ -156,7 +174,14 @@ impl Dmac {
                 ch.lane = 0;
                 ch.burst = 0
             }
-        } else if i == 3
+            return ch.regs[i];
+        }
+        self.channel_read(n, i)
+    }
+
+    fn channel_read(&self, n: usize, i: usize) -> u32 {
+        let ch = &self.ch[n];
+        if i == 3
             && matches!(n, 1 | 2)
             && self.global[0] >> 2 & 3 == n as u32 + 1
             && ch.regs[0] & 0x10c == 0x104
@@ -172,6 +197,10 @@ impl Dmac {
     }
 }
 impl Channel {
+    fn sif_wait(&self, sif: &super::sif::Sif) -> bool {
+        (self.regs[2] != 0 || self.regs[0] & 12 == 4 && !self.end) && sif.to_ee.empty()
+    }
+
     fn last_tag(&self, dest: bool) -> bool {
         let ctrl = self.regs[0];
         let id = ctrl >> 28 & 7;

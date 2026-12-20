@@ -856,3 +856,38 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
         }
     }
 }
+
+#[test]
+fn vu_lookahead_never_crosses_control_flow_kicks_or_unverified_code() {
+    let mut cache = crate::vu::AccessCache::default();
+    let mut vu = Vu1::default();
+    for (lo, hi) in [
+        (0x800006fc, 0x2ff),      // XGKICK
+        (0x40000000, 0x2ff),      // branch
+        (0x8000033c, 0x400002ff), // E
+        (0x8000033c, 0x1e00030),  // reserved upper
+        (0xfe000000, 0x2ff),      // reserved lower
+    ] {
+        vu.code[..8].copy_from_slice(&program(&[lo, hi]).0[..8]);
+        vu.start(0);
+        let _ = vu.step_cached(&mut cache);
+        assert_eq!(
+            vu.local_cycles(&cache, 8),
+            if lo == 0x40000000 || hi == 0x400002ff {
+                0
+            } else {
+                8
+            }
+        );
+        vu.start(0);
+        assert_eq!(vu.local_cycles(&cache, 8), 0);
+    }
+    // The same bit pattern in an immediate does not kick PATH1.
+    vu.code[..8].copy_from_slice(&program(&[0x800006fc, 0x800002ff]).0[..8]);
+    vu.start(0);
+    assert_eq!(vu.step_cached(&mut cache), Ok(None));
+    vu.start(0);
+    assert_eq!(vu.local_cycles(&cache, 8), 8);
+    vu.code[7] = 0;
+    assert_eq!(vu.local_cycles(&cache, 8), 0);
+}

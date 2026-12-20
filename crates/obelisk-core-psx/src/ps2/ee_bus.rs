@@ -285,6 +285,10 @@ impl Board {
 }
 impl EeBus for Board {
     fn plain(&self, a: u32) -> Option<u32> {
+        // A running microprogram can write data memory on every cycle.
+        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running {
+            return None;
+        }
         Some(u32::from_le_bytes(
             self.memory(a)?.get(..4)?.try_into().ok()?,
         ))
@@ -293,6 +297,14 @@ impl EeBus for Board {
         // Naturally aligned accesses cannot cross either aperture.
         debug_assert_eq!(a as usize & (n - 1), 0);
         matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
+    }
+    fn burst_word(&self, a: u32) -> Option<u32> {
+        // DMA registers change only on a grant or an EE write. Both
+        // terminate the burst, even when an MFIFO wait spans a branch.
+        if (0x10008000..=0x1000e010).contains(&a) {
+            return self.dmac.poll(a & 65535);
+        }
+        None
     }
     fn poll_word(&self, a: u32) -> Option<u32> {
         match a {

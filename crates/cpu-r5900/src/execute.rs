@@ -269,6 +269,12 @@ impl Cpu {
         let p = if BURST {
             let p = self.translate_aligned(addr, store, n)?;
             if !bus.local_ram(p, n as usize) {
+                if op == 35
+                    && let Some(value) = bus.burst_word(p)
+                {
+                    self.write(rt, sx(value));
+                    return Ok(());
+                }
                 return Err(7);
             }
             p

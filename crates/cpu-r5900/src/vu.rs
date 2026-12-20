@@ -22,6 +22,7 @@ struct Access {
     pair: u64,
     lower: u8,
     discard: bool,
+    local: bool,
 }
 
 impl Access {
@@ -31,8 +32,24 @@ impl Access {
         // disjoint masks. Other lower effects (e.g. address updates) remain.
         let discard = upper.0 != 0 && upper.0 == lower.0;
         let write = fields(upper.0, upper.1) | if discard { 0 } else { fields(lower.0, lower.1) };
+        // Only known straight-line pairs can extend a VIF wait. Exclude
+        // E, branches, XGKICK and reserved encodings even in a delay slot.
+        let hi = (pair >> 32) as u32;
+        let lo = pair as u32;
+        let local = hi & (1 << 30) == 0
+            && (hi & 63 < 48 || hi & 63 >= 60 && special(hi) < 48)
+            && (hi >> 31 != 0
+                || match lo >> 25 {
+                    0 | 1 | 4 | 5 | 8 | 9 | 0x10..=0x18 | 0x1a..=0x1c => true,
+                    0x40 if lo & 63 >= 60 => {
+                        matches!(special(lo), 0x30 | 0x31 | 0x34..=0x43 | 0x64 | 0x68 | 0x69)
+                    }
+                    0x40 => matches!(lo & 63, 0x30..=0x32 | 0x34 | 0x35),
+                    _ => false,
+                });
         Self {
             read,
+            local,
             write: write & !15,
             pair,
             lower: lower.0 as u8,
@@ -517,6 +534,26 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// Returns an XGKICK data address to the board, which owns GIF arbitration.
     pub fn step_scalar(&mut self) -> Result<Option<u16>, u8> {
         self.step_pair(|_, pair| Access::decode(pair))
+    }
+
+    /// Cycles during which this running microprogram cannot release
+    /// a waiting VIF or initiate a GIF transfer. A data hazard can only
+    /// lengthen the interval. Code must stay unchanged during the grant.
+    pub fn local_cycles(&self, cache: &AccessCache, limit: u32) -> u32 {
+        if !self.running || self.end || self.branch.is_some() {
+            return 0;
+        }
+        let pairs = self.code.as_chunks::<8>().0;
+        let index = self.pc as usize % pairs.len();
+        let mut n = 0;
+        for pair in pairs[index..].iter().take(limit as usize) {
+            let entry = &cache.0[(index + n) % 512];
+            if !entry.local || entry.pair != u64::from_le_bytes(*pair) {
+                break;
+            }
+            n += 1;
+        }
+        n as u32
     }
 
     /// Issue one cycle with cached register masks. Pipeline contents,

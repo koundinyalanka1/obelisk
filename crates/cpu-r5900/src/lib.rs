@@ -33,6 +33,12 @@ pub trait EeBus {
     fn poll_word(&self, address: u32) -> Option<u32> {
         self.plain(address)
     }
+    /// An aligned register read that can retire in a plain burst. The
+    /// value must be stable until the scheduler deadline and the read
+    /// must not acknowledge a device or advance a FIFO.
+    fn burst_word(&self, _address: u32) -> Option<u32> {
+        None
+    }
     fn yield_requested(&self) -> bool {
         false
     }
