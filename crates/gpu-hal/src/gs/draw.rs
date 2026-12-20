@@ -175,7 +175,7 @@ impl Axis {
 }
 
 impl Raster {
-    // A covered 8x8 PSMCT32 block is contiguous in VRAM. With an
+    // A block is 256 contiguous bytes for both color and depth. With an
     // invariant source and mask, the intra-block write order is immaterial.
     fn masked_blocks(
         &mut self,
@@ -185,16 +185,27 @@ impl Raster {
         color: u32,
         mask: u32,
     ) {
-        debug_assert_eq!(fb.format, 0);
-        debug_assert_eq!((xs.start | xs.end | ys.start | ys.end) & 7, 0);
+        let (width, color, mask) = match fb.bits() {
+            16 => (16, (color & 65535) * 65537, (mask & 65535) * 65537),
+            24 => (8, color, mask | 0xff000000),
+            _ => (8, color, mask),
+        };
+        debug_assert_eq!((xs.start | xs.end) & (width - 1), 0);
+        debug_assert_eq!((ys.start | ys.end) & 7, 0);
         let color = color & !mask;
         for y in ys.step_by(8) {
-            for x in xs.clone().step_by(8) {
+            for x in xs.clone().step_by(width as usize) {
                 let (word, _, _) = fb.address(x as usize, y as usize);
+                debug_assert_eq!(word & 63, 0);
                 self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
                 let block = &mut self.vram.as_mut_slice()[word * 4..][..256];
-                for dst in block.as_chunks_mut::<4>().0 {
-                    *dst = (u32::from_le_bytes(*dst) & mask | color).to_le_bytes();
+                let words = block.as_chunks_mut::<4>().0;
+                if mask == 0 {
+                    words.fill(color.to_le_bytes());
+                } else {
+                    for dst in words {
+                        *dst = (u32::from_le_bytes(*dst) & mask | color).to_le_bytes();
+                    }
                 }
             }
         }
@@ -296,7 +307,10 @@ impl Raster {
                 {
                     return;
                 }
-                if kind == 6 && prim & (16 | 32) == 0 && self.fill_sprite(b, xs.clone(), ys.clone())
+                if kind == 6
+                    && prim & (16 | 32) == 0
+                    && (self.clear_blocks(b, xs.clone(), ys.clone())
+                        || self.fill_sprite(b, xs.clone(), ys.clone()))
                 {
                     return;
                 }
@@ -341,6 +355,101 @@ impl Raster {
     // Resolve constant color, alpha and depth decisions once per clear.
     // Write in pixel order because the two surfaces can alias, including
     // a 24-bit depth target sharing a word with a high-byte texture.
+    fn clear_blocks(
+        &mut self,
+        b: Vertex,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+    ) -> bool {
+        if (xs.start | xs.end | ys.start | ys.end) & 7 != 0 || self.regs[0x22] & 2 != 0 {
+            return false;
+        }
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let test = self.regs[0x47 + ctx];
+        if test & 0x4000 != 0 || test & 65536 != 0 && test >> 17 & 3 != 1 {
+            return false;
+        }
+        let frame = self.regs[0x4c + ctx];
+        let zbuf = self.regs[0x4e + ctx];
+        let fb = Surface::frame(frame);
+        let zb = Surface {
+            base: (zbuf as usize & 511) * 32,
+            width: fb.width,
+            format: 0x30 | ((zbuf >> 24) as u8 & 15),
+        };
+        let mut write_z = test & 65536 != 0 && zbuf >> 32 & 1 == 0;
+        let mut mask = (frame >> 32) as u32;
+        if !alpha_pass(test, b.rgba) {
+            match test >> 12 & 3 {
+                0 => return true,
+                1 => write_z = false,
+                2 => mask = u32::MAX,
+                _ => {
+                    mask |= 0xff000000;
+                    write_z = false;
+                }
+            }
+        }
+        let write_color = mask != u32::MAX;
+        let aligned = |s: Surface| s.bits() != 16 || (xs.start | xs.end) & 15 == 0;
+        if write_color && (!matches!(fb.format, 0 | 1 | 2 | 10) || !aligned(fb))
+            || write_z && (!matches!(zb.format, 48 | 49 | 50 | 58) || !aligned(zb))
+        {
+            return false;
+        }
+        if write_color && write_z {
+            // Reorder color and depth writes only on separate page ranges.
+            let end = |s: Surface| {
+                let height = if s.bits() == 16 { 64 } else { 32 };
+                s.base / 32 + (ys.end as usize).div_ceil(height) * s.width
+            };
+            if xs.end as usize > fb.width * 64
+                || end(fb).max(end(zb)) > 512
+                || end(fb) > zb.base / 32 && end(zb) > fb.base / 32
+            {
+                return false;
+            }
+        }
+        if write_color {
+            if fb.bits() == 16 && self.regs[0x45] & 1 != 0 {
+                return false;
+            }
+            let mut color = b.rgba;
+            if prim & 64 != 0 && (self.regs[0x49] & 1 == 0 || color >> 31 != 0) {
+                let alpha = self.regs[0x42 + ctx];
+                let factor = match alpha >> 4 & 3 {
+                    0 => color >> 24,
+                    1 => 256, // destination alpha is unknown
+                    _ => (alpha >> 32) as u8 as u32,
+                };
+                // Reduce (A-B)*C/128+D only for an exact zero or identity.
+                let selected = if alpha & 3 == alpha >> 2 & 3 || factor == 0 {
+                    alpha >> 6 & 3
+                } else if factor == 128 && alpha >> 2 & 3 == alpha >> 6 & 3 {
+                    alpha & 3
+                } else {
+                    return false;
+                };
+                match selected {
+                    0 => (),
+                    1 => mask |= 0xffffff,
+                    _ => color &= 0xff000000,
+                }
+            }
+            color |= (self.regs[0x4a + ctx] as u32 & 1) << 31;
+            if fb.bits() == 16 {
+                color = pack16(color);
+                mask = pack16(mask);
+            }
+            self.masked_blocks(fb, xs.clone(), ys.clone(), color, mask);
+        }
+        if write_z {
+            self.masked_blocks(zb, xs, ys, b.z, 0);
+        }
+        true
+    }
+
     fn fill_sprite(
         &mut self,
         b: Vertex,
@@ -820,6 +929,65 @@ impl Raster {
         }
         self.raw_write(fb, x, y, src & !mask | old & mask)
     }
+}
+
+#[test]
+fn complete_color_and_depth_blocks_match_individual_writes() {
+    let mut fast = super::Reference::new().unwrap();
+    let mut slow = super::Reference::new().unwrap();
+    let a = fast.raster.as_mut().unwrap();
+    let b = slow.raster.as_mut().unwrap();
+    for r in [&mut *a, &mut *b] {
+        for (i, byte) in r.vram.as_mut_slice().iter_mut().enumerate() {
+            *byte = (i ^ (i >> 9)) as u8;
+        }
+        r.regs[0x1a] = 1;
+        r.regs[0] = 0x46;
+        r.regs[0x40] = 127 << 16 | 95 << 48;
+        r.regs[0x4a] = 1;
+    }
+    let v = Vertex {
+        z: 0xff123456,
+        rgba: 0x8045d1bc,
+        ..Vertex::default()
+    };
+    for fmt in [0, 1, 2, 10] {
+        for (alpha, test, mask) in [
+            (0x44, 0x30000, 0),
+            (0x8000000064, 0x3000b, 0x8028f038),
+            (0x60, 0x31001, 0x40208010),
+            (0xaa, 0x33001, 0),
+            (0x54, 0x32001, 0),
+            (0x44, 0x30000, 0xffffffff),
+            (0x44, 0x30001, 0),
+        ] {
+            for r in [&mut *a, &mut *b] {
+                r.dirty.0.fill(0);
+                r.regs[0x4c] = 2 << 16 | fmt << 24 | mask << 32;
+                r.regs[0x4e] = 100 | fmt << 24;
+                r.regs[0x42] = alpha;
+                r.regs[0x47] = test;
+            }
+            assert!(a.clear_blocks(v, 16..112, 8..88));
+            for y in 8..88 {
+                for x in 16..112 {
+                    b.pixel(x, y, v);
+                }
+            }
+            assert_eq!(a.dirty.0, b.dirty.0);
+            assert!(
+                a.vram.as_slice() == b.vram.as_slice(),
+                "{fmt} {alpha:x} {test:x}"
+            );
+        }
+    }
+    a.regs[0x47] = 0x30000;
+    a.regs[0x4e] = 0;
+    assert!(!a.clear_blocks(v, 0..128, 0..64)); // shared pages
+    a.regs[0x4e] = 100;
+    assert!(!a.clear_blocks(v, 8..128, 0..64)); // half a 16-bit block
+    a.regs[0x45] = 1;
+    assert!(!a.clear_blocks(v, 0..128, 0..64)); // per-pixel dither
 }
 
 #[test]
