@@ -81,6 +81,23 @@ On 20 December 2026 the headless probe replayed 40 fields of scripted gameplay p
 
 All eight pixel and stereo fingerprints matched the host for both builds. The host also produced identical saved states across the queue change after eight fields per scene. The phone missed at least 32 of 40 native field deadlines in every scene. These short windows cover less than a second of guest time. Interlacing can change a scanout even when the game repeats a frame. The measurements exclude frontend presentation and speaker playback. Sustained real-time play, input latency and continuous audible output remain unverified.
 
+#### PATH3 transfer comparison
+
+The same phone replayed the 40-field windows with both threads restricted to the two performance cores. The comparison alternated which build ran first between games. Both builds used the packed queue. The second build grouped eligible image transfers as in `5dcfaa4`. The affinity setting applies only to this comparison. Each cell represents one run, so small differences may reflect device load.
+
+| Scene | Individual transfers, fields/s | Grouped transfers, fields/s | Grouped p95 ms |
+|---|---:|---:|---:|
+| Dragon Ball Z | 3.72 | 3.77 | 526 |
+| Naruto | 4.23 | 4.29 | 483 |
+| Robot Wars | 1.78 | 2.00 | 525 |
+| Vice City | 2.68 | 2.70 | 480 |
+| San Andreas | 2.38 | 2.35 | 784 |
+| The Simpsons | 1.58 | 1.67 | 700 |
+| Tenchu | 3.82 | 4.04 | 302 |
+| Fullmetal Alchemist 3 | 3.46 | 3.47 | 525 |
+
+Both builds matched the host pixel and stereo fingerprints in all eight scenes. The slowest grouped run took almost 24 seconds for 40 fields of The Simpsons, about 0.67 seconds of guest time.
+
 ## Choose the content file
 
 | Input | Use |
