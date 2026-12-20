@@ -98,6 +98,21 @@ The same phone replayed the 40-field windows with both threads restricted to the
 
 Both builds matched the host pixel and stereo fingerprints in all eight scenes. The slowest grouped run took almost 24 seconds for 40 fields of The Simpsons, about 0.67 seconds of guest time.
 
+#### Local gameplay checkpoint
+
+The same 40-field gameplay windows ran on an Apple M4 Pro at `cb371dd` with the graphics worker and software scanout. These host measurements include the high-byte palette and EE timer changes made after the phone tests. Each scene matched the video and stereo fingerprints from `58b8f6d` and reproduced the saved state after eight fields. The phone measurements above predate both changes.
+
+| Scene | Host fields/s | p95 ms |
+|---|---:|---:|
+| Dragon Ball Z | 17.31 | 116.11 |
+| Naruto | 16.58 | 126.37 |
+| Robot Wars | 7.70 | 137.52 |
+| Vice City | 11.50 | 115.65 |
+| San Andreas | 10.18 | 166.21 |
+| The Simpsons | 6.43 | 174.33 |
+| Tenchu | 16.31 | 62.33 |
+| Fullmetal Alchemist 3 | 14.54 | 109.57 |
+
 ## Choose the content file
 
 | Input | Use |
