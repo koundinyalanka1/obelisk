@@ -502,6 +502,55 @@ fn micro_flag_checks_observe_four_cycles_and_survive_a_state_round_trip() {
 }
 
 #[test]
+fn vector_hazards_stall_both_halves_only_for_pending_components() {
+    use emu_common::state::{State, Stream};
+    let mut vu = Vu0::default();
+    vu.vf[1] = [2f32.to_bits(); 4];
+    vu.vf[3][1] = 3f32.to_bits();
+    let code = program(&[
+        0x8000033c, 0x010108e8, // ADD.x VF3,VF1,VF1
+        0x8000033c, 0x00801928, // ADD.y VF4,VF3,VF0
+        0x10010001, 0x01031968, // IADDIU VI1,VI0,1 and ADD.x VF5,VF3,VF3
+        0x03002800, 0x000002ff, // SQ.x VF5,0(VI0)
+    ]);
+    vu.code[..32].copy_from_slice(&code.0[..32]);
+    vu.start(0);
+    vu.step_scalar().unwrap();
+    vu.step_scalar().unwrap();
+    assert_eq!(vu.vf[4][1], 3f32.to_bits());
+    assert_eq!(vu.pc, 2);
+    let mut bytes = [0; 10000];
+    vu.state(&mut Stream::Write(&mut bytes)).unwrap();
+    let mut loaded = Vu0::default();
+    loaded.state(&mut Stream::Read(&bytes)).unwrap();
+    for v in [&mut vu, &mut loaded] {
+        for _ in 0..2 {
+            v.step_scalar().unwrap();
+            assert_eq!((v.pc, v.vi[1]), (2, 0));
+        }
+        v.step_scalar().unwrap();
+        assert_eq!((v.pc, v.vi[1]), (3, 1));
+        for _ in 0..3 {
+            v.step_scalar().unwrap();
+            assert_eq!((v.pc, v.quad(0)), (3, 0));
+        }
+        v.step_scalar().unwrap();
+        assert_eq!(v.quad(0), 8f32.to_bits() as u128);
+    }
+}
+
+#[test]
+fn upper_write_cancels_paired_lower_result_even_if_the_value_does_not_change() {
+    let mut vu = Vu0::default();
+    vu.vf[2] = [1f32.to_bits(); 4];
+    // ADD.x VF1,VF0,VF0 and MOVE.w VF1,VF2.
+    vu.code[..8].copy_from_slice(&program(&[0x8021133c, 0x01000068]).0[..8]);
+    vu.start(0);
+    vu.step_scalar().unwrap();
+    assert_eq!(vu.vf[1], [0; 4]);
+}
+
+#[test]
 fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
     struct Bus(Vu0, Ram);
     impl EeBus for Bus {

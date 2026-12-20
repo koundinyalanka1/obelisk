@@ -37,6 +37,9 @@ pub struct VuCore<const C: usize, const D: usize> {
     // The lower flag checks see the result from four cycles earlier.
     flag_pipe: [Flags; 3],
     m_bit: bool,
+    // One nibble per VF register. Results issued in the preceding three
+    // cycles are not yet readable. VF00 is never pending.
+    pending: [u128; 3],
 }
 impl<const C: usize, const D: usize> State for VuCore<C, D> {
     fn state(&mut self, s: &mut Stream<'_>) -> StateResult {
@@ -62,7 +65,18 @@ impl<const C: usize, const D: usize> State for VuCore<C, D> {
         self.division.state(s)?;
         if self.running {
             self.flag_pipe.state(s)?;
-            self.m_bit.state(s)?;
+            // Older running snapshots store only M (0 or 1) here.
+            let mut flags = 2 | u8::from(self.m_bit);
+            flags.state(s)?;
+            self.m_bit = flags & 1 != 0;
+            match flags {
+                0 | 1 => self.pending = [0; 3],
+                2 | 3 => self.pending.state(s)?,
+                _ => return Err(InvalidState),
+            }
+            if self.pending.iter().any(|v| v & 15 != 0) {
+                return Err(InvalidState);
+            }
         }
         if self.vi[0] != 0 || self.vf[0] != ZERO {
             return Err(InvalidState);
@@ -98,6 +112,7 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             division: None,
             flag_pipe: [Flags::default(); 3],
             m_bit: false,
+            pending: [0; 3],
         }
     }
 }
@@ -113,6 +128,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     pub fn start(&mut self, pc: u16) {
         // A stopped microprogram has drained the flag pipeline.
         self.flag_pipe = [self.flags(); 3];
+        self.pending = [0; 3];
         self.m_bit = false;
         self.pc = pc;
         self.running = true;
@@ -473,6 +489,8 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let at = self.pc as usize * 8 % C;
         let lo = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap());
         let hi = u32::from_le_bytes(self.code[at + 4..at + 8].try_into().unwrap());
+        let [a, b, c] = self.pending;
+        self.pending = [b, c, 0];
         if let Some((n, q)) = self.division {
             if n <= 1 {
                 self.q = q;
@@ -488,19 +506,28 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 }
             }
         }
+        let (read, upper, lower) = vector_accesses(hi, lo);
+        if read & (a | b | c) != 0 {
+            return Ok(None);
+        }
+        // If both halves write the same register the entire lower result
+        // is discarded, even for disjoint fields. The lower operation can
+        // still have other effects, such as advancing an address register.
+        let discard = upper.0 != 0 && upper.0 == lower.0;
+        self.pending[2] =
+            (fields(upper.0, upper.1) | if discard { 0 } else { fields(lower.0, lower.1) }) & !15;
         self.m_bit = hi & (1 << 29) != 0;
         let branch = self.branch.take();
         self.pc = self.pc.wrapping_add(1);
-        let s = (hi >> 11 & 31) as usize;
-        let t = (hi >> 16 & 31) as usize;
-        let old = (self.vf[s], self.vf[t]);
+        let dst = lower.0 as usize;
+        let old = self.vf[dst];
         let kick = if hi >> 31 == 0 {
             self.lower(lo, visible)?
         } else {
             None
         };
-        let after = (self.vf[s], self.vf[t]);
-        (self.vf[s], self.vf[t]) = old;
+        let after = self.vf[dst];
+        self.vf[dst] = old;
         let lower_flags = self.flags();
         self.upper(hi)?;
         // An explicit flag setter takes priority over the paired upper op.
@@ -511,10 +538,8 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 _ => (),
             }
         }
-        for (r, before, after) in [(s, old.0, after.0), (t, old.1, after.1)] {
-            if self.vf[r] == before {
-                self.vf[r] = after
-            }
+        if !discard && dst != 0 {
+            self.vf[dst] = after;
         }
         if hi >> 31 != 0 {
             self.i = lo
@@ -529,6 +554,71 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         self.end = hi & (1 << 30) != 0;
         Ok(kick)
     }
+}
+
+fn fields(reg: u32, mask: u32) -> u128 {
+    (mask as u128) << (reg * 4)
+}
+
+// Both halves issue together. ACC and the special registers do not
+// interlock. Broadcasts read one component regardless of the write mask.
+fn vector_accesses(hi: u32, lo: u32) -> (u128, (u32, u32), (u32, u32)) {
+    let lanes = hi >> 21 & 15;
+    let s = hi >> 11 & 31;
+    let t = hi >> 16 & 31;
+    let op = hi & 63;
+    let mut dst = hi >> 6 & 31;
+    let f = if op >= 60 {
+        dst = 0;
+        special(hi)
+    } else {
+        op
+    };
+    let mut read = match f {
+        0x2f if op >= 60 => 0,
+        0x1f if op >= 60 => fields(s, 14) | fields(t, 1),
+        0x10..=0x17 | 0x1d if op >= 60 => {
+            dst = t;
+            fields(s, lanes)
+        }
+        0..=0x1b => fields(s, lanes) | fields(t, 8 >> (f & 3)),
+        0x1c..=0x27 => fields(s, lanes),
+        0x2e => fields(s, 14) | fields(t, 14),
+        _ => fields(s, lanes) | fields(t, lanes),
+    };
+    let mut target = 0;
+    let mask = lo >> 21 & 15;
+    if hi >> 31 == 0 {
+        let s = lo >> 11 & 31;
+        let t = lo >> 16 & 31;
+        let fs = 8 >> (lo >> 21 & 3);
+        let ft = 8 >> (lo >> 23 & 3);
+        match lo >> 25 {
+            0 => target = t,
+            1 => read |= fields(s, mask),
+            0x40 if lo & 63 >= 60 => match special(lo) {
+                0x30 | 0x31 => {
+                    target = t;
+                    let mask = if special(lo) == 0x31 {
+                        (mask >> 1) | ((mask & 1) << 3)
+                    } else {
+                        mask
+                    };
+                    read |= fields(s, mask);
+                }
+                0x34 | 0x36 | 0x3d | 0x40 | 0x41 | 0x64 => target = t,
+                0x35 | 0x37 => read |= fields(s, mask),
+                0x38 | 0x3a => read |= fields(s, fs) | fields(t, ft),
+                0x39 => read |= fields(t, ft),
+                0x3c | 0x42 | 0x43 | 0x78..=0x7a => read |= fields(s, fs),
+                0x70..=0x73 => read |= fields(s, 14),
+                0x76 => read |= fields(s, 15),
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    (read, (dst, lanes), (target, mask))
 }
 fn special(w: u32) -> u32 {
     (w >> 4 & 0x7c) | (w & 3)
