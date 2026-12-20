@@ -453,6 +453,60 @@ fn threaded_compute_stages_nonoverlapping_field_copies_and_replays_on_readback()
 }
 
 #[test]
+fn blended_sprite_from_lower_pages_matches_scalar_through_a_later_wrap() {
+    let mut gpu = Reference::new().unwrap();
+    gpu.enable_compute();
+    let mut scalar = Reference::new().unwrap();
+    let frame = 511 | (1 << 16) | (0x00ff0000 << 32);
+    let tex = (1 << 14) | (6 << 26) | (5 << 30);
+    let fb = Surface::frame(frame);
+    let src = Surface::texture(tex);
+    for (gs, atst) in [(&mut gpu, 3), (&mut scalar, 11)] {
+        for y in 0..32 {
+            for x in 0..64 {
+                gs.write(src, x, y, 0x7f808040 | (x as u32) << 8 | y as u32);
+                gs.write(fb, x, y, 0x03070810);
+            }
+        }
+        gs.reg(0x40, 63 << 16 | 63 << 48);
+        gs.reg(0x4c, frame);
+        gs.reg(0x4e, 1 << 32);
+        gs.reg(0x4a, 1);
+        gs.reg(0x42, 0x44);
+        // Both ALWAYS and GEQUAL zero pass, but only ALWAYS can be deferred.
+        gs.reg(0x47, 0x30000 | atst);
+        gs.reg(0x14, 32);
+        gs.reg(6, tex);
+        gs.reg(8, 10 | (63 << 14) | (31 << 34));
+        gs.reg(0, 0x156);
+        gs.reg(1, 0x40808080);
+        gs.reg(3, 8 | (8 << 16));
+        gs.reg(5, 0);
+        gs.reg(3, 1032 | (520 << 16));
+        gs.reg(5, 1024 | (512 << 16));
+    }
+    let mut submission = Submission::default();
+    submission.stage(&mut gpu, true, |_, _| {});
+    assert_eq!(submission.grid, [4, 2]);
+    assert_eq!(gpu.raster.as_ref().unwrap().raw_read(fb, 0, 0), 0x03070810);
+    assert_eq!(scalar.read(fb, 0, 0), 0xc0074428);
+    // The next row of pages wraps from page 511 to the texture at page 0.
+    for gs in [&mut gpu, &mut scalar] {
+        gs.reg(0, 6);
+        gs.reg(1, 0);
+        gs.reg(5, 512 << 16);
+        gs.reg(5, 1024 | (1024 << 16));
+    }
+    submission.stage(&mut gpu, true, |_, _| {});
+    assert_eq!(submission.grid, [0; 2]);
+    for y in 0..64 {
+        for x in 0..64 {
+            assert_eq!(gpu.read(fb, x, y), scalar.read(fb, x, y), "{x},{y}");
+        }
+    }
+}
+
+#[test]
 fn compute_rejects_feedback_and_fractional_texture_samples() {
     let mut gs = Reference::new().unwrap();
     gs.enable_compute();

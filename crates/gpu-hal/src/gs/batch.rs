@@ -16,8 +16,8 @@ pub const GS_BUFFER_SIZE: usize = RECORDS + CAPACITY * RECORD_BYTES + 128 * 128 
 pub(super) struct Batch {
     records: Vec<[u32; 16]>,
     base: u64,
-    // Page ranges covering every draw in the batch. Texture reads are
-    // restricted to pages above all writes, including later commands.
+    // Page ranges covering every draw in the batch. Sources below the
+    // framebuffer constrain writes to stop before VRAM wraps at page 512.
     write_end: usize,
     read_start: Option<usize>,
 }
@@ -96,21 +96,20 @@ impl Raster {
         let test = self.regs[0x47 + ctx];
         let tex = self.regs[6 + ctx];
         let src = Surface::texture(tex);
-        if prim & (7 | 16 | 32 | 64 | 128 | 256) != 6 | 16 | 256
+        if prim & (7 | 16 | 32 | 128 | 256) != 6 | 16 | 256
             || (a.x | a.y | b.x | b.y) & 15 != 0
-            || frame >> 32 != 0
             || Surface::frame(frame).format > 1
             || src.format != 0
             || src.base & 31 != 0
-            || self.regs[8 + ctx] & 10 != 0
             || self.regs[0x22] & 2 != 0
-            || self.regs[0x4a + ctx] & 1 != 0
-            || test & 0x4001 != 0
+            || test & 0x4000 != 0
+            || test & 1 != 0 && test & 15 != 3
             || test & 65536 != 0 && (test >> 17 & 3 != 1 || self.regs[0x4e + ctx] >> 32 & 1 == 0)
         {
             return None;
         }
         let mask = match tex >> 34 & 7 {
+            0 if b.rgba & 0xffffff == 0x808080 => 0xffffff,
             1 if b.rgba == 0x80808080 => u32::MAX,
             2 => 0xffffff,
             3 => u32::MAX,
@@ -130,7 +129,16 @@ impl Raster {
             }
             let step = delta / span;
             let end = (start >> 4) + (span / 16 - 1) * step;
-            if end >= 1 << (tex >> (26 + 4 * i) & 15) {
+            let clamp = self.regs[8 + ctx];
+            let (min, max) = match clamp >> (2 * i) & 3 {
+                0 | 1 => (0, (1 << (tex >> (26 + 4 * i) & 15)) - 1),
+                2 => (
+                    (clamp >> (4 + 20 * i)) as i32 & 1023,
+                    (clamp >> (14 + 20 * i)) as i32 & 1023,
+                ),
+                _ => return None,
+            };
+            if start >> 4 < min || end > max {
                 return None;
             }
             if i == 0 && end as usize >= src.width * 64
@@ -159,12 +167,22 @@ impl Raster {
         };
         let x0 = (origin & 65535) as usize;
         let y0 = (origin >> 16) as usize;
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
+        let preserve = (self.regs[0x4c + ctx] >> 32) as u32;
+        let direct = preserve == 0 && prim & 64 == 0 && self.regs[0x4a + ctx] & 1 == 0;
         for y in ys {
             let v = y0 + (y - a.y / 16) as usize * (stride >> 16) as usize;
             for x in xs.clone() {
                 let u = x0 + (x - a.x / 16) as usize * (stride & 65535) as usize;
                 let color = (self.raw_read(src, u, v) & mask) | (b.rgba & !mask);
-                self.raw_write(fb, x as usize, y as usize, color);
+                let (x, y) = (x as usize, y as usize);
+                if direct {
+                    self.raw_write(fb, x, y, color);
+                } else {
+                    let old = self.raw_read(fb, x, y);
+                    self.write_color(x, y, color, old, preserve);
+                }
             }
         }
     }
@@ -245,7 +263,16 @@ impl Raster {
             self.checkpoint();
         }
         let write_end = fb.base / 32 + y1.div_ceil(32) as usize * fb.width;
-        let read_start = copy.map(|r| Surface::texture(r[0] as u64).base / 32);
+        let read_start = copy.map(|r| {
+            let src = Surface::texture(r[0] as u64);
+            let last_row = (r[1] >> 16) + (y1 - 1 - v[0].y as u32 / 16) * (r[2] >> 16);
+            let end = src.base / 32 + (last_row as usize / 32 + 1) * src.width;
+            if end <= fb.base / 32 {
+                512
+            } else {
+                src.base / 32
+            }
+        });
         if self.batch.read_start.is_some_and(|start| write_end > start)
             || read_start.is_some_and(|start| self.batch.write_end.max(write_end) > start)
         {

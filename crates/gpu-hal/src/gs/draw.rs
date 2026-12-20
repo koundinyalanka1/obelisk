@@ -628,7 +628,14 @@ impl Raster {
     }
 
     #[inline(always)]
-    fn write_color(&mut self, x: usize, y: usize, mut src: u32, old: u32, mut mask: u32) {
+    pub(super) fn write_color(
+        &mut self,
+        x: usize,
+        y: usize,
+        mut src: u32,
+        old: u32,
+        mut mask: u32,
+    ) {
         if mask == u32::MAX {
             return;
         }
