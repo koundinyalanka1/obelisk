@@ -317,12 +317,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 continue;
             }
             let a = unpack(s[lane]);
-            let y = match f {
-                0..=0x1b => unpack(b[(f & 3) as usize]),
-                0x1c | 0x20 | 0x21 | 0x24 | 0x25 => unpack(self.q),
-                0x1d..=0x1f | 0x22 | 0x23 | 0x26 | 0x27 => unpack(self.i),
-                _ => unpack(b[lane]),
+            let rhs = match f {
+                0..=0x1b => b[(f & 3) as usize],
+                0x1c | 0x20 | 0x21 | 0x24 | 0x25 => self.q,
+                0x1d..=0x1f | 0x22 | 0x23 | 0x26 | 0x27 => self.i,
+                _ => b[lane],
             };
+            let y = unpack(rhs);
             let old = unpack(self.acc[lane]);
             let value = if op >= 60 && !acc {
                 let scale = (1u32 << [0, 4, 12, 15][(sub & 3) as usize]) as f64;
@@ -331,14 +332,18 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     0x14..=0x17 => (a * scale) as i32 as u32,
                     _ => s[lane] & 0x7fffffff,
                 }
+            } else if matches!(f, 0x10..=0x13 | 0x1d | 0x2b) {
+                // MAX and MINI select an operand. Packing the numeric
+                // result would erase exponent-zero GIF descriptors.
+                if a > y { s[lane] } else { rhs }
+            } else if matches!(f, 0x14..=0x17 | 0x1f | 0x2f) {
+                if a < y { s[lane] } else { rhs }
             } else {
                 let v = match f {
                     0..=3 | 0x20 | 0x22 | 0x28 => a + y,
                     4..=7 | 0x24 | 0x26 | 0x2c => a - y,
                     8..=11 | 0x21 | 0x23 | 0x29 => old + a * y,
                     12..=15 | 0x25 | 0x27 | 0x2d => old - a * y,
-                    0x10..=0x13 | 0x1d | 0x2b => a.max(y),
-                    0x14..=0x17 | 0x1f | 0x2f => a.min(y),
                     0x18..=0x1c | 0x1e | 0x2a => a * y,
                     0x2e => {
                         let p = unpack(s[(lane + 1) % 3]) * unpack(b[(lane + 2) % 3]);
@@ -823,6 +828,30 @@ fn arithmetic(
         packed,
         flags[0] << 3 | flags[1] << 2 | flags[2] << 1 | flags[3],
     ))
+}
+
+#[test]
+fn min_max_preserve_the_selected_bits_and_flags() {
+    let mut vu = Vu0::default();
+    vu.vf[1] = [0x80000000, 0x512a, 0x7f804567, 0xbf800000];
+    vu.vf[2] = [0x00000000, 0x4567, 0x7f800000, 0x80000001];
+    vu.vf[3] = [1, 2, 3, 4];
+    vu.mac = 0x5555;
+    vu.status = 0xaaa;
+    let xyzw = 15 << 21 | 2 << 16 | 1 << 11 | 3 << 6;
+    let yz = 6 << 21 | 1 << 16 | 1 << 11 | 3 << 6;
+    for op in [0x2b, 0x2f] {
+        vu.upper::<true>(yz | op).unwrap();
+        assert_eq!(vu.vf[3], [1, 0x512a, 0x7f804567, 4]);
+    }
+    vu.upper::<false>(xyzw | 0x2b).unwrap();
+    assert_eq!(vu.vf[3], [0, 0x4567, 0x7f804567, 0x80000001]);
+    vu.upper::<true>(xyzw | 0x15).unwrap(); // MINIy
+    assert_eq!(vu.vf[3], [0x4567, 0x4567, 0x4567, 0xbf800000]);
+    vu.i = 0x80000000;
+    vu.upper::<true>(xyzw | 0x1d).unwrap(); // MAXi
+    assert_eq!(vu.vf[3], [vu.i, vu.i, 0x7f804567, vu.i]);
+    assert_eq!((vu.mac, vu.status), (0x5555, 0xaaa));
 }
 
 #[test]

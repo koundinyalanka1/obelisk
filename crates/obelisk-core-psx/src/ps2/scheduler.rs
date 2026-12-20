@@ -480,6 +480,36 @@ fn acknowledging_intc_does_not_retrigger_a_held_gs_finish() {
 }
 
 #[test]
+fn masked_vu_max_copies_packed_gif_registers_through_path1() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // MAX.yz copies NREG and the A+D register descriptor into a tag
+    // that already has EOP and NLOOP. Losing the descriptor turns
+    // the FINISH write into a PRIM write.
+    b.vu1.vf[1] = [0x8001, 0, 0, 0];
+    b.vu1.vf[2] = [0, 1 << 28, 0xe, 0];
+    b.vu1.data[16..32].copy_from_slice(&(0x61u128 << 64).to_le_bytes());
+    let code = [
+        0x8000033cu32,
+        6 << 21 | 2 << 16 | 2 << 11 | 1 << 6 | 0x2b, // MAX.yz vf1, vf2, vf2
+        0x03e00800,
+        0x2ff, // SQ vf1, 0(vi0) after the register stall
+        0x800006fc,
+        0x400002ff, // XGKICK vi0, E
+        0x8000033c,
+        0x2ff,
+    ];
+    for (dst, word) in b.vu1.code.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    b.vu1.start(0);
+    b.advance(10, false, 0);
+    assert_eq!(b.vu1.quad(0), 0xe1000000000008001);
+    assert_eq!(b.kick, None);
+    assert_eq!(b.gs.csr & 2, 2);
+}
+
+#[test]
 fn vu1_runs_during_path1_but_cannot_replace_a_pending_packet() {
     let mut m = Machine::new(None, 0).unwrap();
     let b = &mut m.board;
