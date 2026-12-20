@@ -113,6 +113,9 @@ Each trace is enabled by its own environment variable and prints to standard err
 | `OBELISK_PS2_CSR` | GS CSR and IMR reads and writes with interrupt status. |
 | `OBELISK_PS2_IPU` | IPU register writes with the prior IPU state and the DMA channel 3 and 4 registers. |
 | `OBELISK_PS2_VU` | VIF launches with the microprogram counter, running state, TOP, first data quadword and integer registers. Also reports the instruction pair on a VU1 execution error. |
+| `OBELISK_PS2_MPG` | Microinstruction addresses and pairs after each completed VIF MPG upload, including wrapped writes. |
+| `OBELISK_PS2_XGKICK` | VU1 PC after issue, integer registers, first GIF tag and up to 1,023 following quadwords from that tag at issue time. The VU can change memory before PATH1 reads it. |
+| `OBELISK_PS2_PIXEL` | Decimal framebuffer coordinates `x,y`. For immediate triangles and sprites covering the point, prints vertex and register data with color and depth before and after the draw. Includes suppressed kicks and excludes deferred draws. |
 | `OBELISK_PS2_DRAWS` | Primitive, rectangle, texture, blend and depth settings for draws with a clipped bounding box of at least 8,192 pixels. |
 | `OBELISK_PS2_MEDIA_READS` | Successful disc file reads as `media-read OFFSET LENGTH` in decimal bytes. Includes disc identification and the boot record. Excludes ROM0 and companion files. For a multi-file image the offsets are relative to each file. |
 | `OBELISK_GS_TRACE` | GS texture setup (TEX0) and local memory transfers (TRXDIR). |

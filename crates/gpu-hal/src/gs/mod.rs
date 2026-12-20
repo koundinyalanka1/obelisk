@@ -37,6 +37,8 @@ impl emu_common::state::State for Dirty {
 }
 
 struct Raster {
+    #[cfg(feature = "ps2-debug")]
+    watch: Option<(i32, i32)>,
     batch: batch::Batch,
     dirty: Dirty,
     vram: PageRam<{ 4 << 20 }>,
@@ -92,6 +94,11 @@ impl Reference {
     pub fn new() -> Option<Self> {
         let mut gs = Self {
             raster: Some(Box::new(Raster {
+                #[cfg(feature = "ps2-debug")]
+                watch: std::env::var("OBELISK_PS2_PIXEL").ok().and_then(|s| {
+                    let (x, y) = s.split_once(',')?;
+                    Some((x.parse().ok()?, y.parse().ok()?))
+                }),
                 batch: Default::default(),
                 dirty: Dirty([u64::MAX; 8]),
                 vram: PageRam::new()?,

@@ -411,7 +411,28 @@ impl Board {
             }
             if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
                 match self.vu1.step_cached(&mut self.vu1_cache) {
-                    Ok(Some(addr)) => self.kick = Some(addr),
+                    Ok(Some(addr)) => {
+                        #[cfg(feature = "ps2-debug")]
+                        if super::debug_env("OBELISK_PS2_XGKICK") {
+                            let v = &self.vu1;
+                            let tag = v.quad(addr);
+                            let regs = ((tag >> 60 & 15) as u16).wrapping_sub(1) % 16 + 1;
+                            let loops = tag as u16 & 32767;
+                            let words = match tag >> 58 & 3 {
+                                0 => loops.saturating_mul(regs),
+                                1 => loops.saturating_mul(regs).div_ceil(2),
+                                _ => loops,
+                            };
+                            eprintln!(
+                                "XGKICK next={:03x} addr={addr:04x} tag={tag:032x} vi={:04x?}",
+                                v.pc, v.vi
+                            );
+                            for i in 1..=words.min(1023) {
+                                eprintln!("PATH1 {i:03x} {:032x}", v.quad(addr.wrapping_add(i)));
+                            }
+                        }
+                        self.kick = Some(addr);
+                    }
                     Ok(None) => (),
                     Err(_) => {
                         if super::debug_env("OBELISK_PS2_VU") {

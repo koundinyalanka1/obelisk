@@ -240,12 +240,77 @@ impl Raster {
             }
             _ => self.count = 0,
         }
-        if !kick || self.defer(kind, [a, b, c]) {
+        if kick && self.defer(kind, [a, b, c]) {
             return;
         }
-        self.checkpoint();
-        self.primitive(kind, [a, b, c]);
+        if kick {
+            self.checkpoint();
+        }
+        #[cfg(feature = "ps2-debug")]
+        let report = self
+            .watch
+            .and_then(|pos| self.trace_pixel(pos, kind, [a, b, c], kick));
+        if kick {
+            self.primitive(kind, [a, b, c]);
+        }
+        #[cfg(feature = "ps2-debug")]
+        if let Some(report) = report {
+            report(self);
+        }
     }
+
+    #[cfg(feature = "ps2-debug")]
+    #[cold]
+    fn trace_pixel(
+        &self,
+        (x, y): (i32, i32),
+        kind: u64,
+        [a, b, c]: [Vertex; 3],
+        kick: bool,
+    ) -> Option<impl FnOnce(&Self) + use<>> {
+        if !matches!(kind, 3..=6) {
+            return None;
+        }
+        let last = if kind == 6 { b } else { c };
+        let prim = self.prim();
+        let ctx = (prim >> 9 & 1) as usize;
+        let sc = self.regs[0x40 + ctx];
+        let inside = |p: i32, l: i32, m: i32, r: i32, clip: u64| {
+            (clip as i32 & 2047..=(clip >> 16) as i32 & 2047).contains(&p)
+                && (l.min(m).min(r)..l.max(m).max(r)).contains(&(p * 16))
+        };
+        if !inside(x, a.x, b.x, last.x, sc) || !inside(y, a.y, b.y, last.y, sc >> 32) {
+            return None;
+        }
+        if kind != 6 {
+            let area = edge(a, b, c.x, c.y);
+            if area == 0 || !triangle_span([a, b, c], area, x..x + 1, y).contains(&x) {
+                return None;
+            }
+        }
+        let frame = self.regs[0x4c + ctx];
+        let zbuf = self.regs[0x4e + ctx];
+        let fb = Surface::frame(frame);
+        let zb = Surface {
+            base: (zbuf as usize & 511) * 32,
+            width: fb.width,
+            format: 0x30 | ((zbuf >> 24) as u8 & 15),
+        };
+        let values = move |r: &Self| [fb, zb].map(|s| r.raw_read(s, x as usize, y as usize));
+        let before = values(self);
+        Some(move |r: &Self| {
+            eprintln!(
+                "GS pixel {x},{y} kick={kick} prim={prim:x} frame={frame:x} zbuf={zbuf:x} tex={:x} test={:x} alpha={:x} xyz={:?} rgba={:x} before={before:08x?} after={:08x?}",
+                r.regs[6 + ctx],
+                r.regs[0x47 + ctx],
+                r.regs[0x42 + ctx],
+                [a, b, last].map(|p| (p.x, p.y, p.z)),
+                last.rgba,
+                values(r)
+            );
+        })
+    }
+
     pub(super) fn primitive(&mut self, kind: u64, [a, b, c]: [Vertex; 3]) {
         match kind {
             0 => self.pixel(a.x >> 4, a.y >> 4, a),

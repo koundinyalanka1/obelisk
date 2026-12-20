@@ -120,6 +120,18 @@ impl Vif {
                 0x4a => {
                     let at = (self.addr % C) & !3;
                     v.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    #[cfg(feature = "ps2-debug")]
+                    if self.left == 1 && super::debug_env("OBELISK_PS2_MPG") {
+                        let first = (self.code as usize & 65535) % (C / 8);
+                        let count = ((self.code as usize >> 16).wrapping_sub(1) & 255) + 1;
+                        let pairs = v.code.as_chunks::<8>().0;
+                        eprintln!("MPG bytes={C} first={first:#x} count={count}");
+                        for i in 0..count {
+                            let pc = (first + i) % pairs.len();
+                            let pair = u64::from_le_bytes(pairs[pc]);
+                            eprintln!("MPG {pc:03x} {pair:016x}");
+                        }
+                    }
                     self.addr += 4
                 }
                 0x50 | 0x51 => {
