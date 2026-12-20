@@ -8,6 +8,9 @@ pub(super) struct Profile {
     short: Vec<u64>,
     cycles: u64,
     vu: [u64; 2],
+    vu1_pc: [u64; 2048],
+    upper: [u64; 192],
+    lower: [u64; 257],
 }
 
 impl Profile {
@@ -19,6 +22,9 @@ impl Profile {
             short: vec![0; 1 << 15],
             cycles: 0,
             vu: [0; 2],
+            vu1_pc: [0; 2048],
+            upper: [0; 192],
+            lower: [0; 257],
         }
     }
 
@@ -49,6 +55,30 @@ impl Profile {
         self.vu[0] += u64::from(b.vu0.running) * u64::from(spent);
         self.vu[1] += u64::from(b.vu1.running) * u64::from(spent);
     }
+
+    // Sample at grant boundaries so profiling does not force single steps.
+    // Index both halves of the live pair, including MPG code replacements.
+    pub(super) fn sample_vu(&mut self, b: &Board) {
+        let pc = b.vu1.pc as usize & 2047;
+        let pair = u64::from_le_bytes(b.vu1.code.as_chunks::<8>().0[pc]);
+        let (lo, hi) = (pair as u32, (pair >> 32) as u32);
+        let sub = |w: u32| (w >> 4 & 0x7c | w & 3) as usize;
+        let upper = if hi & 63 >= 60 {
+            64 + sub(hi)
+        } else {
+            (hi & 63) as usize
+        };
+        let lower = if hi >> 31 != 0 {
+            256
+        } else if lo >> 25 == 64 && lo & 63 >= 60 {
+            128 + sub(lo)
+        } else {
+            (lo >> 25) as usize
+        };
+        self.vu1_pc[pc] += 1;
+        self.upper[upper] += 1;
+        self.lower[lower] += 1;
+    }
 }
 
 impl Drop for Profile {
@@ -73,7 +103,13 @@ impl Drop for Profile {
                 key >> 10
             );
         }
-        for (name, entries, shift) in [("pc", self.pcs.as_slice(), 6), ("op", &self.ops[..], 0)] {
+        for (name, entries, shift) in [
+            ("pc", self.pcs.as_slice(), 6),
+            ("op", &self.ops[..], 0),
+            ("vu1_pc", &self.vu1_pc[..], 0),
+            ("vu1_upper", &self.upper[..], 0),
+            ("vu1_lower", &self.lower[..], 0),
+        ] {
             let mut hotspots: Vec<_> = entries
                 .iter()
                 .copied()

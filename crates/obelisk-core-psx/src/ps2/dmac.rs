@@ -278,8 +278,13 @@ impl Board {
         }
         let mask = if self.dmac.spr_burst() { 0x300 } else { 0x3ff };
         for n in channels(self.dmac.armed & mask) {
-            // Avoid copying a stalled VIF channel on every bus tick.
-            if n <= 1 && self.vif_blocked(n) {
+            // A stalled channel cannot use its first grant. In particular
+            // an empty SIF0 destination can stay armed for entire fields.
+            // Keep zero-length completions eligible even with an empty FIFO.
+            if n <= 1 && self.vif_blocked(n)
+                || n == 2 && self.gif.full()
+                || n == 5 && self.dmac.ch[5].sif_wait(&self.iop.sif)
+            {
                 continue;
             }
             let mut ch = self.dmac.ch[n];
@@ -825,6 +830,30 @@ fn masked_vif_interrupts_and_interrupting_marks_allow_following_words() {
     b.vif_word(1, 0x01000203);
     assert_eq!(b.vif[1].regs[4], 0x203);
     assert_eq!(b.regs.stat & 32, 0);
+}
+
+#[test]
+fn sif0_waits_for_each_tag_and_payload_but_completes_empty_transfers() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xc000, Some(256));
+    b.service_dma(2);
+    assert_eq!(b.dmac.armed, 0);
+    b.dmac.reg(0xe010, Some(32));
+    b.dmac.reg(0xc000, Some(260));
+    b.service_dma(64);
+    assert_eq!(b.dmac.armed, 32);
+    assert!(b.iop.sif.to_ee.push(0x00000100_70000001));
+    b.service_dma(64);
+    assert_eq!(b.dmac.reg(0xc020, None), 1);
+    b.service_dma(64);
+    assert_eq!(b.dmac.reg(0xe010, None), 0);
+    assert!(b.iop.sif.to_ee.push(0x123456789));
+    b.service_dma(2);
+    assert_eq!(b.dma_read(0x100), 0x123456789);
+    assert_eq!(b.dmac.armed, 0);
+    assert_eq!(b.dmac.reg(0xe010, None), 32);
 }
 
 #[test]

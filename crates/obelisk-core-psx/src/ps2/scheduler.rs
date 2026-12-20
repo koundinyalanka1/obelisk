@@ -142,6 +142,9 @@ impl Machine {
             #[cfg(feature = "ps2-debug")]
             if let Some(p) = &mut self.profile {
                 p.record(b, budget, spent);
+                if b.vu1.running {
+                    p.sample_vu(b);
+                }
             }
             self.ticks = self.ticks.wrapping_add(spent as u64);
             self.beam += spent as u64 * beam_rate;
