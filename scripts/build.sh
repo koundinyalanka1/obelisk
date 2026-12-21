@@ -39,7 +39,7 @@ Package targets: macos ios ios-simulator tvos android linux-x86_64 linux-aarch64
                  linux-armv7 windows-x86_64 windows-i686
 Target groups:   apple linux windows
 
-See docs/building.md for prerequisites and output locations.
+See docs/README.md#build-the-core for prerequisites and output locations.
 EOF
 }
 
@@ -190,7 +190,7 @@ package_apple() {
 }
 
 package_android() {
-    ndk=$(find_ndk) || die "Android NDK not found: set ANDROID_NDK_HOME (see docs/building.md#platform-packages)"
+    ndk=$(find_ndk) || die "Android NDK not found: set ANDROID_NDK_HOME (see docs/README.md#platform-packages)"
     bin=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -n 1)
     say "Android API $ANDROID_API ($ndk)"
     for abi in arm64-v8a armeabi-v7a x86_64 x86; do
@@ -230,7 +230,7 @@ choose_linker() {
         case $triple in *-linux-gnu*) ZIG_TRIPLE=$triple.2.17 ;; esac
         return
     fi
-    die "no linker for $triple on $HOST_OS: set $key, build natively, or install zig + cargo-zigbuild (see docs/building.md#platform-packages)"
+    die "no linker for $triple on $HOST_OS: set $key, build natively, or install zig + cargo-zigbuild (see docs/README.md#platform-packages)"
 }
 
 package_linux() {

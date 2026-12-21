@@ -49,7 +49,7 @@ def find_ndk():
                       key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.parent.parent.name)]) if sdk else []
         if ndks:
             return ndks[-1].parent.parent.parent
-    raise SystemExit("Android NDK not found: set ANDROID_NDK_HOME (see docs/building.md#platform-packages)")
+    raise SystemExit("Android NDK not found: set ANDROID_NDK_HOME (see docs/README.md#platform-packages)")
 
 
 class IosSimulator:

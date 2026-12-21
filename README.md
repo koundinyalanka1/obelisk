@@ -1,41 +1,44 @@
 # Obelisk
 
-Obelisk is a Rust Libretro core for PlayStation emulation. It builds one shared library, `obelisk_psx_libretro`, that a frontend loads through the standard C interface. The CPU interpreter runs without a JIT.
+Obelisk runs PlayStation and PlayStation 2 software in a single Rust
+[Libretro core](crates/obelisk-core-psx/src/lib.rs). A frontend supplies the
+display, audio queue, controllers and storage. Both CPU interpreters run
+without a JIT.
 
-**PlayStation 1** is the primary target. The core runs standalone PS-X executables and boots discs through compatible firmware. It supports digital and DualShock input, memory cards, save states, disc swapping, and stereo audio. Game compatibility is still in development.
+| | PlayStation | PlayStation 2 |
+|---|---|---|
+| Start without firmware | Standalone PS-X EXE | Standalone EE ELF, including [Afterglow](examples/ps2/afterglow.c) |
+| Start from disc | Recognized 512 KiB BIOS | Compatible 4 MiB ROM0, optional 1 KiB settings file |
+| Graphics | Vulkan or the RetroPal Metal interface on iOS | Same interfaces, plus XRGB8888 software output |
+| Audio and saves | 44.1 kHz stereo, 128 KiB card | 48 kHz stereo, 8 MiB card |
+| Status | Primary platform. Compatibility varies by title. | Experimental. All eight test discs reached interactive scenes. None sustained real time across the measured gameplay runs. |
 
-**PlayStation 2** support is experimental. You can play [Afterglow](docs/building.md#playable-ps2-example), an original homebrew driving game, as a standalone ELF or from a small test disc. The tested US and European ROM0 images reach the firmware menu. All eight [tested PS2 disc images](docs/firmware.md#retail-disc-tests) reached game output through the firmware. Disc boots use a graphics worker when available. Metal and Vulkan can draw simple geometry and copy eligible video fields. Scripted input reached gameplay in all eight titles, including driving in Grand Theft Auto Vice City and a split-screen Versus match in Tenchu. Tenchu story mode still stalls in a forest scene. Games can still stall, show missing graphics or go silent. The reference interpreter runs below real time. See the [PS2 execution path and limitations](docs/architecture.md#experimental-ps2-execution).
+## Get started
 
-## Build
+1. [Install the build tools](docs/README.md#build-the-core) and run
+   `./scripts/build.sh` from the checkout.
+2. Load `obelisk_psx_libretro` from `target/release/` in a compatible frontend.
+3. Open an executable, or [configure firmware](docs/README.md#firmware-and-settings)
+   and select a disc. Choose the CUE for a multi-track rip.
+4. For analog input, select **DualShock** on the port and **analog** for
+   its power-on mode. Reload the content after changing core options.
 
-Install stable Rust, Python 3.9 or newer, a native linker, `glslc`, `spirv-val` and `spirv-cross`. The [build guide](docs/building.md) covers platform prerequisites, offline use, packaging and tests.
+For a playable example without a console dump, use Zig 0.14.1 to run
+`./examples/ps2/build.sh` and open `target/ps2-examples/afterglow.elf`.
+Press Start, change lanes with the D-pad and boost with Cross.
 
-```sh
-./scripts/build.sh
-```
+## Handbook
 
-Load the library from `target/release/` in a compatible frontend. Both consoles use Vulkan on desktop and Android and the RetroPal Metal texture interface on iOS. PS2 also accepts software XRGB8888 output. The frontend owns the window, input devices, audio playback and storage.
+The [combined PS1 and PS2 handbook](docs/README.md) covers
+[media and controls](docs/README.md#choose-what-to-open),
+[saves](docs/README.md#save-progress-and-restore-states),
+[the two machines](docs/README.md#one-field-through-the-core),
+[building and testing](docs/README.md#build-the-core),
+[replay measurements](docs/README.md#measure-a-gameplay-replay)
+and [current results](docs/README.md#compatibility-and-measurements).
 
-## Start a game
+Run `./scripts/build.sh check` for the host verification suite. It uses
+generated programs, synthetic media and public test vectors. Keep private
+discs, firmware, cards and memory captures outside the checkout.
 
-1. Put compatible firmware in the frontend's system directory.
-2. Select the Obelisk core and open the disc. For a multi-track rip, select the CUE sheet so the core can locate every track.
-3. Choose a display filter in the core options and reload the game to apply it. Native is the default.
-
-To open the PS2 firmware menu, set **Console for no-content launch** to **ps2** and start the core without content. The default remains **ps1**.
-
-For a standalone PS2 homebrew executable, open the `.elf` directly. This path needs no firmware and supports a limited set of kernel calls.
-
-The [firmware and media guide](docs/firmware.md) lists recognized firmware, file formats and core options. The [architecture guide](docs/architecture.md) follows a field from input through CPU execution to video and audio delivery.
-
-## Development
-
-```sh
-./scripts/build.sh test
-./scripts/build.sh check
-./scripts/clean.sh
-```
-
-The tests use synthetic programs and verified public hardware vectors. No retail games, firmware images, captured play sessions or compiled libraries are distributed here.
-
-Obelisk is licensed under [Apache 2.0](LICENSE).
+Licensed under [Apache 2.0](LICENSE).

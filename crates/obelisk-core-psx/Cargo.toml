@@ -20,7 +20,7 @@ gpu-timing = ["gpu-hal/gpu-timing"]
 reference = ["gpu-hal/reference"]
 diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
 # PS2 traces, IOP breakpoints and bring-up snapshots, all opt-in through
-# OBELISK_PS2_* variables; see docs/building.md#ps2-debug-build. Off in release cores.
+# OBELISK_PS2_* variables; see docs/README.md#ps2-debug-build. Off in release cores.
 ps2-debug = ["gpu-hal/ps2-debug", "audio-spu/ps2-debug", "cpu-r5900/ps2-debug"]
 
 [dependencies]

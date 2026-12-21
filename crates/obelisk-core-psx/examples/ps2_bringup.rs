@@ -124,7 +124,7 @@ fn main() -> Result<(), String> {
     }
     let mut buttons = 0;
     // The `ps2-debug` feature enables the hooks below and the core's
-    // traces. See docs/building.md#ps2-debug-build.
+    // traces. See docs/README.md#ps2-debug-build.
     let mut prev_sectors = 0;
     #[cfg(feature = "ps2-debug")]
     let first = env::var("OBELISK_PS2_LOAD").map_or(0, |spec| {

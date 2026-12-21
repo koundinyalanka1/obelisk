@@ -1,5 +1,5 @@
 //! Read a 512 KiB firmware ROM through the frontend VFS and identify it by SHA-1.
-//! The session chooses a matching image as described in docs/firmware.md.
+//! The session chooses a matching image as described in docs/README.md#firmware-and-settings.
 
 use obelisk_media::{MediaError, ReadAt};
 

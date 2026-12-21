@@ -37,7 +37,7 @@ def tool(name):
             for candidate in sorted(base.glob(f"{sub}/{name}"), reverse=True):
                 if candidate.is_file() and os.access(candidate, os.X_OK):
                     return str(candidate)
-    raise SystemExit(f"Missing {name}. See docs/building.md for shader tools.")
+    raise SystemExit(f"Missing {name}. See docs/README.md#build-the-core for shader tools.")
 
 
 def check_layout(cross, spv):
