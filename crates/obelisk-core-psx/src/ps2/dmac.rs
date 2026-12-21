@@ -162,9 +162,9 @@ impl Dmac {
         }
         Some((addr & !15, n))
     }
-    // The FIFO drains and refills at the same rate during linear image
-    // uploads. Stay before QWC completion, tags and any address wrap.
-    pub fn image_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<u32> {
+    // The FIFO drains and refills at the same rate during linear PATH3
+    // transfers. Stay before QWC completion, tags and any address wrap.
+    pub fn path3_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<u32> {
         if self.global[0] & 1 == 0
             || self.enable & 65536 != 0
             || self.global[0] >> 2 & 3 == 3
@@ -322,10 +322,10 @@ impl Board {
         };
         data[..16].copy_from_slice(&v.to_le_bytes())
     }
-    // No other channel can advance before this image grant expires.
+    // No other channel can advance before this PATH3 grant expires.
     // Even a one-word FIFO must drain before each corresponding refill.
-    pub fn stream_image(&mut self, grants: u32) {
-        debug_assert!(grants <= 4 && self.gif.image_stream());
+    pub fn stream_path3(&mut self, grants: u32) {
+        debug_assert!(grants <= 4 && self.gif.path3_stream());
         let addr = self.dmac.ch[2].regs[1];
         for i in 0..grants {
             self.gif.drain_one(&mut self.gs);
@@ -337,12 +337,22 @@ impl Board {
         self.dmac.ch[2].regs[2] -= grants;
     }
 
+    pub fn vif_grants(&self, src: u32, count: u32) -> u32 {
+        let vif = &self.vif[1];
+        if vif.direct() {
+            // The grant protects this RAM range from EE stores until
+            // the exact words inspected here have reached PATH2.
+            vif.direct_grants(&self.gif, count, |i| self.dma_read(src + 16 * i))
+        } else {
+            count.min(vif.payload_grants())
+        }
+    }
     pub fn stream_vif(&mut self, grants: u32) {
-        debug_assert!(grants <= 4 && grants <= self.vif[1].payload_grants());
         let addr = self.dmac.ch[1].regs[1];
+        debug_assert!(grants <= 4 && self.vif_grants(addr, grants) == grants);
         for i in 0..grants {
             let data = self.dma_read(addr + 16 * i);
-            self.vif[1].payload(&mut self.vu1, data);
+            self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, data);
         }
         self.dmac.ch[1].regs[1] += grants * 16;
         self.dmac.ch[1].regs[2] -= grants;

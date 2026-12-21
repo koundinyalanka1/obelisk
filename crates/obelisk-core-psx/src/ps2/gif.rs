@@ -49,25 +49,49 @@ impl Gif {
     pub fn can_drain(&self) -> bool {
         self.fifo.len != 0 && self.ready(3)
     }
-    // The next four half-rate transfers must keep the same path and
-    // never reach a new GIF tag or an address/data register write.
-    pub fn image_stream(&self) -> bool {
-        self.path == 3 && self.fifo.len != 0 && self.tag >> 59 & 1 != 0 && self.left > 4
-    }
-    // Keep PATH1 ownership until after this grant. Packed A+D can
-    // write SIGNAL or FINISH, both of which can interrupt the EE.
-    pub fn path1_local(&self, ticks: u32) -> bool {
-        self.path == 1
-            && !self.stopped
-            && self.left > ticks
-            && match self.tag >> 58 & 3 {
-                0 => {
-                    let n = self.nreg();
-                    self.index < n && (0..n).all(|i| self.tag >> (64 + 4 * i) & 15 != 14)
-                }
-                1 => self.left > 2 * ticks,
-                _ => false,
+    // Stay within one GIF tag. A packed A+D write can change CSR
+    // or SIGLBLID synchronously, even if no GS interrupt is enabled.
+    pub fn local_words(&self, path: u8, limit: u32, address: impl Fn(u32) -> Option<u8>) -> u32 {
+        if self.path != path || self.stopped {
+            return 0;
+        }
+        let mode = self.tag >> 58 & 3;
+        // REGLIST consumes two 64-bit register values per quadword.
+        let remaining = self.left.saturating_sub(1);
+        let count = limit.min(if mode == 1 { remaining / 2 } else { remaining });
+        if mode == 0 {
+            let n = self.nreg();
+            let mut index = self.index;
+            if index >= n {
+                return 0;
             }
+            for i in 0..count {
+                if self.tag >> (64 + 4 * index) & 15 == 14
+                    && matches!(address(i), None | Some(0x60..=0x62))
+                {
+                    return i;
+                }
+                index = if index + 1 == n { 0 } else { index + 1 };
+            }
+        }
+        count
+    }
+    pub fn path3_stream(&self) -> bool {
+        self.fifo.len != 0
+            && self.local_words(3, 4, |i| {
+                // A short FIFO can refill from DMA during this grant.
+                // Defer unknown A+D writes to a single transfer.
+                if i >= u32::from(self.fifo.len) {
+                    return None;
+                }
+                let slot = (self.fifo.head as usize + i as usize) & 15;
+                Some((self.fifo.data[slot] >> 64) as u8 & 127)
+            }) == 4
+    }
+    pub fn path1_local(&self, ticks: u32) -> bool {
+        // A running microprogram may replace PATH1 data until the
+        // instant it is read. Treat every packed A+D as a boundary.
+        self.tag >> 59 & 1 == 0 && self.local_words(1, ticks, |_| None) == ticks
     }
     pub fn flush_pending(&self, all: bool) -> bool {
         // Masked data in the FIFO cannot request PATH3 until unmasked.

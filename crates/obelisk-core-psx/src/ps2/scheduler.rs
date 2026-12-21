@@ -352,19 +352,19 @@ impl Board {
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
         self.regs.stat |= 1 << 3;
     }
-    // During a PATH3 image transfer, the FIFO can keep its occupancy
+    // During a PATH3 transfer, the FIFO can keep its occupancy
     // through four consecutive bus grants. A pending XGKICK cannot take
     // PATH1 here. Stop before a running VU can end or issue another kick.
-    fn image_grant(&mut self, bus: u32, mut limit: u32) -> u32 {
+    fn path3_grant(&mut self, bus: u32, mut limit: u32) -> u32 {
         if limit <= bus
-            || !self.gif.image_stream()
+            || !self.gif.path3_stream()
             || self.vu0.running
             || self.ipu.irq
             || self.iop.sif.reset
         {
             return bus;
         }
-        let Some(src) = self.dmac.image_source(&self.iop.sif, self.vif_blocked(1)) else {
+        let Some(src) = self.dmac.path3_source(&self.iop.sif, self.vif_blocked(1)) else {
             return bus;
         };
         if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
@@ -394,7 +394,7 @@ impl Board {
         }
         let bus = 2 - (credit & 1);
         if self.gif.can_drain() {
-            limit = limit.min(self.image_grant(bus, (8 - credit).min(limit)));
+            limit = limit.min(self.path3_grant(bus, (8 - credit).min(limit)));
         } else if self.dmac.active(&self.iop.sif, &self.ipu) {
             // Combine VIF1 grants only while no other device can
             // release a wait or observe intermediate results.
@@ -445,7 +445,7 @@ impl Board {
             {
                 // Stay inside one packet, before completion or the next
                 // IOP tick. No microprogram can see intermediate writes.
-                let grants = count.min(self.vif[1].payload_grants());
+                let grants = self.vif_grants(src, count);
                 if grants >= 2 {
                     self.stream = Some(DmaStream::Vif1(src));
                     until_iop.min(grants * 2 - (credit & 1))
@@ -594,7 +594,7 @@ impl Board {
         }
         let dma_ticks = (ticks + dma_phase) & !1;
         match self.stream.take() {
-            Some(DmaStream::Path3(_)) if dma_ticks >= 4 => self.stream_image(dma_ticks / 2),
+            Some(DmaStream::Path3(_)) if dma_ticks >= 4 => self.stream_path3(dma_ticks / 2),
             Some(DmaStream::Vif1(_)) if dma_ticks >= 4 => self.stream_vif(dma_ticks / 2),
             _ if dma_ticks != 0 => {
                 self.gif.drain_one(&mut self.gs);
@@ -1358,5 +1358,125 @@ fn path1_grants_end_before_address_data_registers_and_eop() {
         let tag = (reg as u128) << 64 | 1 << 60 | (mode as u128) << 58 | 0x8000 | count as u128;
         assert!(!b.gif.push(&mut b.gs, 1, tag));
         assert_eq!(b.deadline(1024, 0), ticks);
+    }
+}
+
+#[test]
+fn direct_images_preserve_partial_words_and_the_dma_phase() {
+    use cpu_r5900::EeBus;
+    use emu_common::state::{State, Stream};
+    for prefix in 0..4 {
+        for phase in [0, 1] {
+            let run = |single: bool| {
+                let mut m = Machine::new(None, 0).unwrap();
+                let b = &mut m.board;
+                b.gs.reg(0x50, 1 << 48);
+                b.gs.reg(0x52, 16 | 1 << 32);
+                b.gs.reg(0x53, 0);
+                assert!(!b.gif.push(&mut b.gs, 2, 2 << 58 | 0x8005));
+                b.vif_word(1, 0x50000008 | phase << 24);
+                for w in 0..prefix {
+                    b.vif_word(1, 0x1000 + w);
+                }
+                for w in 0..16 {
+                    assert!(b.store(0x80 + w * 4, 4, u128::from(0x1000 + prefix + w)));
+                }
+                b.dmac.reg(0xe000, Some(1));
+                b.dmac.reg(0x9010, Some(0x80));
+                b.dmac.reg(0x9020, Some(8));
+                b.dmac.reg(0x9000, Some(257));
+                let ticks = 8 - phase;
+                if single {
+                    for i in 0..ticks {
+                        b.advance(1, false, (i + phase) & 1);
+                    }
+                } else {
+                    assert_eq!(b.deadline(1024, phase), ticks);
+                    assert!(!b.local_ram(0xb0, 16));
+                    assert_eq!(b.burst_word(0x10009010), None);
+                    b.advance(ticks, false, phase);
+                }
+                assert_eq!(b.dmac.reg(0x9020, None), 4);
+                assert_eq!(b.deadline(1024, 0), 2); // next word is EOP
+                b.gs.reg(0x50, 1 << 16);
+                b.gs.reg(0x53, 1);
+                for i in 0..8u64 {
+                    let lo = 0x1000 + 2 * i;
+                    assert_eq!(b.gs.download(), lo | (lo + 1) << 32);
+                }
+                let mut state = [0; 512];
+                let mut out = Stream::Write(&mut state);
+                b.vif[1].state(&mut out).unwrap();
+                b.gif.state(&mut out).unwrap();
+                state
+            };
+            assert_eq!(run(false), run(true));
+        }
+    }
+}
+
+#[test]
+fn packed_direct_stops_before_signal_finish_and_label() {
+    use cpu_r5900::EeBus;
+    for prefix in 0..4 {
+        for id in 0x60..=0x62 {
+            let mut m = Machine::new(None, 0).unwrap();
+            let b = &mut m.board;
+            assert!(!b.gif.push(&mut b.gs, 2, 14 << 64 | 1 << 60 | 0x8010));
+            b.vif_word(1, 0x51000010);
+            // Address of the third A+D write can already be in the
+            // second DMA quadword when the decoder holds three words.
+            let word = |i| match i {
+                8 => 0xabcd,
+                9 => u32::MAX,
+                10 => id,
+                _ => 0,
+            };
+            for i in 0..prefix {
+                b.vif_word(1, word(i));
+            }
+            for i in 0..16 {
+                assert!(b.store(0x80 + i * 4, 4, u128::from(word(prefix + i))));
+            }
+            b.dmac.reg(0xe000, Some(1));
+            b.dmac.reg(0x9010, Some(0x80));
+            b.dmac.reg(0x9020, Some(8));
+            b.dmac.reg(0x9000, Some(257));
+            let csr = b.gs.csr;
+            assert_eq!(b.deadline(1024, 0), 4);
+            b.advance(4, false, 0);
+            assert_eq!(b.gs.csr, csr);
+            assert_eq!(b.gs.siglbl, 0);
+            assert_eq!(b.deadline(1024, 4), 2);
+            b.advance(2, false, 0);
+            match id {
+                0x60 => assert_eq!(b.gs.siglbl, 0xabcd),
+                0x61 => assert_ne!(b.gs.csr & 2, 0),
+                _ => assert_eq!(b.gs.siglbl, 0xabcd << 32),
+            }
+        }
+    }
+}
+
+#[test]
+fn path3_grants_inspect_live_packed_addresses_before_refilling_the_fifo() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xa020, Some(8));
+    b.dmac.reg(0xa000, Some(0x101));
+    let packed = 14u128 << 64 | 1 << 60 | 0x8009;
+    for (tag, addresses, limit) in [
+        (packed, [1u8, 2, 3, 4], 8),
+        (packed, [1, 2, 3, 0x61], 2),
+        (1 << 58 | 1 << 60 | 8, [0; 4], 2), // final REGLIST word
+        (1 << 58 | 1 << 60 | 9, [0; 4], 8),
+    ] {
+        b.gif = Default::default();
+        assert!(!b.gif.push(&mut b.gs, 3, tag));
+        for id in addresses {
+            assert!(b.gif.enqueue(u128::from(id) << 64));
+        }
+        assert_eq!(b.deadline(1024, 0), limit);
     }
 }

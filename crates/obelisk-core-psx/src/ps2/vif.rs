@@ -63,8 +63,18 @@ impl Vif {
 
     // The packet continues after this quadword, so no new command,
     // interrupt or launch can occur between its four words.
-    pub fn payload(&mut self, v: &mut cpu_r5900::Vu1, data: u128) {
-        if self.code >> 24 & 127 == 0x4a {
+    pub fn payload(
+        &mut self,
+        v: &mut cpu_r5900::Vu1,
+        gif: &mut Gif,
+        gs: &mut Reference,
+        data: u128,
+    ) {
+        if self.direct() {
+            gif.push(gs, 2, self.packed | data << self.bits);
+            self.packed = data.checked_shr(128 - self.bits as u32).unwrap_or(0);
+            self.left -= 4;
+        } else if self.code >> 24 & 127 == 0x4a {
             for i in 0..4 {
                 self.micro_word(&mut v.code, (data >> (i * 32)) as u32);
             }
@@ -77,6 +87,24 @@ impl Vif {
         self.regs[6] = self.left & 255;
     }
 
+    // A DIRECT packet can straddle DMA quadwords. Inspect packed
+    // addresses in the same order as the word decoder below.
+    pub fn direct_grants(&self, gif: &Gif, limit: u32, read: impl Fn(u32) -> u128) -> u32 {
+        if self.regs[0] & (1 << 10) != 0 || self.bits & 31 != 0 {
+            return 0;
+        }
+        gif.local_words(2, limit.min(self.left.saturating_sub(1) / 4), |i| {
+            let prior = if i == 0 {
+                self.packed
+            } else if self.bits == 0 {
+                0
+            } else {
+                read(i - 1) >> (128 - self.bits)
+            };
+            let word = prior | read(i) << self.bits;
+            Some((word >> 64) as u8 & 127)
+        })
+    }
     pub fn direct(&self) -> bool {
         self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
     }
@@ -366,7 +394,7 @@ fn payload_grants_match_single_words_through_partial_packets() {
             assert!(n > 0);
             for i in 0..n {
                 let word = 0x7f33cc55_39ca80f5_11223344_d098bcefu128 + u128::from(i);
-                a.payload(&mut va, word);
+                a.payload(&mut va, &mut gif, &mut gs, word);
                 for j in 0..4 {
                     b.word(&mut vb, &mut gif, &mut gs, (word >> (j * 32)) as u32);
                 }
