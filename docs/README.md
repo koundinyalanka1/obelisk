@@ -164,6 +164,30 @@ it. Consecutive register transfers can reuse address translation within a
 page. Fetching each subsequent instruction after a store preserves writes
 to code.
 
+The [burst decoder](../crates/cpu-r5900/src/decode.rs) stores 8,192
+eight-byte entries, the equivalent of eight pages of EE instructions.
+A physical address selects a slot. The slot holds the full instruction,
+the operation number and its register indices. A hit requires a match
+with the live word. Identical instructions can share an entry because
+branch destinations are computed from the current PC. The cache belongs
+to the board and has no serialized state.
+
+Within a burst the current PC, next PC and delay flag stay local through
+common arithmetic, branches and transfers. The interpreter commits them
+before an operation that inspects the pipeline and at every exit.
+The cache flattens integer and SPECIAL operations. COP1 arithmetic
+decodes directly from its floating-point fields. Memory transfers
+extract their register indices from the current instruction word.
+
+For aligned integer transfers up to 64 bits and LWC1 or SWC1 the
+[EE bus](../crates/obelisk-core-psx/src/ps2/ee_bus.rs) checks the translated
+address against the current DMA source, then lends the interpreter
+a 4 KiB RAM or scratchpad slice for one instruction. The low twelve
+address bits locate the data. Floating-point transfers preserve every
+bit, including payloads that arithmetic would flush. A misaligned
+access, a TLB permission failure or a device access requiring scalar
+execution leaves the instruction at its original PC.
+
 The [scheduler](../crates/obelisk-core-psx/src/ps2/scheduler.rs) carries
 fractional field and IOP time across calls. A grant ends at the earliest
 relevant timer, blanking edge, transfer, vector event, disc deadline or
@@ -189,6 +213,16 @@ values before invalidation, scalar execution, a trace observation,
 a disc yield or a field boundary. A pending interrupt stops skipping.
 A counted loop cannot advance through its final comparison.
 
+The [IOP](../crates/cpu-r3000a/src/lib.rs) can separately prove a
+read-only period from a taken back edge. It follows up to 32 operations
+on a private copy of the integer registers and pipeline. Immediate
+operations, branches, NOPs and aligned, zero-wait RAM word loads are
+eligible. PC, next PC, delayed load, branch slot and all registers must
+repeat. A store, MMIO read or pending interrupt prevents the skip.
+The scheduler checks the IOP clock, DMA and interrupt state before
+extending a grant. The IOP retires the remainder of a partial period
+normally. Its shorter jump-to-self loop retains a dedicated path.
+
 The beam keeps its fractional position across disc yields. The scheduler
 counts down the EE ticks left in the current line and recomputes the
 deadline on a horizontal blank or a change of display mode. The grant
@@ -210,10 +244,17 @@ normally runs microcode loaded through VIF1.
   three flag snapshots, including stalls. A save orders those entries
   oldest first. A paired lower VF result stays temporary until the upper
   instruction has consumed its inputs. The upper write wins a collision.
-* A verified sequence can advance through a VIF wait until an observable
-  event. Crossing an IOP tick requires an idle IOP path and devices that
-  can safely defer. A kick, branch dependency, end marker or conflicting
-  transfer can shorten the grant.
+* With VIF1 blocked on VU1, ordinary EE code uses bounded lookahead.
+  In a verified EE wait, the scheduler checks all sampled words, the
+  timeout and COP0 before issuing VU1 pairs. It can then follow live
+  branches and count stalls up to the IOP or device deadline, with
+  an outer limit of 1,024 EE ticks. It stops before XGKICK, E or an
+  unrecognized pair. Only the cycles actually issued advance the EE.
+  The later device update skips those pairs to avoid running them twice.
+* The arithmetic path covers partial masks, OPMULA, OPMSUB and eligible
+  EE macro operations. Each MAC nibble uses the destination lane mask.
+  Disabled lanes preserve their register values. The sticky STATUS bits
+  and delayed flag history remain visible to later instructions.
 * [Floating-point conversion](../crates/cpu-r5900/src/float.rs) widens the
   significand, handles exponent 255 and truncates when packing. MAX and
   MINI select the operand bits, taking the right operand on a tie. Packing
@@ -287,7 +328,7 @@ end or interrupt condition before fetching another tag.
 | 5, 6 | SIF0, SIF1 | An armed empty receiver can sleep while another channel moves data. |
 | 8, 9 | Scratchpad from, to | A single burst master stalls EE fetches. Interleave skips and ring wrap still apply per word. |
 
-The scheduler caps a local transfer at 512 EE ticks. It checks the
+The scheduler caps a grouped DMA payload at 256 quadwords or 512 EE ticks. It checks the
 remaining field and beam time, timer deadlines, DMA phase, channel
 ownership and IOP activity before grouping words. While VIF1 or GIF
 consumes a source range, an overlapping EE access or a read of the
@@ -363,6 +404,15 @@ quadword and advances the destination across STCYCL gaps. Row updates,
 masks, fill and the terminating word use the word decoder. VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
 The three input paths converge on one GS command stream.
 
+VIF1 can stream a new UNPACK while VU1 works on a different buffer.
+The scheduler derives the destination interval from the current packed
+bit residue, vector width, remaining payload and STCYCL gaps. Addresses
+wrap after 1,024 VU1 quadwords. The dependency check follows the cached
+microprogram, including branch slots, and checks loads and stores against
+that interval. A changed base register ends the proof. Fill, MPG, a
+pending kick or an overlap prevents this grouping. The ordinary bus
+path then interleaves transfers with VU1 at the original clock phase.
+
 | GIF path | Producer | Ordering constraint |
 |---|---|---|
 | PATH1 | VU1 XGKICK | A second kick waits for the outstanding packet. VU1 can execute independent work while the first packet drains. |
@@ -393,27 +443,61 @@ Acknowledging INTC while the GS source remains asserted cannot create a
 second edge. Keeping this logic on the emulation thread avoids making
 guest interrupt timing depend on host worker scheduling.
 
-The [compute batch](../crates/gpu-hal/src/gs/batch.rs) can defer up to
-4,096 eligible draws on one surface. The presenter transfers changed
-8 KiB pages, [bins](../crates/gpu-hal/shaders/ps2_gs_bin.comp) primitives
-into 16 × 16 tiles, [draws](../crates/gpu-hal/shaders/ps2_gs_draw.comp)
-in submission order and [scans out](../crates/gpu-hal/shaders/ps2_gs_scanout.comp)
-the display window.
+The [compute batch](../crates/gpu-hal/src/gs/batch.rs) holds up to
+4,096 draws and 32 ordered passes. Each record contains 42 words,
+including the vertices, tests, masks, texture state and a page map
+pointer. A pass contains the first record index, count, packed tile
+origin and packed grid size. A submission after a partially presented
+batch rebases these indices to the remaining draws. Rebuilding a lost
+context uploads the complete 4 MiB mirror and submits every pending draw.
 
-Eligible work includes flat points, triangles and sprites on supported
-24-bit and 32-bit targets, and selected PSMCT32 sprite copies and scales.
-The encoder also accepts constant depth with PSMZ32 or PSMZ24 and
-Gouraud triangles whose power-of-two area keeps the weighted channel
-sums exact in 32 bits. Z and color mappings must be disjoint. Each
-batch has separate 512-bit masks for color, depth and sampled pages.
-A conflict across records resolves older work before opening a new
-batch. A conflict within one draw needs the serial pixel path.
-Address bounds include neighbors with nonzero filter weights. A possible
-read/write overlap, incompatible draw, guest read, transfer, full batch
-or state save can force the CPU to replay pending work. This preserves a
-recoverable CPU image across context loss. Restoring a state invalidates
-the host copy. General textured geometry, interpolated depth, lines, transfers
-and packed 16-bit write targets still rely on CPU rendering.
+Each pass follows these steps.
+
+1. The host stages dirty 8 KiB pages. Separate page masks track color,
+   depth and sampling dependencies, including palettes. Changing targets,
+   reusing a sampled page for output or sampling a previous output starts
+   another pass. Vulkan inserts compute barriers. Metal uses serial
+   encoders on a shared, hazard-tracked buffer. Color and depth aliasing
+   inside a draw still requires the ordered CPU pixel path.
+2. The [bin kernel](../crates/gpu-hal/shaders/ps2_gs_bin.comp) records
+   one bit per draw per 16 × 16 tile. The
+   [draw kernel](../crates/gpu-hal/shaders/ps2_gs_draw.comp) assigns
+   four positions to each of 64 lanes. Tile X starts at a multiple of
+   16, so one invocation owns both pixels at X and X + 8 that share a
+   swizzled PSMCT16, PSMCT16S, PSMZ16 or PSMZ16S word. Masked stores
+   preserve the other half. PSMCT32/24 and PSMZ32/24 use one word per
+   pixel. Pitch and wrap checks prevent collisions between tiles.
+3. Integer edge functions with a top-left rule determine coverage.
+   [Interpolation](../crates/gpu-hal/shaders/ps2_gs_interpolate.glsl)
+   uses two 32-bit limbs to reproduce the software path's 53-bit
+   significand and rounding at each step. The kernel interpolates
+   depth, Gouraud channels, fog and UV or STQ. STQ rounds to binary32
+   before perspective division. Integer truncation happens after
+   interpolation so a boundary value can pass an equality test.
+4. [Texture sampling](../crates/gpu-hal/shaders/ps2_gs_texture.glsl)
+   resolves CLAMP, the swizzled index and CSM1 or CSM2 palette lookup
+   for each contributing tap. PSMT4, PSMT8 and high-byte indices
+   expand before filtering. The shader applies the texture function,
+   fog, alpha tests, blend, dither and write masks in guest order.
+   [Scanout](../crates/gpu-hal/shaders/ps2_gs_scanout.comp) uses the
+   final contents of local memory and the display registers.
+
+An IMAGE upload writes the CPU mirror and marks dirty pages. A
+local-to-local blit also checks the source. A transfer independent
+of pending targets can proceed while draws remain queued. Overwriting
+a sampled texture preserves its old pages in a bounded history. Each
+draw samples the page versions that existed at issue. During CPU replay
+the renderer swaps the old contents back, then restores each replacement
+at the corresponding record boundary. Up to 256 pages share this space
+with immutable copies of high-byte indices over 24-bit depth. Those
+copies avoid a concurrent read and write of the same 32-bit word.
+
+A guest readback, state save, transfer touching a pending target, full
+history or unsupported draw can require CPU replay. Lines, STQ sprites,
+nonfinite texture inputs, unrepresentable coordinates and unresolved
+within-draw feedback remain on the software path. The renderer retains
+submitted records for later reconstruction until a checkpoint clears
+them. A successful presentation alone does not make CPU VRAM current.
 
 ## Audio from guest to frontend
 
@@ -1088,8 +1172,31 @@ data and mix audio. The frontend trace uses 120-field windows and reports
 | `vu`, `stalls` | VU0 and VU1 cycles and time blocked on graphics kicks in guest cycles |
 | `dma`, `grouped` | Service counts by channel and the subset served in groups. Do not add the arrays. |
 | `unpack` | Scalar and bulk VIF input words, each 32 bits |
+| `wait_vu_cycles`, `concurrent_unpack` | VU1 cycles issued inside verified EE waits and VIF1 quadwords grouped while VU1 runs |
 | `iop_bursts`, `deferred`, `mix_blocks`, `macroblocks` | IOP dispatches, deferred ticks, SPU2 batches and IPU macroblocks |
 | `gs` | Draw and transfer counts plus host queue, worker and drain time. Queued draws can be replayed in software. |
+
+To measure GS coverage, use `OBELISK_PS2_GPU_CASE=1` with the metrics
+build and `OBELISK_PS2_BENCH=1`. Headless software scanout forces the
+remaining queued records to replay. Subtract `gs.scanout_replay` from
+`gs.replayed` to isolate earlier CPU replays. `gs.submitted_samples`
+counts scissored fragments still pending at scanout. Divide by
+`gs.covered` for their share of raster coverage. Both counts include
+overdraw and precede depth and alpha rejection. This diagnostic adds
+span counting and should be excluded from throughput runs.
+
+The [metrics summarizer](../tests/bench-suite/summarize_ps2.py) checks
+field order and the accounting at each headless scanout. It emits CSV
+with per-log and accumulated counts. Use separate log names per game.
+The total sample percentage uses the summed counts, so a field with
+very little drawing carries proportionally less weight.
+
+```sh
+OBELISK_PS2_LOAD="1200:$work/start.state" OBELISK_PS2_BENCH=1 \
+  OBELISK_PS2_GPU_CASE=1 "$probe" "$ps2_rom" "$disc" 1240 - \
+  '1202:4000,1210:0000' 2>"$work/coverage.log"
+python3 tests/bench-suite/summarize_ps2.py --fields 40 "$work/coverage.log"
+```
 
 Worker execution overlaps the board. Summing both times double counts
 that overlap. Rebuild without `ps2-metrics` for throughput comparisons.
@@ -1108,7 +1215,7 @@ that overlap. Rebuild without `ps2-metrics` for throughput comparisons.
 | `OBELISK_PS2_LOAD` | `FIELD:PATH` resumes at the matching field with the same ROM and disc. Restate held buttons and sticks at the resume field. |
 | `OBELISK_PS2_EVERY` | `N:DIR` saves `fFIELD.state` and `fFIELD.png` at positive multiples of N after the first replay field. Use N greater than zero. |
 | `OBELISK_PS2_DUMP` | `DIR` receives RAM, scratchpad, VU code and data, GS memory and related diagnostic output at the end |
-| `OBELISK_PS2_GPU_CASE` | Enable deferred draws. With DUMP, capture `gs_buffer.bin` and compare the first 4 MiB after bin and draw against `gs_vram.bin`. Omit BENCH because software scanout resolves pending draws. An empty grid has no remaining work. |
+| `OBELISK_PS2_GPU_CASE` | Enable deferred draws. With DUMP, capture `gs_buffer.bin` and compare the first 4 MiB after all bin and draw passes against `gs_vram.bin`. Omit BENCH because software scanout resolves pending draws. An empty grid has no remaining work. |
 
 A [raw probe snapshot](../crates/obelisk-core-psx/src/ps2/bringup.rs)
 starts with two 64-bit counters for sector reads and audio frames followed

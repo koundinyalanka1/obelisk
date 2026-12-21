@@ -1,5 +1,233 @@
 # PS2 optimization results
 
+## Ordered GS passes, wait scheduling and EE decode
+
+Measured [978cf35](https://github.com/koundinyalanka1/obelisk/commit/978cf3510c4d0a7c7390084ae9238ccf35a24810)
+against [2593832](https://github.com/koundinyalanka1/obelisk/commit/25938320dfc87c6b3fae8b04a4228a4fdea85cba)
+on 21 December 2026. See the [technical reference](README.md) for
+the implementation and the [earlier checkpoint](#earlier-checkpoint-d7ab968)
+for the first pass through the [plan](plan.md).
+
+**All eight scenes reproduced the reference gameplay, audio and final
+machine state. The median gain across games was 3.67%.** Long runs on
+the Apple M4 Pro delivered **10.24–28.22 fields/s** with software scanout.
+All eight missed native cadence. The separate Metal comparison measured
+correctness and how much drawing reached the device.
+
+### Timing with controller input and stereo audio
+
+The [paired runner](../tests/bench-suite/bench_ps2.py) ran each scene
+in baseline, candidate, candidate, baseline order. Each cell reports
+the median of two rates in fields/s or two p95 field times. The
+change is calculated from the median rates. Three decimals preserve
+the midpoint of two rates printed to hundredths. The revised code was
+faster in 15 of 16 pairs.
+
+| Game | Fields/run | Before | After | Change | Before p95 ms | After p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 60 | 9.400 | 10.140 | +7.87% | 119.70 | 112.25 |
+| Robot Wars | 60 | 11.655 | 11.740 | +0.73% | 91.76 | 91.95 |
+| GTA: Vice City | 60 | 19.165 | 19.770 | +3.16% | 75.41 | 70.11 |
+| GTA: San Andreas | 60 | 23.530 | 25.315 | +7.59% | 89.26 | 84.64 |
+| Dragon Ball Z | 60 | 23.830 | 23.960 | +0.55% | 83.54 | 82.79 |
+| Fullmetal Alchemist 3 | 180 | 24.565 | 28.025 | +14.09% | 72.32 | 61.41 |
+| Tenchu | 60 | 24.385 | 25.300 | +3.75% | 41.82 | 41.46 |
+| Naruto | 60 | 22.555 | 23.365 | +3.59% | 89.51 | 87.28 |
+
+### Full movement sequences
+
+Each scene ran alone for about ten seconds of guest time. Direction
+changes and repeated button presses follow the schedule below. These
+timings include emulation, sector reads, mixing and software scanout.
+The game can present the same picture on two consecutive fields. The
+distinct picture rate uses unique scanout fingerprints per scene.
+
+| Game | Fields/s | p50 ms | p95 ms | Late / fields | Distinct pictures | Distinct/s |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 10.24 | 97.79 | 111.72 | 600 / 600 | 536 | 9.15 |
+| Robot Wars | 11.91 | 84.07 | 90.55 | 500 / 500 | 500 | 11.91 |
+| GTA: Vice City | 18.10 | 62.25 | 73.18 | 495 / 500 | 499 | 18.06 |
+| GTA: San Andreas | 23.53 | 42.45 | 87.52 | 284 / 500 | 251 | 11.81 |
+| Dragon Ball Z | 21.67 | 3.95 | 119.49 | 300 / 600 | 300 | 10.84 |
+| Fullmetal Alchemist 3 | 27.40 | 17.78 | 61.57 | 354 / 600 | 301 | 13.75 |
+| Tenchu | 28.22 | 34.51 | 39.44 | 500 / 500 | 500 | 28.22 |
+| Naruto | 24.82 | 3.25 | 84.52 | 250 / 500 | 251 | 12.46 |
+
+Across the 4,300 fields, **3,283 exceeded their regional deadlines**
+(16.68 ms NTSC, 20 ms PAL). The previous long run had 3,525 late
+fields. These were separate sessions. The replays produced 3,138
+distinct pictures summed across the eight games and 3,841,440 stereo
+PCM frames at 48 kHz. No field was silent. Fullmetal Alchemist 3
+accounted for 235 of the 242 fewer late fields. Its p95 still exceeded
+60 ms. The Simpsons took 97.79 ms at the median, nearly six times its
+16.68 ms budget.
+
+### Full-length paired checks
+
+The [first implementation](#regressions-found-during-implementation)
+had more late fields in San Andreas and small, inconsistent changes
+in Dragon Ball Z. We repeated the entire sequences in both orders
+against the same baseline after the CPU fix. The Dragon Ball Z row
+uses four measurements per build, with two runs in each order.
+San Andreas uses two per build.
+
+| Game | Fields/run | Before | After | Change | Before p95 ms | After p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 600 | 21.440 | 21.505 | +0.30% | 120.33 | 120.71 |
+| GTA: San Andreas | 500 | 21.275 | 23.340 | +9.71% | 97.72 | 88.43 |
+
+San Andreas missed 287 and 284 deadlines, compared with 288 in
+each baseline run. Dragon Ball Z was faster in three of four pairs,
+yet its median p95 rose by 0.38 ms. Every one of its eight runs missed
+300 deadlines. The changes were smaller than the spread between runs,
+so the evidence supports treating Dragon Ball Z as essentially unchanged.
+
+Robot Wars was the only scene that lost a pair in the short suite.
+Its median p95 also grew by 0.18 ms. In a separate 180-field repeat
+it was faster in both orders, rising from 11.735 to 11.945 fields/s
+(+1.79%). Median p95 fell from 91.49 to 89.82 ms. Every field in both
+builds still exceeded the PAL deadline.
+
+### What reached Metal
+
+The graphics test ran 40 fields per game, starting from the
+[same checkpoints](#reproducing-the-comparison) as the previous report.
+Metal received **154,550 records on 240 fields**, up from 4,540 on 40.
+The surviving commands accounted for **121,495,909 of 859,455,076
+raster samples (14.136%)**. Tenchu sent only one small draw per field.
+Robot Wars queued over two thirds of its draws and sent less than 2%
+of its covered samples to the GPU.
+
+| Game | Draw events | Queued | Replayed before scanout | Metal records | Submitted samples | All samples | Share |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 1,141,723 | 515,565 | 467,190 | 48,375 | 41,918,583 | 140,179,299 | 29.904% |
+| Robot Wars | 739,856 | 499,831 | 489,962 | 9,869 | 2,862,034 | 159,669,539 | 1.792% |
+| GTA: Vice City | 576,937 | 339,634 | 285,777 | 53,857 | 18,170,129 | 65,019,040 | 27.946% |
+| GTA: San Andreas | 287,352 | 200,989 | 191,089 | 9,900 | 8,375,940 | 90,833,474 | 9.221% |
+| Dragon Ball Z | 781,948 | 548,080 | 524,119 | 23,961 | 26,302,438 | 183,486,583 | 14.335% |
+| Fullmetal Alchemist 3 | 656,408 | 329,489 | 322,929 | 6,560 | 13,424,640 | 62,435,153 | 21.502% |
+| Tenchu | 1,288,111 | 616,484 | 616,444 | 40 | 10,200 | 89,264,806 | 0.011% |
+| Naruto | 484,575 | 309,608 | 307,620 | 1,988 | 10,431,945 | 68,567,182 | 15.214% |
+| **Total** | **5,956,910** | **3,359,680** | **3,205,130** | **154,550** | **121,495,909** | **859,455,076** | **14.136%** |
+
+The [headless profiling run](README.md#attribute-field-costs) had
+`gs.queued = gs.replayed = 3,359,680`. Its software scanout resolves
+every remaining draw. Subtract `gs.scanout_replay` from `gs.replayed`
+to isolate work the CPU had already taken back. For each of the 320 fields,
+`gs.scanout_replay` equaled the Metal submission count. The two runs
+also produced identical video and stereo fingerprints. The fractional
+coverage uses the sum of `gs.submitted_samples` divided by the sum
+of `gs.covered` across all fields. These count scissored
+samples with scan masking and overdraw, before depth and alpha tests.
+A sample can be overwritten. This measurement cannot tell how many final
+display pixels came from the GPU or how much time it saved.
+
+The [GS renderer](README.md#ps2-packets-worker-and-gpu-work) now
+interpolates varying Z, arbitrary-area Gouraud colors and perspective
+STQ. It samples indexed textures through the palette and assigns both
+halves of a 16-bit word to one shader lane. A barrier orders separate
+passes when a draw reads an earlier target. A barrier between draws
+cannot order competing pixels **within** one draw. Such feedback still
+uses the CPU, as do unsupported primitives and transfers that need
+pending output. Independent uploads and blits stage dirty pages. A
+later upload can replace an earlier texture without losing the bytes
+that pending draws need. The history holds up to 256 pages of 8 KiB.
+
+### Scheduler and instruction costs
+
+Each row averages the four grant bins over 40 fields. The total change
+uses the original counts. The last column counts VU1 cycles issued
+while the EE had already proved it could wait.
+
+| Game | Prior grants/field | New grants/field | Change | VU1 cycles during verified waits |
+|---|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 656,561 | 533,729 | −18.71% | 68,888,916 |
+| Robot Wars | 439,461 | 437,681 | −0.40% | 1,239,589 |
+| GTA: Vice City | 221,571 | 165,426 | −25.34% | 28,740,731 |
+| GTA: San Andreas | 176,330 | 88,415 | −49.86% | 49,908,123 |
+| Dragon Ball Z | 220,664 | 218,097 | −1.16% | 6,302,183 |
+| Fullmetal Alchemist 3 | 296,511 | 170,017 | −42.66% | 70,446,742 |
+| Tenchu | 234,353 | 203,830 | −13.02% | 22,569,518 |
+| Naruto | 282,622 | 259,727 | −8.10% | 10,739,991 |
+
+Total grants fell **17.85%**, from 101,122,883 to 83,076,865. Across
+819,906,561 EE wait ticks, the scheduler issued 258,835,793 VU1 cycles
+inside verified waits. This lets the unit follow live branches up to
+a device deadline, stopping before a visible event such as XGKICK.
+The IOP now checks multi-instruction read-only loops for an exact
+repeat of registers, branch slots and delayed loads. Short jumps still
+have a dedicated path.
+
+**No retail sample exercised grouped concurrent UNPACK.** The counter
+`concurrent_unpack` stayed at zero in all 320 fields. The
+[scheduler test](../crates/obelisk-core-psx/src/ps2/scheduler.rs)
+exercises disjoint ranges, a wrapped overlap and the bus phase. A
+changed address register or unknown dependency ends the overlap proof.
+The retail measurements support the change to wait scheduling. They
+give no estimate of an overlap speedup.
+
+The [EE burst interpreter](README.md#ee-iop-and-vector-execution)
+caches 8,192 decodes checked against live instruction words. It keeps
+the PC pair and delay flag local, commits them on exits and borrows
+validated RAM or scratchpad pages for aligned integer and COP1
+transfers. Host register allocation is up to the compiler. The VU
+path handles more destination masks and macro instructions while
+preserving delayed MAC and sticky STATUS history. It retains the
+existing double-precision intermediate for cancellation. These runs
+establish agreement with the reference emulator, without resolving
+silicon rounding differences.
+
+### Regressions found during implementation
+
+* **EE burst timing.** The first cached decoder produced the same
+  pictures and audio while changing a few IOP RAM bytes in Vice City,
+  San Andreas, Dragon Ball Z, Fullmetal Alchemist 3 and Naruto after
+  180 fields. Shortening the scheduling horizon did not fix it. The new
+  SPECIAL fallback omitted MTSA, forcing a scalar exit and moving an
+  IOP observation point. Restoring MTSA to the burst fixed all five.
+  [The opcode regression test](../crates/cpu-r5900/src/tests.rs)
+  checks retirement boundaries and the shift amount against single steps.
+* **CPU cost in a field with no draws.** At [dc3d851](https://github.com/koundinyalanka1/obelisk/commit/dc3d851ac31e0c594eb315db2a25b655a2439b9b),
+  San Andreas was faster overall yet missed 298 and 299 deadlines in
+  two 500-field runs, up from 285 and 288. Field 6022 went from 17.52
+  to 20.09 ms in an isolated metrics pass. It had no VU cycles, no
+  skipped EE ticks and identical grant bins. Of 3,045,760 instruction
+  visits, 1,004,903 were COP1. Routing COP1 arithmetic directly to the
+  floating-point unit, using checked page offsets for narrow and COP1
+  transfers, and reserving cache probes for the integer dispatcher
+  brought this field back to about 18.2 ms in warm isolated runs.
+  The [memory test](../crates/obelisk-core-psx/src/ps2/ee_bus.rs)
+  checks sign extension, raw floating-point payloads, alignment, code
+  replacement and a live DMA source in RAM and scratchpad.
+
+### Verification of the revised implementation
+
+| Check | Evidence |
+|---|---|
+| Guest movement | The long replays matched per-field video and PCM fingerprints, DualShock polling and serialized machine state against the previous checkpoint. The eight end states were compared byte for byte. An extra observation field after each snapshot is outside the timed totals. |
+| Short replays | All eight passed the 180-field state comparison, the 80-field controller and audio check, and the 40-field state comparison with deferred GS work enabled. |
+| Libretro | The release C harness replayed 80 fields twice per title. All 1,280 video callbacks, stereo output, input checks and repeat saves passed. |
+| Android emulator | All eight 40-field tests matched on the offline arm64-v8a emulator with 16 KiB pages. Temporary replay files were removed. |
+| Metal | 320 fields matched all 4 MiB of GS local memory per field and 91,041,280 output pixels. Another 24 synthetic gradient and upload combinations and four stress cases up to 4,096 draws matched on the M4 Pro. |
+| Builds and tests | Formatting, Clippy, five core conformance runs and 16 cross-target type checks passed. Focused tests passed for R5900 (55), PS2 board (95), GPU (89), audio (29), media (51) and R3000A instruction pairs (24). Two opt-in tests stayed ignored in the audio and instruction-pair suites. |
+
+In the [individual measurements](ps2-bench.csv), the series prefix
+identifies the candidate commit. Both `dc3d851_` and `978cf35_` use
+2593832 as the baseline. The suffix distinguishes the initial paired
+tests, longer repeats, single long runs and full-length pairs.
+The [comparison procedure](#reproducing-the-comparison) describes
+the input schedules. The [profiling instructions](README.md#attribute-field-costs)
+include the command for summarizing the CPU replay and coverage counts.
+
+The timing runs use the software GS worker and software scanout. Metal
+validation runs the translated shader, then compares against software.
+Vulkan shader compilation and cross-target checks do not establish
+runtime PS2 Vulkan performance. The Android emulator provides a
+portability check. Physical-device thermals, sustained mobile frame
+pacing, speaker playback, latency and audio underruns remain unmeasured.
+
+## Earlier checkpoint d7ab968
+
 Measured [d7ab968](https://github.com/koundinyalanka1/obelisk/commit/d7ab9681da10d1058e26b9319610399dea457d29)
 on 21 December 2026 against [c6b8dc8](https://github.com/koundinyalanka1/obelisk/commit/c6b8dc8c93815f36e7bc86f9ebb1961a41efa3a8).
 The [plan](plan.md) describes the proposed design. The
@@ -19,9 +247,9 @@ still handles only a small part of the retail workload.
 The [implementation review](#implementation-review) separates the code
 in this checkpoint from outstanding work in each stage.
 
-## Gameplay measurements
+### Gameplay measurements
 
-### Paired timings
+#### Paired timings
 
 Each game ran back to back in baseline, candidate, candidate, baseline
 order. The table reports the median of the two fields/s measurements
@@ -48,7 +276,7 @@ the direction in these runs, with limited evidence about other sessions
 or scenes. The largest gain came from correcting VU1 cache collisions
 in Fullmetal Alchemist. Its p95 fell by about 5.8 ms.
 
-### Longer runs
+#### Longer runs
 
 Each game ran alone on an Apple M4 Pro with the GS worker
 and software scanout. Each row covers about ten seconds of **guest** time.
@@ -76,7 +304,7 @@ baseline missed 3,545. These counts include repeated pictures. The PCM
 comparison checks sample output. At these guest speeds, the core cannot
 keep an audio device supplied at the nominal rate in real time.
 
-### Full-length checks for possible regressions
+#### Full-length checks for possible regressions
 
 The first long samples for Dragon Ball Z and Naruto were slightly
 below the older rates of 21.63 and 23.88 fields/s respectively. Both
@@ -93,7 +321,7 @@ Dragon Ball Z was faster in one order and slower in the other. Treat
 its full-length result as effectively unchanged. Naruto was slightly
 faster in both orders. Neither game showed a repeatable throughput loss.
 
-## Earlier measurements and diagnosis
+### Earlier measurements and diagnosis
 
 The next tables document the first implementation at
 [8734f38](https://github.com/koundinyalanka1/obelisk/commit/8734f3856d9b0e7f288beb3db093ce1536612ca9)
@@ -132,7 +360,7 @@ rates fell to 7.63 and 9.07 fields/s respectively. The same binary reached
 not reproduce the dip. The two comparisons have different lengths, so
 a second check used the exact 40-field range.
 
-### Checking the slow fields
+#### Checking the slow fields
 
 The 40-field tests repeat the exact original range in adjacent pairs.
 The Fullmetal Alchemist run extends the window to 180 fields because p95 had moved in the wrong direction.
@@ -170,7 +398,7 @@ series describe the final build. The long baseline and
 candidate were recorded at different times. Use paired results to
 judge speed changes.
 
-## Correctness and regression fixes
+### Correctness and regression fixes
 
 The comparison uses one fixed gameplay checkpoint per game and the same
 scripted controller events in both builds. Each long replay advances 500
@@ -192,7 +420,7 @@ memory and pixels directly.
 These fixes apply to hardware conditions. No title, disc ID, GPU model or
 host-specific timing table selects a workaround.
 
-### Other checks
+#### Other checks
 
 | Path | Result |
 |---|---|
@@ -207,9 +435,9 @@ host-specific timing table selects a workaround.
 | Public fixture | Afterglow from field 1,200 produced 40 distinct pictures and 32,032 stereo frames. Worker, serial and metrics builds agreed. |
 
 
-## Implementation review
+### Implementation review
 
-### 1. Field profiling
+#### 1. Field profiling
 
 [FieldMetrics](../crates/obelisk-core-psx/src/ps2/mod.rs) records EE
 grants, scalar work, exceptions, waits, vector cycles, kick stalls,
@@ -263,7 +491,7 @@ may clip away, resolve on the CPU or reach dispatch. The submitted record
 count in the separate Metal test cannot establish the fraction of pixels
 rendered by compute.
 
-### 2. Graphics Synthesizer
+#### 2. Graphics Synthesizer
 
 [Batch recording](../crates/gpu-hal/src/gs/batch.rs) holds up to 4,096
 64-byte commands, previously 1,024. The [binning pass](../crates/gpu-hal/shaders/ps2_gs_bin.comp)
@@ -292,7 +520,7 @@ The recoverable CPU image and graphics worker stay in use. The proposed
 two context-loss policies and multiple asynchronous submission slots
 are still open. The 99.5% residency criterion is unmet.
 
-### 3. EE scheduling and DMA
+#### 3. EE scheduling and DMA
 
 The [wait detector](../crates/cpu-r5900/src/wait.rs) now saves only the
 control-flow state and up to four modified GPR low halves. Its undo log
@@ -320,7 +548,7 @@ synchronization. The data still shows far more than 15,000 turns per
 field. Skipped ticks alone cannot establish a percentage of all spin
 time.
 
-### 4. EE interpreter
+#### 4. EE interpreter
 
 The [floating-point unit](../crates/cpu-r5900/src/float.rs) uses a
 hardware double-precision square root on AArch64 with NEON and on
@@ -339,7 +567,7 @@ The proposed general decoded-page cache, persistent direct pointers and
 a complete register-resident burst rewrite remain open. These tests do
 not establish a 2× EE throughput improvement.
 
-### 5. Vector units and VIF
+#### 5. Vector units and VIF
 
 [VU0 and VU1](../crates/cpu-r5900/src/vu.rs) validate cached dependencies
 against the exact instruction pair. VU0 uses 512 entries for its 4 KiB
@@ -367,7 +595,7 @@ V4-16, V4-8 and V4-5. The loop accounts for CL/WL gaps and retains
 unused bits. Masked writes, fill cycles, mode effects and packet ends
 still use word handling. No 3–5× speedup has been established.
 
-### 6. Sound, movies and disc access
+#### 6. Sound, movies and disc access
 
 The [IOP](../crates/obelisk-core-psx/src/ps2/iop_bus.rs) accumulates
 clocks toward 32 samples when both sound DMA channels and IRQ watches
@@ -384,7 +612,7 @@ read up to 16 sectors, stop at the track end and retry a single sector
 if speculative reading fails. Dedicated SIMD mixing and movie kernels,
 and the proposed combined 2.2 ms device budget, remain unqualified.
 
-### 7. Platform limits
+#### 7. Platform limits
 
 The [build matrix](README.md#verify-a-build) checks compilation across
 targets. Runtime evidence here covers the host, the tested Metal path

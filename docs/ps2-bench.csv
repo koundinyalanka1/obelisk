@@ -201,3 +201,123 @@ final_long_pairs,Naruto Shippuden: Ultimate Ninja 5,1,baseline,500,23.44,46.9,3.
 final_long_pairs,Naruto Shippuden: Ultimate Ninja 5,2,candidate,500,23.82,47.6,3.21,88.72,250,480000,480000,29618
 final_long_pairs,Naruto Shippuden: Ultimate Ninja 5,3,candidate,500,23.89,47.8,3.53,88.08,250,480000,480000,29618
 final_long_pairs,Naruto Shippuden: Ultimate Ninja 5,4,baseline,500,23.80,47.6,3.45,88.47,250,480000,480000,29618
+dc3d851_paired,The Simpsons: Hit & Run,1,baseline,60,9.25,15.4,104.25,124.17,60,48048,48048,3664
+dc3d851_paired,The Simpsons: Hit & Run,2,candidate,60,9.87,16.5,100.50,115.40,60,48048,48048,3664
+dc3d851_paired,The Simpsons: Hit & Run,3,candidate,60,9.90,16.5,100.31,114.13,60,48048,48048,3664
+dc3d851_paired,The Simpsons: Hit & Run,4,baseline,60,9.58,16.0,103.80,116.76,60,48048,48048,3664
+dc3d851_paired,Robot Wars: Arenas of Destruction,1,baseline,60,11.61,23.2,86.60,91.81,60,57600,57580,27940
+dc3d851_paired,Robot Wars: Arenas of Destruction,2,candidate,60,11.64,23.3,86.67,91.64,60,57600,57580,27940
+dc3d851_paired,Robot Wars: Arenas of Destruction,3,candidate,60,11.67,23.3,86.18,92.27,60,57600,57580,27940
+dc3d851_paired,Robot Wars: Arenas of Destruction,4,baseline,60,11.63,23.3,86.25,92.59,60,57600,57580,27940
+dc3d851_paired,GTA: Vice City,1,baseline,60,19.06,38.1,52.13,75.42,57,57600,57600,15271
+dc3d851_paired,GTA: Vice City,2,candidate,60,19.22,38.4,48.47,78.35,57,57600,57600,15271
+dc3d851_paired,GTA: Vice City,3,candidate,60,19.34,38.7,48.76,71.34,57,57600,57600,15271
+dc3d851_paired,GTA: Vice City,4,baseline,60,19.11,38.2,52.58,74.48,57,57600,57600,15271
+dc3d851_paired,GTA: San Andreas,1,baseline,60,23.42,46.8,18.27,89.84,30,57600,57586,3051
+dc3d851_paired,GTA: San Andreas,2,candidate,60,25.34,50.7,20.57,84.35,31,57600,57586,3051
+dc3d851_paired,GTA: San Andreas,3,candidate,60,25.28,50.6,20.35,84.51,31,57600,57586,3051
+dc3d851_paired,GTA: San Andreas,4,baseline,60,23.42,46.8,18.45,89.83,30,57600,57586,3051
+dc3d851_paired,Dragon Ball Z: Budokai Tenkaichi 3,1,baseline,60,23.87,39.8,2.95,83.34,30,48048,48038,17692
+dc3d851_paired,Dragon Ball Z: Budokai Tenkaichi 3,2,candidate,60,23.88,39.8,2.95,83.15,30,48048,48038,17692
+dc3d851_paired,Dragon Ball Z: Budokai Tenkaichi 3,3,candidate,60,23.83,39.8,3.11,83.99,30,48048,48038,17692
+dc3d851_paired,Dragon Ball Z: Budokai Tenkaichi 3,4,baseline,60,23.89,39.9,2.98,83.11,30,48048,48038,17692
+dc3d851_paired,Fullmetal Alchemist 3,1,baseline,180,24.70,41.2,18.45,71.65,177,144144,144144,16744
+dc3d851_paired,Fullmetal Alchemist 3,2,candidate,180,27.96,46.6,18.35,60.36,156,144144,144144,16744
+dc3d851_paired,Fullmetal Alchemist 3,3,candidate,180,27.98,46.7,18.52,60.57,155,144144,144144,16744
+dc3d851_paired,Fullmetal Alchemist 3,4,baseline,180,24.69,41.2,18.86,71.54,177,144144,144144,16744
+dc3d851_paired,Tenchu: Wrath of Heaven,1,baseline,60,24.48,49.0,40.74,41.21,60,57600,57600,9741
+dc3d851_paired,Tenchu: Wrath of Heaven,2,candidate,60,25.13,50.3,39.62,40.65,60,57600,57600,9741
+dc3d851_paired,Tenchu: Wrath of Heaven,3,candidate,60,25.24,50.5,39.42,40.14,60,57600,57600,9741
+dc3d851_paired,Tenchu: Wrath of Heaven,4,baseline,60,24.53,49.1,40.66,41.33,60,57600,57600,9741
+dc3d851_paired,Naruto Shippuden: Ultimate Ninja 5,1,baseline,60,22.55,45.1,3.05,90.61,30,57600,57600,26291
+dc3d851_paired,Naruto Shippuden: Ultimate Ninja 5,2,candidate,60,23.27,46.5,2.98,87.04,30,57600,57600,26291
+dc3d851_paired,Naruto Shippuden: Ultimate Ninja 5,3,candidate,60,23.35,46.7,2.93,87.04,30,57600,57600,26291
+dc3d851_paired,Naruto Shippuden: Ultimate Ninja 5,4,baseline,60,22.60,45.2,2.92,90.15,30,57600,57600,26291
+dc3d851_repeat,Robot Wars: Arenas of Destruction,1,baseline,180,11.61,23.2,86.15,92.66,180,172800,172749,29919
+dc3d851_repeat,Robot Wars: Arenas of Destruction,2,candidate,180,11.63,23.3,86.08,92.40,180,172800,172749,29919
+dc3d851_repeat,Robot Wars: Arenas of Destruction,3,candidate,180,11.65,23.3,86.05,91.51,180,172800,172749,29919
+dc3d851_repeat,Robot Wars: Arenas of Destruction,4,baseline,180,11.59,23.2,86.48,91.88,180,172800,172749,29919
+dc3d851_repeat,GTA: Vice City,1,baseline,180,16.94,33.9,65.37,80.58,175,172800,172800,17702
+dc3d851_repeat,GTA: Vice City,2,candidate,180,17.48,35.0,63.92,77.52,175,172800,172800,17702
+dc3d851_repeat,GTA: Vice City,3,candidate,180,17.52,35.0,64.18,77.69,175,172800,172800,17702
+dc3d851_repeat,GTA: Vice City,4,baseline,180,17.05,34.1,65.19,78.18,175,172800,172800,17702
+dc3d851_repeat,GTA: San Andreas,1,baseline,180,21.55,43.1,28.53,96.41,98,172800,172763,14657
+dc3d851_repeat,GTA: San Andreas,2,candidate,180,23.35,46.7,29.93,87.19,101,172800,172763,14657
+dc3d851_repeat,GTA: San Andreas,3,candidate,180,23.28,46.6,30.73,87.04,101,172800,172763,14657
+dc3d851_repeat,GTA: San Andreas,4,baseline,180,21.53,43.1,28.90,96.33,98,172800,172763,14657
+dc3d851_repeat,Dragon Ball Z: Budokai Tenkaichi 3,1,baseline,180,23.65,39.5,3.06,84.70,90,144144,144111,17692
+dc3d851_repeat,Dragon Ball Z: Budokai Tenkaichi 3,2,candidate,180,23.68,39.5,2.99,84.43,90,144144,144111,17692
+dc3d851_repeat,Dragon Ball Z: Budokai Tenkaichi 3,3,candidate,180,23.43,39.1,3.14,85.89,90,144144,144111,17692
+dc3d851_repeat,Dragon Ball Z: Budokai Tenkaichi 3,4,baseline,180,23.65,39.5,3.03,84.17,90,144144,144111,17692
+dc3d851_long,The Simpsons: Hit & Run,1,candidate,600,10.03,16.7,99.96,114.11,600,480480,480478,10294
+dc3d851_long,Robot Wars: Arenas of Destruction,1,candidate,500,11.60,23.2,86.31,92.68,500,480000,479880,32762
+dc3d851_long,GTA: Vice City,1,candidate,500,17.71,35.4,63.70,76.32,495,480000,479999,16927
+dc3d851_long,GTA: San Andreas,1,candidate,500,23.02,46.0,44.77,88.43,298,480000,479933,14657
+dc3d851_long,Dragon Ball Z: Budokai Tenkaichi 3,1,candidate,600,21.41,35.7,4.44,120.75,300,480480,480442,29173
+dc3d851_long,Fullmetal Alchemist 3,1,candidate,600,26.88,44.8,28.13,62.19,523,480480,480480,23180
+dc3d851_long,Tenchu: Wrath of Heaven,1,candidate,500,27.83,55.7,34.93,40.02,500,480000,480000,10268
+dc3d851_long,Naruto Shippuden: Ultimate Ninja 5,1,candidate,500,24.29,48.6,3.30,86.46,250,480000,480000,29618
+dc3d851_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,1,baseline,600,21.46,35.8,3.40,120.73,300,480480,480442,29173
+dc3d851_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,2,candidate,600,21.41,35.7,4.15,120.81,300,480480,480442,29173
+dc3d851_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,3,candidate,600,21.37,35.6,3.46,120.10,300,480480,480442,29173
+dc3d851_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,4,baseline,600,21.72,36.2,3.66,116.45,300,480480,480442,29173
+dc3d851_long_pairs,GTA: San Andreas,1,baseline,500,21.53,43.1,42.97,96.67,285,480000,479933,14657
+dc3d851_long_pairs,GTA: San Andreas,2,candidate,500,23.08,46.2,44.78,88.25,299,480000,479933,14657
+dc3d851_long_pairs,GTA: San Andreas,3,candidate,500,23.09,46.2,44.77,88.22,298,480000,479933,14657
+dc3d851_long_pairs,GTA: San Andreas,4,baseline,500,21.33,42.7,44.66,97.22,288,480000,479933,14657
+978cf35_paired,The Simpsons: Hit & Run,1,baseline,60,9.31,15.5,103.45,118.18,60,48048,48048,3664
+978cf35_paired,The Simpsons: Hit & Run,2,candidate,60,10.14,16.9,98.84,112.17,60,48048,48048,3664
+978cf35_paired,The Simpsons: Hit & Run,3,candidate,60,10.14,16.9,97.49,112.33,60,48048,48048,3664
+978cf35_paired,The Simpsons: Hit & Run,4,baseline,60,9.49,15.8,103.26,121.21,60,48048,48048,3664
+978cf35_paired,Robot Wars: Arenas of Destruction,1,baseline,60,11.61,23.2,86.68,92.12,60,57600,57580,27940
+978cf35_paired,Robot Wars: Arenas of Destruction,2,candidate,60,11.85,23.7,84.64,90.18,60,57600,57580,27940
+978cf35_paired,Robot Wars: Arenas of Destruction,3,candidate,60,11.63,23.3,85.70,93.71,60,57600,57580,27940
+978cf35_paired,Robot Wars: Arenas of Destruction,4,baseline,60,11.70,23.4,85.59,91.40,60,57600,57580,27940
+978cf35_paired,GTA: Vice City,1,baseline,60,19.12,38.2,51.55,77.12,57,57600,57600,15271
+978cf35_paired,GTA: Vice City,2,candidate,60,19.70,39.4,48.18,70.83,57,57600,57600,15271
+978cf35_paired,GTA: Vice City,3,candidate,60,19.84,39.7,48.33,69.38,57,57600,57600,15271
+978cf35_paired,GTA: Vice City,4,baseline,60,19.21,38.4,54.00,73.70,57,57600,57600,15271
+978cf35_paired,GTA: San Andreas,1,baseline,60,23.64,47.3,17.80,89.27,30,57600,57586,3051
+978cf35_paired,GTA: San Andreas,2,candidate,60,25.44,50.9,18.60,85.47,30,57600,57586,3051
+978cf35_paired,GTA: San Andreas,3,candidate,60,25.19,50.4,19.26,83.80,30,57600,57586,3051
+978cf35_paired,GTA: San Andreas,4,baseline,60,23.42,46.8,19.14,89.25,30,57600,57586,3051
+978cf35_paired,Dragon Ball Z: Budokai Tenkaichi 3,1,baseline,60,23.69,39.5,2.99,83.95,30,48048,48038,17692
+978cf35_paired,Dragon Ball Z: Budokai Tenkaichi 3,2,candidate,60,23.79,39.7,3.03,82.88,30,48048,48038,17692
+978cf35_paired,Dragon Ball Z: Budokai Tenkaichi 3,3,candidate,60,24.13,40.3,2.95,82.70,30,48048,48038,17692
+978cf35_paired,Dragon Ball Z: Budokai Tenkaichi 3,4,baseline,60,23.97,40.0,3.02,83.12,30,48048,48038,17692
+978cf35_paired,Fullmetal Alchemist 3,1,baseline,180,24.37,40.7,21.36,73.09,176,144144,144144,16744
+978cf35_paired,Fullmetal Alchemist 3,2,candidate,180,27.72,46.2,18.33,62.55,138,144144,144144,16744
+978cf35_paired,Fullmetal Alchemist 3,3,candidate,180,28.33,47.3,17.64,60.27,111,144144,144144,16744
+978cf35_paired,Fullmetal Alchemist 3,4,baseline,180,24.76,41.3,18.80,71.54,173,144144,144144,16744
+978cf35_paired,Tenchu: Wrath of Heaven,1,baseline,60,24.56,49.1,40.60,41.26,60,57600,57600,9741
+978cf35_paired,Tenchu: Wrath of Heaven,2,candidate,60,25.46,50.9,39.11,40.68,60,57600,57600,9741
+978cf35_paired,Tenchu: Wrath of Heaven,3,candidate,60,25.14,50.3,39.37,42.24,60,57600,57600,9741
+978cf35_paired,Tenchu: Wrath of Heaven,4,baseline,60,24.21,48.4,41.11,42.38,60,57600,57600,9741
+978cf35_paired,Naruto Shippuden: Ultimate Ninja 5,1,baseline,60,22.63,45.3,3.07,89.74,30,57600,57600,26291
+978cf35_paired,Naruto Shippuden: Ultimate Ninja 5,2,candidate,60,23.61,47.2,3.48,86.20,30,57600,57600,26291
+978cf35_paired,Naruto Shippuden: Ultimate Ninja 5,3,candidate,60,23.12,46.2,3.57,88.36,30,57600,57600,26291
+978cf35_paired,Naruto Shippuden: Ultimate Ninja 5,4,baseline,60,22.48,45.0,2.89,89.28,30,57600,57600,26291
+978cf35_repeat,Robot Wars: Arenas of Destruction,1,baseline,180,11.67,23.3,85.90,92.16,180,172800,172749,29919
+978cf35_repeat,Robot Wars: Arenas of Destruction,2,candidate,180,11.95,23.9,83.69,89.72,180,172800,172749,29919
+978cf35_repeat,Robot Wars: Arenas of Destruction,3,candidate,180,11.94,23.9,83.75,89.91,180,172800,172749,29919
+978cf35_repeat,Robot Wars: Arenas of Destruction,4,baseline,180,11.80,23.6,84.77,90.82,180,172800,172749,29919
+978cf35_long,The Simpsons: Hit & Run,1,candidate,600,10.24,17.1,97.79,111.72,600,480480,480478,10294
+978cf35_long,Robot Wars: Arenas of Destruction,1,candidate,500,11.91,23.8,84.07,90.55,500,480000,479880,32762
+978cf35_long,GTA: Vice City,1,candidate,500,18.10,36.2,62.25,73.18,495,480000,479999,16927
+978cf35_long,GTA: San Andreas,1,candidate,500,23.53,47.1,42.45,87.52,284,480000,479933,14657
+978cf35_long,Dragon Ball Z: Budokai Tenkaichi 3,1,candidate,600,21.67,36.2,3.95,119.49,300,480480,480442,29173
+978cf35_long,Fullmetal Alchemist 3,1,candidate,600,27.40,45.7,17.78,61.57,354,480480,480480,23180
+978cf35_long,Tenchu: Wrath of Heaven,1,candidate,500,28.22,56.4,34.51,39.44,500,480000,480000,10268
+978cf35_long,Naruto Shippuden: Ultimate Ninja 5,1,candidate,500,24.82,49.6,3.25,84.52,250,480000,480000,29618
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,1,baseline,600,21.40,35.7,4.39,120.92,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,2,candidate,600,21.47,35.8,3.51,121.07,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,3,candidate,600,21.30,35.5,5.21,123.25,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,4,baseline,600,21.45,35.8,5.21,120.10,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,5,baseline,600,21.43,35.8,4.63,119.83,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,6,candidate,600,21.54,35.9,3.61,119.82,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,7,candidate,600,21.56,36.0,3.43,120.35,300,480480,480442,29173
+978cf35_long_pairs,Dragon Ball Z: Budokai Tenkaichi 3,8,baseline,600,21.49,35.8,3.43,120.55,300,480480,480442,29173
+978cf35_long_pairs,GTA: San Andreas,1,baseline,500,21.22,42.4,44.66,97.59,288,480000,479933,14657
+978cf35_long_pairs,GTA: San Andreas,2,candidate,500,23.31,46.6,42.61,88.77,287,480000,479933,14657
+978cf35_long_pairs,GTA: San Andreas,3,candidate,500,23.37,46.7,42.40,88.08,284,480000,479933,14657
+978cf35_long_pairs,GTA: San Andreas,4,baseline,500,21.33,42.7,44.56,97.84,288,480000,479933,14657
