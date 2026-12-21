@@ -718,3 +718,81 @@ fn counted_signed_branches_and_register_steps_stop_at_signed_wrap_and_zero() {
         }
     }
 }
+
+#[test]
+fn idle_jump_matches_interrupts_pending_loads_and_code_changes() {
+    const J: u32 = 0x0800_0002; // J 8
+    for slot in [0, 1] {
+        for budget in [0, 1, 2, 3, 4, 7, 8, 31, 64, 127, 128, 257] {
+            let start = || {
+                let mut ram = Ram::with_words(0, &[0x4081_6000, 0x8c02_0100, J, 0]);
+                ram.put_words(0x100, &[0xdead_beef]);
+                let mut cpu = Cpu::new(0);
+                cpu.set_reg(1, 0x401);
+                for _ in 0..2 + slot {
+                    assert_eq!(cpu.step(&mut ram), Step::Retired);
+                }
+                (cpu, ram)
+            };
+            let (mut batch, mut mem) = start();
+            let (mut reference, mut ram) = start();
+            assert_eq!(batch.run_plain(&mut mem, budget), budget);
+            for _ in 0..budget {
+                assert_eq!(reference.step(&mut ram), Step::Retired);
+            }
+            assert_eq!(snapshot(&mut batch), snapshot(&mut reference));
+            batch.set_external_irq(true);
+            reference.set_external_irq(true);
+            assert_eq!(batch.run_plain(&mut mem, 8), 0);
+            assert_eq!(batch.step(&mut mem), Step::Exception(0));
+            assert_eq!(reference.step(&mut ram), Step::Exception(0));
+            assert_eq!(snapshot(&mut batch), snapshot(&mut reference));
+        }
+    }
+    let mut cpu = Cpu::new(8);
+    let mut mem = Ram::with_words(8, &[J, 0]);
+    assert_eq!(cpu.run_plain(&mut mem, 31), 31);
+    assert_eq!(mem.fetches.get(), 2);
+    mem.put_words(8, &[0x2442_0001]);
+    assert_eq!(cpu.run_plain(&mut mem, 2), 2);
+    assert_eq!(cpu.reg(2), 1);
+    mem.put_words(8, &[J, 0x2442_0001]);
+    let mut cpu = Cpu::new(8);
+    assert_eq!(cpu.run_plain(&mut mem, 8), 8);
+    assert_eq!(cpu.reg(2), 4);
+}
+
+#[test]
+fn a_single_tick_preserves_scalar_exits_and_pending_loads() {
+    for word in [
+        0,
+        0x0800_0001,
+        0x2442_0001,
+        0x8822_0003,
+        0x9822_0001,
+        0xac22_0004,
+        0x8c22_0002,
+        0x8c22_1000,
+        0x4002_6000,
+        0x4802_0000,
+        0xc822_0000,
+        0x0000_000d,
+    ] {
+        let start = || {
+            let mut ram = Ram::with_words(0, &[0x8c22_0000, word]);
+            ram.put_words(0x100, &[0xdead_beef]);
+            let mut cpu = Cpu::new(0);
+            cpu.set_reg(1, 0x100);
+            assert_eq!(cpu.step(&mut ram), Step::Retired);
+            ram.fetches.set(0);
+            (cpu, ram)
+        };
+        let (mut cpu, mut ram) = start();
+        let (mut reference, mut mem) = start();
+        let ticks = reference.run_plain_until_scalar(&mut mem, 1).0;
+        assert_eq!(cpu.run_plain(&mut ram, 1), ticks, "{word:#x}");
+        assert_eq!(ram.fetches.get(), 1);
+        assert_eq!(snapshot(&mut cpu), snapshot(&mut reference), "{word:#x}");
+        assert_eq!(ram.bytes, mem.bytes);
+    }
+}

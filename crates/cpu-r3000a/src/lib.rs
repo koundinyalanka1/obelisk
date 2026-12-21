@@ -302,8 +302,34 @@ impl Cpu {
     /// Fetch each word from live memory, including after a guest store. Leave
     /// traps, MMIO and coprocessor instructions at their original PC so that
     /// the normal instruction path services them at the exact boundary.
+    #[inline]
     pub fn run_plain(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
-        self.run_plain_until_scalar(bus, budget).0
+        if budget != 1 {
+            return self.run_plain_until_scalar(bus, budget).0;
+        }
+        // The IOP commonly gets one tick between DMA grants. A second
+        // fetch or a loop probe cannot fit. Use the same checked decoders
+        // and retire only an instruction whose data access has no wait.
+        let access = self.burst_access();
+        if self.interrupt_pending() || self.pc & (access.privilege | 3) != 0 {
+            return 0;
+        }
+        let Some(word) = bus.instruction(self.pc) else {
+            return 0;
+        };
+        let mut wait = 0;
+        let effect = match word >> 26 {
+            _ if word == 0 => Ok(Effect::Next),
+            0..=15 => self.burst_integer(word, self.next_pc),
+            op => self.plain_memory(bus, word, op, &mut wait, access, Some(0)),
+        };
+        if let Ok(effect) = effect
+            && wait == 0
+        {
+            self.retire(effect);
+            return 1;
+        }
+        0
     }
 
     /// Return a side-effect-free fetch only when ordinary execution stopped
@@ -414,14 +440,17 @@ impl Cpu {
                 // scalar exit when the instruction touches a device.
                 loop {
                     let op = word >> 26;
+                    let idle_jump;
                     if op < 0x10 {
+                        let pc = pipe.pc;
                         let Ok(effect) = self.burst_integer(word, pipe.next_pc) else {
                             break 'run Some(word);
                         };
                         let branch = matches!(effect, Effect::Branch { .. });
                         pipe.retire(&mut self.regs, effect);
                         elapsed += 1;
-                        if !branch || pipe.next_pc < pipe.pc {
+                        idle_jump = op == 2 && pipe.next_pc == pc && pipe.pc == pc.wrapping_add(4);
+                        if !branch || pipe.next_pc < pipe.pc && !idle_jump {
                             continue 'burst;
                         }
                     } else if matches!(op, 0x12 | 0x32 | 0x3a) {
@@ -504,6 +533,16 @@ impl Cpu {
                         break 'burst;
                     };
                     if slot == 0 {
+                        // A J to itself with a NOP slot repeats every two ticks.
+                        // The first J has committed any pending load. An even
+                        // remainder stops here in the same delay slot.
+                        if idle_jump {
+                            if (budget - elapsed) & 1 != 0 {
+                                pipe.retire(&mut self.regs, Effect::Next);
+                            }
+                            elapsed = budget;
+                            break 'burst;
+                        }
                         // A NOP commits a delayed load at the end of its own tick.
                         pipe.retire(&mut self.regs, Effect::Next);
                         elapsed += 1;
