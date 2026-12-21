@@ -30,6 +30,8 @@ pub struct FieldMetrics {
     pub scalar: u64,
     pub exceptions: u64,
     pub wait_ticks: u64,
+    pub wait_vu_cycles: u64,
+    pub concurrent_unpack: u64,
     pub probes: u64,
     pub hits: u64,
     pub vu: [u64; 2],
@@ -136,6 +138,7 @@ struct Board {
     gs: Reference,
     vu0: Box<Vu0>,
     vu1: Box<Vu1>,
+    decode: Box<cpu_r5900::DecodeCache>,
     vu0_cache: Box<cpu_r5900::vu::AccessCache>,
     // One entry per 8-byte pair. A shorter bank aliases hot routines
     // spaced 4 KiB apart and repeatedly loses the verified VIF window.
@@ -151,6 +154,9 @@ struct Board {
     group_local: bool,
     // Verified VU1 cycles while every DMA channel is blocked.
     local_vu: u32,
+    // Nonzero holds the original bus slice until the EE wait validates.
+    wait_bus: u32,
+    issued_vu: u32,
     dmac: dmac::Dmac,
     vif: [vif::Vif; 2],
     gif: gif::Gif,
@@ -301,6 +307,7 @@ impl Machine {
             gs: Reference::new()?,
             vu0: Box::default(),
             vu1: Box::default(),
+            decode: Box::default(),
             vu0_cache: Box::default(),
             vu1_cache: Box::default(),
             kick: None,
@@ -312,6 +319,8 @@ impl Machine {
             iop_window: 8,
             group_local: false,
             local_vu: 0,
+            wait_bus: 0,
+            issued_vu: 0,
             dmac: Default::default(),
             gif: Default::default(),
             vif: Default::default(),

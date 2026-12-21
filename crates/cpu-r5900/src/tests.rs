@@ -1150,3 +1150,30 @@ fn vector_bursts_stop_at_the_first_visible_event() {
         }
     }
 }
+
+#[test]
+fn decoded_specials_preserve_burst_boundaries_and_shift_amount() {
+    // A needless scalar exit can move an IOP observation point even if
+    // the result of the individual EE instruction is correct.
+    for function in 0..64 {
+        if !matches!(function, 0|2..=4|6..=11|15..=20|22..=27|33|35..=43|45|47|56|58..=60|62|63) {
+            continue;
+        }
+        let word = 1 << 21 | 2 << 16 | 3 << 11 | 4 << 6 | function;
+        let mut ram = program(&[word, 0]);
+        let mut fast = Cpu::new(0);
+        fast.write(1, 0xb4);
+        fast.write(2, 0x8182_8384_8586_8788);
+        fast.gpr[3] = 1 << 112;
+        let mut slow = fast.clone();
+        for _ in 0..2 {
+            assert_eq!(slow.step(&mut ram), Step::Retired);
+        }
+        assert_eq!(
+            fast.run_plain_until_scalar(&mut ram, 2),
+            2,
+            "SPECIAL {function:#x}"
+        );
+        assert!(fast == slow, "SPECIAL {function:#x}");
+    }
+}

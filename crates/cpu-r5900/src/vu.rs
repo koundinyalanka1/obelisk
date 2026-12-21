@@ -288,7 +288,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     self.q = q
                 }
             }
-            _ => self.upper::<false>(w)?,
+            _ => self.upper::<true>(w)?,
         }
         self.vi[0] = 0;
         self.vf[0] = ZERO;
@@ -378,13 +378,22 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         }
         // Arithmetic also writes MAC and STATUS for the enabled lanes.
         if FAST
-            && w >> 21 & 15 >= 14
             && (op < 60 || acc)
-            && let Some((mut value, mut mac)) = arithmetic(f, s, b, self.q, self.i, self.acc)
+            && let Some((mut value, mut mac)) = arithmetic(f, s, b, self.q, self.i, self.acc, acc)
         {
-            if w & (1 << 21) == 0 {
+            let mask = w >> 21 & 15;
+            if mask == 14 {
                 value[3] = if acc { self.acc[3] } else { self.vf[d][3] };
                 mac &= 0xeeee;
+            } else if mask != 15 {
+                let old = if acc { self.acc } else { self.vf[d] };
+                for lane in 0..4 {
+                    if mask & (8 >> lane) == 0 {
+                        value[lane] = old[lane];
+                    }
+                }
+                // Every flag nibble uses the same WZYX enable bits.
+                mac &= mask as u16 * 0x1111;
             }
             if acc {
                 self.acc = value;
@@ -658,6 +667,52 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// a waiting VIF or initiate a GIF transfer. A data hazard can only
     /// lengthen the interval. Code must stay unchanged during the grant.
     pub fn local_cycles<const N: usize>(&self, cache: &PairCache<N>, limit: u32) -> u32 {
+        self.local_prefix(cache, limit, |_, _| true)
+    }
+
+    /// VIF1 writes a wrapped interval of data quadwords. Check both reads
+    /// and writes, stopping before the first unproven address. In particular
+    /// a modified base VI cannot be resolved using its value at entry.
+    pub fn unpack_cycles<const N: usize>(
+        &self,
+        cache: &PairCache<N>,
+        limit: u32,
+        start: usize,
+        len: usize,
+    ) -> u32 {
+        self.local_prefix(cache, limit, |entry, modified| {
+            if entry.pair >> 63 != 0 {
+                return true;
+            }
+            let lo = entry.pair as u32;
+            let op = lo >> 25;
+            let ext = op == 0x40 && lo & 63 >= 60;
+            let sub = special(lo);
+            let imm = ((lo << 21) as i32 >> 21) as u16;
+            let (base, offset) = match op {
+                0 | 4 | 5 => (lo >> 11, imm),
+                1 => (lo >> 16, imm),
+                _ if ext && (0x34..=0x37).contains(&sub) => (
+                    if sub & 1 == 0 { lo >> 11 } else { lo >> 16 },
+                    if sub >= 0x36 { u16::MAX } else { 0 },
+                ),
+                _ if ext && matches!(sub, 0x3e | 0x3f) => (lo >> 11, 0),
+                _ => return true,
+            };
+            let reg = (base & 15) as usize;
+            let addr = self.vi[reg].wrapping_add(offset) as usize;
+            let size = D / 16;
+            modified & (1 << reg) == 0 && (addr % size + size - start % size) % size >= len
+        })
+    }
+
+    #[inline]
+    fn local_prefix<const N: usize>(
+        &self,
+        cache: &PairCache<N>,
+        limit: u32,
+        safe: impl Fn(&Access, u16) -> bool,
+    ) -> u32 {
         if !self.running || self.end || limit == 0 {
             return 0;
         }
@@ -677,6 +732,9 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             let Some(slot) = verified(index) else {
                 return 0;
             };
+            if !safe(slot, modified) {
+                return 0;
+            }
             if slot.branch {
                 return 1;
             }
@@ -686,6 +744,9 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         }
         while n < limit && index < pairs.len() {
             let Some(entry) = verified(index) else { break };
+            if !safe(entry, modified) {
+                break;
+            }
             n += 1;
             index += 1;
             if entry.branch {
@@ -693,6 +754,9 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     break;
                 }
                 let Some(slot) = verified(index) else { break };
+                if !safe(slot, modified | entry.vi_write) {
+                    break;
+                }
                 n += 1;
                 if slot.branch {
                     break;
@@ -719,6 +783,28 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             modified |= entry.vi_write;
         }
         n
+    }
+
+    /// Issue only pairs that leave VIF blocked. Unlike static lookahead
+    /// this follows the actual branch operands, pipeline stalls and slots.
+    /// Stop before E, XGKICK, an unknown opcode or a latched end.
+    pub fn run_local<const N: usize>(&mut self, cache: &mut PairCache<N>, limit: u32) -> u32 {
+        let mut used = 0;
+        while used < limit && self.running && !self.end {
+            let index = self.pc as usize % (C / 8);
+            let pair = u64::from_le_bytes(self.code.as_chunks::<8>().0[index]);
+            let entry = &mut cache.0[index % N];
+            if entry.pair != pair {
+                *entry = Access::decode(pair);
+            }
+            if !entry.local {
+                break;
+            }
+            let event = self.step_pair::<true>(|_, _| *entry);
+            debug_assert_eq!(event, Ok(None));
+            used += 1;
+        }
+        used
     }
 
     /// Issue one cycle with cached register masks. Pipeline contents,
@@ -1035,6 +1121,7 @@ fn arithmetic(
     q: u32,
     i: u32,
     acc: [u32; 4],
+    write_acc: bool,
 ) -> Option<([u32; 4], u16)> {
     let y = match f {
         0..=0x1b => [unpack(t[(f & 3) as usize]); 4],
@@ -1055,6 +1142,14 @@ fn arithmetic(
             core::array::from_fn(|l| a[l] - x[l] * y[l])
         }
         0x18..=0x1c | 0x1e | 0x2a => core::array::from_fn(|l| x[l] * y[l]),
+        0x2e => core::array::from_fn(|l| {
+            let product = x[(l + 1) % 3] * y[(l + 2) % 3];
+            if write_acc {
+                product
+            } else {
+                unpack(acc[l]) - product
+            }
+        }),
         _ => return None,
     };
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1179,7 +1274,7 @@ fn wide_arithmetic_matches_scalar_registers_and_flags() {
                 } else {
                     f | (dst << 6)
                 };
-                for mask in [14, 15] {
+                for mask in 0..16 {
                     let w = mask << 21 | 2 << 16 | 1 << 11 | op;
                     for vu in [&mut slow, &mut fast] {
                         vu.vf[1] = s;

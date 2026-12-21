@@ -41,7 +41,7 @@ impl Cpu {
             return if op == 0 {
                 self.execute_special::<false>(word)
             } else {
-                self.primary_integer(word, op, self.next_pc)
+                Self::primary_integer(&self.regs, word, op, self.next_pc)
             };
         }
         let rs = ((word >> 21) & 31) as u8;
@@ -74,7 +74,7 @@ impl Cpu {
         // operands separate from the cached SPECIAL representation.
         let op = word >> 26;
         if op != 0 {
-            return self.primary_integer(word, op, next_pc);
+            return Self::primary_integer(&self.regs, word, op, next_pc);
         }
         debug_assert_ne!(word, 0);
         self.execute_special::<true>(word)
@@ -126,11 +126,16 @@ impl Cpu {
     }
 
     #[inline(always)]
-    fn primary_integer(&self, word: u32, op: u32, next_pc: u32) -> Result<Effect, Fault> {
+    pub(super) fn primary_integer(
+        regs: &[u32; 32],
+        word: u32,
+        op: u32,
+        next_pc: u32,
+    ) -> Result<Effect, Fault> {
         debug_assert!((1..=0x0f).contains(&op));
         let rs = ((word >> 21) & 31) as usize;
         let rt = ((word >> 16) & 31) as u8;
-        let s = self.regs[rs];
+        let s = regs[rs];
         let imm = word & 0xffff;
         let signed = word as i16 as i32;
         let effect = match op {
@@ -147,8 +152,8 @@ impl Cpu {
                 target: Some((next_pc & 0xf000_0000) | ((word & 0x03ff_ffff) << 2)),
                 link: if op == 0x03 { 31 } else { 0 },
             },
-            0x04 => Self::branch_at(next_pc, s == self.regs[rt as usize], signed, 0),
-            0x05 => Self::branch_at(next_pc, s != self.regs[rt as usize], signed, 0),
+            0x04 => Self::branch_at(next_pc, s == regs[rt as usize], signed, 0),
+            0x05 => Self::branch_at(next_pc, s != regs[rt as usize], signed, 0),
             0x06 => Self::branch_at(next_pc, (s as i32) <= 0, signed, 0),
             0x07 => Self::branch_at(next_pc, (s as i32) > 0, signed, 0),
             0x08 => {

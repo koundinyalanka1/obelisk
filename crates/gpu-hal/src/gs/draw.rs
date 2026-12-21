@@ -352,6 +352,50 @@ impl Raster {
         })
     }
 
+    // Count fragments only for compute diagnostics. A command count
+    // weights a full-screen clear and a clipped point equally.
+    #[cfg(feature = "ps2-metrics")]
+    pub(super) fn coverage(&self, kind: u64, [a, b, c]: [Vertex; 3]) -> u64 {
+        let sc = self.regs[0x40 + (self.prim() as usize >> 9 & 1)];
+        let clip = |r: u64| (r as i32 & 2047)..((r >> 16) as i32 & 2047) + 1;
+        let (xs, ys) = (clip(sc), clip(sc >> 32));
+        let enabled = |y: i32| self.regs[0x22] & 3 != 2 + (y & 1) as u64;
+        if kind == 0 {
+            return u64::from(
+                xs.contains(&(a.x >> 4)) && ys.contains(&(a.y >> 4)) && enabled(a.y >> 4),
+            );
+        }
+        if kind == 1 || kind == 2 {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let n = ((dx.abs().max(dy.abs()) + 15) / 16).max(1);
+            return (0..n)
+                .filter(|&i| {
+                    let y = (a.y + dy * i / n) >> 4;
+                    xs.contains(&((a.x + dx * i / n) >> 4)) && ys.contains(&y) && enabled(y)
+                })
+                .count() as u64;
+        }
+        if kind > 6 {
+            return 0;
+        }
+        let c = if kind == 6 { b } else { c };
+        let bounds = |x: i32, y: i32, z: i32, r: std::ops::Range<i32>| {
+            ((x.min(y).min(z) + 15) >> 4).max(r.start)..((x.max(y).max(z) + 15) >> 4).min(r.end)
+        };
+        let xs = bounds(a.x, b.x, c.x, xs);
+        let ys = bounds(a.y, b.y, c.y, ys);
+        let area = edge(a, b, c.x, c.y);
+        if kind == 6 {
+            return (xs.len() * ys.filter(|&y| enabled(y)).count()) as u64;
+        }
+        if area == 0 {
+            return 0;
+        }
+        ys.filter(|&y| enabled(y))
+            .map(|y| triangle_span([a, b, c], area, xs.clone(), y).len() as u64)
+            .sum()
+    }
+
     pub(super) fn primitive(&mut self, kind: u64, [a, b, c]: [Vertex; 3]) {
         match kind {
             0 => self.pixel(a.x >> 4, a.y >> 4, a),

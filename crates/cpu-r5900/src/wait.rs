@@ -71,6 +71,11 @@ impl WaitLoop {
             self.clear();
         }
     }
+    /// Scheduling hint only. advance revalidates live polls and interrupts
+    /// before spending any part of an extended grant.
+    pub fn active(&self) -> bool {
+        self.period != 0
+    }
     pub fn clear(&mut self) {
         debug_assert_eq!(self.pending_ticks, 0);
         self.watched = 0;
@@ -123,9 +128,13 @@ impl WaitLoop {
             self.clear();
             return 0;
         }
-        self.pending_ticks = elapsed;
-        cpu.cop0.tick(ticks);
-        ticks
+        // Only now is it safe to issue VU work. The wait samples,
+        // timeout and interrupt boundary have all been checked.
+        let spent = bus.wait_grant(ticks);
+        debug_assert!(spent <= ticks);
+        self.pending_ticks += u64::from(spent);
+        cpu.cop0.tick(spent);
+        spent
     }
 
     /// Reconstruct the exact loop phase only when the EE is observable.

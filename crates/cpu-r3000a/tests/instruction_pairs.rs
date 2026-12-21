@@ -807,3 +807,37 @@ fn a_single_tick_preserves_scalar_exits_and_pending_loads() {
         assert_eq!(ram.bytes, mem.bytes);
     }
 }
+
+#[test]
+fn iop_wait_requires_live_ram_and_an_unchanged_pipeline() {
+    let machine = || {
+        let mut ram = Ram::with_words(0, &[0x8c020100, 0, 0x30420001, 0x1040fffc, 0x34030035]);
+        let mut cpu = Cpu::new(0);
+        assert_eq!(cpu.run_plain(&mut ram, 9), 9);
+        (cpu, ram)
+    };
+    for budget in 1..=65 {
+        let (mut fast, mut ram) = machine();
+        let (mut slow, mut reference) = machine();
+        let before = snapshot(&mut fast);
+        assert_eq!(fast.iop_wait_period(&ram), Some(5));
+        assert_eq!(snapshot(&mut fast), before);
+        assert_eq!(fast.run_iop(&mut ram, budget), budget);
+        for _ in 0..budget {
+            assert_eq!(slow.step(&mut reference), Step::Retired);
+        }
+        assert_eq!(snapshot(&mut fast), snapshot(&mut slow));
+    }
+    let (cpu, mut ram) = machine();
+    for (offset, word) in [
+        (256, 1),
+        (16, 0x24630001),
+        (16, 0xac030100),
+        (0, 0x8c021000),
+    ] {
+        let original = u32::from_le_bytes(ram.bytes[offset..offset + 4].try_into().unwrap());
+        ram.put_words(offset, &[word]);
+        assert_eq!(cpu.iop_wait_period(&ram), None);
+        ram.put_words(offset, &[original]);
+    }
+}

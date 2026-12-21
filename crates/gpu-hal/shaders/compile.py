@@ -115,6 +115,8 @@ def main():
                     compile_program(compiler, validator, source, spv, ["METAL_FRAGMENT"], "frag")
                     translate(cross, spv, kernel, "frag", args.out)
                     kernel, flags = kernel + "_pair", ["METAL_PAIR"]
+                if kernel in ("gs_bin", "gs_draw"):
+                    flags = flags + ["METAL_GS"]
                 compile_program(compiler, validator, source, spv, flags, "comp")
                 check_layout(cross, spv)
                 translate(cross, spv, kernel, "comp", args.out)

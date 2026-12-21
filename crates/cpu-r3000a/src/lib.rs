@@ -315,12 +315,53 @@ impl Cpu {
             && bus.instruction(top + 4) == Some(0)
     }
 
+    /// Probe from a taken back edge. Require a fixed point including the
+    /// delayed load and branch latches. The IOP maps aligned local data
+    /// and instruction reads identically. Never call a device read here.
+    pub fn iop_wait_period(&self, bus: &impl PlainMemory) -> Option<u32> {
+        if self.next_pc >= self.pc || !self.delay_slot?.taken || self.interrupt_pending() {
+            return None;
+        }
+        let mut pipe = self.pipeline();
+        let mut regs = self.regs;
+        let forbidden = self.burst_access().privilege | 3;
+        for n in 1..=32 {
+            if pipe.pc & forbidden != 0 {
+                return None;
+            }
+            let word = bus.instruction(pipe.pc)?;
+            let effect = match word >> 26 {
+                0 if word == 0 => Effect::Next,
+                op @ 1..=15 => Self::primary_integer(&regs, word, op, pipe.next_pc).ok()?,
+                35 if !self.unsupported_data_mode() && !self.isolated() => {
+                    let addr =
+                        regs[(word >> 21 & 31) as usize].wrapping_add_signed(word as i16 as i32);
+                    if addr & forbidden != 0 || !bus.is_ram(addr) || bus.load_wait(addr) != 0 {
+                        return None;
+                    }
+                    let rt = (word >> 16 & 31) as u8;
+                    let value = bus.instruction(addr)?;
+                    Effect::Load(rt, if rt == 0 { 0 } else { value })
+                }
+                _ => return None,
+            };
+            pipe.retire(&mut regs, effect);
+            if pipe.pc == self.pc && pipe.next_pc == self.next_pc {
+                return (pipe.pending == self.pending
+                    && pipe.delay_slot == self.delay_slot
+                    && regs == self.regs)
+                    .then_some(n);
+            }
+        }
+        None
+    }
+
     /// The PS2 scheduler encounters both halves of the BIOS idle loop
     /// in consecutive tiny slices. Recheck both instructions in live IOP
     /// RAM before advancing. Other callers require single-fetch semantics.
     #[inline]
     pub fn run_iop(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
-        if budget >= 2 && self.idle_jump(bus) {
+        if budget != 0 && self.idle_jump(bus) {
             // J self / NOP alternates the same two PCs. Commit any
             // preceding delayed load and reconstruct the exact slot
             // metadata needed by an interrupt on the next grant.
@@ -337,6 +378,12 @@ impl Cpu {
                 taken: true,
             });
             return budget;
+        }
+        if budget >= 3
+            && let Some(period) = self.iop_wait_period(bus)
+        {
+            let tail = budget % period;
+            return budget - tail + self.run_plain(bus, tail);
         }
         self.run_plain(bus, budget)
     }

@@ -458,7 +458,7 @@ fn threaded_compute_stages_nonoverlapping_field_copies_and_replays_on_readback()
     let mut submission = Submission::default();
     let mut record = [0u32; 16];
     submission.stage(&mut gs, true, |_, bytes| {
-        if bytes.len() == 64 {
+        if bytes.len() == super::batch::RECORD_BYTES {
             for (v, b) in record.iter_mut().zip(bytes.as_chunks::<4>().0) {
                 *v = u32::from_le_bytes(*b);
             }
@@ -525,8 +525,8 @@ fn blended_sprite_from_lower_pages_matches_scalar_through_a_later_wrap() {
         gs.reg(5, 1024 | (1024 << 16));
     }
     submission.stage(&mut gpu, true, |_, _| {});
-    // The dependent primitive starts a new batch after the source
-    // has been resolved. Only that final solid sprite remains queued.
+    // A compute barrier orders the dependent draw without CPU replay.
+    assert_eq!(submission.count, 2);
     assert_eq!(submission.grid, [4, 2]);
     assert_eq!(
         u32::from_le_bytes(
@@ -534,7 +534,7 @@ fn blended_sprite_from_lower_pages_matches_scalar_through_a_later_wrap() {
                 .try_into()
                 .unwrap()
         ),
-        1
+        2
     );
     for y in 0..64 {
         for x in 0..64 {
@@ -588,7 +588,7 @@ fn last_bilinear_tap_can_alias_target_or_require_clamp() {
     gs.reg(0x14, 32);
     gs.reg(0, 0x116);
     let mut submission = Submission::default();
-    for (target, height, expected) in [(1, 6, [0, 0]), (2, 5, [0, 0]), (2, 6, [4, 2])] {
+    for (target, height, expected) in [(1, 6, [0, 0]), (2, 5, [4, 2]), (2, 6, [4, 2])] {
         gs.reg(0x4c, target | 1 << 16);
         gs.reg(6, 1 << 14 | 6 << 26 | height << 30 | 3 << 34);
         // Last row uses texels 31 and 32. Only the latter is on page one.
@@ -602,7 +602,7 @@ fn last_bilinear_tap_can_alias_target_or_require_clamp() {
 }
 
 #[test]
-fn compute_rejects_feedback_and_out_of_bounds_texture_samples() {
+fn compute_rejects_feedback_and_wraps_out_of_bounds_texture_samples() {
     let mut gs = Reference::new().unwrap();
     gs.enable_compute();
     gs.reg(0x40, 127 << 16 | 127 << 48);
@@ -619,20 +619,26 @@ fn compute_rejects_feedback_and_out_of_bounds_texture_samples() {
         gs.finish();
     };
     let mut submission = Submission::default();
-    for (base, bias) in [(0, 8), (32, 8), (64, 7), (16352, 8)] {
+    for (base, bias) in [(0, 8), (16352, 8)] {
         draw(&mut gs, base, bias);
         submission.stage(&mut gs, true, |_, _| {});
         assert_eq!(submission.grid, [0; 2]);
     }
+    // Pitch includes a second column, but the draw never writes it.
+    draw(&mut gs, 32, 8);
+    submission.stage(&mut gs, true, |_, _| {});
+    assert_eq!(submission.grid, [4, 2]);
+    draw(&mut gs, 64, 7);
+    submission.stage(&mut gs, true, |_, _| {});
+    assert_eq!(submission.grid, [4, 2]);
     draw(&mut gs, 64, 8);
-    // A later solid sprite overlapping the pending texture must force
-    // replay before modifying its source.
+    // A later solid sprite must wait for the pending texture reads.
     gs.reg(0, 6);
     gs.reg(5, (32 * 16) << 16);
     gs.reg(5, 1024 | (1024 << 16));
     submission.stage(&mut gs, true, |_, _| {});
-    // The dependent primitive starts a new batch after the source
-    // has been resolved. Only that final solid sprite remains queued.
+    // A compute barrier orders the dependent draw without CPU replay.
+    assert_eq!(submission.count, 2);
     assert_eq!(submission.grid, [4, 2]);
     assert_eq!(
         u32::from_le_bytes(
@@ -640,7 +646,7 @@ fn compute_rejects_feedback_and_out_of_bounds_texture_samples() {
                 .try_into()
                 .unwrap()
         ),
-        1
+        4
     );
 }
 
@@ -903,4 +909,164 @@ fn ordered_depth_gouraud_and_alpha_fail_match_serial_vram() {
         fast.checkpoint();
         assert!(fast.debug_vram() == slow.debug_vram());
     }
+}
+
+fn gradient_scene(gs: &mut Reference, frame: u64, depth: u64, format: u64, window: bool) {
+    gs.display[0] = 1;
+    gs.display[7] = 1 << 9 | frame << 15;
+    gs.display[8] = 63 << 32 | 63 << 44;
+    gs.reg(0x40, 3 | 63 << 16 | 5 << 32 | 63 << 48);
+    gs.reg(0x4c, 1 << 16 | frame << 24 | 0x00200100 << 32);
+    gs.reg(0x4e, 4 | depth << 24);
+    gs.reg(0x47, 0x30000);
+    gs.reg(0x45, 1);
+    gs.reg(0x44, 0x2143756121437654);
+    gs.reg(0x46, u64::from(window));
+    gs.reg(0x42, 0x44);
+    gs.reg(0x14, 32);
+    gs.reg(0x3b, 0xe0_00008032);
+    gs.reg(0x3d, 0x123456);
+    let tex = 258
+        | 2 << 14
+        | format << 20
+        | 7 << 26
+        | 6 << 30
+        | 1 << 34
+        | 800 << 37
+        | (u64::from(window) * ((1 << 55) | (2 << 51)));
+    gs.reg(6, tex);
+    gs.reg(0x1c, 8 | 2 << 6 | 7 << 12);
+    gs.reg(8, 12 | 63 << 24 | 1 << 34);
+    for (base, width) in [(258u64, 2u64), (800, 8)] {
+        gs.reg(0x50, (base | width << 16) << 32);
+        gs.reg(0x51, 0);
+        gs.reg(0x52, (width * 64) | 32 << 32);
+        gs.reg(0x53, 0);
+        for i in 0..width * 1024 {
+            gs.upload(i.wrapping_mul(0x9e3779b987654321));
+        }
+    }
+    for pass in 0..3u64 {
+        if pass != 0 {
+            // Change live texture data after its previous users have queued.
+            gs.reg(0x50, (258 | 2 << 16) << 32);
+            gs.reg(0x52, 128 | 16 << 32);
+            gs.reg(0x53, 0);
+            for i in 0..1024u64 {
+                gs.upload((pass + i).wrapping_mul(0x82736455ab12cd34));
+            }
+        }
+        gs.reg(0, 3 | 8 | 16 | 32 | 64 | if pass == 1 { 256 } else { 0 });
+        let mut vertices = [
+            (1u64, 2u64, 0x80112233u64, 0xff001201u64, 0.25f32),
+            (1001, 151, 0x7ffaaabb, 0x30708090, 1.0),
+            (129, 991, 0x90fe7788, 0x41, 1.75),
+        ];
+        if pass == 1 {
+            vertices.swap(1, 2);
+        }
+        for (x, y, c, z, q) in vertices {
+            gs.reg(1, c | u64::from(q.to_bits()) << 32);
+            gs.reg(
+                2,
+                u64::from(((x as f32 - 40.) / 1536.).to_bits())
+                    | u64::from((y as f32 / 1024.).to_bits()) << 32,
+            );
+            gs.reg(3, x | y << 16);
+            gs.reg(10, (x & 255) << 56);
+            gs.reg(5, (x + pass * 4) | y << 16 | z << 32);
+        }
+    }
+}
+
+#[test]
+fn indexed_gradients_keep_texture_versions_and_both_halves_of_each_word() {
+    for (frame, depth, format, window) in [
+        (0, 2, 19, false),
+        (1, 0, 27, true),
+        (2, 10, 20, true),
+        (10, 1, 2, false),
+    ] {
+        let mut gpu = Reference::new().unwrap();
+        gpu.enable_compute();
+        let mut scalar = Reference::new().unwrap();
+        for gs in [&mut gpu, &mut scalar] {
+            gradient_scene(gs, frame, depth, format, window);
+        }
+        let mut submission = Submission::default();
+        let mut maps = Vec::new();
+        submission.stage(&mut gpu, true, |offset, bytes| {
+            assert!(offset + bytes.len() <= GS_BUFFER_SIZE);
+            if bytes.len() == super::batch::RECORD_BYTES {
+                maps.push(u32::from_le_bytes(bytes[41 * 4..].try_into().unwrap()));
+            }
+        });
+        assert_eq!(submission.count, 1);
+        assert_eq!(submission.passes[0], [0, 3, 5 << 16, 4 | 4 << 16]);
+        maps.sort_unstable();
+        assert_eq!(maps.len(), 3);
+        assert_eq!(maps[0], 0);
+        assert!(maps[1] > 0 && maps[1] != maps[2]);
+        assert!(gpu.debug_vram() == scalar.debug_vram());
+    }
+}
+
+#[test]
+fn disjoint_blit_preserves_draws_but_reading_a_target_resolves_them() {
+    let mut gpu = Reference::new().unwrap();
+    gpu.enable_compute();
+    let mut scalar = Reference::new().unwrap();
+    for gs in [&mut gpu, &mut scalar] {
+        gs.reg(0x4c, 1 << 16);
+        gs.reg(0, 6);
+        gs.reg(1, 0x98765432);
+        gs.reg(5, 0);
+        gs.reg(5, 512 | 512 << 16);
+        gs.reg(0x50, 64 | 1 << 16 | 96 << 32 | 1 << 48);
+        gs.reg(0x52, 16 | 16 << 32);
+        gs.reg(0x53, 2);
+    }
+    let mut submission = Submission::default();
+    submission.stage(&mut gpu, true, |_, _| {});
+    assert_eq!(submission.passes[0][1], 1);
+    for gs in [&mut gpu, &mut scalar] {
+        gs.reg(0x50, 1 << 16 | 96 << 32 | 1 << 48);
+        gs.reg(0x53, 2);
+    }
+    submission.stage(&mut gpu, true, |_, _| {});
+    assert_eq!(submission.count, 0);
+    assert!(gpu.debug_vram() == scalar.debug_vram());
+}
+
+#[test]
+fn pass_restarts_preserve_incremental_submission_and_dependency_order() {
+    let mut gs = Reference::new().unwrap();
+    gs.enable_compute();
+    let draw = |gs: &mut Reference, base: u64| {
+        gs.reg(0x4c, base | 1 << 16);
+        gs.reg(0, 6);
+        gs.reg(1, 0x87654321);
+        gs.reg(5, 0);
+        gs.reg(5, 256 | 256 << 16);
+    };
+    let mut s = Submission::default();
+    draw(&mut gs, 0);
+    s.stage(&mut gs, true, |_, _| {});
+    s.commit();
+    draw(&mut gs, 0);
+    draw(&mut gs, 1);
+    draw(&mut gs, 0);
+    for _ in 0..2 {
+        s.stage(&mut gs, false, |_, _| {});
+        assert_eq!(s.count, 3);
+        for (i, pass) in s.passes.iter().take(3).enumerate() {
+            assert_eq!(*pass, [i as u32, 1, 0, 0x10001]);
+        }
+    }
+    s.commit();
+    s.stage(&mut gs, false, |_, _| {});
+    assert_eq!(s.count, 0);
+    s.stage(&mut gs, true, |_, _| {});
+    assert_eq!(s.count, 3);
+    assert_eq!(s.passes[0][1], 2);
 }

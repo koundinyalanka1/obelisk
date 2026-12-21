@@ -307,6 +307,22 @@ impl Cpu {
         } else {
             self.address(addr, store, n)?
         };
+        // Cop0::cached already tags its 4 KiB pages by ASID and permission.
+        // Borrow by offset only after local_ram checks the live DMA window.
+        if BURST
+            && matches!(op, 35 | 43 | 55 | 63)
+            && let Some(page) = bus.local_page((p & !4095) as usize)
+        {
+            let offset = (p & 4095) as usize;
+            let bytes = &mut page[offset..];
+            match op {
+                35 => self.write(rt, sx(u32::from_le_bytes(*bytes.first_chunk().unwrap()))),
+                55 => self.write(rt, u64::from_le_bytes(*bytes.first_chunk().unwrap())),
+                43 => bytes[..4].copy_from_slice(&(self.gpr[rt] as u32).to_le_bytes()),
+                _ => bytes[..8].copy_from_slice(&(self.gpr[rt] as u64).to_le_bytes()),
+            }
+            return Ok(());
+        }
         if store {
             let val = match op {
                 57 => self.fpr[rt] as u128,

@@ -51,6 +51,11 @@ pub struct Activity {
     pub draws: u64,
     pub queued: u64,
     pub replayed: u64,
+    /// Headless software scanout forces the remaining draws to replay.
+    pub scanout_replay: u64,
+    /// Scissored samples before Z/alpha tests, counting overdraw.
+    pub covered: u64,
+    pub submitted_samples: u64,
     pub staged_bytes: u64,
     pub upload_words: u64,
     pub worker_ns: u64,
@@ -285,7 +290,7 @@ impl Raster {
         if self.regs[0x53] & 3 != 0 {
             return;
         }
-        self.checkpoint();
+        self.prepare_transfer(false);
         let dst = Surface::transfer(self.regs[0x50] >> 32);
         // A complete IMAGE word in one row can share its coordinate
         // calculation, page lookup and dirty bit across the whole group.
@@ -445,6 +450,9 @@ impl Raster {
             }
         }
         self.regs[id] = v;
+        if (0x50..=0x53).contains(&id) {
+            self.batch.transfer_checked = false;
+        }
         match id {
             0 => self.count = 0,
             4 | 5 | 12 | 13 => {
@@ -475,7 +483,7 @@ impl Raster {
                 self.held = 0;
                 self.pack = 0;
                 if v & 3 == 2 {
-                    self.checkpoint();
+                    self.prepare_transfer(true);
                     let src = Surface::transfer(self.regs[0x50]);
                     let dst = Surface::transfer(self.regs[0x50] >> 32);
                     while let Some((x, y)) = self.coord(false) {
@@ -502,6 +510,13 @@ impl Reference {
         (w.clamp(1, 1280) as usize, h.clamp(1, 1024) as usize)
     }
     pub fn scanout(&mut self, out: &mut [u32], bob: bool) {
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.finish();
+            let gs = self.raster.as_mut().unwrap();
+            gs.activity.scanout_replay += gs.batch.pending();
+            gs.activity.submitted_samples += gs.batch.samples;
+        }
         self.checkpoint();
         let r = self.raster.as_ref().unwrap();
         let (w, h) = self.size();

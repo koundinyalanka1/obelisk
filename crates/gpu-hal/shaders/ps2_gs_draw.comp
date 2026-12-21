@@ -11,12 +11,8 @@ bool inside(ivec2 a,ivec2 b,ivec2 p) {
     int e=edge(a,b,p);
     return e>0 || (e==0 && (b.y<a.y || (b.y==a.y && b.x>a.x)));
 }
-bool triangle(uint r,ivec2 p) {
-    ivec2 a=ivec2(xy(words[r+9u])), b=ivec2(xy(words[r+10u])), c=ivec2(xy(words[r+11u]));
-    int area=edge(a,b,c);
-    if(area==0) return false;
-    if(area<0) {ivec2 tmp=b;b=c;c=tmp;}
-    return inside(a,b,p) && inside(b,c,p) && inside(c,a,p);
+ivec2 vertexXY(uint packedXY) {
+    return ivec2(int(packedXY<<16)>>16,int(packedXY)>>16);
 }
 bool alphaTest(uint test,uint a) {
     if((test&1u)==0u) return true;
@@ -34,8 +30,12 @@ ivec3 rgb(uint c) {return ivec3(c,c>>8,c>>16)&255;}
 ivec3 selectColor(uint sel,ivec3 src,ivec3 dst) {
     return (sel&3u)==0u ? src : ((sel&3u)==1u ? dst : ivec3(0));
 }
-uint texel32(uint tex, uvec2 uv) {
-    return words[gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y)];
+uvec4 rgba(uint c) {return uvec4(c,c>>8,c>>16,c>>24)&255u;}
+#include "ps2_gs_texture.glsl"
+#include "ps2_gs_interpolate.glsl"
+
+uint texel32(uint r,uint tex, uvec2 uv) {
+    return textureWord(r,gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y));
 }
 uvec2 lanes(uint c) {
     return uvec2(c,c>>8)&0xff00ffu;
@@ -45,61 +45,120 @@ uint spriteSample(uint r,uvec2 p) {
     uvec2 start=xy(words[r+9u])>>4;
     uvec2 advance=(p-start)*xy(words[r+13u]);
     uvec2 uv=xy(words[r+12u]);
-    if(mode==0u) return texel32(tex,uv+advance);
+    if(mode==0u) return texel32(r,tex,uv+advance);
     uv+=advance/((xy(words[r+10u])>>4)-start);
     uvec2 w=uv&15u;
     uv>>=4;
-    uint a=texel32(tex,uv);
+    uint a=texel32(r,tex,uv);
     if(mode==1u || (w.x|w.y)==0u) return a;
     // Only contributing taps are proven disjoint from all render targets.
     // Each lane can hold 255 * 256. Round only after both axes.
     uvec2 top=lanes(a)*(16u-w.x);
-    if(w.x!=0u) top+=lanes(texel32(tex,uv+uvec2(1,0)))*w.x;
+    if(w.x!=0u) top+=lanes(texel32(r,tex,uv+uvec2(1,0)))*w.x;
     uvec2 sum=top*(16u-w.y);
     if(w.y!=0u) {
-        uvec2 bottom=lanes(texel32(tex,uv+uvec2(0,1)))*(16u-w.x);
-        if(w.x!=0u) bottom+=lanes(texel32(tex,uv+uvec2(1,1)))*w.x;
+        uvec2 bottom=lanes(texel32(r,tex,uv+uvec2(0,1)))*(16u-w.x);
+        if(w.x!=0u) bottom+=lanes(texel32(r,tex,uv+uvec2(1,1)))*w.x;
         sum+=bottom*w.y;
     }
     return ((sum.x>>8)&0xff00ffu)|(sum.y&0xff00ff00u);
 }
-uvec4 rgba(uint c) {return uvec4(c,c>>8,c>>16,c>>24)&255u;}
-uint shaded(uint r,ivec2 p) {
-    ivec2 a=ivec2(xy(words[r+9u])), b=ivec2(xy(words[r+10u])), c=ivec2(xy(words[r+11u]));
-    uint area=uint(abs(edge(a,b,c)));
-    uint wb=uint(abs(edge(c,a,p))), wc=uint(abs(edge(a,b,p)));
-    uvec4 v=(rgba(words[r+12u])*(area-wb-wc)+rgba(words[r+13u])*wb+rgba(words[r+5u])*wc)/area;
-    return v.x|(v.y<<8)|(v.z<<16)|(v.w<<24);
+// One loop shares the precision path across RGBA, UV/STQ and fog.
+void attributes(uint r, uint flags, Weights w, inout uint src, out ivec2 uv, inout uint fog) {
+    bool fst=(flags&256u)!=0u;
+    uint first=(flags&8u)!=0u?0u:4u;
+    uint end=(flags&16u)!=0u?(fst?6u:7u):4u;
+    uvec3 stq=uvec3(0);
+    for(uint i=first;i<end;i++) {
+        if(i<4u) {
+            uint shift=i*8u;
+            uint channel=integerAt(w,(words[r+12u]>>shift)&255u,
+                (words[r+13u]>>shift)&255u,(src>>shift)&255u);
+            src=(src&~(255u<<shift))|(channel<<shift);
+        } else if(fst) {
+            uint shift=(i-4u)*16u;
+            uv[i-4u]=int(integerAt(w,(words[r+18u]>>shift)&65535u,
+                (words[r+19u]>>shift)&65535u,(words[r+20u]>>shift)&65535u));
+        } else {
+            uint at=r+17u+i;
+            stq[i-4u]=toSingle(interpolateWide(w,singleValue(words[at]),
+                singleValue(words[at+3u]),singleValue(words[at+6u])));
+        }
+    }
+    if(!fst && (flags&16u)!=0u) {
+        uint sizes=(words[r+30u]>>26)|(words[r+31u]<<6);
+        uv=ivec2(project(stq.x,stq.z,4u+(sizes&15u)),project(stq.y,stq.z,4u+((sizes>>4)&15u)));
+    }
+    if((flags&32u)!=0u)
+        fog=integerAt(w,fog&255u,(fog>>8)&255u,(fog>>16)&255u);
 }
-uint apply(uint r, uvec2 p, uint old, bool rgb24) {
-    if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) return old;
+
+uint apply(uint r, uvec2 p, uint old, uint fmt) {
     uint f=words[r+4u], prim=f&7u;
     if(((f>>11)&3u)==2u+(p.y&1u)) return old;
-    if(prim>=3u && prim<=5u && !triangle(r,ivec2(p)*16)) return old;
+    bool tri=prim>=3u && prim<=5u;
+    bool narrow=fmt==2u || fmt==10u, rgb24=fmt==1u;
     uint src=words[r+5u], test=words[r+8u], mask=words[r+3u];
-    if((f&8u)!=0u) src=shaded(r,ivec2(p)*16);
+    uint z=words[r+14u], fog=words[r+37u];
+    ivec2 a=vertexXY(words[r+9u]), b=vertexXY(words[r+10u]), pos=ivec2(p)*16;
+    Weights w;
+    if(tri) {
+        ivec2 c=vertexXY(words[r+11u]);
+        int area=edge(a,b,c);
+        if(area==0) return old;
+        ivec2 u=area<0?c:b, v=area<0?b:c;
+        if(!inside(a,u,pos) || !inside(u,v,pos) || !inside(v,a,pos)) return old;
+        if((f&(1048576u|56u))!=0u) {
+            w.b=ratio(uint(abs(edge(c,a,pos))),uint(abs(area)));
+            w.c=ratio(uint(abs(edge(a,b,pos))),uint(abs(area)));
+            if((f&1048576u)!=0u) z=integerAt(w,words[r+16u],words[r+17u],z);
+        }
+    }
     bool writeZ=false;
-    uint za=0u, oldZ=0u, zmask=0xffffffffu;
+    uint za=0u, oldZ=0u, zmask=0xffffffffu, zshift=0u;
     if((f&65536u)!=0u) {
-        uint zb=words[r+15u], mode=(test>>17)&3u;
+        uint zb=words[r+15u], mode=(test>>17)&3u, zfmt=(zb>>11)&15u;
         if(mode==0u) return old;
-        // PSMZ32/24 use the CT32 column mapping with block bits 3,4 toggled.
-        za=gsAddress(zb&511u,(words[r+2u]>>16)&63u,0u,p.x,p.y)^1536u;
+        za=gsAddress(zb&511u,(words[r+2u]>>16)&63u,zfmt,p.x,p.y)^1536u;
         oldZ=words[za];
-        zmask=(zb&512u)!=0u ? 0xffffffu : 0xffffffffu;
-        uint z=words[r+14u], previous=oldZ&zmask;
+        if(zfmt==1u) zmask=0xffffffu;
+        if(zfmt==2u || zfmt==10u) { zmask=65535u; zshift=(p.x&8u)*2u; }
+        uint previous=(oldZ>>zshift)&zmask;
         if((mode==2u && z<previous)||(mode==3u && z<=previous)) return old;
         writeZ=(zb&1024u)==0u;
     }
-    // The host proves that all sampled pages are disjoint from the
-    // entire batch of render targets. Integer UV strides include field
-    // copies that sample every second source scanline.
-    if((f&16u)!=0u) {
+    uint dst=narrow ? expand16(old) : (rgb24 ? old&0xffffffu : old);
+    if(!rgb24 && (test&16384u)!=0u && (dst>>31)!=((test>>15)&1u)) return old;
+    if((f&131072u)!=0u) {
         uint keep=words[r+14u];
         src=(spriteSample(r,p)&keep)|(src&~keep);
+    } else if((f&56u)!=0u) {
+        ivec2 uv=ivec2(0);
+        if(tri) {
+            attributes(r,f,w,src,uv,fog);
+        } else if(prim==6u) {
+            fog=(fog>>8)&255u;
+            if((f&16u)!=0u) {
+                ivec2 start=ivec2(xy(words[r+18u]));
+                ivec2 delta=ivec2(xy(words[r+19u]))-start;
+                uv=(start*(b-a)+delta*(pos-a))/(b-a);
+            }
+        } else {
+            fog&=255u;
+            uv=ivec2(xy(words[r+18u]));
+            if((f&272u)==16u) {
+                uint sizes=(words[r+30u]>>26)|(words[r+31u]<<6);
+                uv=ivec2(project(words[r+21u],words[r+23u],4u+(sizes&15u)),
+                    project(words[r+22u],words[r+23u],4u+((sizes>>4)&15u)));
+            }
+        }
+        if((f&16u)!=0u) src=sampleTexture(r,uv,src);
+        if((f&32u)!=0u) {
+            uvec4 color=rgba(src);
+            color.xyz=(color.xyz*fog+rgba(words[r+38u]).xyz*(255u-fog))/255u;
+            src=fromChannels(color);
+        }
     }
-    uint dst=rgb24 ? old&0xffffffu : old;
-    if(!rgb24 && (test&16384u)!=0u && (dst>>31)!=((test>>15)&1u)) return old;
     if(!alphaTest(test,src>>24)) {
         uint fail=(test>>12)&3u;
         if(fail==0u) return old;
@@ -107,7 +166,8 @@ uint apply(uint r, uvec2 p, uint old, bool rgb24) {
         else writeZ=false;
         if(fail==3u) mask|=0xff000000u;
     }
-    if(writeZ) words[za]=(oldZ&~zmask)|(words[r+14u]&zmask);
+    if(writeZ) words[za]=(oldZ&~(zmask<<zshift))|((z&zmask)<<zshift);
+    if(mask==0xffffffffu) return old;
     if((f&64u)!=0u && ((f&16384u)==0u || (src>>31)!=0u)) {
         uint alpha=words[r+6u], sel=(alpha>>4)&3u;
         int factor=int(sel==0u ? src>>24 : (sel==1u ? dst>>24 : words[r+7u]&255u));
@@ -119,30 +179,49 @@ uint apply(uint r, uvec2 p, uint old, bool rgb24) {
         src=(src&0xff000000u)|c.x|(c.y<<8)|(c.z<<16);
     }
     if((f&8192u)!=0u) src|=0x80000000u;
+    if(narrow) {
+        if((f&524288u)!=0u) {
+            uint index=(p.y&3u)*4u+(p.x&3u);
+            int bias=int((words[r+39u+index/8u]>>((index&7u)*4u))<<29)>>29;
+            ivec3 adjusted=rgb(src)+bias;
+            if((f&32768u)!=0u) adjusted=clamp(adjusted,ivec3(0),ivec3(255));
+            src=fromChannels(uvec4(uvec3(adjusted)&255u,src>>24));
+        }
+        src=pack16(src);
+        mask=pack16(mask);
+    }
     if(rgb24) mask|=0xff000000u;
     return (old&mask)|(src&~mask);
 }
 void main(){
     uint lane=gl_LocalInvocationIndex;
-    uint groups=(words[HEADER]+31u)/32u;
+    uint groups=(dispatchInfo.y+31u)/32u;
     for(uint i=lane;i<groups;i+=64u) bin[i]=words[tileStart()+i];
     barrier();
-    uint frame=words[RECORDS+2u], fmt=(frame>>24)&63u;
+    uint frame=words[firstRecord()+2u], fmt=(frame>>24)&63u;
     for(uint j=0u;j<4u;j++){
         uvec2 p=origin()+gl_LocalInvocationID.xy+uvec2(j&1u,j>>1)*8u;
         uint address=gsAddress(frame&511u,(frame>>16)&63u,fmt,p.x,p.y);
-        uint color=0u;
+        // Aligned tile X means j=0,1 and j=2,3 own the two halves
+        // of each swizzled 16-bit word. No other lane can write it.
+        bool narrow=fmt==2u || fmt==10u;
+        uint shift=narrow?(p.x&8u)*2u:0u;
+        uint color=0u, original=0u;
         bool loaded=false;
         for(uint i=0u;i<groups;i++){
             uint bits=bin[i];
             while(bits!=0u) {
-                uint r=RECORDS+16u*(32u*i+uint(findLSB(bits)));
+                uint r=firstRecord()+STRIDE*(32u*i+uint(findLSB(bits)));
                 bits&=bits-1u;
                 if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) continue;
-                if(!loaded){color=words[address];loaded=true;}
-                color=apply(r,p,color,fmt==1u);
+                if(!loaded) {
+                    original=words[address];
+                    color=narrow?(original>>shift)&65535u:original;
+                    loaded=true;
+                }
+                color=apply(r,p,color,fmt);
             }
         }
-        if(loaded) words[address]=color;
+        if(loaded) words[address]=narrow ? (original&~(65535u<<shift))|(color<<shift) : color;
     }
 }

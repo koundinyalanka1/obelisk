@@ -2,6 +2,9 @@
 //! addresses, except for the dedicated 0x70000000 scratchpad aperture.
 #![no_std]
 
+mod decode;
+use decode::Pipeline;
+pub use decode::{DecodeCache, DecodedOp};
 mod execute;
 pub mod float;
 mod mmi;
@@ -14,6 +17,15 @@ pub use vu::{Vu0, Vu1};
 pub use wait::WaitLoop;
 
 pub trait EeBus {
+    fn decode(&mut self, _address: u32, word: u32) -> DecodedOp {
+        DecodedOp::new(word)
+    }
+    /// Borrow a live page for an already authorized local transfer. The
+    /// offset is physical and aligned. No borrow survives an instruction.
+    fn local_page(&mut self, _base: usize) -> Option<&mut [u8; 4096]> {
+        None
+    }
+
     fn load(&mut self, address: u32, bytes: usize) -> Option<u128>;
     fn store(&mut self, address: u32, bytes: usize, value: u128) -> bool;
     fn vu0(&mut self) -> Option<&mut Vu0> {
@@ -55,6 +67,11 @@ pub trait EeBus {
     /// A status poll need not be safe for general burst execution.
     fn wait_word(&self, address: u32) -> Option<u32> {
         self.burst_word(address)
+    }
+    /// A verified read-only EE wait may spend a shorter prefix when a
+    /// coprocessor reaches its next visible event. Return 1..=ticks.
+    fn wait_grant(&mut self, ticks: u32) -> u32 {
+        ticks
     }
     fn yield_requested(&self) -> bool {
         false
@@ -657,8 +674,9 @@ impl Cpu {
         // Plain instructions cannot modify CP0. Keep the current 4 KiB
         // translation only for this burst, including jumps within the page.
         let mut page = None;
+        let mut pipe = Pipeline::read(self);
         while elapsed < budget && !bus.yield_requested() {
-            let pc = self.pc;
+            let pc = pipe.pc;
             if pc & 3 != 0 {
                 break;
             }
@@ -675,23 +693,24 @@ impl Cpu {
             let Some(w) = bus.plain(a) else { break };
             visit(a, w);
             if w == 0 {
-                self.advance_pc();
+                pipe.advance();
                 elapsed += 1;
                 continue;
             }
             let left = (budget - elapsed).min(before_compare.wrapping_sub(elapsed));
+            let decoded = bus.decode(a, w);
             let op = w >> 26;
             // Only J, BEQ, ADDIU and LW can start a loop recognized below.
             if matches!(op, 2 | 4 | 9 | 35)
-                && !self.delay
-                && self.next_pc == pc.wrapping_add(4)
+                && !pipe.delay
+                && pipe.next_pc == pc.wrapping_add(4)
                 && a & 4095 <= 4084
                 && left >= 3
             {
                 let r = (w >> 16 & 31) as usize;
                 let val = self.gpr[r] as u64;
                 let skip = if (w == 0x1000ffff
-                    || op == 2 && (w << 2) & 0xfffffff == self.pc & 0xfffffff)
+                    || op == 2 && (w << 2) & 0xfffffff == pipe.pc & 0xfffffff)
                     && bus.plain(a + 4) == Some(0)
                 {
                     left / 2 * 2
@@ -731,14 +750,22 @@ impl Cpu {
                     continue;
                 }
             }
+            if decoded.integer(self, &mut pipe) {
+                elapsed += 1;
+                if pipe.delay && pipe.next_pc < pipe.pc && left > 64 {
+                    pipe.commit(self);
+                    elapsed += LoopState::check(&mut sample, self, elapsed, left - 1);
+                }
+                continue;
+            }
             // Only retire instructions which cannot trap or touch a device.
             // Leave the faulting PC and delay slot intact for step().
             let plain = match op {
                 0 => {
-                    matches!(w & 63, 0|2..=4|6..=11|15..=20|22..=27|33|35..=43|45|47|56|58..=60|62|63)
+                    matches!(w & 63, 4|6|7|10|11|15..=20|22..=27|40|41|56|58..=60|62|63)
                 }
                 1 => matches!(w >> 16 & 31, 0..=3|16..=19|24|25),
-                2..=7 | 9..=15 | 20..=23 | 25 | 47 | 51 => true,
+                47 | 51 => true,
                 17 if matches!(w >> 21 & 31, 0 | 2 | 4 | 6 | 8) => {
                     sample = None;
                     true
@@ -759,7 +786,7 @@ impl Cpu {
                         break;
                     }
                     self.gpr[0] = 0;
-                    self.advance_pc();
+                    pipe.advance();
                     elapsed += 1;
                     continue;
                 }
@@ -787,20 +814,20 @@ impl Cpu {
                         }
                         self.gpr[0] = 0;
                     } else {
-                        let base = self.gpr[(w >> 21 & 31) as usize] as u32;
+                        let base = self.gpr[decoded.rs as usize] as u32;
                         let addr = base.wrapping_add_signed(w as i16 as i32);
-                        let rt = (w >> 16 & 31) as usize;
+                        let rt = decoded.rt as usize;
                         if self.transfer::<true>(bus, op, rt, addr).is_err() {
                             break;
                         }
                     }
                     // LoopState only tracks changes to the EE registers.
                     sample = None;
-                    self.advance_pc();
+                    pipe.advance();
                     elapsed += 1;
                     if budget > window
                         && (elapsed >= window
-                            || self.pc != pc.wrapping_add(4)
+                            || pipe.pc != pc.wrapping_add(4)
                             || a & 4095 > 4088
                             || !bus.adjacent_local(a + 4))
                     {
@@ -813,20 +840,20 @@ impl Cpu {
                     if elapsed >= window {
                         break;
                     }
-                    let base = self.gpr[(w >> 21 & 31) as usize] as u32;
+                    let base = self.gpr[decoded.rs as usize] as u32;
                     let addr = base.wrapping_add_signed(w as i16 as i32);
-                    let rt = (w >> 16 & 31) as usize;
+                    let rt = decoded.rt as usize;
                     if self.merge::<true>(bus, op, rt, addr).is_err() {
                         break;
                     }
                     if op >= 40 {
                         sample = None;
                     }
-                    self.advance_pc();
+                    pipe.advance();
                     elapsed += 1;
                     if budget > window
                         && (elapsed >= window
-                            || self.pc != pc.wrapping_add(4)
+                            || pipe.pc != pc.wrapping_add(4)
                             || a & 4095 > 4088
                             || !bus.adjacent_local(a + 4))
                     {
@@ -840,26 +867,30 @@ impl Cpu {
                     }
                     if matches!(op, 30 | 31 | 49 | 57)
                         && left >= 3
-                        && !self.delay
-                        && self.next_pc == pc.wrapping_add(4)
+                        && !pipe.delay
+                        && pipe.next_pc == pc.wrapping_add(4)
                         && a & 4095 <= 4088
                         && bus.plain(a + 4)
                             == Some(w.wrapping_add(65536 + if op <= 31 { 16 } else { 4 }))
                     {
+                        pipe.commit(self);
                         let n = self.register_stream(bus, a, w, left, &mut visit);
                         if n == 0 {
                             break;
                         }
+                        pipe = Pipeline::read(self);
                         elapsed += n;
                         continue;
                     }
-                    let base = self.gpr[(w >> 21 & 31) as usize] as u32;
+                    let base = self.gpr[decoded.rs as usize] as u32;
                     let addr = base.wrapping_add_signed(w as i16 as i32);
-                    let rt = (w >> 16 & 31) as usize;
+                    let rt = decoded.rt as usize;
                     // Fold width and register class for the common word transfers.
                     let result = match op {
                         35 => self.transfer::<true>(bus, 35, rt, addr),
                         43 => self.transfer::<true>(bus, 43, rt, addr),
+                        55 => self.transfer::<true>(bus, 55, rt, addr),
+                        63 => self.transfer::<true>(bus, 63, rt, addr),
                         49 => self.transfer::<true>(bus, 49, rt, addr),
                         57 => self.transfer::<true>(bus, 57, rt, addr),
                         _ => self.transfer::<true>(bus, op, rt, addr),
@@ -867,7 +898,7 @@ impl Cpu {
                     if result.is_err() {
                         break;
                     }
-                    self.advance_pc();
+                    pipe.advance();
                     elapsed += 1;
                     continue;
                 }
@@ -876,14 +907,17 @@ impl Cpu {
             if !plain {
                 break;
             }
-            self.advance_pc();
+            pipe.advance();
+            pipe.commit(self);
             let result = self.execute::<true>(bus, w, pc);
+            pipe = Pipeline::read(self);
             debug_assert_eq!(result, Ok(()));
             elapsed += 1;
-            if self.delay && self.next_pc < self.pc && left > 64 {
+            if pipe.delay && pipe.next_pc < pipe.pc && left > 64 {
                 elapsed += LoopState::check(&mut sample, self, elapsed, left - 1);
             }
         }
+        pipe.commit(self);
         self.cop0.tick(elapsed);
         elapsed
     }

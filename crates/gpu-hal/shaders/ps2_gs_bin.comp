@@ -5,11 +5,11 @@ layout(local_size_x=32) in;
 void main() {
     uvec2 lo=origin();
     uint lane=gl_LocalInvocationIndex;
-    uint count=words[HEADER];
+    uint count=dispatchInfo.y;
     for(uint group=lane;group<(count+31u)/32u;group+=32u) {
         uint first=group*32u, bits=0u;
         for(uint i=first;i<min(first+32u,count);i++) {
-            uint r=RECORDS+16u*i;
+            uint r=firstRecord()+STRIDE*i;
             if (all(lessThan(xy(words[r]),lo+16u)) && all(greaterThan(xy(words[r+1u]),lo)))
                 bits|=1u<<(i-first);
         }

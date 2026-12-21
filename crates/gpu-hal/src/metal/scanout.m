@@ -161,15 +161,24 @@ bool ob_metal_encode(void *objects, const uint32_t display[4], void *command, vo
             texture.pixelFormat != MTLPixelFormatBGRA8Unorm) return false;
         ObRecording *group = resources.lastObject;
         if (group.gsDraw && display[0]) {
-            MTLSize tiles = MTLSizeMake(display[0] & 65535, display[0] >> 16, 1);
-            // Serial encoders share the same hazard-tracked GS buffer.
-            for (unsigned pass = 0; pass < 2; ++pass) {
-                id<MTLComputeCommandEncoder> draw = [cb computeCommandEncoder];
-                if (!draw) return false;
-                [draw setComputePipelineState:pass ? group.gsDraw : group.gsBin];
-                [draw setBuffer:resources[1] offset:0 atIndex:0];
-                [draw dispatchThreadgroups:tiles threadsPerThreadgroup:pass ? MTLSizeMake(8,8,1) : MTLSizeMake(32,1,1)];
-                [draw endEncoding];
+            // stage_gs retires prior scans before updating this shared
+            // allocation. Serial encoders order binning, drawing and the
+            // next pass's texture reads on its hazard-tracked buffer.
+            id<MTLBuffer> buffer = resources[1];
+            const uint32_t *header = (const uint32_t *)buffer.contents + (1 << 20) + 6;
+            if (!header[1] || header[1] > 32) return false;
+            for (unsigned pass = 0; pass < header[1]; ++pass) {
+                const uint32_t *info = header + 2 + pass * 4;
+                MTLSize tiles = MTLSizeMake(info[3] & 65535, info[3] >> 16, 1);
+                for (unsigned stage = 0; stage < 2; ++stage) {
+                    id<MTLComputeCommandEncoder> draw = [cb computeCommandEncoder];
+                    if (!draw) return false;
+                    [draw setComputePipelineState:stage ? group.gsDraw : group.gsBin];
+                    [draw setBuffer:buffer offset:0 atIndex:0];
+                    [draw setBytes:info length:4 * sizeof(uint32_t) atIndex:1];
+                    [draw dispatchThreadgroups:tiles threadsPerThreadgroup:stage ? MTLSizeMake(8,8,1) : MTLSizeMake(32,1,1)];
+                    [draw endEncoding];
+                }
             }
         }
         if (group.pair && (texture.usage & MTLTextureUsageShaderWrite)) {

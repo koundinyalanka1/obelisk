@@ -1100,25 +1100,34 @@ impl Renderer {
             );
             self.record(work, self.scanout)?;
             if self.gs && self.gs_submission.grid[0] != 0 {
-                let [x, y] = self.gs_submission.grid;
-                // One dependency after the entire bin pass, then one for
-                // scanout. All primitives touching a pixel share one lane.
-                for pipeline in [self.fill, self.draw] {
-                    d.cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    d.cmd_dispatch(work.cmd, x, y, 1);
-                    d.cmd_pipeline_barrier(
+                // Reuse bins only after all tile readers retire. The draw
+                // barrier also publishes writes to the next texture pass.
+                for info in &self.gs_submission.passes[..self.gs_submission.count] {
+                    let (x, y) = (info[3] & 65535, info[3] >> 16);
+                    d.cmd_push_constants(
                         work.cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(
-                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                            )],
-                        &[],
-                        &[],
+                        self.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        core::slice::from_raw_parts(info.as_ptr().cast(), 16),
                     );
+                    for pipeline in [self.fill, self.draw] {
+                        d.cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        d.cmd_dispatch(work.cmd, x, y, 1);
+                        d.cmd_pipeline_barrier(
+                            work.cmd,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                                .dst_access_mask(
+                                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                                )],
+                            &[],
+                            &[],
+                        );
+                    }
                 }
                 d.cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, self.scanout);
             }

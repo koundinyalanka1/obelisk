@@ -361,6 +361,21 @@ impl Board {
 }
 impl EeBus for Board {
     #[inline(always)]
+    fn decode(&mut self, address: u32, word: u32) -> cpu_r5900::DecodedOp {
+        self.decode.decode(address, word)
+    }
+    #[inline(always)]
+    fn local_page(&mut self, base: usize) -> Option<&mut [u8; 4096]> {
+        if base < super::RAM_SIZE {
+            self.ram.as_mut_slice()[base..].first_chunk_mut()
+        } else {
+            self.scratch
+                .as_mut_slice()
+                .get_mut(base.checked_sub(0x70000000)?..)?
+                .first_chunk_mut()
+        }
+    }
+    #[inline(always)]
     fn plain(&self, a: u32) -> Option<u32> {
         if (a as usize) < super::RAM_SIZE {
             let at = a as usize;
@@ -390,6 +405,17 @@ impl EeBus for Board {
             && self
                 .plain(addr)
                 .is_some_and(|w| matches!(w >> 26, 18 | 26 | 27 | 34 | 38 | 42 | 44..=46 | 54 | 62))
+    }
+    fn wait_grant(&mut self, ticks: u32) -> u32 {
+        if self.wait_bus == 0 || ticks <= self.wait_bus {
+            return ticks;
+        }
+        self.issued_vu = self.vu1.run_local(&mut self.vu1_cache, ticks);
+        if self.issued_vu == 0 {
+            self.wait_bus
+        } else {
+            self.issued_vu
+        }
     }
     fn wait_word(&self, a: u32) -> Option<u32> {
         match (self.stream, a) {
@@ -561,4 +587,47 @@ fn plain_fetch_uses_live_ram_and_observes_the_end_of_each_aperture() {
     assert_eq!(b.plain(0x1100fffc), None);
     assert_eq!(b.load(0x1100fffc, 4), Some(0xface5678));
     assert_eq!(b.plain(0x01fffffc), Some(0xface5678));
+}
+
+#[test]
+fn decoded_pages_observe_live_stores_alignment_and_stream_guards() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // SW r2,4(r0) replaces the next ADDIU after its decode slot is warm.
+    assert!(b.store(4, 4, 0x24030001));
+    let mut cpu = Cpu::new(4);
+    assert_eq!(cpu.run_plain_until_scalar(b, 1), 1);
+    assert_eq!(cpu.gpr[3], 1);
+    assert!(b.store(0, 4, 0xac020004));
+    cpu = Cpu::new(0);
+    cpu.gpr[2] = 0x24030002;
+    assert_eq!(cpu.run_plain_until_scalar(b, 2), 2);
+    assert_eq!(cpu.gpr[3], 2);
+    for (base, off) in [(0x1000u32, 4088), (0x70003000, 4088)] {
+        for (store, load, width) in [(43u32, 35u32, 4u32), (63, 55, 8)] {
+            assert!(b.store(0, 4, u128::from(store << 26 | 1 << 21 | 2 << 16)));
+            assert!(b.store(4, 4, u128::from(load << 26 | 1 << 21 | 3 << 16)));
+            cpu = Cpu::new(0);
+            cpu.gpr[1] = u128::from(base + off);
+            cpu.gpr[2] = 0x12345678_f0f0aa55;
+            cpu.gpr[3] = 1 << 100;
+            assert_eq!(cpu.run_plain_until_scalar(b, 2), 2);
+            let value = if width == 4 {
+                0xfffffffff0f0aa55
+            } else {
+                0x12345678f0f0aa55
+            };
+            assert_eq!(cpu.gpr[3], 1 << 100 | value);
+            for bad in [base + off + 1, base + off] {
+                cpu = Cpu::new(0);
+                cpu.gpr[1] = bad.into();
+                if bad == base + off {
+                    b.stream = Some(DmaStream::Vif1(bad & !15));
+                }
+                assert_eq!(cpu.run_plain_until_scalar(b, 2), 0);
+                assert_eq!(cpu.pc, 0);
+                b.stream = None;
+            }
+        }
+    }
 }

@@ -63,6 +63,18 @@ impl Vif {
         (self.left * need as u32).saturating_sub(self.bits as u32 + 1) / 128
     }
 
+    // Conservative footprint including the gaps of a skipping cycle.
+    // payload_grants excludes fill mode and the packet boundary.
+    pub fn unpack_range(&self, grants: u32) -> Option<(usize, usize)> {
+        if self.code >> 24 & 127 < 0x60 || grants == 0 || grants > self.payload_grants() {
+            return None;
+        }
+        let (cl, wl) = self.cycle_lengths();
+        let rows = (self.bits + 128 * grants as usize) / self.unpack_shape().2;
+        let gaps = (self.cycle + rows.saturating_sub(1)) / wl;
+        Some((self.addr, rows + gaps * (cl - wl)))
+    }
+
     // The packet continues after this quadword, so no new command,
     // interrupt or launch can occur between its four words.
     pub fn payload<const C: usize, const D: usize>(

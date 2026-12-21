@@ -67,10 +67,11 @@ impl Machine {
         let mut beam_rate = rate(b.regs.pal);
         let mut hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
         while *left > 0 {
-            let mut budget = b.device_deadline(
+            let mut budget = b.grant_deadline(
                 ((*left).min(hblank_in).min(1024) as u32).min(timer_limit),
                 self.credit,
                 bps.is_empty().then_some(&self.iop_cpu),
+                wait.active(),
             );
             #[cfg(feature = "ps2-debug")]
             let watch_pc = self.cpu.pc;
@@ -130,6 +131,13 @@ impl Machine {
                         b.metrics.hits += u64::from(spent != 0);
                     }
                     if spent == 0 {
+                        // A changed poll or CP0 interrupt invalidates the wait.
+                        // Do not extend ordinary execution using its horizon.
+                        if b.wait_bus != 0 {
+                            budget = budget.min(b.wait_bus);
+                        } else if b.local_vu > 128 {
+                            budget = budget.min(16);
+                        }
                         #[cfg(feature = "ps2-debug")]
                         {
                             spent = if let Some(p) = &mut self.profile {
@@ -401,16 +409,24 @@ impl Board {
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
         self.regs.stat |= 1 << 3;
     }
-    // Only a verified J/NOP idle loop can cross an IOP tick.
+    // Only a verified read-only period can cross an IOP tick.
     // A scalar operation, timer/SIF edge or reset cancels the extension.
     fn local_window(&mut self, limit: u32, credit: u32, iop: Option<&cpu_r3000a::Cpu>) -> u32 {
         let narrow = 8 - credit;
-        let wide = limit.min(512);
+        let wide = limit.min(
+            self.iop
+                .clock_limit
+                .saturating_mul(8)
+                .saturating_sub(credit + 1),
+        );
         if wide > narrow
             && !self.iop.sif.reset
             && self.iop.can_defer((wide + credit) / 8)
             && let (Some(cpu), Some(rom)) = (iop, &self.rom)
-            && cpu.idle_jump(&IopBus(&mut self.iop, rom))
+            && {
+                let bus = IopBus(&mut self.iop, rom);
+                cpu.idle_jump(&bus) || cpu.iop_wait_period(&bus).is_some()
+            }
         {
             wide
         } else {
@@ -455,16 +471,24 @@ impl Board {
         bus.max(limit)
     }
 
+    #[cfg(test)]
+    fn device_deadline(&mut self, limit: u32, credit: u32, cpu: Option<&cpu_r3000a::Cpu>) -> u32 {
+        self.grant_deadline(limit, credit, cpu, false)
+    }
+
     /// Upper bound on the next observable event in EE ticks. The IOP
     /// fractional clock also contains the half-rate DMA bus phase.
-    fn device_deadline(
+    fn grant_deadline(
         &mut self,
         mut limit: u32,
         credit: u32,
         iop_cpu: Option<&cpu_r3000a::Cpu>,
+        ee_wait: bool,
     ) -> u32 {
         self.stream = None;
         self.local_vu = 0;
+        self.wait_bus = 0;
+        self.issued_vu = 0;
         // A left/right transfer used to end the current grant. Preserve
         // the IOP CPU/DMA ordering when grouping it with local EE work.
         self.iop_window = 8 - credit;
@@ -515,22 +539,21 @@ impl Board {
                 && self.vu1.running
                 && self.vif[1].waiting(true, &self.gif)
             {
-                // Limit the proof before scanning microcode. Searching up to
-                // 128 pairs on each two-tick DMA grant wastes most of the
-                // work when the IOP can only defer through its next tick.
-                let safe = self
-                    .iop
-                    .clock_limit
-                    .saturating_mul(8)
-                    .saturating_sub(credit + 1);
-                let window = self.local_window(limit.min(128).min(safe), credit, iop_cpu);
-                self.local_vu = self
-                    .vu1
-                    .local_cycles(&self.vu1_cache, window.max(until_iop));
-                self.local_vu
+                // Bound lookahead by the actual IOP and timer horizon.
+                let ceiling = if ee_wait { limit } else { limit.min(128) };
+                let window = self.local_window(ceiling, credit, iop_cpu);
+                if ee_wait {
+                    self.wait_bus = bus;
+                    window.max(until_iop)
+                } else {
+                    self.local_vu = self
+                        .vu1
+                        .local_cycles(&self.vu1_cache, window.max(until_iop));
+                    self.local_vu
+                }
             } else if vif_alone
                 && (self.kick.is_none() || streaming)
-                && !self.vu1.running
+                && (!self.vu1.running || self.kick.is_none())
                 && until_iop > bus
                 && let Some((src, count)) = self.dmac.vif_source(limit.div_ceil(2).clamp(4, 256))
             {
@@ -538,14 +561,24 @@ impl Board {
                 // interleaving, even when the IOP is idle.
                 let grants = self.vif_grants(src, count);
                 if grants >= 2 {
-                    self.stream = Some(DmaStream::Vif1(src));
                     let span = limit.min(grants * 2 - (credit & 1));
                     let window = if self.kick.is_none() {
                         self.local_window(span, credit, iop_cpu)
                     } else {
                         until_iop.min(span)
                     };
-                    self.stream_bytes = 16 * ((window + (credit & 1)) / 2).max(4);
+                    let window = if self.vu1.running {
+                        let words = (window + (credit & 1)) / 2;
+                        self.vif[1].unpack_range(words).map_or(0, |(start, len)| {
+                            self.vu1.unpack_cycles(&self.vu1_cache, window, start, len)
+                        })
+                    } else {
+                        window
+                    };
+                    if window > bus {
+                        self.stream = Some(DmaStream::Vif1(src));
+                        self.stream_bytes = 16 * ((window + (credit & 1)) / 2).max(4);
+                    }
                     window
                 } else {
                     bus
@@ -554,10 +587,23 @@ impl Board {
                 bus
             };
             limit = limit.min(bus.max(grant));
+        } else if ee_wait
+            && self.vu1.running
+            && !self.vu0.running
+            && self.kick.is_none()
+            && !self.ipu.irq
+            && limit > 16
+        {
+            let horizon = self.local_window(limit, credit, iop_cpu);
+            if horizon > 16 {
+                self.local_vu = self.vu1.local_cycles(&self.vu1_cache, horizon);
+            }
         }
         if self.vu0.running || self.vu1.running || self.kick.is_some() {
             // Only a verified local wait can exceed the normal VU slice.
-            limit = limit.min(self.local_vu.max(16));
+            if self.wait_bus == 0 {
+                limit = limit.min(self.local_vu.max(16));
+            }
         }
         if let Some(n) = self.iop.cdvd.ticks_to_read() {
             limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
@@ -655,6 +701,19 @@ impl Board {
         if hblank {
             self.gs.csr |= 4
         }
+        if self.issued_vu != 0 {
+            // wait_grant issued exactly this prefix. Every DMA channel
+            // remained blocked and PATH1 was idle for its duration.
+            debug_assert_eq!(ticks, self.issued_vu);
+            self.issued_vu = 0;
+            #[cfg(feature = "ps2-metrics")]
+            {
+                self.metrics.wait_vu_cycles += u64::from(ticks);
+                self.metrics.vu[1] += u64::from(ticks);
+            }
+            self.sample_gs_irq();
+            return;
+        }
         // A single scalar instruction can reprogram VIF, DMA or VU memory.
         // Only a multi-cycle plain burst preserves the verified grant.
         if ticks > 1 && self.kick.is_some() && matches!(self.stream, Some(DmaStream::Vif1(_))) {
@@ -732,7 +791,13 @@ impl Board {
         let dma_ticks = (ticks + dma_phase) & !1;
         match self.stream.take() {
             Some(DmaStream::Path3(_)) if dma_ticks >= 4 => self.stream_path3(dma_ticks / 2),
-            Some(DmaStream::Vif1(_)) if dma_ticks >= 4 => self.stream_vif(dma_ticks / 2),
+            Some(DmaStream::Vif1(_)) if dma_ticks >= 4 => {
+                #[cfg(feature = "ps2-metrics")]
+                if self.vu1.running {
+                    self.metrics.concurrent_unpack += u64::from(dma_ticks / 2);
+                }
+                self.stream_vif(dma_ticks / 2);
+            }
             _ if dma_ticks != 0 => {
                 self.gif.drain_one(&mut self.gs);
                 self.service_dma(dma_ticks);
@@ -1669,4 +1734,72 @@ fn adjacent_merge_operations_stop_at_the_original_iop_edge() {
         let limit = b.device_deadline(512, phase, None);
         assert_eq!(cpu.run_plain_until_scalar(b, limit), 6.min(8 - phase));
     }
+}
+
+#[test]
+fn concurrent_unpack_respects_wrapped_vu_reads_and_the_bus_phase() {
+    let setup = |addr: u32| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x400));
+        b.dmac.reg(0x9020, Some(12));
+        b.dmac.reg(0x9000, Some(257));
+        b.vif_word(1, 0x6c0c0000 | addr);
+        b.ram.as_mut_slice()[0x400..0x500].fill(0x5a);
+        b.vu1.start(0);
+        m
+    };
+    // Zero pairs conservatively access QW0. A wrapped upload includes it.
+    for phase in 0..=1 {
+        for addr in [0, 1022] {
+            assert_eq!(setup(addr).board.deadline(16, phase), 2 - phase);
+        }
+        let mut fast = setup(512);
+        let mut slow = setup(512);
+        let ticks = 8 - phase;
+        assert_eq!(fast.board.deadline(16, phase), ticks);
+        fast.board.advance(ticks, false, phase);
+        for i in 0..4 {
+            let credit = if i == 0 { phase } else { 0 };
+            slow.board.advance(2 - credit, false, credit);
+        }
+        let b = &mut fast.board;
+        assert_eq!(b.vu1.data, slow.board.vu1.data);
+        assert_eq!(b.vu1.pc, slow.board.vu1.pc);
+        assert_eq!(b.vif[1].regs, slow.board.vif[1].regs);
+        for addr in [0x9010, 0x9020] {
+            assert_eq!(b.dmac.reg(addr, None), slow.board.dmac.reg(addr, None));
+        }
+    }
+}
+
+#[test]
+fn validated_wait_follows_live_branches_and_stops_before_an_event() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.rom = Some(super::firmware::Rom::new().unwrap());
+    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
+    b.iop.advance(1, false);
+    let cpu = cpu_r3000a::Cpu::new(0);
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0x14000000);
+    // Branch over the first E (at 2), executing a delay slot at 1.
+    b.vu1.code[..4].copy_from_slice(&0x40000003u32.to_le_bytes());
+    b.vu1.code[2 * 8 + 7] = 0x40;
+    b.vu1.code[202 * 8 + 7] = 0x40;
+    let limit = b.grant_deadline(512, 0, Some(&cpu), true);
+    assert!(limit > 200);
+    assert_eq!(b.wait_grant(limit), 200);
+    assert_eq!(b.vu1.pc, 202);
+    b.advance(200, false, 0);
+    assert_eq!(b.vu1.pc, 202);
+    assert!(b.vu1.running);
+    assert_eq!(b.dmac.reg(0x9000, None), 257);
+    b.grant_deadline(512, 0, Some(&cpu), true);
+    assert_eq!(b.wait_grant(16), 2);
+    b.advance(2, false, 0);
+    assert!(!b.vu1.running);
 }
