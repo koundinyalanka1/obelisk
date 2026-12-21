@@ -999,7 +999,7 @@ fn vu_lookahead_checks_both_delay_slots_and_latched_targets() {
     assert_eq!(vu.local_cycles(&cache, 8), 3);
     vu.start(0);
     assert_eq!(vu.local_cycles(&cache, 1), 1);
-    assert_eq!(vu.local_cycles(&cache, 8), 2);
+    assert_eq!(vu.local_cycles(&cache, 8), 4);
     vu.code[8..16].copy_from_slice(&kick.0[..8]);
     assert_eq!(vu.local_cycles(&cache, 8), 1);
     vu.step_cached(&mut cache).unwrap();
@@ -1014,4 +1014,72 @@ fn vu_lookahead_checks_both_delay_slots_and_latched_targets() {
     vu.start(0);
     vu.step_cached(&mut cache).unwrap();
     assert_eq!(vu.local_cycles(&cache, 8), 1);
+}
+
+#[test]
+fn vu_lookahead_follows_live_branches_only_with_unchanged_operands() {
+    const NOP: u32 = 0x8000033c;
+    const KICK: u32 = 0x800006fc;
+    const SET_I1: u32 = 0x10010001;
+    const BNE: u32 = 0x29 << 25 | 2 << 16 | 1 << 11 | 3;
+    const JALR: u32 = 0x25 << 25 | 1 << 16 | 1 << 11;
+    let mut cache = crate::vu::AccessCache::default();
+    // Pair 1 branches to 5. The first kick is at 3 or 7. A write to
+    // either input before the branch ends the grant after its slot.
+    for (first, branch, slot, i1, i2, grant, kick) in [
+        (NOP, BNE, NOP, 1, 0, 5, 7),
+        (NOP, BNE, NOP, 1, 1, 3, 3),
+        (SET_I1, BNE, NOP, 0, 0, 3, 7),
+        (0x10020001, BNE, NOP, 1, 0, 3, 3),
+        (0x10030001, BNE, NOP, 1, 0, 5, 7),
+        (NOP, BNE, SET_I1, 0, 1, 5, 7),
+        (NOP, 0x2c << 25 | 1 << 11 | 3, NOP, 0xffff, 0, 5, 7),
+        (NOP, JALR, NOP, 0x805, 0, 5, 7),
+    ] {
+        let mut vu = Vu1::default();
+        for (i, lo) in [first, branch, slot, KICK, NOP, NOP, NOP, KICK]
+            .into_iter()
+            .enumerate()
+        {
+            vu.code[i * 8..i * 8 + 8].copy_from_slice(&program(&[lo, 0x2ff]).0[..8]);
+            vu.start(i as u16);
+            vu.step_cached(&mut cache).unwrap();
+        }
+        vu.start(0);
+        vu.vi[1] = i1;
+        vu.vi[2] = i2;
+        for limit in 1..=8 {
+            assert_eq!(vu.local_cycles(&cache, limit), limit.min(grant));
+        }
+        for _ in 0..if kick == 7 { 5 } else { 3 } {
+            assert_eq!(vu.step_scalar(), Ok(None));
+        }
+        assert_eq!(vu.pc, kick);
+        assert_eq!(vu.step_scalar(), Ok(Some(0)));
+    }
+}
+
+#[test]
+fn vu_lookahead_tracks_link_and_slot_writes_across_jumps() {
+    let mut cache = crate::vu::AccessCache::default();
+    let mut vu = Vu1::default();
+    // BAL writes VI01 and its slot writes VI02. Neither old value
+    // can supply the target of a JR at pair 4.
+    for reg in [1, 2, 3] {
+        for (pc, lo) in [
+            (0, 0x42010003),
+            (1, 0x10020007),
+            (4, 0x48000000 | reg << 11),
+        ] {
+            let at = pc * 8;
+            vu.code[at..at + 8].copy_from_slice(&program(&[lo, 0x2ff]).0[..8]);
+            vu.start(pc as u16);
+            vu.step_cached(&mut cache).unwrap();
+        }
+        vu.vi[1..4].fill(12);
+        vu.start(0);
+        assert_eq!(vu.local_cycles(&cache, 8), if reg == 3 { 8 } else { 4 });
+        vu.step_scalar().unwrap();
+        assert_eq!(vu.local_cycles(&cache, 8), if reg == 2 { 3 } else { 8 });
+    }
 }

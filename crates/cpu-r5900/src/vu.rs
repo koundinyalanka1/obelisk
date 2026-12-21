@@ -24,6 +24,7 @@ struct Access {
     discard: bool,
     local: bool,
     branch: bool,
+    vi_write: u16,
 }
 
 impl Access {
@@ -37,20 +38,17 @@ impl Access {
         // XGKICK and reserved encodings even in a delay slot.
         let hi = (pair >> 32) as u32;
         let lo = pair as u32;
+        let vi = if hi >> 31 != 0 {
+            Some(0)
+        } else {
+            local_vi_write(lo)
+        };
         let local = hi & (1 << 30) == 0
             && (hi & 63 < 48 || hi & 63 >= 60 && special(hi) < 48)
-            && (hi >> 31 != 0
-                || match lo >> 25 {
-                    0 | 1 | 4 | 5 | 8 | 9 | 0x10..=0x18 | 0x1a..=0x1c => true,
-                    0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c..=0x2f => true,
-                    0x40 if lo & 63 >= 60 => {
-                        matches!(special(lo), 0x30 | 0x31 | 0x34..=0x43 | 0x64 | 0x68 | 0x69)
-                    }
-                    0x40 => matches!(lo & 63, 0x30..=0x32 | 0x34 | 0x35),
-                    _ => false,
-                });
+            && vi.is_some();
         Self {
             read,
+            vi_write: vi.unwrap_or(0),
             local,
             branch: hi >> 31 == 0 && (0x20..=0x2f).contains(&(lo >> 25)),
             write: write & !15,
@@ -59,6 +57,31 @@ impl Access {
             discard,
         }
     }
+}
+
+// Return the possible integer destination of a local lower instruction
+// as a bit mask. Unknown instructions and XGKICK end the lookahead.
+// VI00 is constant, including after a load or a link to register zero.
+fn local_vi_write(lo: u32) -> Option<u16> {
+    let dest = match lo >> 25 {
+        0 | 1 | 5 | 0x11 | 0x15 | 0x20 | 0x24 | 0x28 | 0x29 | 0x2c..=0x2f => 0,
+        0x10 | 0x12 | 0x13 => 1, // FCEQ, FCAND, FCOR
+        4 | 8 | 9 | 0x14 | 0x16..=0x18 | 0x1a..=0x1c | 0x21 | 0x25 => lo >> 16,
+        0x40 if lo & 63 >= 60 => match special(lo) {
+            0x34 | 0x36 => lo >> 11, // LQI, LQD update Is
+            0x35 | 0x37 | 0x3c | 0x3e | 0x68 | 0x69 => lo >> 16,
+            0x30 | 0x31 | 0x38..=0x3b | 0x3d | 0x3f..=0x43 | 0x64 => 0,
+            0x70..=0x73 | 0x76 | 0x78..=0x7a => 0, // EFU writes P
+            _ => return None,
+        },
+        0x40 => match lo & 63 {
+            0x32 => lo >> 16,
+            0x30 | 0x31 | 0x34 | 0x35 => lo >> 6,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((1 << (dest & 15)) & !1)
 }
 
 /// Direct-mapped microinstruction dependency cache. It holds no guest
@@ -533,25 +556,11 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 0x1b => self.vi[t & 15] = a | visible.mac,
                 0x1c => self.vi[t & 15] = visible.clip as u16 & 4095,
                 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c..=0x2f => {
-                    let take = match op {
-                        0x28 => a == b,
-                        0x29 => a != b,
-                        0x2c => (a as i16) < 0,
-                        0x2d => (a as i16) > 0,
-                        0x2e => (a as i16) <= 0,
-                        0x2f => (a as i16) >= 0,
-                        _ => true,
-                    };
+                    let target = branch_target(w, self.pc, a, b);
                     if op == 0x21 || op == 0x25 {
                         self.vi[t & 15] = self.pc.wrapping_add(1)
                     }
-                    if take {
-                        self.branch = Some(if matches!(op, 0x24 | 0x25) {
-                            a
-                        } else {
-                            self.pc.wrapping_add(imm)
-                        })
-                    }
+                    self.branch = target;
                 }
                 0x40 => match w & 63 {
                     0x30 => self.vi[d] = a.wrapping_add(b),
@@ -592,6 +601,9 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             (entry.local && entry.pair == u64::from_le_bytes(pairs[index])).then_some(entry)
         };
         let mut n = 0;
+        // A preceding pair may change a branch operand. Track writes
+        // along the verified path, including link registers and slots.
+        let mut modified = 0;
         if let Some(target) = self.branch {
             // This slot already has a latched destination. A nested
             // branch could redirect again, so stop at the slot itself.
@@ -602,6 +614,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 return 1;
             }
             n = 1;
+            modified |= slot.vi_write;
             index = target as usize % pairs.len();
         }
         while n < limit && index < pairs.len() {
@@ -609,13 +622,34 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             n += 1;
             index += 1;
             if entry.branch {
-                // Both paths execute the same slot. Do not predict the
-                // result from VI registers still being updated by this run.
-                if n < limit && index < pairs.len() && verified(index).is_some() {
-                    n += 1;
+                if n == limit || index == pairs.len() {
+                    break;
                 }
-                break;
+                let Some(slot) = verified(index) else { break };
+                n += 1;
+                if slot.branch {
+                    break;
+                }
+                let lo = entry.pair as u32;
+                let op = lo >> 25;
+                let rs = (lo >> 11 & 15) as usize;
+                let rt = (lo >> 16 & 15) as usize;
+                let sources = match op {
+                    0x20 | 0x21 => 0,
+                    0x28 | 0x29 => (1 << rs) | (1 << rt),
+                    _ => 1 << rs,
+                };
+                if modified & sources != 0 {
+                    break;
+                }
+                // The lower op reads both operands before writing its
+                // link. Fall through past the slot if the test fails.
+                index = branch_target(lo, index as u16, self.vi[rs], self.vi[rt])
+                    .map_or(index + 1, usize::from)
+                    % pairs.len();
+                modified |= slot.vi_write;
             }
+            modified |= entry.vi_write;
         }
         n
     }
@@ -719,6 +753,22 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
 }
 
+// The PC already points at the delay slot when the lower op executes.
+fn branch_target(w: u32, pc: u16, a: u16, b: u16) -> Option<u16> {
+    let take = match w >> 25 {
+        0x24 | 0x25 => return Some(a),
+        0x28 => a == b,
+        0x29 => a != b,
+        0x2c => (a as i16) < 0,
+        0x2d => (a as i16) > 0,
+        0x2e => (a as i16) <= 0,
+        0x2f => (a as i16) >= 0,
+        _ => true,
+    };
+    let offset = ((w << 21) as i32 >> 21) as u16;
+    take.then_some(pc.wrapping_add(offset))
+}
+
 fn fields(reg: u32, mask: u32) -> u128 {
     (mask as u128) << (reg * 4)
 }
@@ -795,6 +845,31 @@ pub(crate) fn local_macro(w: u32) -> bool {
 
 fn special(w: u32) -> u32 {
     (w >> 4 & 0x7c) | (w & 3)
+}
+
+#[test]
+fn local_lower_ops_cover_every_changed_branch_operand() {
+    let mut vu = Vu1::default();
+    // Distinct Is, It and Id expose pointer increments, link writes
+    // and ALU destinations. Include every lower extended opcode.
+    let args = 15 << 21 | 5 << 16 | 2 << 11;
+    let normal = (0..128).map(|op| op << 25 | 3 << 6);
+    let alu = (0..60).map(|op| 0x80000000 | 3 << 6 | op);
+    let ext = (0..128).map(|sub| 0x8000003c | (sub & !3) << 4 | sub & 3);
+    for op in normal.chain(alu).chain(ext) {
+        let w = args | op;
+        let Some(mask) = local_vi_write(w) else {
+            continue;
+        };
+        vu.vi = core::array::from_fn(|i| i as u16 * 101);
+        let before = vu.vi;
+        assert_eq!(vu.lower::<false>(w, Flags::default()), Ok(None), "{w:x}");
+        for (i, old) in before.into_iter().enumerate().skip(1) {
+            if old != vu.vi[i] {
+                assert_eq!(mask, 1 << i, "missing VI{i} for {w:x}");
+            }
+        }
+    }
 }
 
 // Structure the four lanes as independent operations so the host can
