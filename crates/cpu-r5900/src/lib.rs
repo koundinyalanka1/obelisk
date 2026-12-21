@@ -670,11 +670,18 @@ impl Cpu {
                 continue;
             }
             let left = (budget - elapsed).min(before_compare.wrapping_sub(elapsed));
-            if !self.delay && self.next_pc == pc.wrapping_add(4) && a & 4095 <= 4084 && left >= 3 {
+            let op = w >> 26;
+            // Only J, BEQ, ADDIU and LW can start a loop recognized below.
+            if matches!(op, 2 | 4 | 9 | 35)
+                && !self.delay
+                && self.next_pc == pc.wrapping_add(4)
+                && a & 4095 <= 4084
+                && left >= 3
+            {
                 let r = (w >> 16 & 31) as usize;
                 let val = self.gpr[r] as u64;
                 let skip = if (w == 0x1000ffff
-                    || w >> 26 == 2 && (w << 2) & 0xfffffff == self.pc & 0xfffffff)
+                    || op == 2 && (w << 2) & 0xfffffff == self.pc & 0xfffffff)
                     && bus.plain(a + 4) == Some(0)
                 {
                     left / 2 * 2
@@ -704,7 +711,7 @@ impl Cpu {
                     let n = (val as u32 - 1).min(left / 3);
                     self.write(r, val - n as u64);
                     n * 3
-                } else if w >> 26 == 35 {
+                } else if op == 35 {
                     self.polling_loop(bus, a, w, left).unwrap_or(0)
                 } else {
                     0
@@ -716,7 +723,6 @@ impl Cpu {
             }
             // Only retire instructions which cannot trap or touch a device.
             // Leave the faulting PC and delay slot intact for step().
-            let op = w >> 26;
             let plain = match op {
                 0 => {
                     matches!(w & 63, 0|2..=4|6..=11|15..=20|22..=27|33|35..=43|45|47|56|58..=60|62|63)
