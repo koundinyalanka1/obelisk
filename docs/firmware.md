@@ -145,6 +145,48 @@ falls short of native timing. Repeated scanouts reduce the number of distinct
 pictures, and the headless audio measurements do not test speaker playback.
 The phone results above predate these changes.
 
+#### VIF1 waits, controller response and GPU output
+
+At `9c137e9`, replaying the eight routes from power-on reproduced all 43
+saved checkpoints across 64,110 guest fields. The following tests started
+at the gameplay checkpoints. The scheduler in `1801548` can group up to
+32 EE cycles while VIF1 waits on VU1. A full AutoDMA buffer on either
+SPU2 core can stay blocked until the next sample or register access.
+Treating every active sound channel as immediately ready had excluded
+Vice City, Naruto, Dragon Ball Z and Tenchu from this optimization.
+
+The rates below are the medians of two 40-field runs per scheduler on an
+Apple M4 Pro with the graphics worker and software scanout. The second
+pass reversed the build order. A separate check compared each field with
+an idle-controller replay. All eight games read the new input over SIO2
+in the field where the script changed it. The last column counts guest
+fields from that change to the first different picture.
+
+| Scene | Guest Hz | Earlier fields/s | Longer waits, fields/s | Unique scanouts / 40 | Fields to visible change |
+|---|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 59.94 | 15.96 | 16.84 | 20 | 12 |
+| Naruto | 50 | 15.76 | 17.06 | 21 | 5 |
+| Robot Wars | 50 | 8.24 | 8.76 | 40 | 4 |
+| Vice City | 50 | 13.28 | 13.84 | 40 | 2 |
+| San Andreas | 50 | 17.51 | 18.54 | 21 | 9 |
+| The Simpsons | 59.94 | 7.08 | 7.72 | 37 | 2 |
+| Tenchu | 50 | 16.67 | 17.74 | 40 | 4 |
+| Fullmetal Alchemist 3 | 59.94 | 15.96 | 17.28 | 21 | 5 |
+
+These windows yielded about 7.1 to 17.7 distinct scanouts per host
+second. A changed scanout can include interlacing effects. The guest
+offsets exclude physical controller, display and audio latency. All eight
+states matched byte for byte after 180 fields. Picture and stereo
+fingerprints also matched through field 181 of each replay.
+
+A separate local Metal check on the M4 Pro compared the compute and
+fragment scanout paths with software for the same 320 fields. Each path
+matched all 91,041,280 pixels and the entire 4 MiB of GS memory after
+each field. Only Naruto and Fullmetal Alchemist 3 had deferred draws at
+scanout, with 4,520 records across 40 fields. The other fields exercised
+GPU scanout of draws already resolved on the CPU. This check measured
+output agreement, with a full upload and readback for validation.
+
 ## Choose the content file
 
 | Input | Use |
