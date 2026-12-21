@@ -330,6 +330,50 @@ Alchemist 3 had 4,480, each over 20 fields. The other 280 fields only
 exercised Vulkan scanout. SwiftShader runs on the CPU, so the validation
 time does not predict mobile GPU performance.
 
+#### Vector issue and texture filtering
+
+At `24d4137` the EE specializes common word transfers. VU1 issues
+consecutive instruction pairs while PATH1 is idle, stopping on a kick,
+exception, program end or cycle limit. At `82e2def` each texture read
+uses the known format for address calculation and alpha expansion.
+Palette reads still see earlier framebuffer writes. At `21df2ae` VU1
+converts and compares up to four lanes at once. The GS reuses color
+and depth addresses through the pixel tests and masked writes.
+
+Each comparison uses the paired 40-field M4 Pro protocol above. The
+last two columns refer to `21df2ae`. The rates of shared builds differ
+slightly between independent comparisons.
+
+| Scene | `7f7c959` → `24d4137` fields/s | `24d4137` → `82e2def` fields/s | `82e2def` → `21df2ae` fields/s | p95 ms | Distinct scanouts/s |
+|---|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 22.34 → 22.56 | 22.46 → 22.70 | 22.99 → 23.34 | 83.68 | 11.67 |
+| Naruto | 20.82 → 21.26 | 21.04 → 21.06 | 21.21 → 21.75 | 93.02 | 11.42 |
+| Robot Wars | 10.74 → 11.08 | 11.01 → 11.06 | 11.16 → 11.34 | 94.90 | 11.34 |
+| Vice City | 16.68 → 17.11 | 16.93 → 17.05 | 17.16 → 17.72 | 74.44 | 17.72 |
+| San Andreas | 21.30 → 21.80 | 21.70 → 22.24 | 22.54 → 23.74 | 91.99 | 12.47 |
+| The Simpsons | 8.78 → 9.11 | 9.05 → 9.13 | 9.26 → 9.41 | 119.48 | 8.70 |
+| Tenchu | 21.92 → 22.38 | 22.22 → 22.51 | 22.63 → 23.56 | 44.12 | 23.56 |
+| Fullmetal Alchemist 3 | 19.40 → 19.92 | 19.76 → 19.86 | 19.97 → 21.02 | 77.81 | 11.04 |
+
+Reusing just the color address slowed Robot Wars by 0.7% and The
+Simpsons by 0.1%. Reusing both addresses and writing full words directly
+improved those scenes by 0.3% and 1.2% in the same experiment. The last
+comparison in the table includes the vector changes as well.
+
+All three builds matched the reference picture and stereo fingerprints,
+controller responses and final machine states over 4,300 fields. On each
+build, the Android 16 emulator matched the Mac on 320 fields and Metal
+matched software on 91,041,280 pixels and all 4 MiB of GS memory per field.
+
+A separate check of the ten-second clips at `24d4137` found no samples
+at either limit of the signed 16-bit range. The longest run of exact
+silence lasted two stereo sample frames. In each clip the largest change
+between adjacent samples occurred within a field. Robot Wars had different
+left and right values in just seven of 480,000 frames. Those same seven
+differences were present in the voice sums and survived both masters.
+These checks cover generated samples before playback. Through `21df2ae`,
+SPU2 recorded the effect sends in sound RAM but omitted the reverb return.
+
 ## Choose the content file
 
 | Input | Use |
