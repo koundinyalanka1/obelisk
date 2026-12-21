@@ -287,6 +287,49 @@ scanout, with 4,520 records across 40 fields. The other fields exercised
 GPU scanout of draws already resolved on the CPU. This check measured
 output agreement, with a full upload and readback for validation.
 
+#### Blending, texture reads and triangle coverage
+
+At `e112736`, the GS blends three color channels in independent integer
+lanes for common additive operations. Single-texel reads specialize both
+color and depth formats. At `7f7c959`, the renderer checks depth and
+destination alpha before interpolating the remaining triangle attributes.
+It also checks the scanline mask once per row of the clipped span.
+
+The table uses the paired 40-field M4 Pro runs described above. The two
+measurements of `e112736` come from separate runs. The last two columns
+refer to `7f7c959`.
+
+| Scene | `279083b` → `e112736` fields/s | `e112736` → `7f7c959` fields/s | p95 ms | Distinct scanouts/s |
+|---|---:|---:|---:|---:|
+| Dragon Ball Z | 20.86 → 21.48 | 21.64 → 22.12 | 88.38 | 11.06 |
+| Naruto | 20.31 → 20.30 | 20.30 → 20.58 | 99.06 | 10.80 |
+| Robot Wars | 10.00 → 10.07 | 10.08 → 10.62 | 102.13 | 10.62 |
+| Vice City | 15.61 → 15.79 | 15.94 → 16.50 | 79.56 | 16.50 |
+| San Andreas | 20.12 → 20.96 | 20.90 → 21.12 | 105.85 | 11.09 |
+| The Simpsons | 8.60 → 8.65 | 8.64 → 8.66 | 132.34 | 8.01 |
+| Tenchu | 21.21 → 21.42 | 21.54 → 21.71 | 47.37 | 21.71 |
+| Fullmetal Alchemist 3 | 19.24 → 19.17 | 19.26 → 19.20 | 86.36 | 10.08 |
+
+The short Fullmetal Alchemist 3 runs showed a small slowdown in both
+comparisons. Repeating the test for 180 fields per run with the build
+order reversed on the second pass gave 21.30, 21.40 and 21.42 fields/s
+respectively. The apparent slowdown did not persist in the longer run.
+
+The ten-second input scripts for both builds again matched all 4,300
+reference picture and audio fingerprints, controller reads and each
+final state. The Android 16 ARM64 emulator matched the Mac on all 320
+short-run fields per build. The Metal compute comparison also matched all
+91,041,280 pixels and every byte of GS memory for each build.
+
+A local validation harness also ran the Vulkan bin, draw and scanout
+shaders at `e112736` on Android 16 with SwiftShader. It staged the full
+input before each field, then compared the entire 4 MiB GS memory and
+the RGBA output against the software renderer. All eight runs matched on
+the same 320 fields. Naruto had 40 deferred draws and Fullmetal
+Alchemist 3 had 4,480, each over 20 fields. The other 280 fields only
+exercised Vulkan scanout. SwiftShader runs on the CPU, so the validation
+time does not predict mobile GPU performance.
+
 ## Choose the content file
 
 | Input | Use |
