@@ -99,6 +99,14 @@ pub(crate) struct Machine {
     #[cfg(feature = "ps2-debug")]
     profile: Option<Box<profile::Profile>>,
 }
+
+// Host-only source guard for a burst of up to four DMA quadwords.
+#[derive(Clone, Copy)]
+enum DmaStream {
+    Path3(u32),
+    Vif1(u32),
+}
+
 struct Board {
     ram: PageRam<RAM_SIZE>,
     scratch: PageRam<SCRATCH_SIZE>,
@@ -110,8 +118,7 @@ struct Board {
     kick: Option<u16>,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
     dma_writes: u64,
-    // Host-only guard for local EE bursts overlapping a PATH3 upload.
-    image_source: Option<u32>,
+    stream: Option<DmaStream>,
     iop_window: u32,
     // Verified VU1 cycles while every DMA channel is blocked.
     local_vu: u32,
@@ -250,7 +257,7 @@ impl Machine {
             vu1_cache: Box::default(),
             kick: None,
             dma_writes: 0,
-            image_source: None,
+            stream: None,
             iop_window: 8,
             local_vu: 0,
             dmac: Default::default(),

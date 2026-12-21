@@ -1,4 +1,4 @@
-use super::{Board, DiscRequest, EE_HZ, Halt, Machine, iop_bus::IopBus};
+use super::{Board, DiscRequest, DmaStream, EE_HZ, Halt, Machine, iop_bus::IopBus};
 use cpu_r5900::Step;
 
 /// EE cycles before a newly raised INTC or DMAC request reaches the core.
@@ -371,7 +371,7 @@ impl Board {
             limit = self.vu1.local_cycles(&self.vu1_cache, limit);
         }
         if limit > bus {
-            self.image_source = Some(src);
+            self.stream = Some(DmaStream::Path3(src));
         }
         bus.max(limit)
     }
@@ -384,7 +384,7 @@ impl Board {
         credit: u32,
         iop_cpu: Option<&cpu_r3000a::Cpu>,
     ) -> u32 {
-        self.image_source = None;
+        self.stream = None;
         self.local_vu = 0;
         // A left/right transfer used to end the current grant. Preserve
         // the IOP CPU/DMA ordering when grouping it with local EE work.
@@ -396,26 +396,23 @@ impl Board {
         if self.gif.can_drain() {
             limit = limit.min(self.image_grant(bus, (8 - credit).min(limit)));
         } else if self.dmac.active(&self.iop.sif, &self.ipu) {
-            // A VIF1 launch or flush holds the current word until VU1
-            // stops. Combine empty grants only while no other device
-            // can release the wait or observe intermediate results.
+            // Combine VIF1 grants only while no other device can
+            // release a wait or observe intermediate results.
             let until_iop = (8 - credit).min(limit);
-            let local = if limit > bus
-                && self.vu1.running
+            let vif_alone = limit > bus
                 && !self.vu0.running
                 && self.kick.is_none()
-                && self.dmac.only_vif1(&self.iop.sif, &self.gif)
-                && self.vif[1].waiting(true, &self.gif)
                 && !self.ipu.irq
                 && !self.iop.sif.reset
-            {
+                && self.dmac.only_vif1(&self.iop.sif, &self.gif);
+            let grant = if vif_alone && self.vu1.running && self.vif[1].waiting(true, &self.gif) {
                 // Limit lookahead to four IOP ticks. The EE may stop
                 // early, leaving the rest of the scan unused.
                 let local = self.vu1.local_cycles(&self.vu1_cache, limit.min(32));
                 // Cross an IOP tick only when neither processor can
                 // change shared memory or signal the other. A scalar EE
                 // instruction always ends its grant after one cycle.
-                if local > until_iop
+                self.local_vu = if local > until_iop
                     && self.iop.can_defer((local + credit) / 8)
                     && let (Some(cpu), Some(rom)) = (iop_cpu, &self.rom)
                     && cpu.idle_jump(&IopBus(&mut self.iop, rom))
@@ -423,12 +420,26 @@ impl Board {
                     local
                 } else {
                     local.min(until_iop)
+                };
+                self.local_vu
+            } else if vif_alone
+                && !self.vu1.running
+                && until_iop > bus
+                && let Some((src, count)) = self.dmac.vif_source()
+            {
+                // Stay inside one packet, before completion or the next
+                // IOP tick. No microprogram can see intermediate writes.
+                let grants = count.min(self.vif[1].payload_grants());
+                if grants >= 2 {
+                    self.stream = Some(DmaStream::Vif1(src));
+                    until_iop.min(grants * 2 - (credit & 1))
+                } else {
+                    bus
                 }
             } else {
-                0
+                bus
             };
-            self.local_vu = local;
-            limit = limit.min(bus.max(local));
+            limit = limit.min(bus.max(grant));
         }
         if self.vu0.running || self.vu1.running || self.kick.is_some() {
             // Only a verified local wait can exceed the normal VU slice.
@@ -549,11 +560,14 @@ impl Board {
             }
         }
         let dma_ticks = (ticks + dma_phase) & !1;
-        if self.image_source.take().is_some() && dma_ticks >= 4 {
-            self.stream_image(dma_ticks / 2);
-        } else if dma_ticks != 0 {
-            self.gif.drain_one(&mut self.gs);
-            self.service_dma(dma_ticks);
+        match self.stream.take() {
+            Some(DmaStream::Path3(_)) if dma_ticks >= 4 => self.stream_image(dma_ticks / 2),
+            Some(DmaStream::Vif1(_)) if dma_ticks >= 4 => self.stream_vif(dma_ticks / 2),
+            _ if dma_ticks != 0 => {
+                self.gif.drain_one(&mut self.gs);
+                self.service_dma(dma_ticks);
+            }
+            _ => (),
         }
         self.sample_gs_irq();
         if std::mem::take(&mut self.ipu.irq) {
@@ -1157,4 +1171,92 @@ fn dma_pointer_loads_retire_in_bursts_but_never_pop_a_fifo() {
     assert_eq!(cpu.gpr[4] as u64, 0xffff_ffff_8000_1230);
     assert_eq!(cpu.gpr[5] as u64, 0xffff_ffff_8000_2220);
     assert_eq!(b.dmac.reg(0x9030, None), 0x80001230);
+}
+
+#[test]
+fn vif_payload_grants_stop_before_ee_observations_and_completion() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9010, Some(0x80));
+    b.dmac.reg(0x9020, Some(8));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0xec050000); // V4-32 with interrupt
+    for i in 0..5 {
+        assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1)));
+    }
+    for phase in 0..8 {
+        assert_eq!(b.deadline(1024, phase), 8 - phase);
+    }
+    b.vif[1].regs[4] = 0x0201; // STCYCL fill can consume fewer words
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.vif[1].regs[4] = 0;
+    b.vu1.running = true;
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.vu1.running = false;
+    for ctrl in [0x100, 0x109] {
+        // reverse and interleave DMA
+        b.dmac.reg(0x9000, Some(ctrl));
+        assert_eq!(b.deadline(1024, 0), 2);
+    }
+    b.dmac.reg(0x9000, Some(257));
+    b.kick = Some(0);
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.kick = None;
+    b.dmac.reg(0xc000, Some(256));
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.dmac.reg(0xc000, Some(0));
+    assert_eq!(b.deadline(1024, 1), 7);
+    assert!(b.local_ram(0x70, 16));
+    assert!(!b.local_ram(0x80, 16));
+    assert!(!b.local_ram(0xbf, 1));
+    assert!(b.local_ram(0xc0, 16));
+    assert_eq!(b.burst_word(0x10009010), None);
+    assert_eq!(b.poll_word(0x10009020), None);
+    assert_eq!(b.poll_word(0x10009030), Some(0));
+    assert_eq!(b.plain(0x11008000), None);
+    assert_eq!(b.plain(0x1100c000), None);
+    b.advance(3, false, 1); // EE stopped early, after two grants
+    assert_eq!(b.poll_word(0x10009010), Some(0xa0));
+    assert_eq!(b.poll_word(0x10009020), Some(6));
+    assert_eq!(b.plain(0x1100c000), Some(1));
+    assert_eq!(b.deadline(1024, 4), 4);
+    b.advance(4, false, 0);
+    assert_eq!(b.vu1.quad(3), 4);
+    assert!(!b.vif[1].irq);
+    assert_eq!(b.deadline(1024, 0), 2);
+    b.advance(2, false, 0);
+    assert_eq!(b.vu1.quad(4), 5);
+    assert!(b.vif[1].irq);
+    assert_ne!(b.regs.stat & 32, 0);
+}
+
+#[test]
+fn vif_mfifo_grants_preserve_the_producer_and_tag_address() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(9));
+    b.dmac.reg(0xe040, Some(0xf0));
+    b.dmac.reg(0xe050, Some(0x100));
+    b.dmac.reg(0x9010, Some(0x180));
+    b.dmac.reg(0x9020, Some(16));
+    b.dmac.reg(0x9030, Some(0x140));
+    b.dmac.reg(0x9000, Some(0x10000105)); // CNT
+    b.vif_word(1, 0x6c100000);
+    b.dmac.reg(0xd010, Some(0x1b0));
+    assert_eq!(b.deadline(1024, 0), 6);
+    assert_eq!(b.poll_word(0x10009030), None);
+    b.advance(6, false, 0);
+    assert_eq!(b.poll_word(0x10009030), Some(0x1b0));
+    assert_eq!(b.deadline(1024, 0), 2); // empty
+    b.dmac.reg(0xd010, Some(0x130));
+    b.dmac.reg(0x9010, Some(0x1d0));
+    assert_eq!(b.deadline(1024, 0), 4); // stop before wrap
+    b.dmac.reg(0x9000, Some(0x30000105)); // REF
+    assert_eq!(b.deadline(1024, 0), 8);
+    assert_eq!(b.poll_word(0x10009030), Some(0x140));
+    b.dmac.reg(0xd010, Some(0x140));
+    assert_eq!(b.deadline(1024, 0), 2); // next tag at producer
 }

@@ -19,6 +19,64 @@ emu_common::state_fields!(Vif,regs,code,left,addr,cycle,packed,bits,irq;
  |v|v.bits<=96&&v.left<=262144&&v.addr<=1<<22&&v.cycle<=256);
 
 impl Vif {
+    fn cycle_lengths(&self) -> (usize, usize) {
+        let cycle = self.regs[4] as usize;
+        let length = |v: usize| (v.wrapping_sub(1) & 255) + 1;
+        (length(cycle), length(cycle >> 8))
+    }
+
+    fn unpack_shape(&self) -> (usize, usize, usize) {
+        let op = self.code >> 24;
+        let n = ((op >> 2 & 3) + 1) as usize;
+        let size = 32 >> (op & 3);
+        let bits = if size == 4 { 16 } else { n * size };
+        (n, size, bits)
+    }
+
+    fn micro_word<const C: usize>(&mut self, code: &mut [u8; C], word: u32) {
+        let at = (self.addr % C) & !3;
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        self.addr += 4;
+    }
+
+    // Whole quadwords strictly inside an MPG or UNPACK packet. In fill
+    // mode a row can be produced without consuming any source bits.
+    pub fn payload_grants(&self) -> u32 {
+        let op = self.code >> 24 & 127;
+        if self.left == 0 || self.regs[0] & (1 << 10) != 0 {
+            return 0;
+        }
+        if op == 0x4a {
+            return (self.left - 1) / 4;
+        }
+        if op < 0x60 {
+            return 0;
+        }
+        let (cl, wl) = self.cycle_lengths();
+        if wl > cl {
+            return 0;
+        }
+        let (_, _, need) = self.unpack_shape();
+        // Leave at least one bit for the word that can raise VIS.
+        (self.left * need as u32).saturating_sub(self.bits as u32 + 1) / 128
+    }
+
+    // The packet continues after this quadword, so no new command,
+    // interrupt or launch can occur between its four words.
+    pub fn payload(&mut self, v: &mut cpu_r5900::Vu1, data: u128) {
+        if self.code >> 24 & 127 == 0x4a {
+            for i in 0..4 {
+                self.micro_word(&mut v.code, (data >> (i * 32)) as u32);
+            }
+            self.left -= 4;
+        } else {
+            for i in 0..4 {
+                self.unpack(v, (data >> (i * 32)) as u32);
+            }
+        }
+        self.regs[6] = self.left & 255;
+    }
+
     pub fn direct(&self) -> bool {
         self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
     }
@@ -118,8 +176,7 @@ impl Vif {
                     self.regs[16 + (op as usize & 1) * 4 + (4 - self.left.min(4)) as usize] = w
                 }
                 0x4a => {
-                    let at = (self.addr % C) & !3;
-                    v.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    self.micro_word(&mut v.code, w);
                     #[cfg(feature = "ps2-debug")]
                     if self.left == 1 && super::debug_env("OBELISK_PS2_MPG") {
                         let first = (self.code as usize & 65535) % (C / 8);
@@ -132,7 +189,6 @@ impl Vif {
                             eprintln!("MPG {pc:03x} {pair:016x}");
                         }
                     }
-                    self.addr += 4
                 }
                 0x50 | 0x51 => {
                     self.packed |= (w as u128) << self.bits;
@@ -167,12 +223,8 @@ impl Vif {
     }
     fn unpack<const C: usize, const D: usize>(&mut self, v: &mut VuCore<C, D>, word: u32) {
         let op = self.code >> 24;
-        let n = ((op >> 2 & 3) + 1) as usize;
-        let size = 32 >> (op & 3);
-        let need = if size == 4 { 16 } else { n * size };
-        let cl = self.regs[4] as usize & 255;
-        let wl = ((self.regs[4] as usize >> 8).wrapping_sub(1) & 255) + 1;
-        let cl = if cl == 0 { 256 } else { cl };
+        let (n, size, need) = self.unpack_shape();
+        let (cl, wl) = self.cycle_lengths();
         self.packed |= (word as u128) << self.bits;
         self.bits += 32;
         while self.left != 0 {
@@ -286,4 +338,56 @@ fn unpack_handles_widths_masks_stride_and_fill() {
     }
     assert_eq!(vu.quad(0), 0xffffffff_00000009_00000002_00000009);
     assert_eq!(vu.quad(1), 0x00000004_00000003_00000002_00000001);
+}
+
+#[test]
+fn payload_grants_match_single_words_through_partial_packets() {
+    use emu_common::state::{State, Stream};
+    let mut gif = Gif::default();
+    let mut gs = Reference::new().unwrap();
+    // V3 data may be split across quadwords. Exercise all widths,
+    // masking, row updates, strided writes and wrapping MPG uploads.
+    for op in (0x60..=0x7f).chain([0x4a]) {
+        for prefix in 0..4 {
+            let mut a = Vif::default();
+            let mut b = Vif::default();
+            let mut va = cpu_r5900::Vu1::default();
+            let mut vb = cpu_r5900::Vu1::default();
+            for (v, vu) in [(&mut a, &mut va), (&mut b, &mut vb)] {
+                v.regs[4] = 0x0203;
+                v.regs[5] = 2;
+                v.regs[7] = 0xe41b00e4;
+                v.word(vu, &mut gif, &mut gs, op << 24 | 0x808007ff);
+                for i in 0..prefix {
+                    v.word(vu, &mut gif, &mut gs, 0xabcdef00 + i);
+                }
+            }
+            let n = a.payload_grants();
+            assert!(n > 0);
+            for i in 0..n {
+                let word = 0x7f33cc55_39ca80f5_11223344_d098bcefu128 + u128::from(i);
+                a.payload(&mut va, word);
+                for j in 0..4 {
+                    b.word(&mut vb, &mut gif, &mut gs, (word >> (j * 32)) as u32);
+                }
+                assert_eq!(a.payload_grants(), n - i - 1);
+                assert!(!b.irq);
+            }
+            let snapshot = |v: &mut Vif| {
+                let mut bytes = [0; 256];
+                v.state(&mut Stream::Write(&mut bytes)).unwrap();
+                bytes
+            };
+            assert_eq!(snapshot(&mut a), snapshot(&mut b));
+            assert!(va.data == vb.data && va.code == vb.code);
+            // The last partial or full quadword must retire normally.
+            for _ in 0..4 {
+                if a.irq {
+                    break;
+                }
+                a.word(&mut va, &mut gif, &mut gs, 0);
+            }
+            assert!(a.irq);
+        }
+    }
 }

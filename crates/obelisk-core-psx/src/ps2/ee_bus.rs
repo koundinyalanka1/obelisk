@@ -1,4 +1,4 @@
-use super::{Board, Cpu, Vu0};
+use super::{Board, Cpu, DmaStream, Vu0};
 use cpu_r5900::EeBus;
 
 impl Board {
@@ -68,8 +68,12 @@ impl Board {
     }
 
     fn mapped_word(&self, a: u32) -> Option<u32> {
-        // A running microprogram can write data memory on every cycle.
-        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running {
+        // A running program can write data memory. VIF1 uploads
+        // can replace either code or data during the current grant.
+        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running
+            || (0x11008000..=0x1100ffff).contains(&a)
+                && matches!(self.stream, Some(DmaStream::Vif1(_)))
+        {
             return None;
         }
         Some(u32::from_le_bytes(*self.mapped_memory(a)?.first_chunk()?))
@@ -368,20 +372,25 @@ impl EeBus for Board {
     }
     fn local_ram(&self, a: u32, n: usize) -> bool {
         // Naturally aligned accesses cannot straddle the ends of the
-        // apertures or the four quadwords about to reach PATH3. Let a
-        // conflicting store retire at its own bus boundary.
+        // apertures or the four quadwords bound for PATH3 or VIF1.
+        // Retire conflicting stores at their own bus boundaries.
         debug_assert_eq!(a as usize & (n - 1), 0);
         matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
-            && self
-                .image_source
-                .is_none_or(|src| a.wrapping_sub(src) >= 64)
+            && self.stream.is_none_or(|stream| {
+                let (DmaStream::Path3(src) | DmaStream::Vif1(src)) = stream;
+                a.wrapping_sub(src) >= 64
+            })
     }
     fn merge_window(&self) -> u32 {
         self.iop_window
     }
     fn burst_word(&self, a: u32) -> Option<u32> {
-        if self.image_source.is_some() && matches!(a, 0x1000a010 | 0x1000a020) {
-            return None;
+        match (self.stream, a) {
+            (Some(DmaStream::Path3(_)), 0x1000a010 | 0x1000a020)
+            | (Some(DmaStream::Vif1(_)), 0x10009010 | 0x10009020) => return None,
+            // TADR advances with MADR for inline CNT/END payloads.
+            (Some(DmaStream::Vif1(_)), 0x10009030) if self.dmac.tracks_payload(1) => return None,
+            _ => (),
         }
         // Other DMA registers change only on a grant or an EE write. Both
         // terminate the burst, even when an MFIFO wait spans a branch.

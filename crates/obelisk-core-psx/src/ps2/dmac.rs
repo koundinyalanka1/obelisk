@@ -131,6 +131,37 @@ impl Dmac {
         };
         armed == 2 || armed == 0x22 && self.ch[5].sif_wait(sif)
     }
+    // Forward VIF1 transfers with a linear source in main RAM. Stop
+    // before a tag, a final quadword, an empty MFIFO or a ring wrap.
+    pub fn vif_source(&self) -> Option<(u32, u32)> {
+        let ch = &self.ch[1];
+        let [ctrl, addr, count, ..] = ch.regs;
+        if ctrl & 9 != 1 || ch.lane != 0 || addr > 0x1ffffc0 || count <= 2 {
+            return None;
+        }
+        let mut n = (count - 1).min(4);
+        if self.global[0] >> 2 & 3 == 2 && ctrl & 12 == 4 {
+            let producer = self.ch[8].regs[1];
+            if ch.reference_tag() {
+                if ch.regs[3] == producer {
+                    return None;
+                }
+            } else {
+                let mask = self.global[4] & 0x7fff_fff0;
+                let base = self.global[5] & 0x7fff_fff0;
+                let mut a = addr;
+                for i in 0..n {
+                    let next = base | ((a + 16) & mask);
+                    if a == producer || next != a + 16 {
+                        n = i;
+                        break;
+                    }
+                    a = next;
+                }
+            }
+        }
+        Some((addr & !15, n))
+    }
     // The FIFO drains and refills at the same rate during linear image
     // uploads. Stay before QWC completion, tags and any address wrap.
     pub fn image_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<u32> {
@@ -194,15 +225,18 @@ impl Dmac {
         self.channel_read(n, i)
     }
 
-    fn channel_read(&self, n: usize, i: usize) -> u32 {
+    pub fn tracks_payload(&self, n: usize) -> bool {
         let ch = &self.ch[n];
-        if i == 3
-            && matches!(n, 1 | 2)
+        matches!(n, 1 | 2)
             && self.global[0] >> 2 & 3 == n as u32 + 1
             && ch.regs[0] & 0x10c == 0x104
             && ch.regs[2] != 0
             && matches!(ch.regs[0] >> 28 & 7, 1 | 7)
-        {
+    }
+
+    fn channel_read(&self, n: usize, i: usize) -> u32 {
+        let ch = &self.ch[n];
+        if i == 3 && self.tracks_payload(n) {
             // The producer polls the drain's TADR for free ring space.
             // During CNT/END it tracks the next unconsumed inline word.
             // Keep the eventual tag address latched for the next fetch.
@@ -301,6 +335,17 @@ impl Board {
         }
         self.dmac.ch[2].regs[1] += grants * 16;
         self.dmac.ch[2].regs[2] -= grants;
+    }
+
+    pub fn stream_vif(&mut self, grants: u32) {
+        debug_assert!(grants <= 4 && grants <= self.vif[1].payload_grants());
+        let addr = self.dmac.ch[1].regs[1];
+        for i in 0..grants {
+            let data = self.dma_read(addr + 16 * i);
+            self.vif[1].payload(&mut self.vu1, data);
+        }
+        self.dmac.ch[1].regs[1] += grants * 16;
+        self.dmac.ch[1].regs[2] -= grants;
     }
 
     pub fn service_dma(&mut self, ticks: u32) {
