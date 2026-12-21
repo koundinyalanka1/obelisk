@@ -137,7 +137,9 @@ struct Board {
     vu0: Box<Vu0>,
     vu1: Box<Vu1>,
     vu0_cache: Box<cpu_r5900::vu::AccessCache>,
-    vu1_cache: Box<cpu_r5900::vu::AccessCache>,
+    // One entry per 8-byte pair. A shorter bank aliases hot routines
+    // spaced 4 KiB apart and repeatedly loses the verified VIF window.
+    vu1_cache: Box<cpu_r5900::vu::PairCache<2048>>,
     kick: Option<u16>,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
     #[cfg(feature = "ps2-metrics")]

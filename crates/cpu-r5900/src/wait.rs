@@ -33,8 +33,10 @@ pub struct WaitLoop {
     reads: usize,
     period: usize,
     phase: usize,
+    pending_ticks: u64,
     attempts: u8,
     iteration: u64,
+    // Remaining ticks to the first forbidden iteration, or zero for a fixed loop.
     limit: u64,
 }
 
@@ -70,6 +72,7 @@ impl WaitLoop {
         }
     }
     pub fn clear(&mut self) {
+        debug_assert_eq!(self.pending_ticks, 0);
         self.watched = 0;
         self.period = 0;
         self.attempts = 0;
@@ -78,6 +81,15 @@ impl WaitLoop {
     /// Return zero when normal execution is required. Success spends
     /// exactly the grant, shortened only by an enabled Count interrupt.
     pub fn run(&mut self, cpu: &mut Cpu, bus: &mut impl EeBus, budget: u32) -> u32 {
+        let spent = self.advance(cpu, bus, budget);
+        self.sync(cpu);
+        spent
+    }
+
+    /// Only CP0 is observable between these grants. The board must call
+    /// sync before observing PC or registers, invalidation or leaving the
+    /// scheduler. A failed proof synchronizes before normal execution.
+    pub fn advance(&mut self, cpu: &mut Cpu, bus: &mut impl EeBus, budget: u32) -> u32 {
         if self.period == 0 {
             // Probing on every short grant would punish straight-line code.
             self.attempts = self.attempts.wrapping_add(1);
@@ -99,17 +111,33 @@ impl WaitLoop {
                 .iter()
                 .any(|&(p, v)| bus.wait_word(p) != Some(v))
         {
+            self.sync(cpu);
             self.clear();
             return 0;
         }
         let ticks = cpu.cop0.plain_budget(budget);
-        let elapsed = self.phase as u64 + u64::from(ticks);
+        let elapsed = self.pending_ticks + u64::from(ticks);
+        // Counted loops cannot cross the comparison that ends the wait.
+        if self.limit != 0 && elapsed >= self.limit {
+            self.sync(cpu);
+            self.clear();
+            return 0;
+        }
+        self.pending_ticks = elapsed;
+        cpu.cop0.tick(ticks);
+        ticks
+    }
+
+    /// Reconstruct the exact loop phase only when the EE is observable.
+    pub fn sync(&mut self, cpu: &mut Cpu) {
+        if self.pending_ticks == 0 {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending_ticks);
+        let elapsed = self.phase as u64 + pending;
         if self.limit != 0 {
+            self.limit -= pending;
             self.iteration += elapsed / self.period as u64;
-            if self.iteration > self.limit {
-                self.clear();
-                return 0;
-            }
         }
         self.phase = (elapsed % self.period as u64) as usize;
         let state = self.phases[self.phase];
@@ -125,8 +153,6 @@ impl WaitLoop {
             };
             cpu.write(r, state.values[i] + delta);
         }
-        cpu.cop0.tick(ticks);
-        ticks
     }
 
     #[inline(never)]
@@ -215,7 +241,7 @@ impl WaitLoop {
                     if (0..self.count).all(|i| probe.gpr[self.regs[i]] as u64 == delta.saved[i]) {
                         0
                     } else {
-                        self.timeout(&delta.saved, probe, &words[..=i])?
+                        (self.timeout(&delta.saved, probe, &words[..=i])? + 1) * (i + 1) as u64
                     };
                 self.iteration = 0;
                 self.period = i + 1;
@@ -377,6 +403,30 @@ mod tests {
     }
 
     #[test]
+    fn deferred_phases_flush_at_observation_and_status_changes() {
+        for n in 1..=15 {
+            let (mut fast, mut bus) = polling();
+            let mut scalar = fast.clone();
+            let mut wait = WaitLoop::default();
+            wait.detect(&mut fast, &mut bus).unwrap();
+            for _ in 0..n {
+                assert_eq!(wait.advance(&mut fast, &mut bus, 3), 3);
+                for _ in 0..3 {
+                    assert_eq!(scalar.step(&mut bus), Step::Retired);
+                }
+                assert_eq!(fast.cop0.regs[9], scalar.cop0.regs[9]);
+            }
+            if n % 2 == 0 {
+                wait.sync(&mut fast);
+            } else {
+                bus.device = 7;
+                assert_eq!(wait.advance(&mut fast, &mut bus, 2), 0);
+            }
+            assert!(fast == scalar);
+        }
+    }
+
+    #[test]
     fn repeated_wait_matches_each_phase_and_enabled_count_deadline() {
         let (mut cpu, mut bus) = polling();
         for _ in 0..5 {
@@ -427,8 +477,16 @@ mod tests {
                     let mut fast = cpu.clone();
                     let mut slow = cpu.clone();
                     wait.detect(&mut fast, &mut bus).unwrap();
-                    for _ in 0..512 {
+                    let mut deferred = fast.clone();
+                    let mut lazy = WaitLoop::default();
+                    lazy.detect(&mut deferred, &mut bus).unwrap();
+                    for turn in 0..512 {
                         let spent = wait.run(&mut fast, &mut bus, grant);
+                        assert_eq!(lazy.advance(&mut deferred, &mut bus, grant), spent);
+                        if turn % 13 == 0 {
+                            lazy.sync(&mut deferred);
+                            assert!(fast == deferred);
+                        }
                         for _ in 0..spent {
                             assert_eq!(slow.step(&mut bus), Step::Retired);
                         }
@@ -438,6 +496,7 @@ mod tests {
                         }
                     }
                     assert_eq!(wait.period, 0);
+                    assert!(deferred == slow);
                     assert!(fast.gpr[1] as u64 <= limit.min(0x7fffffff) + 1);
                 }
                 cpu.step(&mut bus);

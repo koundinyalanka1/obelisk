@@ -86,11 +86,13 @@ fn local_vi_write(lo: u32) -> Option<u16> {
 
 /// Direct-mapped microinstruction dependency cache. It holds no guest
 /// state, and only the accelerated step consults it.
-pub struct AccessCache([Access; 512]);
-impl Default for AccessCache {
+pub struct PairCache<const N: usize>([Access; N]);
+pub type AccessCache = PairCache<512>;
+impl<const N: usize> Default for PairCache<N> {
     fn default() -> Self {
         // The all-zero pair has empty masks and VF00 as both destinations.
-        Self([Access::decode(0); 512])
+        assert!(N.is_power_of_two());
+        Self([Access::decode(0); N])
     }
 }
 
@@ -655,14 +657,14 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// Cycles during which this running microprogram cannot release
     /// a waiting VIF or initiate a GIF transfer. A data hazard can only
     /// lengthen the interval. Code must stay unchanged during the grant.
-    pub fn local_cycles(&self, cache: &AccessCache, limit: u32) -> u32 {
+    pub fn local_cycles<const N: usize>(&self, cache: &PairCache<N>, limit: u32) -> u32 {
         if !self.running || self.end || limit == 0 {
             return 0;
         }
         let pairs = self.code.as_chunks::<8>().0;
         let mut index = self.pc as usize % pairs.len();
         let verified = |index: usize| {
-            let entry = &cache.0[index % 512];
+            let entry = &cache.0[index % N];
             (entry.local && entry.pair == u64::from_le_bytes(pairs[index])).then_some(entry)
         };
         let mut n = 0;
@@ -721,21 +723,24 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
 
     /// Issue one cycle with cached register masks. Pipeline contents,
     /// operands, branch targets and flags are always read live.
-    pub fn step_cached(&mut self, cache: &mut AccessCache) -> Result<Option<u16>, u8> {
+    pub fn step_cached<const N: usize>(
+        &mut self,
+        cache: &mut PairCache<N>,
+    ) -> Result<Option<u16>, u8> {
         self.run_cached(cache, 1).1
     }
 
     /// Issue until the cycle limit, an XGKICK, an exception, or
     /// microprogram end. A stalled pipeline still consumes one cycle.
-    pub fn run_cached(
+    pub fn run_cached<const N: usize>(
         &mut self,
-        cache: &mut AccessCache,
+        cache: &mut PairCache<N>,
         limit: u32,
     ) -> (u32, Result<Option<u16>, u8>) {
         let mut elapsed = 0;
         while elapsed < limit && self.running {
             let event = self.step_pair::<true>(|index, pair| {
-                let entry = &mut cache.0[index % 512];
+                let entry = &mut cache.0[index % N];
                 if entry.pair != pair {
                     *entry = Access::decode(pair);
                 }

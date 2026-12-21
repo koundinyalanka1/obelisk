@@ -61,9 +61,12 @@ impl Machine {
         // Accumulate short DMA grants until the first observable tick.
         let mut timer_ticks = 0;
         let mut timer_limit = b.timer_deadline();
+        // The line deadline is invariant across short grants. Keep the
+        // fractional beam position for mid-line resets and CDVD yields.
+        let rate = |pal| if pal { 15625 * 1001 } else { 15750000 };
+        let mut beam_rate = rate(b.regs.pal);
+        let mut hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
         while *left > 0 {
-            let beam_rate = if b.regs.pal { 15625 * 1001 } else { 15750000 };
-            let hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
             let mut budget = b.device_deadline(
                 ((*left).min(hblank_in).min(1024) as u32).min(timer_limit),
                 self.credit,
@@ -107,10 +110,16 @@ impl Machine {
                     // Only ROM boots have an uninterrupted EE register file
                     // outside scalar dispatch. No hint crosses run_budget.
                     if b.dma_writes != 0 {
+                        wait.sync(&mut self.cpu);
                         wait.invalidate_pages(std::mem::take(&mut b.dma_writes));
                     }
                     spent = if b.rom.is_some() {
-                        wait.run(&mut self.cpu, b, budget)
+                        let n = wait.advance(&mut self.cpu, b, budget);
+                        #[cfg(feature = "ps2-debug")]
+                        if !watches.is_empty() || trace_iop_irq || self.profile.is_some() {
+                            wait.sync(&mut self.cpu);
+                        }
+                        n
                     } else {
                         0
                     };
@@ -202,8 +211,16 @@ impl Machine {
             }
             self.ticks = self.ticks.wrapping_add(spent as u64);
             self.beam += spent as u64 * beam_rate;
-            let hblank = self.beam >= EE_HZ * 1001;
-            self.beam %= EE_HZ * 1001;
+            hblank_in -= u64::from(spent);
+            let hblank = hblank_in == 0;
+            if hblank {
+                self.beam -= EE_HZ * 1001;
+            }
+            // A mode write takes effect on the following grant.
+            if hblank || beam_rate != rate(b.regs.pal) {
+                beam_rate = rate(b.regs.pal);
+                hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
+            }
             timer_ticks += spent;
             timer_limit -= spent;
             if timer_limit == 0 || hblank {
@@ -346,6 +363,7 @@ impl Machine {
                 if timer_ticks != 0 {
                     b.advance_timers(timer_ticks, false);
                 }
+                wait.sync(&mut self.cpu);
                 b.iop.sync_clocks();
                 return Some(request);
             }
@@ -353,6 +371,7 @@ impl Machine {
         if timer_ticks != 0 {
             b.advance_timers(timer_ticks, false);
         }
+        wait.sync(&mut self.cpu);
         b.iop.sync_clocks();
         b.gs.csr ^= 1 << 13;
         b.gs.csr |= 8;
@@ -986,12 +1005,15 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
         let latency = 8 * cd.ticks_to_read().unwrap();
         m.board.regs.timers[0] = [0, 0x82, 0, 0, 0];
         let mut left = m.begin_field();
+        let rate = if pal { 15625 * 1001 } else { 15750000 };
+        let final_beam = left * rate % (EE_HZ * 1001);
         let blank = m.board.regs.blank_ticks;
         assert!(blank > latency);
         assert!(matches!(
             m.run_budget(&mut left),
             Some(DiscRequest::User2048(16))
         ));
+        assert_eq!(m.beam, u64::from(latency) * rate % (EE_HZ * 1001));
         assert_eq!(m.board.regs.blank_ticks, blank - latency);
         let timer = m.board.regs.timers[0];
         assert_eq!((timer[0], timer[4]), (latency / 512, latency % 512));
@@ -1000,6 +1022,7 @@ fn vertical_blank_edges_do_not_coincide_or_shift_after_cdvd_yields() {
         m.board.iop.cdvd.supply(&[0; 2048], true);
         assert_eq!(m.board.deadline(blank, 0), blank - latency);
         assert!(m.run_budget(&mut left).is_none());
+        assert_eq!(m.beam, final_beam);
         assert_eq!(m.board.regs.blank_ticks, 0);
         assert_eq!(m.board.regs.stat & 12, 12);
         assert_eq!(m.board.iop.interrupts.status() & 0x801, 0x801);

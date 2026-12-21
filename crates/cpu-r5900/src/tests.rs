@@ -1017,6 +1017,28 @@ fn vu_lookahead_checks_both_delay_slots_and_latched_targets() {
 }
 
 #[test]
+fn vu1_lookahead_keeps_all_four_code_banks_and_checks_rewrites() {
+    let mut vu = Vu1::default();
+    let mut cache = crate::vu::PairCache::<2048>::default();
+    for bank in 0..4 {
+        let at = bank * 4096;
+        let pair = program(&[0x10010001 + bank as u32, 0x2ff]);
+        vu.code[at..at + 8].copy_from_slice(&pair.0[..8]);
+        vu.start((at / 8) as u16);
+        assert_eq!(vu.step_cached(&mut cache), Ok(None));
+    }
+    for bank in 0..4 {
+        let at = bank * 4096;
+        vu.start((at / 8) as u16);
+        assert_eq!(vu.local_cycles(&cache, 1), 1);
+        // VIF can replace a previously local pair with XGKICK.
+        vu.code[at..at + 4].copy_from_slice(&0x800006fcu32.to_le_bytes());
+        assert_eq!(vu.local_cycles(&cache, 1), 0);
+        assert_eq!(vu.step_cached(&mut cache), Ok(Some(0)));
+    }
+}
+
+#[test]
 fn vu_lookahead_follows_live_branches_only_with_unchanged_operands() {
     const NOP: u32 = 0x8000033c;
     const KICK: u32 = 0x800006fc;
