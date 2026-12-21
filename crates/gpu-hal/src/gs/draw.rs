@@ -674,8 +674,9 @@ impl Raster {
                 };
                 gs.raw_write(fb, x, y, output);
             } else {
-                let old = gs.raw_read(fb, x, y);
-                gs.write_color(x, y, color, old, preserve);
+                let addr = fb.address(x, y);
+                let old = gs.read_at(addr);
+                gs.write_color(x, y, addr, color, old, preserve);
             }
         };
         if mode == 0 {
@@ -916,12 +917,13 @@ impl Raster {
                 } else {
                     mask
                 };
+                let addr = fb.address(x, y);
                 let old = if prim & 64 != 0 || mask != 0 {
-                    self.raw_read(fb, x, y)
+                    self.read_at(addr)
                 } else {
                     0
                 };
-                self.write_color(x, y, src, old, mask);
+                self.write_color(x, y, addr, src, old, mask);
             }
         }
         true
@@ -1141,18 +1143,22 @@ impl Raster {
             width: fb.width,
             format: 0x30 | ((zbuf >> 24) as u8 & 15),
         };
+        // Reuse the swizzled addresses for the tests and writes. The
+        // color mask needs the original pixel even if depth aliases it.
+        let depth = zb.address(x, y);
         // These tests depend only on the destination. Reject covered
         // fragments before doing up to eight texture and palette reads.
         let test = self.regs[0x47 + ctx];
         if test & 65536 != 0 {
             match test >> 17 & 3 {
                 0 => return,
-                2 if z < self.raw_read(zb, x, y) => return,
-                3 if z <= self.raw_read(zb, x, y) => return,
+                2 if z < self.read_at(depth) => return,
+                3 if z <= self.read_at(depth) => return,
                 _ => (),
             }
         }
-        let old = self.raw_read(fb, x, y);
+        let addr = fb.address(x, y);
+        let old = self.read_at(addr);
         if test & 0x4000 != 0
             && fb.bits() != 24
             && (expand(old, fb) >> 31) != ((test >> 15) as u32 & 1)
@@ -1189,9 +1195,9 @@ impl Raster {
             }
         }
         if write_z {
-            self.raw_write(zb, x, y, p.z)
+            self.write_at(depth, p.z)
         }
-        self.write_color(x, y, src, old, mask);
+        self.write_color(x, y, addr, src, old, mask);
     }
 
     #[inline(always)]
@@ -1199,6 +1205,7 @@ impl Raster {
         &mut self,
         x: usize,
         y: usize,
+        addr: (usize, usize, u32),
         mut src: u32,
         old: u32,
         mut mask: u32,
@@ -1239,7 +1246,7 @@ impl Raster {
             src = pack16(src);
             mask = pack16(mask)
         }
-        self.raw_write(fb, x, y, src & !mask | old & mask)
+        self.write_at(addr, src & !mask | old & mask)
     }
 }
 
@@ -1683,5 +1690,40 @@ fn triangle_depth_and_scan_masks_match_per_pixel_tests() {
                 "test={test:x} mask={mask} scan={scan}"
             );
         }
+    }
+}
+
+#[test]
+fn masked_color_uses_the_old_pixel_but_keeps_an_aliased_depth_write() {
+    let mut gs = super::Reference::new().unwrap();
+    let r = gs.raster.as_mut().unwrap();
+    // Rendering to a depth format as color makes the two surfaces
+    // overlap at the origin. The color mask selects the pre-test pixel.
+    // Bits outside the 16- or 24-bit surface keep the new depth.
+    let z = Surface {
+        base: 0,
+        width: 1,
+        format: 0x30,
+    };
+    r.regs[0x4e] = 0;
+    r.regs[0x47] = 0x30000;
+    let old = 0xdead_a51b;
+    let rgba = 0x0012_34ef;
+    let depth = 0x1234_5678;
+    for (format, expected) in [
+        (
+            0x32,
+            depth & 0xffff0000 | old & 0x801f | pack16(rgba) & 0x7fe0,
+        ),
+        (0x31, depth & 0xff000000 | old & 0xff | rgba & 0xffff00),
+    ] {
+        r.regs[0x4c] = (1 << 16) | (format << 24) | (0x800000ff << 32);
+        r.raw_write(z, 0, 0, old);
+        r.fragment(0, 0, depth, |_| Vertex {
+            z: depth,
+            rgba,
+            ..Vertex::default()
+        });
+        assert_eq!(r.raw_read(z, 0, 0), expected);
     }
 }

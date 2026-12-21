@@ -195,15 +195,28 @@ impl Reference {
 impl Raster {
     #[inline(always)]
     fn raw_read(&self, s: Surface, x: usize, y: usize) -> u32 {
-        let (word, shift, mask) = s.address(x, y);
+        self.read_at(s.address(x, y))
+    }
+    #[inline(always)]
+    fn read_at(&self, (word, shift, mask): (usize, usize, u32)) -> u32 {
         let v = &self.vram.as_slice()[word * 4..][..4];
         (u32::from_le_bytes(v.try_into().unwrap()) >> shift) & mask
     }
     #[inline(always)]
     fn raw_write(&mut self, s: Surface, x: usize, y: usize, v: u32) {
-        let (word, shift, mask) = s.address(x, y);
+        self.write_at(s.address(x, y), v)
+    }
+    #[inline(always)]
+    fn write_at(&mut self, (word, shift, mask): (usize, usize, u32), v: u32) {
         self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
         let p = &mut self.vram.as_mut_slice()[word * 4..][..4];
+        // A full-word surface always starts at bit zero. For partial
+        // writes, preserve neighboring bits as they are now, including
+        // any preceding depth write to the same word.
+        if mask == u32::MAX {
+            p.copy_from_slice(&v.to_le_bytes());
+            return;
+        }
         let old = u32::from_le_bytes((&*p).try_into().unwrap());
         p.copy_from_slice(&((old & !(mask << shift)) | ((v & mask) << shift)).to_le_bytes())
     }

@@ -315,8 +315,60 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 }
             }
         }
-        // Decode once for long vectors. Keep the single-lane path and
-        // conversions in the scalar implementation below.
+        // XYZ and XYZW can convert all four lanes together. Preserve W
+        // for XYZ, including when the source aliases the destination.
+        if FAST && w >> 21 & 15 >= 14 {
+            if op >= 60 && !acc {
+                if d != 0 {
+                    let shift = [0, 4, 12, 15][(sub & 3) as usize];
+                    let scale = (1u32 << shift) as f64;
+                    let mut output = match sub {
+                        0x10..=0x13 => s.map(|x| pack(x as i32 as f64 / scale)),
+                        0x14..=0x17 => s.map(|x| (unpack(x) * scale) as i32 as u32),
+                        _ => s.map(|x| x & 0x7fffffff),
+                    };
+                    if w & (1 << 21) == 0 {
+                        output[3] = self.vf[d][3];
+                    }
+                    self.vf[d] = output;
+                }
+                return Ok(());
+            }
+            // Select the original bits after the comparison. Ties pick
+            // the right operand even for distinct encodings of zero.
+            if op < 60 && matches!(f, 0x10..=0x17 | 0x1d | 0x1f | 0x2b | 0x2f) {
+                if d != 0 {
+                    let y = match f {
+                        0x10..=0x17 => [b[(f & 3) as usize]; 4],
+                        0x1d | 0x1f => [self.i; 4],
+                        _ => b,
+                    };
+                    let mut result = if matches!(f, 0x10..=0x13 | 0x1d | 0x2b) {
+                        core::array::from_fn(|i| {
+                            if unpack(s[i]) > unpack(y[i]) {
+                                s[i]
+                            } else {
+                                y[i]
+                            }
+                        })
+                    } else {
+                        core::array::from_fn(|i| {
+                            if unpack(s[i]) < unpack(y[i]) {
+                                s[i]
+                            } else {
+                                y[i]
+                            }
+                        })
+                    };
+                    if w & (1 << 21) == 0 {
+                        result[3] = self.vf[d][3];
+                    }
+                    self.vf[d] = result;
+                }
+                return Ok(());
+            }
+        }
+        // Arithmetic also writes MAC and STATUS for the enabled lanes.
         if FAST
             && w >> 21 & 15 >= 14
             && (op < 60 || acc)
