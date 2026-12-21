@@ -379,6 +379,7 @@ impl Board {
     /// fractional clock also contains the half-rate DMA bus phase.
     fn device_deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
         self.image_source = None;
+        self.local_vu = 0;
         // A left/right transfer used to end the current grant. Preserve
         // the IOP CPU/DMA ordering when grouping it with local EE work.
         self.iop_window = 8 - credit;
@@ -406,6 +407,7 @@ impl Board {
             } else {
                 0
             };
+            self.local_vu = local;
             limit = limit.min(bus.max(local));
         }
         if self.vu0.running || self.vu1.running || self.kick.is_some() {
@@ -485,7 +487,25 @@ impl Board {
         if hblank {
             self.gs.csr |= 4
         }
-        for _ in 0..ticks {
+        // A single scalar instruction can reprogram VIF, DMA or VU memory.
+        // Only a multi-cycle plain burst preserves the verified wait. Run
+        // VU1 without polling the blocked devices on each cycle.
+        let mut left = ticks;
+        if ticks > 1 && ticks <= self.local_vu {
+            while left != 0 {
+                left -= 1;
+                let result = self.vu1.step_cached(&mut self.vu1_cache);
+                if result != Ok(None) || !self.vu1.running {
+                    self.finish_vu1_step(result);
+                    break;
+                }
+                if left == 0 {
+                    self.sample_gs_irq();
+                    return;
+                }
+            }
+        }
+        for _ in 0..left {
             if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
                 break;
             }
@@ -503,40 +523,8 @@ impl Board {
                 }
             }
             if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
-                match self.vu1.step_cached(&mut self.vu1_cache) {
-                    Ok(Some(addr)) => {
-                        #[cfg(feature = "ps2-debug")]
-                        if super::debug_env("OBELISK_PS2_XGKICK") {
-                            let v = &self.vu1;
-                            let tag = v.quad(addr);
-                            let regs = ((tag >> 60 & 15) as u16).wrapping_sub(1) % 16 + 1;
-                            let loops = tag as u16 & 32767;
-                            let words = match tag >> 58 & 3 {
-                                0 => loops.saturating_mul(regs),
-                                1 => loops.saturating_mul(regs).div_ceil(2),
-                                _ => loops,
-                            };
-                            eprintln!(
-                                "XGKICK next={:03x} addr={addr:04x} tag={tag:032x} vi={:04x?}",
-                                v.pc, v.vi
-                            );
-                            for i in 1..=words.min(1023) {
-                                eprintln!("PATH1 {i:03x} {:032x}", v.quad(addr.wrapping_add(i)));
-                            }
-                        }
-                        self.kick = Some(addr);
-                    }
-                    Ok(None) => (),
-                    Err(_) => {
-                        if super::debug_env("OBELISK_PS2_VU") {
-                            let pc = self.vu1.pc.wrapping_sub(1) as usize & 2047;
-                            let pair = &self.vu1.code[pc * 8..pc * 8 + 8];
-                            eprintln!("VU1 error at {pc:#x} pair={pair:02x?}");
-                        }
-                        self.vu1.running = false;
-                        self.regs.stat |= 1 << 7
-                    }
-                }
+                let result = self.vu1.step_cached(&mut self.vu1_cache);
+                self.finish_vu1_step(result);
             }
         }
         let dma_ticks = (ticks + dma_phase) & !1;
@@ -549,6 +537,42 @@ impl Board {
         self.sample_gs_irq();
         if std::mem::take(&mut self.ipu.irq) {
             self.regs.stat |= 1 << 8;
+        }
+    }
+    fn finish_vu1_step(&mut self, result: Result<Option<u16>, u8>) {
+        match result {
+            Ok(Some(addr)) => {
+                #[cfg(feature = "ps2-debug")]
+                if super::debug_env("OBELISK_PS2_XGKICK") {
+                    let v = &self.vu1;
+                    let tag = v.quad(addr);
+                    let regs = ((tag >> 60 & 15) as u16).wrapping_sub(1) % 16 + 1;
+                    let loops = tag as u16 & 32767;
+                    let words = match tag >> 58 & 3 {
+                        0 => loops.saturating_mul(regs),
+                        1 => loops.saturating_mul(regs).div_ceil(2),
+                        _ => loops,
+                    };
+                    eprintln!(
+                        "XGKICK next={:03x} addr={addr:04x} tag={tag:032x} vi={:04x?}",
+                        v.pc, v.vi
+                    );
+                    for i in 1..=words.min(1023) {
+                        eprintln!("PATH1 {i:03x} {:032x}", v.quad(addr.wrapping_add(i)));
+                    }
+                }
+                self.kick = Some(addr);
+            }
+            Ok(None) => (),
+            Err(_) => {
+                if super::debug_env("OBELISK_PS2_VU") {
+                    let pc = self.vu1.pc.wrapping_sub(1) as usize & 2047;
+                    let pair = &self.vu1.code[pc * 8..pc * 8 + 8];
+                    eprintln!("VU1 error at {pc:#x} pair={pair:02x?}");
+                }
+                self.vu1.running = false;
+                self.regs.stat |= 1 << 7
+            }
         }
     }
 }
@@ -883,6 +907,32 @@ fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
     assert_eq!(b.deadline(1024, 4), 2);
     b.advance(2, false, 0);
     assert!(!b.vu1.running);
+    assert_eq!(b.dmac.reg(0x9000, None), 1);
+}
+
+#[test]
+fn a_vif_wait_observes_blank_edges_and_scalar_changes_to_the_vector_unit() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0x14000000);
+    assert!(b.store(0x12001010, 8, 0xfb00)); // unmask HSINT
+    assert_eq!(b.deadline(1024, 0), 8);
+    assert_eq!(b.local_vu, 8);
+    // A plain burst can stop early. Run only the issued cycles and
+    // still deliver horizontal blank to the GS interrupt controller.
+    b.advance(5, true, 0);
+    assert_eq!(b.vu1.pc, 5);
+    assert_ne!(b.regs.stat & 1, 0);
+    assert_eq!(b.dmac.reg(0x9000, None), 257);
+    assert_eq!(b.deadline(1024, 5), 3);
+    // A scalar instruction can release the wait after the deadline
+    // calculation. The very next half-rate grant must complete the DMA.
+    b.vu1.running = false;
+    b.advance(1, false, 1);
+    assert_eq!(b.vu1.pc, 5);
     assert_eq!(b.dmac.reg(0x9000, None), 1);
 }
 
