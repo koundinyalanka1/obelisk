@@ -298,6 +298,23 @@ impl Cpu {
         (step, wait)
     }
 
+    /// Are the next instructions confined to a side-effect-free J/NOP
+    /// loop? The board must keep memory and interrupts stable until issue.
+    pub fn idle_jump(&self, bus: &impl PlainMemory) -> bool {
+        let pc = self.pc;
+        let next = self.next_pc;
+        if (pc | next) & (self.burst_access().privilege | 3) != 0
+            || self.interrupt_pending()
+            || pc.abs_diff(next) != 4
+            || (pc ^ next) & 0xf000_0000 != 0
+        {
+            return false;
+        }
+        let top = pc.min(next);
+        bus.instruction(top) == Some(0x0800_0000 | (top >> 2 & 0x03ff_ffff))
+            && bus.instruction(top + 4) == Some(0)
+    }
+
     /// Return elapsed ticks (including waits) before the board's next event.
     /// Fetch each word from live memory, including after a guest store. Leave
     /// traps, MMIO and coprocessor instructions at their original PC so that

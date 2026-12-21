@@ -67,6 +67,7 @@ impl Machine {
             let mut budget = b.device_deadline(
                 ((*left).min(hblank_in).min(1024) as u32).min(timer_limit),
                 self.credit,
+                bps.is_empty().then_some(&self.iop_cpu),
             );
             #[cfg(feature = "ps2-debug")]
             let watch_pc = self.cpu.pc;
@@ -377,7 +378,12 @@ impl Board {
 
     /// Upper bound on the next observable event in EE ticks. The IOP
     /// fractional clock also contains the half-rate DMA bus phase.
-    fn device_deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
+    fn device_deadline(
+        &mut self,
+        mut limit: u32,
+        credit: u32,
+        iop_cpu: Option<&cpu_r3000a::Cpu>,
+    ) -> u32 {
         self.image_source = None;
         self.local_vu = 0;
         // A left/right transfer used to end the current grant. Preserve
@@ -391,10 +397,10 @@ impl Board {
             limit = limit.min(self.image_grant(bus, (8 - credit).min(limit)));
         } else if self.dmac.active(&self.iop.sif, &self.ipu) {
             // A VIF1 launch or flush holds the current word until VU1
-            // stops. Combine empty grants only up to the next IOP tick
-            // and only when no other device can release the wait.
+            // stops. Combine empty grants only while no other device
+            // can release the wait or observe intermediate results.
             let until_iop = (8 - credit).min(limit);
-            let local = if until_iop > bus
+            let local = if limit > bus
                 && self.vu1.running
                 && !self.vu0.running
                 && self.kick.is_none()
@@ -403,7 +409,21 @@ impl Board {
                 && !self.ipu.irq
                 && !self.iop.sif.reset
             {
-                self.vu1.local_cycles(&self.vu1_cache, until_iop)
+                // Limit lookahead to four IOP ticks. The EE may stop
+                // early, leaving the rest of the scan unused.
+                let local = self.vu1.local_cycles(&self.vu1_cache, limit.min(32));
+                // Cross an IOP tick only when neither processor can
+                // change shared memory or signal the other. A scalar EE
+                // instruction always ends its grant after one cycle.
+                if local > until_iop
+                    && self.iop.can_defer((local + credit) / 8)
+                    && let (Some(cpu), Some(rom)) = (iop_cpu, &self.rom)
+                    && cpu.idle_jump(&IopBus(&mut self.iop, rom))
+                {
+                    local
+                } else {
+                    local.min(until_iop)
+                }
             } else {
                 0
             };
@@ -411,7 +431,8 @@ impl Board {
             limit = limit.min(bus.max(local));
         }
         if self.vu0.running || self.vu1.running || self.kick.is_some() {
-            limit = limit.min(16);
+            // Only a verified local wait can exceed the normal VU slice.
+            limit = limit.min(self.local_vu.max(16));
         }
         if let Some(n) = self.iop.cdvd.ticks_to_read() {
             limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
@@ -443,7 +464,7 @@ impl Board {
     // Direct board tests step all devices together.
     #[cfg(test)]
     fn deadline(&mut self, limit: u32, credit: u32) -> u32 {
-        self.device_deadline(limit.min(self.timer_deadline()), credit)
+        self.device_deadline(limit.min(self.timer_deadline()), credit, None)
     }
     #[cfg(test)]
     fn advance(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
@@ -911,6 +932,36 @@ fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
 }
 
 #[test]
+fn vif_wait_crosses_only_verified_idle_iop_ticks() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.rom = Some(super::firmware::Rom::new().unwrap());
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0x14000000);
+    let cpu = cpu_r3000a::Cpu::new(0);
+    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
+    // The first grant must establish the timer and sound deadlines.
+    assert_eq!(b.device_deadline(16, 0, Some(&cpu)), 8);
+    b.iop.advance(1, false);
+    for credit in 0..8 {
+        assert_eq!(b.device_deadline(64, credit, None), 8 - credit);
+        assert_eq!(b.device_deadline(64, credit, Some(&cpu)), 32);
+        assert_eq!(b.iop_window, 8 - credit);
+    }
+    assert_eq!(b.device_deadline(12, 3, Some(&cpu)), 12);
+    b.iop.ram.as_mut_slice()[4] = 1;
+    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 5);
+    b.iop.ram.as_mut_slice()[4] = 0;
+    b.vu1.code[10 * 8 + 7] = 0x40;
+    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 10);
+    b.iop.advance(765, false);
+    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 10);
+    b.iop.advance(1, false);
+    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 5);
+}
+
+#[test]
 fn a_vif_wait_observes_blank_edges_and_scalar_changes_to_the_vector_unit() {
     use cpu_r5900::EeBus;
     let mut m = Machine::new(None, 0).unwrap();
@@ -1073,7 +1124,7 @@ fn local_merge_transfers_preserve_iop_grants_across_clock_phases() {
             b.ram.as_mut_slice()[..1024].fill(0);
             assert!(b.store(1024, 4, 0x12345678));
             assert!(b.store(prefix * 4, 4, 0x88220003)); // LWL
-            let limit = b.device_deadline(budget, credit);
+            let limit = b.device_deadline(budget, credit, None);
             assert_eq!(cpu.run_plain_until_scalar(b, limit), expected);
             assert_eq!(cpu.gpr[2], if expected > prefix { 0x12345678 } else { 0 });
         }

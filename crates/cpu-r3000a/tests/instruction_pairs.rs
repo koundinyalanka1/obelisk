@@ -736,6 +736,7 @@ fn idle_jump_matches_interrupts_pending_loads_and_code_changes() {
             };
             let (mut batch, mut mem) = start();
             let (mut reference, mut ram) = start();
+            assert!(batch.idle_jump(&mem));
             assert_eq!(batch.run_plain(&mut mem, budget), budget);
             for _ in 0..budget {
                 assert_eq!(reference.step(&mut ram), Step::Retired);
@@ -743,6 +744,7 @@ fn idle_jump_matches_interrupts_pending_loads_and_code_changes() {
             assert_eq!(snapshot(&mut batch), snapshot(&mut reference));
             batch.set_external_irq(true);
             reference.set_external_irq(true);
+            assert!(!batch.idle_jump(&mem));
             assert_eq!(batch.run_plain(&mut mem, 8), 0);
             assert_eq!(batch.step(&mut mem), Step::Exception(0));
             assert_eq!(reference.step(&mut ram), Step::Exception(0));
@@ -754,10 +756,12 @@ fn idle_jump_matches_interrupts_pending_loads_and_code_changes() {
     assert_eq!(cpu.run_plain(&mut mem, 31), 31);
     assert_eq!(mem.fetches.get(), 2);
     mem.put_words(8, &[0x2442_0001]);
+    assert!(!cpu.idle_jump(&mem));
     assert_eq!(cpu.run_plain(&mut mem, 2), 2);
     assert_eq!(cpu.reg(2), 1);
     mem.put_words(8, &[J, 0x2442_0001]);
     let mut cpu = Cpu::new(8);
+    assert!(!cpu.idle_jump(&mem));
     assert_eq!(cpu.run_plain(&mut mem, 8), 8);
     assert_eq!(cpu.reg(2), 4);
 }

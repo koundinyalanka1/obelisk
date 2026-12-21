@@ -89,6 +89,19 @@ impl Iop {
         }
         result
     }
+    /// The scheduler also checks the CPU and keeps SIF and MMIO stable.
+    pub(super) fn can_defer(&self, ticks: u32) -> bool {
+        ticks < self.clock_limit && self.dma_waiting() && !self.irq()
+    }
+    // Only valid strictly inside clock_limit. In that interval channels
+    // 4 and 7 are idle or writing to full AutoDMA buffers on either SPU2
+    // core. SIF1 can wait for its next tag or payload, but an END tag
+    // with no remaining words can still signal completion.
+    fn dma_waiting(&self) -> bool {
+        (self.dma[3][2] | self.dma[9][2] | self.dma[11][2] | self.dma[12][2]) & 0x1000000 == 0
+            && (self.dma[10][2] & 0x1000000 == 0
+                || self.sif.to_iop.empty() && (self.left[10] != 0 || self.sif_tag[1] >> 31 == 0))
+    }
     fn clock_deadline(&self) -> u32 {
         // Sound DMA can touch the IRQ address after the sample clock runs.
         // A blocked AutoDMA writer can only resume after a sample or MMIO.
@@ -172,6 +185,12 @@ impl Iop {
         if !hblank && ticks < self.clock_limit {
             self.pending_ticks += ticks;
             self.clock_limit -= ticks;
+            // MMIO (including an interrupt acknowledge) invalidates
+            // clock_limit. Until then only a transfer can change DICR
+            // or require the DMA line to be latched again.
+            if self.dma_waiting() {
+                return;
+            }
         } else {
             let elapsed = std::mem::take(&mut self.pending_ticks) + ticks;
             self.clock(elapsed, hblank);
@@ -721,7 +740,9 @@ fn bidirectional_sif_dma_and_master_interrupt_gate() {
     b.iop.io(0x1f801538, Some(0x41000300));
     b.iop.advance(16, false);
     assert_ne!(b.iop.dma[10][2] & 0x1000000, 0);
+    assert!(b.iop.can_defer(2));
     b.service_dma(16);
+    assert!(!b.iop.can_defer(2));
     b.iop.advance(16, false);
     assert_eq!(&b.iop.ram.as_slice()[768..784], &payload.to_le_bytes());
     assert_eq!(b.iop.dma[10][2] & 0x1000000, 0);
@@ -1026,6 +1047,45 @@ fn batched_clocks_match_each_grant_at_irqs_and_register_reads() {
         bytes
     };
     assert_eq!(counters(&mut batched), counters(&mut reference));
+}
+
+#[test]
+fn both_auto_dma_writers_can_wait_only_until_the_sample_edge() {
+    for (core, base) in [(0, 0x1f8010c0), (1, 0x1f801500)] {
+        let mut iop = Iop::new(0).unwrap();
+        let ch = 4 + core * 3;
+        iop.store(0x1f9001b0 + 1024 * core as u32, 2, 1 << core);
+        iop.store(base + 4, 4, 48 << 16 | 16);
+        iop.store(base + 8, 4, 0x0100_0201);
+        iop.advance(511, false);
+        assert!(!iop.can_defer(1));
+        iop.advance(1, false);
+        iop.advance(255 * 768 - 512, false);
+        assert!(iop.can_defer(767));
+        assert!(!iop.can_defer(768));
+        iop.advance(767, false);
+        assert_eq!(iop.left[ch], 256);
+        assert!(!iop.can_defer(1));
+        iop.advance(1, false);
+        assert_eq!(iop.left[ch], 255);
+        assert!(!iop.can_defer(1));
+    }
+}
+
+#[test]
+fn a_forced_dma_interrupt_relatches_after_acknowledge() {
+    let mut iop = Iop::new(0).unwrap();
+    iop.store(0x1f801074, 4, 8);
+    iop.store(0x1f801078, 4, 1);
+    iop.store(0x1f8010f4, 4, 0x8000);
+    iop.advance(1, false);
+    assert!(iop.irq());
+    assert!(!iop.can_defer(1));
+    iop.store(0x1f801070, 4, !8);
+    assert!(!iop.irq());
+    assert!(!iop.can_defer(1));
+    iop.advance(1, false);
+    assert!(iop.irq());
 }
 
 #[test]
