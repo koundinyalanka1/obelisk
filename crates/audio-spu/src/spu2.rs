@@ -1,5 +1,6 @@
 //! SPU2 registers are byte offsets from 1f900000. The voice decoder,
 //! interpolation history and ADSR clock are shared with the original SPU.
+use super::reverb::Effect;
 use super::{EnvelopeClock, SAMPLE_TICKS, Voice, clock_noise};
 use emu_common::state::{InvalidState, Result, State, Stream};
 
@@ -24,6 +25,7 @@ pub struct Spu2 {
     regs: [u16; 1024],
     cores: [SpuCore; 2],
     volume_clocks: [[EnvelopeClock; 50]; 2],
+    effects: [Effect; 2],
     ticks: u32,
     capture: usize,
     irq: bool,
@@ -37,9 +39,16 @@ impl State for Spu2 {
         self.cores.state(s)?;
         // Older snapshots put the sub-sample clock here (always < 768).
         const VOLUME_STATE: u32 = u32::from_le_bytes(*b"VOL2");
-        let mut tag = VOLUME_STATE;
+        const EFFECT_STATE: u32 = u32::from_le_bytes(*b"EFX2");
+        let mut tag = EFFECT_STATE;
         tag.state(s)?;
-        if tag == VOLUME_STATE {
+        if tag == EFFECT_STATE {
+            self.effects.state(s)?;
+        } else {
+            // Snapshots predating reverb have no delayed input or tail.
+            self.effects = Default::default();
+        }
+        if matches!(tag, VOLUME_STATE | EFFECT_STATE) {
             self.volume_clocks.state(s)?;
             self.ticks.state(s)?;
         } else {
@@ -73,6 +82,7 @@ impl Spu2 {
             ram: ram.into_boxed_slice(),
             regs: [0; 1024],
             cores: Default::default(),
+            effects: Default::default(),
             volume_clocks: [[EnvelopeClock::default(); 50]; 2],
             ticks: 0,
             capture: 0,
@@ -85,6 +95,7 @@ impl Spu2 {
         self.ram.fill(0);
         self.regs.fill(0);
         self.cores = Default::default();
+        self.effects = Default::default();
         self.volume_clocks = [[EnvelopeClock::default(); 50]; 2];
         self.ticks = 0;
         self.capture = 0;
@@ -168,6 +179,7 @@ impl Spu2 {
             offset @ 0..0x180 if offset & 15 < 4 => {
                 self.set_gain(c, offset / 16 * 2 + (offset & 2) / 2)
             }
+            0x2e0 | 0x2e2 | 0x33c => self.effects[c].restart(),
             0x1a0..=0x1a6 => {
                 for n in 0..16 {
                     let id = n + 8 * (at & 2);
@@ -239,6 +251,35 @@ impl Spu2 {
             core.auto_write = (pos + 1) % 1024;
             self.check(addr);
         }
+    }
+    // SPU2 Overview, sections 2.5 and 2.7. Each core has a separate
+    // work area, and either IRQ address can match an access by either core.
+    fn effect(&mut self, c: usize, send: [i32; 2]) -> [i16; 2] {
+        let at = 0x2e0 + c * 0x400;
+        let start = self.address(at);
+        // EEA specifies the last 64K-word bank, inclusive.
+        let end = (usize::from(self.regs[(at + 0x5c) / 2] & 15) + 1) << 16;
+        if start >= end {
+            return [0; 2];
+        }
+        let irq_words = [0, 0x400].map(|base| {
+            let addr = self.address(base + 0x19c);
+            (self.regs[(base + 0x19a) / 2] & 64 != 0 && (start..end).contains(&addr))
+                .then(|| addr - start)
+        });
+        let coeff = (0x774 + 40 * c) / 2;
+        let (out, irq) = self.effects[c].sample(
+            &mut self.ram[start..end],
+            &self.regs[at / 2 + 2..at / 2 + 46],
+            &self.regs[coeff..coeff + 10],
+            send,
+            irq_words,
+        );
+        if irq != 0 {
+            self.irq = true;
+            self.regs[0x7c2 / 2] |= u16::from(irq) << 2;
+        }
+        out
     }
     fn mix(&mut self, c: usize, external: [i16; 2]) -> [i16; 2] {
         self.clock_gains(c);
@@ -327,17 +368,43 @@ impl Spu2 {
                 self.ram[lane + offset] = value as u16;
                 self.check(lane + offset);
             }
+            // MMIX routes each source separately to the dry sum and
+            // the effect input. Capture above sees the unrouted voices.
             if mmix & (0x800 >> l) == 0 {
                 sum[l] = 0
             }
+            if mmix & (0x200 >> l) == 0 {
+                wet[l] = 0;
+            }
+            let ext = (external[l] as i32 * self.regs[master + 4 + l] as i16 as i32) >> 15;
             if mmix & (8 >> l) != 0 {
-                sum[l] += (external[l] as i32 * self.regs[master + 4 + l] as i16 as i32) >> 15
+                sum[l] += ext;
             }
-            if auto && mmix & (128 >> l) != 0 {
-                sum[l] += (self.ram[0x2000 + c * 1024 + l * 512 + pos] as i16 as i32
+            if mmix & (2 >> l) != 0 {
+                wet[l] += ext;
+            }
+            if auto {
+                let input = (self.ram[0x2000 + c * 1024 + l * 512 + pos] as i16 as i32
                     * self.regs[master + 6 + l] as i16 as i32)
-                    >> 15
+                    >> 15;
+                if mmix & (128 >> l) != 0 {
+                    sum[l] += input;
+                }
+                if mmix & (32 >> l) != 0 {
+                    wet[l] += input;
+                }
             }
+        }
+        // Apply the signed return volumes before the master gains.
+        if ctrl & 0x8080 == 0x8080 {
+            let effect = self.effect(c, wet);
+            for l in 0..2 {
+                sum[l] +=
+                    (i32::from(effect[l]) * i32::from(self.regs[master + 2 + l] as i16)) >> 15;
+            }
+        }
+        for l in 0..2 {
+            let lane = c * 0x800 + l * 0x200 + (self.capture & 511);
             out[l] = ((sum[l].clamp(-32768, 32767) * self.regs[master + 8 + l] as i16 as i32) >> 15)
                 as i16;
             if c == 0 {
@@ -607,4 +674,162 @@ fn stopping_auto_dma_discards_only_the_selected_stream() {
     assert_eq!(spu.cores[0].auto_pos, 0);
     assert_eq!(spu.ram[0x2000], 0x5678);
     assert_eq!(spu.ram[0x2400], 0xfeed);
+}
+
+#[test]
+fn reverb_filters_only_the_routed_channel_and_restores_the_tail() {
+    let mut spu = Spu2::new().unwrap();
+    // Core 1. Feed external left to the effect only, with unity IIR,
+    // one comb tap, and near-unity all-pass coefficients. Wrap all
+    // offsets into the last 1024 words of bank 12.
+    let base = 0xcfc00;
+    spu.set_address(0x6e0, base);
+    spu.write(0x73c, 12);
+    spu.write(0x59a, 0x8080);
+    spu.write(0x598, 2);
+    for side in [0, 2] {
+        spu.write(0x788 + side, 0x3fff);
+        spu.write(0x78c + side, 0x7fff);
+        spu.write(0x790 + side, 0x7fff);
+    }
+    for k in [0, 1, 6, 7, 8, 9] {
+        spu.write(0x79c + 2 * k, 0x7fff);
+    }
+    for (offset, address) in [
+        (0x0c, 16),
+        (0x10, 528),
+        (0x14, 16),
+        (0x18, 528),
+        (0x2c, 260),
+        (0x30, 772),
+        (0x4c, 96),
+        (0x50, 608),
+        (0x54, 160),
+        (0x58, 672),
+    ] {
+        spu.set_address(0x6e0 + offset, address);
+    }
+    // Both cores can watch the same effect write through IRQA.
+    spu.set_address(0x19c, base + 16);
+    spu.set_address(0x59c, base + 16);
+    spu.write(0x19a, 0x40);
+    spu.write(0x59a, 0x80c0);
+    spu.ram[base - 1] = 0x3210;
+    spu.ram[base + 1024] = 0x9876;
+    // Route the same impulse from AutoDMA on a second machine.
+    // Neither route should leak the impulse into direct playback.
+    let mut state = vec![0; 3 << 20];
+    spu.state(&mut Stream::Write(&mut state)).unwrap();
+    let mut auto = Spu2::new().unwrap();
+    auto.state(&mut Stream::Read(&state)).unwrap();
+    auto.write(0x598, 0x20);
+    auto.write(0x794, 0x7fff);
+    auto.write(0x5b0, 2);
+    auto.dma_write(1, 16000);
+    assert_eq!(auto.mix(1, [0; 2]), [0; 2]);
+    assert_eq!(spu.mix(1, [16000, 16000]), [0; 2]);
+    assert!(spu.take_irq());
+    assert_eq!(spu.read(0x7c2) & 12, 12);
+    for _ in 1..23 {
+        assert_eq!(spu.mix(1, [0; 2]), auto.mix(1, [0; 2]));
+    }
+    spu.state(&mut Stream::Write(&mut state)).unwrap();
+    let mut loaded = Spu2::new().unwrap();
+    loaded.state(&mut Stream::Read(&state)).unwrap();
+    let mut peak = 0;
+    for _ in 23..2200 {
+        let pair = spu.mix(1, [0; 2]);
+        assert_eq!(pair, loaded.mix(1, [0; 2]));
+        assert_eq!(pair, auto.mix(1, [0; 2]));
+        assert_eq!(pair[1], 0);
+        peak = peak.max(pair[0].unsigned_abs());
+    }
+    assert!(peak > 1000);
+    assert_eq!(spu.ram, loaded.ram);
+    assert_eq!((spu.ram[base - 1], spu.ram[base + 1024]), (0x3210, 0x9876));
+}
+
+#[test]
+fn reverb_uses_full_word_offsets_and_the_selected_core_bank() {
+    let mut spu = Spu2::new().unwrap();
+    // Identical feedback network with SPU offsets measured in units of
+    // four words and SPU2 offsets already expressed in words.
+    let mut reference = super::Reverb::default();
+    let mut ram = vec![0u16; super::RAM_WORDS];
+    let mut registers = [0u16; 32];
+    let mut rng = 31u32;
+    for value in &mut registers {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        *value = (rng >> 16) as u16;
+    }
+    let base = 0x40000;
+    spu.set_address(0x2e0, base);
+    spu.write(0x33c, 7);
+    for (i, &value) in registers.iter().enumerate() {
+        match i {
+            0..=1 => spu.set_address(0x2e4 + i * 4, usize::from(value) * 4),
+            2..=9 => spu.write(0x774 + (i - 2) * 2, value),
+            10..=29 => spu.set_address(0x2ec + (i - 10) * 4, usize::from(value) * 4),
+            _ => spu.write(0x784 + (i - 30) * 2, value),
+        }
+    }
+    for (i, v) in ram.iter_mut().enumerate() {
+        *v = (i as u16).wrapping_mul(7919);
+    }
+    spu.ram[base..base + ram.len()].copy_from_slice(&ram);
+    for i in 0..256 {
+        let send = [i * 123 - 16400, 7000 - i * 50];
+        let expected = reference.sample(&mut ram, &registers, send, true, None).0;
+        assert_eq!(spu.effect(0, send), expected);
+    }
+    assert_eq!(&spu.ram[base..base + ram.len()], ram.as_slice());
+    assert!(
+        spu.ram[..base]
+            .iter()
+            .chain(&spu.ram[base + ram.len()..])
+            .all(|&v| v == 0)
+    );
+}
+
+#[test]
+fn reverb_bounds_and_disable_are_independent_of_dry_input() {
+    let mut spu = Spu2::new().unwrap();
+    spu.set_address(0x6e0, 0xd0000);
+    spu.write(0x73c, 12); // invalid range
+    spu.write(0x598, 0xf);
+    spu.write(0x59a, 0x8080);
+    for offset in [0, 2] {
+        spu.write(0x788 + offset, 0x2000);
+        spu.write(0x78c + offset, 0x4000);
+        spu.write(0x790 + offset, 0x4000);
+    }
+    spu.ram[0xd0000] = 0x2345;
+    for _ in 0..64 {
+        assert_eq!(spu.mix(1, [2000, -2000]), [500, -500]);
+    }
+    spu.write(0x73c, 13);
+    spu.write(0x59a, 0x8000);
+    for _ in 0..64 {
+        assert_eq!(spu.mix(1, [2000, -2000]), [500, -500]);
+    }
+    assert_eq!(spu.ram[0xd0000], 0x2345);
+}
+
+#[test]
+fn effect_reads_signal_the_other_core_only_when_enabled() {
+    let mut spu = Spu2::new().unwrap();
+    let start = 0x3ff00;
+    spu.set_address(0x2e0, start);
+    spu.write(0x33c, 3);
+    // This comb tap is read without writing the same word.
+    spu.set_address(0x2f4, 0x48);
+    spu.set_address(0x59c, start + 0x48);
+    spu.write(0x59a, 0x40);
+    spu.write(0x19a, 0x8000);
+    spu.mix(0, [0; 2]);
+    assert!(!spu.take_irq());
+    spu.write(0x19a, 0x8080);
+    spu.mix(0, [0; 2]);
+    assert!(spu.take_irq());
+    assert_eq!(spu.read(0x7c2) & 12, 8);
 }
