@@ -379,6 +379,9 @@ impl Board {
     /// fractional clock also contains the half-rate DMA bus phase.
     fn device_deadline(&mut self, mut limit: u32, credit: u32) -> u32 {
         self.image_source = None;
+        // A left/right transfer used to end the current grant. Preserve
+        // the IOP CPU/DMA ordering when grouping it with local EE work.
+        self.iop_window = 8 - credit;
         if self.regs.blank_ticks != 0 {
             limit = limit.min(self.regs.blank_ticks);
         }
@@ -999,6 +1002,32 @@ fn a_vif_download_invalidates_a_repeating_ee_load_in_the_same_budget() {
     assert!(m.run_budget(&mut left).is_none());
     assert_eq!(m.board.load(64, 4), Some(0));
     assert_eq!(m.cpu.gpr[2], 1);
+}
+
+#[test]
+fn local_merge_transfers_preserve_iop_grants_across_clock_phases() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for credit in 0..8 {
+        let until_tick = 8 - credit;
+        for (prefix, budget, expected) in [
+            (0, until_tick, until_tick),
+            (0, 128, 1),
+            (until_tick - 1, 128, until_tick),
+            (until_tick, 128, until_tick),
+            (184, 296, 184), // 23 IOP clocks before the transfer
+        ] {
+            let mut cpu = Cpu::new(0);
+            cpu.gpr[1] = 1024;
+            b.ram.as_mut_slice()[..1024].fill(0);
+            assert!(b.store(1024, 4, 0x12345678));
+            assert!(b.store(prefix * 4, 4, 0x88220003)); // LWL
+            let limit = b.device_deadline(budget, credit);
+            assert_eq!(cpu.run_plain_until_scalar(b, limit), expected);
+            assert_eq!(cpu.gpr[2], if expected > prefix { 0x12345678 } else { 0 });
+        }
+    }
 }
 
 #[test]

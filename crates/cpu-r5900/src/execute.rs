@@ -206,40 +206,61 @@ impl Cpu {
                 }
             }
             28 => self.mmi(w, rs, rt, rd)?,
-            26 | 27 | 34 | 38 | 42 | 44..=46 => {
-                let n = if matches!(op, 26 | 27 | 44 | 45) {
-                    8
-                } else {
-                    4
-                };
-                let offset = addr & (n - 1);
-                let left = matches!(op, 26 | 34 | 42 | 44);
-                let k = 8 * if left { n - 1 - offset } else { offset };
-                let p = self.address(addr & !(n - 1), op >= 40, n)?;
-                let m = bus.load(p, n as usize).ok_or(7)? as u64;
-                let mask = if n == 8 { u64::MAX } else { 0xffffffff };
-                if op < 40 {
-                    let val = if left {
-                        m << k | b & !(mask << k)
-                    } else {
-                        m >> k | b & !(mask >> k)
-                    };
-                    self.write(rt, if n == 4 { sx(val as u32) } else { val });
-                } else {
-                    let val = if left {
-                        m & !(mask >> k) | (b & mask) >> k
-                    } else {
-                        m & !(mask << k) | b << k
-                    };
-                    if !bus.store(p, n as usize, val as u128) {
-                        return Err(7);
-                    }
-                }
-            }
+            26 | 27 | 34 | 38 | 42 | 44..=46 => self.merge::<false>(bus, op, rt, addr)?,
             30..=33 | 35..=37 | 39..=41 | 43 | 49 | 54 | 55 | 57 | 62 | 63 => {
                 self.transfer::<false>(bus, op, rt, addr)?
             }
             _ => return Err(10),
+        }
+        Ok(())
+    }
+
+    // Left and right transfers merge bytes with a register or memory.
+    // Establish local read and write permission before a read-modify-write.
+    pub(crate) fn merge<const BURST: bool>(
+        &mut self,
+        bus: &mut impl EeBus,
+        op: u32,
+        rt: usize,
+        addr: u32,
+    ) -> Result<(), u8> {
+        let n = if matches!(op, 26 | 27 | 44 | 45) {
+            8
+        } else {
+            4
+        };
+        let offset = addr & (n - 1);
+        let left = matches!(op, 26 | 34 | 42 | 44);
+        let k = 8 * if left { n - 1 - offset } else { offset };
+        let aligned = addr & !(n - 1);
+        let p = if BURST {
+            let p = self.translate_aligned(aligned, op >= 40, n)?;
+            if !bus.local_ram(p, n as usize) {
+                return Err(7);
+            }
+            p
+        } else {
+            self.address(aligned, op >= 40, n)?
+        };
+        let b = self.gpr[rt] as u64;
+        let m = bus.load(p, n as usize).ok_or(7)? as u64;
+        let mask = if n == 8 { u64::MAX } else { 0xffffffff };
+        if op < 40 {
+            let val = if left {
+                m << k | b & !(mask << k)
+            } else {
+                m >> k | b & !(mask >> k)
+            };
+            self.write(rt, if n == 4 { sx(val as u32) } else { val });
+        } else {
+            let val = if left {
+                m & !(mask >> k) | (b & mask) >> k
+            } else {
+                m & !(mask << k) | b << k
+            };
+            if !bus.store(p, n as usize, val as u128) {
+                return Err(7);
+            }
         }
         Ok(())
     }

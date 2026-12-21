@@ -303,6 +303,9 @@ impl EeBus for Board {
                 .image_source
                 .is_none_or(|src| a.wrapping_sub(src) >= 64)
     }
+    fn merge_window(&self) -> u32 {
+        self.iop_window
+    }
     fn burst_word(&self, a: u32) -> Option<u32> {
         if self.image_source.is_some() && matches!(a, 0x1000a010 | 0x1000a020) {
             return None;

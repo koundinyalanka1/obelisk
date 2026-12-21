@@ -29,6 +29,11 @@ pub trait EeBus {
     fn local_ram(&self, _address: u32, _bytes: usize) -> bool {
         false
     }
+    /// Cycles until the board next needs to observe a left/right transfer
+    /// boundary. A board without a second processor can group freely.
+    fn merge_window(&self) -> u32 {
+        u32::MAX
+    }
     /// Side-effect-free LW from a location whose value cannot change until
     /// the next scheduler deadline. Read-to-clear registers and FIFOs must
     /// return None, even if their current value happens to be zero.
@@ -740,6 +745,27 @@ impl Cpu {
                     self.gpr[0] = 0;
                     self.advance_pc();
                     elapsed += 1;
+                    continue;
+                }
+                26 | 27 | 34 | 38 | 42 | 44..=46 => {
+                    let window = bus.merge_window();
+                    if elapsed >= window {
+                        break;
+                    }
+                    let base = self.gpr[(w >> 21 & 31) as usize] as u32;
+                    let addr = base.wrapping_add_signed(w as i16 as i32);
+                    let rt = (w >> 16 & 31) as usize;
+                    if self.merge::<true>(bus, op, rt, addr).is_err() {
+                        break;
+                    }
+                    if op >= 40 {
+                        sample = None;
+                    }
+                    self.advance_pc();
+                    elapsed += 1;
+                    if budget > window {
+                        break;
+                    }
                     continue;
                 }
                 30..=33 | 35..=37 | 39..=41 | 43 | 49 | 55 | 57 | 63 => {

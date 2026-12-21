@@ -112,6 +112,7 @@ struct Board {
     dma_writes: u64,
     // Host-only guard for local EE bursts overlapping a PATH3 upload.
     image_source: Option<u32>,
+    iop_window: u32,
     dmac: dmac::Dmac,
     vif: [vif::Vif; 2],
     gif: gif::Gif,
@@ -248,6 +249,7 @@ impl Machine {
             kick: None,
             dma_writes: 0,
             image_source: None,
+            iop_window: 8,
             dmac: Default::default(),
             gif: Default::default(),
             vif: Default::default(),

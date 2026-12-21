@@ -84,9 +84,16 @@ fn performance_cycles_respect_exception_mode_and_counter_enable() {
 
 #[test]
 fn local_loads_and_stores_match_steps_at_every_deadline() {
-    let ops = [31, 30, 32, 33, 35, 36, 37, 39, 40, 41, 43, 49, 55, 57, 63];
+    let ops = [
+        26, 27, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 49, 55, 57, 63,
+    ];
     for op in ops {
-        for offset in [0, 16, 32] {
+        let offsets: &[u32] = match op {
+            26 | 27 | 44 | 45 => &[0, 1, 2, 3, 4, 5, 6, 7],
+            34 | 38 | 42 | 46 => &[0, 1, 2, 3],
+            _ => &[0, 16, 32],
+        };
+        for &offset in offsets {
             let access = (op << 26) | (1 << 21) | (2 << 16) | offset;
             // Execute in a taken branch's delay slot and then load $zero.
             let mut ram = program(&[0x10000002, access, 0, 0x78200007, 0x24430001]);
@@ -94,8 +101,8 @@ fn local_loads_and_stores_match_steps_at_every_deadline() {
             cpu.write(1, 512);
             cpu.gpr[2] = 0x12345678_90abcdef_fedcba98_76543210;
             cpu.fpr[2] = 0x7f000000;
-            for byte in &mut ram.0[512..560] {
-                *byte = 0xab;
+            for (i, byte) in ram.0[512..560].iter_mut().enumerate() {
+                *byte = 0xab + i as u8;
             }
             for budget in 0..=4 {
                 let mut fast = cpu.clone();
@@ -118,6 +125,8 @@ fn burst_defers_shared_accesses_and_faults_without_touching_the_delay_slot() {
     for (w, base, code) in [
         (0xac220000, 256, None),    // Nonlocal store
         (0x8c220000, 256, None),    // Nonlocal load
+        (0x88220003, 256, None),    // Nonlocal LWL
+        (0xb4220005, 256, None),    // Nonlocal SDR
         (0xac220001, 512, Some(5)), // Misaligned local store
         (0x8c220002, 512, Some(4)), // Misaligned local load
     ] {
