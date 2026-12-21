@@ -20,6 +20,9 @@ pub(super) struct Iop {
     control: u32,
     pub timers: Timers,
     wide: [[u32; 4]; 3],
+    // Local to a scheduler run. All exits synchronize before exposing state.
+    pending_ticks: u32,
+    clock_limit: u32,
     dma: [[u32; 4]; 13],
     dpcr: [u32; 2],
     dicr: [u32; 2],
@@ -43,6 +46,8 @@ impl Iop {
             control: 0,
             timers: Timers::new(false, false),
             wide: [[0; 4]; 3],
+            pending_ticks: 0,
+            clock_limit: 0,
             dma: [[0; 4]; 13],
             dpcr: [0; 2],
             dicr: [0; 2],
@@ -61,6 +66,8 @@ impl Iop {
         self.control = 0;
         self.timers = Timers::new(false, false);
         self.wide = [[0; 4]; 3];
+        self.pending_ticks = 0;
+        self.clock_limit = 0;
         self.dma = [[0; 4]; 13];
         self.dpcr = [0; 2];
         self.dicr = [0; 2];
@@ -82,7 +89,44 @@ impl Iop {
         }
         result
     }
-    pub fn advance(&mut self, ticks: u32, hblank: bool) {
+    fn clock_deadline(&self) -> u32 {
+        // Sound DMA can touch the IRQ address after the sample clock runs.
+        // A blocked AutoDMA writer can only resume after a sample or MMIO.
+        for (core, ch) in [(0, 4), (1, 7)] {
+            let control = self.dma[ch][2];
+            if control & 0x1000000 != 0 && (control & 1 == 0 || self.spu.dma_ready(core)) {
+                return 0;
+            }
+        }
+        let mut limit = self
+            .spu
+            .ticks_to_sample()
+            .min(self.timers.horizon(u16::MAX, None));
+        for (i, &[count, mode, target, phase]) in self.wide.iter().enumerate() {
+            if i == 0 && mode & 256 != 0 {
+                continue; // Horizontal blanking always ends the batch.
+            }
+            let shift = [0, 3, 4, 8][(mode >> 13) as usize & 3];
+            // Stop at the first comparison or wrap, even for a masked IRQ:
+            // a target reset changes the next comparison.
+            let increments = if count < target {
+                u64::from(target - count)
+            } else {
+                (1u64 << 32) - u64::from(count)
+            };
+            let ticks = (increments << shift).saturating_sub(u64::from(phase));
+            limit = u64::from(limit).min(ticks) as u32;
+        }
+        limit
+    }
+    pub(super) fn sync_clocks(&mut self) {
+        self.clock_limit = 0;
+        let elapsed = std::mem::take(&mut self.pending_ticks);
+        if elapsed != 0 {
+            self.clock(elapsed, false);
+        }
+    }
+    fn clock(&mut self, ticks: u32, hblank: bool) {
         self.interrupts
             .latch(self.timers.advance(ticks, ticks) as u32);
         if hblank {
@@ -123,6 +167,17 @@ impl Iop {
         if self.spu.take_irq() {
             self.interrupts.latch(1 << 9)
         }
+    }
+    pub fn advance(&mut self, ticks: u32, hblank: bool) {
+        if !hblank && ticks < self.clock_limit {
+            self.pending_ticks += ticks;
+            self.clock_limit -= ticks;
+        } else {
+            let elapsed = std::mem::take(&mut self.pending_ticks) + ticks;
+            self.clock(elapsed, hblank);
+            self.clock_limit = self.clock_deadline();
+        }
+        // DMA still observes every grant and transfers only this slice's words.
         let reasons = self.cdvd.irq;
         for ch in [3, 4, 7, 9, 10, 11, 12] {
             if self.dma[ch][2] & 0x1000000 != 0 {
@@ -306,6 +361,7 @@ impl Iop {
             0x1f9001b0 | 0x1f9005b0 | 0x1f8010c8 | 0x1f8010ca | 0x1f801508 | 0x1f80150a
         ) && super::debug_env("OBELISK_PS2_ADMA")
         {
+            self.sync_clocks();
             let core = usize::from(matches!(a, 0x1f9005b0 | 0x1f801508 | 0x1f80150a));
             let [madr, bcr, ..] = self.dma[4 + 3 * core];
             eprintln!(
@@ -330,6 +386,7 @@ impl Iop {
     }
     /// A write carries its value and the byte lanes it drives.
     fn access(&mut self, a: u32, write: Option<(u32, u32)>) -> u32 {
+        self.sync_clocks();
         let (v, lanes) = write.unwrap_or_default();
         let w = write.is_some();
         let merge = |old: u32| (old & !lanes) | (v & lanes);
@@ -913,6 +970,87 @@ fn iop_bus_serves_word_key_reads_and_completes_1024_byte_toc_dma() {
 }
 
 #[test]
+fn batched_clocks_match_each_grant_at_irqs_and_register_reads() {
+    use emu_common::state::{State, Stream};
+    let mut reference = Iop::new(0).unwrap();
+    let mut batched = Iop::new(0).unwrap();
+    for iop in [&mut reference, &mut batched] {
+        // Dot, horizontal blank and divided system clocks, with pulse
+        // and toggle IRQs. Wide timers also cover overflow and a reset.
+        for (base, mode, target) in [
+            (0x1f801100, 0x158, 71),
+            (0x1f801110, 0x1d8, 3),
+            (0x1f801120, 0x2d8, 11),
+            (0x1f801480, 0x118, 4),
+            (0x1f801490, 0x2038, 13),
+            (0x1f8014a0, 0x6018, 7),
+        ] {
+            iop.store(base + 8, 4, target);
+            iop.store(base + 4, 4, mode);
+        }
+        iop.store(0x1f801490, 4, u32::MAX - 11);
+        // Interrupt on the third dry left sample.
+        iop.store(0x1f90019e, 2, 0x1002);
+        iop.store(0x1f90019a, 2, 64);
+    }
+    let mut seen = 0;
+    for n in 0..4096 {
+        let ticks = [1, 2, 1, 11, 3, 29, 5][n % 7];
+        let blank = n % 113 == 112;
+        reference.clock(ticks, blank);
+        batched.advance(ticks, blank);
+        let status = reference.interrupts.status();
+        assert_eq!(batched.interrupts.status(), status, "grant {n}");
+        if status != 0 {
+            seen |= status;
+            for iop in [&mut reference, &mut batched] {
+                iop.store(0x1f801070, 4, 0);
+            }
+        }
+        if n % 41 == 40 {
+            for addr in [0x1f801100, 0x1f801114, 0x1f801120, 0x1f801490, 0x1f8014a4] {
+                assert_eq!(batched.load(addr, 4), reference.load(addr, 4));
+            }
+        }
+    }
+    assert_eq!(seen & 0x1c200, 0x1c200);
+    batched.sync_clocks();
+    assert_eq!(batched.wide, reference.wide);
+    assert_eq!(
+        batched.spu.ticks_to_sample(),
+        reference.spu.ticks_to_sample()
+    );
+    let counters = |iop: &mut Iop| {
+        let mut bytes = [0; 128];
+        iop.timers.state(&mut Stream::Write(&mut bytes)).unwrap();
+        bytes
+    };
+    assert_eq!(counters(&mut batched), counters(&mut reference));
+}
+
+#[test]
+fn blocked_auto_dma_resumes_on_the_sample_and_raises_irq_next_grant() {
+    let mut iop = Iop::new(0).unwrap();
+    iop.store(0x1f9001b0, 2, 1);
+    iop.store(0x1f8010c4, 4, 48 << 16 | 16);
+    iop.store(0x1f8010c8, 4, 0x0100_0201);
+    iop.advance(512, false);
+    assert_eq!(iop.left[4], 256);
+    iop.store(0x1f90019e, 2, 0x2000);
+    iop.store(0x1f90019a, 2, 64);
+    iop.advance(255 * 768 - 512, false);
+    iop.advance(767, false);
+    assert_eq!(iop.pending_ticks, 767);
+    assert_eq!(iop.left[4], 256);
+    iop.advance(1, false);
+    assert_eq!(iop.left[4], 255);
+    assert_eq!(iop.interrupts.status() & (1 << 9), 0);
+    iop.advance(1, false);
+    assert_eq!(iop.left[4], 254);
+    assert_ne!(iop.interrupts.status() & (1 << 9), 0);
+}
+
+#[test]
 fn wide_timers_keep_fractional_ticks_across_bursts() {
     let mut iop = Iop::new(0).unwrap();
     for (mode, div) in [(0, 1), (1, 8), (2, 16), (3, 256)] {
@@ -921,6 +1059,7 @@ fn wide_timers_keep_fractional_ticks_across_bursts() {
         for ticks in [1, 3, 7, 29, 223, 257] {
             elapsed += ticks;
             iop.advance(ticks, false);
+            iop.sync_clocks();
             assert_eq!(iop.wide[1][0], elapsed / div);
             assert_eq!(iop.wide[1][3], elapsed % div);
         }

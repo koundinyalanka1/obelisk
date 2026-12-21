@@ -347,6 +347,10 @@ impl Spu2 {
         }
         out
     }
+    /// IOP clocks until mixing can next access sound RAM or raise an IRQ.
+    pub fn ticks_to_sample(&self) -> u32 {
+        SAMPLE_TICKS - self.ticks
+    }
     pub fn advance(&mut self, ticks: u32) {
         let elapsed = self.ticks as u64 + ticks as u64;
         self.ticks = (elapsed % SAMPLE_TICKS as u64) as u32;

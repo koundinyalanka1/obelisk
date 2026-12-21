@@ -40,6 +40,8 @@ impl Machine {
         };
         let b = &mut self.board;
         #[cfg(feature = "ps2-debug")]
+        let trace_iop_irq = super::debug_env("OBELISK_PS2_IOP_IRQ");
+        #[cfg(feature = "ps2-debug")]
         let mut watches: Vec<_> = std::env::var("OBELISK_PS2_WATCH")
             .unwrap_or_default()
             .split(',')
@@ -208,6 +210,8 @@ impl Machine {
                 self.iop_cpu = cpu_r3000a::Cpu::power_on_iop();
             }
             if ticks != 0 || hblank {
+                #[cfg(feature = "ps2-debug")]
+                let previous = b.iop.interrupts.status();
                 if let Some(rom) = &b.rom {
                     let mut bus = IopBus(&mut b.iop, rom);
                     let mut left = ticks;
@@ -288,6 +292,16 @@ impl Machine {
                     }
                 }
                 b.iop.advance(ticks, hblank);
+                #[cfg(feature = "ps2-debug")]
+                if trace_iop_irq && previous != b.iop.interrupts.status() {
+                    eprintln!(
+                        "IOP IRQ t={} pc={:#010x} status={previous:#010x}->{:#010x} grant={ticks} ee={:#010x}",
+                        self.ticks / 8,
+                        self.iop_cpu.pc(),
+                        b.iop.interrupts.status(),
+                        self.cpu.pc,
+                    );
+                }
             }
             if b.regs.blank_ticks != 0 {
                 b.regs.blank_ticks -= spent;
@@ -301,12 +315,14 @@ impl Machine {
                 if timer_ticks != 0 {
                     b.advance_timers(timer_ticks, false);
                 }
+                b.iop.sync_clocks();
                 return Some(request);
             }
         }
         if timer_ticks != 0 {
             b.advance_timers(timer_ticks, false);
         }
+        b.iop.sync_clocks();
         b.gs.csr ^= 1 << 13;
         b.gs.csr |= 8;
         b.sample_gs_irq();
@@ -329,6 +345,7 @@ impl Board {
         self.regs.gs_asserted = asserted;
     }
     fn end_blank(&mut self) {
+        self.iop.sync_clocks();
         self.iop
             .interrupts
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
