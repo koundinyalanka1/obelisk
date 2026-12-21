@@ -783,6 +783,16 @@ fn vector_accesses(hi: u32, lo: u32) -> (u128, (u32, u32), (u32, u32)) {
     }
     (read, (dst, lanes), (target, mask))
 }
+// Arithmetic and integer macros never launch a microprogram or access
+// VU data memory. Keep the lower special group on the scalar path.
+pub(crate) fn local_macro(w: u32) -> bool {
+    match w & 63 {
+        0..=0x32 | 0x34 | 0x35 => true,
+        60..=63 => special(w) < 0x30,
+        _ => false,
+    }
+}
+
 fn special(w: u32) -> u32 {
     (w >> 4 & 0x7c) | (w & 3)
 }

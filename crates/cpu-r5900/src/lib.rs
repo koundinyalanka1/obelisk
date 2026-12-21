@@ -29,8 +29,8 @@ pub trait EeBus {
     fn local_ram(&self, _address: u32, _bytes: usize) -> bool {
         false
     }
-    /// Cycles until the board next needs to observe a left/right transfer
-    /// boundary. A board without a second processor can group freely.
+    /// Cycles until the board needs to observe a left/right transfer or
+    /// VU0 access. A board without a second processor can group freely.
     fn merge_window(&self) -> u32 {
         u32::MAX
     }
@@ -745,6 +745,46 @@ impl Cpu {
                     self.gpr[0] = 0;
                     self.advance_pc();
                     elapsed += 1;
+                    continue;
+                }
+                18 | 54 | 62 => {
+                    // An idle VU0 stays idle until a launch or the next
+                    // DMA grant. Leave microprograms and interlocks to
+                    // step(), including noninterlocked access during a run.
+                    // Preserve the original IOP boundary even on long grants.
+                    let window = bus.merge_window();
+                    if elapsed >= window {
+                        break;
+                    }
+                    let Some(vu) = bus.vu0() else { break };
+                    if vu.running {
+                        break;
+                    }
+                    if op == 18 {
+                        match w >> 21 & 31 {
+                            1 | 2 | 5 | 6 => (),
+                            16..=31 if vu::local_macro(w) => (),
+                            _ => break,
+                        }
+                        if self.cop2(vu, w).is_err() {
+                            break;
+                        }
+                        self.gpr[0] = 0;
+                    } else {
+                        let base = self.gpr[(w >> 21 & 31) as usize] as u32;
+                        let addr = base.wrapping_add_signed(w as i16 as i32);
+                        let rt = (w >> 16 & 31) as usize;
+                        if self.transfer::<true>(bus, op, rt, addr).is_err() {
+                            break;
+                        }
+                    }
+                    // LoopState only tracks changes to the EE registers.
+                    sample = None;
+                    self.advance_pc();
+                    elapsed += 1;
+                    if budget > window {
+                        break;
+                    }
                     continue;
                 }
                 26 | 27 | 34 | 38 | 42 | 44..=46 => {

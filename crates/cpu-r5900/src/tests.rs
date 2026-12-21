@@ -608,20 +608,96 @@ fn upper_write_cancels_paired_lower_result_even_if_the_value_does_not_change() {
     assert_eq!(vu.vf[1], [0; 4]);
 }
 
+struct VectorBus(Vu0, Ram, u32);
+impl EeBus for VectorBus {
+    fn load(&mut self, a: u32, n: usize) -> Option<u128> {
+        self.1.load(a, n)
+    }
+    fn store(&mut self, a: u32, n: usize, v: u128) -> bool {
+        self.1.store(a, n, v)
+    }
+    fn plain(&self, a: u32) -> Option<u32> {
+        self.1.plain(a)
+    }
+    fn local_ram(&self, a: u32, n: usize) -> bool {
+        self.1.local_ram(a, n)
+    }
+    fn merge_window(&self) -> u32 {
+        self.2
+    }
+    fn vu0(&mut self) -> Option<&mut Vu0> {
+        Some(&mut self.0)
+    }
+}
+
+#[test]
+fn local_vu0_bursts_match_scalar_at_each_instruction_boundary() {
+    use emu_common::state::{State, Stream};
+    let code = [
+        0xd801_0200, // LQC2 vf1,512(zero)
+        0x48a2_1001, // QMTC2.I r2,vf2
+        0x4be2_08e8, // VADD.xyzw vf3,vf1,vf2
+        0x4820_1800, // QMFC2 zero,vf3
+        0x4823_1801, // QMFC2.I r3,vf3
+        0x48c4_0800, // CTC2 r4,vi1
+        0x4a01_0872, // VIADDI vi1,vi1,1
+        0x4845_0801, // CFC2.I r5,vi1
+        0x1000_0002, // BEQ zero,zero,end
+        0xf803_0210, // SQC2 vf3,528(zero) in the delay slot
+        0x2406_0001,
+    ];
+    let init = || {
+        let mut cpu = Cpu::new(0);
+        cpu.gpr[2] = 0x3f800000_40000000_40400000_40800000;
+        cpu.gpr[4] = 7;
+        let mut bus = VectorBus(Vu0::default(), program(&code), u32::MAX);
+        assert!(bus.store(512, 16, cpu.gpr[2]));
+        (cpu, bus)
+    };
+    for budget in 0..=10 {
+        let (mut fast, mut bus) = init();
+        let (mut slow, mut reference) = init();
+        assert_eq!(fast.run_plain_until_scalar(&mut bus, budget), budget);
+        for _ in 0..budget {
+            assert_eq!(slow.step(&mut reference), Step::Retired);
+        }
+        assert!(fast == slow);
+        assert_eq!(bus.1.0, reference.1.0);
+        let (mut a, mut b) = ([0; 10000], [0; 10000]);
+        bus.0.state(&mut Stream::Write(&mut a)).unwrap();
+        reference.0.state(&mut Stream::Write(&mut b)).unwrap();
+        assert!(a == b);
+    }
+}
+
+#[test]
+fn vu0_bursts_stop_before_launch_faults_shared_memory_and_iop_ticks() {
+    for word in [
+        0x4a00_0038, // VCALLMS
+        0x4a00_0039, // VCALLMSR
+        0x4a00_0036, // reserved
+        0x4901_0000, // BC2T
+        0xd801_0201, // misaligned LQC2
+        0xf801_0100, // SQC2 outside local memory
+    ] {
+        let mut bus = VectorBus(Vu0::default(), program(&[word]), 8);
+        let mut cpu = Cpu::new(0);
+        let original = cpu.clone();
+        assert_eq!(cpu.run_plain_until_scalar(&mut bus, 8), 0);
+        assert!(cpu == original);
+        assert!(!bus.0.running);
+    }
+    for (window, budget, expected) in [(1, 4, 1), (2, 4, 2), (3, 4, 2), (4, 4, 4)] {
+        let mut bus = VectorBus(Vu0::default(), program(&[0, 0x48c4_0800, 0, 0]), window);
+        let mut cpu = Cpu::new(0);
+        cpu.gpr[4] = 7;
+        assert_eq!(cpu.run_plain_until_scalar(&mut bus, budget), expected);
+        assert_eq!(bus.0.vi[1], if expected > 1 { 7 } else { 0 });
+    }
+}
+
 #[test]
 fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
-    struct Bus(Vu0, Ram);
-    impl EeBus for Bus {
-        fn load(&mut self, a: u32, n: usize) -> Option<u128> {
-            self.1.load(a, n)
-        }
-        fn store(&mut self, a: u32, n: usize, v: u128) -> bool {
-            self.1.store(a, n, v)
-        }
-        fn vu0(&mut self) -> Option<&mut Vu0> {
-            Some(&mut self.0)
-        }
-    }
     for (word, waits, accepts_m) in [
         (0x4a01_0072, true, false), // VIADDI
         (0x4a00_0038, true, false), // VCALLMS
@@ -635,7 +711,7 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
         (0x48c1_0800, false, false),
     ] {
         let mut cpu = Cpu::new(0);
-        let mut bus = Bus(Vu0::default(), program(&[0x10000002, word, 0, 0]));
+        let mut bus = VectorBus(Vu0::default(), program(&[0x10000002, word, 0, 0]), 8);
         bus.0.code[..16].copy_from_slice(
             &program(&[
                 0x8000033c, 0x600002ff, // M and E
@@ -645,6 +721,7 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
         );
         bus.0.start(0);
         assert_eq!(cpu.step(&mut bus), Step::Retired);
+        assert_eq!(cpu.run_plain_until_scalar(&mut bus, 8), 0);
         if waits {
             assert_eq!(cpu.step(&mut bus), Step::Stalled);
             assert_eq!((cpu.pc, cpu.next_pc, cpu.delay), (4, 12, true));

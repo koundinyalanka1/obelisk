@@ -193,23 +193,27 @@ impl Cpu {
             },
             47 | 51 => (), // CACHE, PREF
             _ if BURST => return Err(10),
-            18 => {
-                let vu = bus.vu0().ok_or(11)?;
-                match rs {
-                    1 => self.gpr[rt] = vu.vector(rd),
-                    2 => self.write(rt, sx(vu.control(rd))),
-                    5 => vu.set_vector(rd, self.gpr[rt]),
-                    6 => vu.set_control(rd, y),
-                    8 => self.branch(vu.running == (rt & 1 != 0), rt & 2 != 0, w),
-                    16..=31 => vu.macro_op(w)?,
-                    _ => return Err(10),
-                }
-            }
+            18 => self.cop2(bus.vu0().ok_or(11)?, w)?,
             28 => self.mmi(w, rs, rt, rd)?,
             26 | 27 | 34 | 38 | 42 | 44..=46 => self.merge::<false>(bus, op, rt, addr)?,
             30..=33 | 35..=37 | 39..=41 | 43 | 49 | 54 | 55 | 57 | 62 | 63 => {
                 self.transfer::<false>(bus, op, rt, addr)?
             }
+            _ => return Err(10),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cop2(&mut self, vu: &mut crate::Vu0, w: u32) -> Result<(), u8> {
+        let rt = (w >> 16 & 31) as usize;
+        let rd = (w >> 11 & 31) as usize;
+        match w >> 21 & 31 {
+            1 => self.gpr[rt] = vu.vector(rd),
+            2 => self.write(rt, sx(vu.control(rd))),
+            5 => vu.set_vector(rd, self.gpr[rt]),
+            6 => vu.set_control(rd, self.gpr[rt] as u32),
+            8 => self.branch(vu.running == (rt & 1 != 0), rt & 2 != 0, w),
+            16..=31 => vu.macro_op(w)?,
             _ => return Err(10),
         }
         Ok(())

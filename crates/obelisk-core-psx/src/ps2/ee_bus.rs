@@ -2,10 +2,82 @@ use super::{Board, Cpu, Vu0};
 use cpu_r5900::EeBus;
 
 impl Board {
-    fn memory(&self, addr: u32) -> Option<&[u8]> {
+    // The inlined bus entry points handle main RAM directly. Keep the
+    // device and mirror checks out of the ordinary instruction path.
+    fn mapped_load(&mut self, a: u32, n: usize) -> Option<u128> {
+        if let Some(data) = self.mapped_memory(a) {
+            return Self::read_bytes(data, n);
+        }
+        let r = self
+            .io(a, None, n)
+            .map(|v| v & (u128::MAX >> (128 - 8 * n)));
+        if r.is_none() && super::debug_env("OBELISK_PS2_TRACE") {
+            eprintln!("EE unmapped load {a:#010x} n={n}");
+        }
+        r
+    }
+
+    fn mapped_store(&mut self, addr: u32, n: usize, v: u128) -> bool {
+        let a = addr as usize;
+        let data = match addr {
+            0x70000000..=0x70003fff => &mut self.scratch.as_mut_slice()[a & 16383..],
+            0x11000000..=0x11003fff => &mut self.vu0.code[a & 4095..],
+            0x11004000..=0x11007fff => &mut self.vu0.data[a & 4095..],
+            0x11008000..=0x1100bfff => &mut self.vu1.code[a & 16383..],
+            0x1100c000..=0x1100ffff => &mut self.vu1.data[a & 16383..],
+            0x1c000000..=0x1c1fffff => &mut self.iop.ram.as_mut_slice()[a & 0x1fffff..],
+            _ => {
+                let ok = self.io(addr, Some(v), n).is_some();
+                if !ok && super::debug_env("OBELISK_PS2_TRACE") {
+                    eprintln!("EE unmapped store {addr:#010x} n={n} v={v:#x}");
+                }
+                return ok;
+            }
+        };
+        Self::write_bytes(data, n, v)
+    }
+
+    #[inline]
+    fn read_bytes(data: &[u8], n: usize) -> Option<u128> {
+        // Constant widths let the host issue a single native load
+        // without clearing and copying a temporary quadword.
+        Some(match n {
+            1 => *data.first()? as u128,
+            2 => u16::from_le_bytes(*data.first_chunk()?) as u128,
+            4 => u32::from_le_bytes(*data.first_chunk()?) as u128,
+            8 => u64::from_le_bytes(*data.first_chunk()?) as u128,
+            16 => u128::from_le_bytes(*data.first_chunk()?),
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn write_bytes(data: &mut [u8], n: usize, v: u128) -> bool {
+        let Some(dst) = data.get_mut(..n) else {
+            return false;
+        };
+        match n {
+            1 => dst[0] = v as u8,
+            2 => dst.copy_from_slice(&(v as u16).to_le_bytes()),
+            4 => dst.copy_from_slice(&(v as u32).to_le_bytes()),
+            8 => dst.copy_from_slice(&(v as u64).to_le_bytes()),
+            16 => dst.copy_from_slice(&v.to_le_bytes()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn mapped_word(&self, a: u32) -> Option<u32> {
+        // A running microprogram can write data memory on every cycle.
+        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running {
+            return None;
+        }
+        Some(u32::from_le_bytes(*self.mapped_memory(a)?.first_chunk()?))
+    }
+
+    fn mapped_memory(&self, addr: u32) -> Option<&[u8]> {
         let a = addr as usize;
         Some(match addr {
-            0..=0x1ffffff => &self.ram.as_slice()[a..],
             0x70000000..=0x70003fff => &self.scratch.as_slice()[a & 16383..],
             0x11000000..=0x11003fff => &self.vu0.code[a & 4095..],
             0x11004000..=0x11007fff => &self.vu0.data[a & 4095..],
@@ -284,14 +356,15 @@ impl Board {
     }
 }
 impl EeBus for Board {
+    #[inline(always)]
     fn plain(&self, a: u32) -> Option<u32> {
-        // A running microprogram can write data memory on every cycle.
-        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running {
-            return None;
+        if (a as usize) < super::RAM_SIZE {
+            let at = a as usize;
+            return Some(u32::from_le_bytes(
+                *self.ram.as_slice()[at..].first_chunk()?,
+            ));
         }
-        Some(u32::from_le_bytes(
-            self.memory(a)?.get(..4)?.try_into().ok()?,
-        ))
+        self.mapped_word(a)
     }
     fn local_ram(&self, a: u32, n: usize) -> bool {
         // Naturally aligned accesses cannot straddle the ends of the
@@ -332,57 +405,21 @@ impl EeBus for Board {
             _ => self.plain(a),
         }
     }
+    #[inline(always)]
     fn load(&mut self, a: u32, n: usize) -> Option<u128> {
-        if let Some(data) = self.memory(a) {
-            // Constant widths let the host issue a single native load
-            // without clearing and copying a temporary quadword.
-            return Some(match n {
-                1 => *data.first()? as u128,
-                2 => u16::from_le_bytes(*data.first_chunk()?) as u128,
-                4 => u32::from_le_bytes(*data.first_chunk()?) as u128,
-                8 => u64::from_le_bytes(*data.first_chunk()?) as u128,
-                16 => u128::from_le_bytes(*data.first_chunk()?),
-                _ => return None,
-            });
+        if (a as usize) < super::RAM_SIZE {
+            Self::read_bytes(&self.ram.as_slice()[a as usize..], n)
+        } else {
+            self.mapped_load(a, n)
         }
-        let r = self
-            .io(a, None, n)
-            .map(|v| v & (u128::MAX >> (128 - 8 * n)));
-        if r.is_none() && super::debug_env("OBELISK_PS2_TRACE") {
-            eprintln!("EE unmapped load {a:#010x} n={n}");
-        }
-        r
     }
+    #[inline(always)]
     fn store(&mut self, addr: u32, n: usize, v: u128) -> bool {
-        let a = addr as usize;
-        let data = match addr {
-            0..=0x1ffffff => &mut self.ram.as_mut_slice()[a..],
-            0x70000000..=0x70003fff => &mut self.scratch.as_mut_slice()[a & 16383..],
-            0x11000000..=0x11003fff => &mut self.vu0.code[a & 4095..],
-            0x11004000..=0x11007fff => &mut self.vu0.data[a & 4095..],
-            0x11008000..=0x1100bfff => &mut self.vu1.code[a & 16383..],
-            0x1100c000..=0x1100ffff => &mut self.vu1.data[a & 16383..],
-            0x1c000000..=0x1c1fffff => &mut self.iop.ram.as_mut_slice()[a & 0x1fffff..],
-            _ => {
-                let ok = self.io(addr, Some(v), n).is_some();
-                if !ok && super::debug_env("OBELISK_PS2_TRACE") {
-                    eprintln!("EE unmapped store {addr:#010x} n={n} v={v:#x}");
-                }
-                return ok;
-            }
-        };
-        let Some(dst) = data.get_mut(..n) else {
-            return false;
-        };
-        match n {
-            1 => dst[0] = v as u8,
-            2 => dst.copy_from_slice(&(v as u16).to_le_bytes()),
-            4 => dst.copy_from_slice(&(v as u32).to_le_bytes()),
-            8 => dst.copy_from_slice(&(v as u64).to_le_bytes()),
-            16 => dst.copy_from_slice(&v.to_le_bytes()),
-            _ => return false,
+        if (addr as usize) < super::RAM_SIZE {
+            Self::write_bytes(&mut self.ram.as_mut_slice()[addr as usize..], n, v)
+        } else {
+            self.mapped_store(addr, n, v)
         }
-        true
     }
     fn vu0(&mut self) -> Option<&mut Vu0> {
         Some(&mut self.vu0)
@@ -436,4 +473,31 @@ fn ee_stores_reach_the_iop_sif_port_with_iop_semantics() {
     assert!(b.store(0x1f8010c4, 4, 0x0001_0010));
     assert!(b.store(0x1f8010c6, 2, 0x20));
     assert_eq!(b.load(0x1f8010c4, 4), Some(0x0020_0010));
+}
+
+#[test]
+fn plain_fetch_uses_live_ram_and_observes_the_end_of_each_aperture() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for end in [0x02000000, 0x70004000, 0x11010000, 0x1c200000] {
+        for n in [1, 2, 4, 8, 16] {
+            let addr = end - n as u32;
+            let value = 0x123456789abcdef0_0fedcba987654321 >> ((16 - n) * 8);
+            assert!(b.store(addr, n, value));
+            assert_eq!(b.load(addr, n), Some(value));
+            if n > 1 {
+                assert!(!b.store(addr + 1, n, 0));
+                assert_eq!(b.load(addr + 1, n), None);
+                assert_eq!(b.load(addr, n), Some(value));
+            }
+        }
+        assert_eq!(b.plain(end - 4), Some(0x12345678));
+        assert_eq!(b.plain(end - 3), None);
+        assert!(b.store(end - 2, 2, 0xface));
+        assert_eq!(b.plain(end - 4), Some(0xface5678));
+    }
+    b.vu1.running = true;
+    assert_eq!(b.plain(0x1100fffc), None);
+    assert_eq!(b.load(0x1100fffc, 4), Some(0xface5678));
+    assert_eq!(b.plain(0x01fffffc), Some(0xface5678));
 }
