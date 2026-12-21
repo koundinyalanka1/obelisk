@@ -802,12 +802,16 @@ impl Raster {
         let test = self.regs[0x47 + ctx];
         let zbuf = self.regs[0x4e + ctx];
         if self.regs[0x22] & 2 != 0
-            || test & 0x4001 != 0
+            || test & 0x4000 != 0
             || test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0)
         {
             return false;
         }
-        if self.indexed_blocks(a, b, xs.clone(), ys.clone()) {
+        // With depth writes disabled, FB_ONLY and passing fragments
+        // have the same effect. No other alpha failure may use a block
+        // fill because each source texel can produce different coverage.
+        let check_alpha = test & 1 != 0 && test & 15 != 3 && test >> 12 & 3 != 1;
+        if !check_alpha && self.indexed_blocks(a, b, xs.clone(), ys.clone()) {
             return true;
         }
         let frame = self.regs[0x4c + ctx];
@@ -819,7 +823,8 @@ impl Raster {
         // alpha values, filtering also cannot change the source alpha.
         // Restrict this to identity modulation and whole framebuffer blocks.
         let texa = self.regs[0x3b];
-        if fb.format == 0
+        if !check_alpha
+            && fb.format == 0
             && (xs.start | xs.end | ys.start | ys.end) & 7 == 0
             && prim & 64 != 0
             && alpha & 0xf0 == 0x60
@@ -852,6 +857,15 @@ impl Raster {
             for (x, &u) in xs.clone().zip(columns.iter()) {
                 let (x, y) = (x as usize, y as usize);
                 let src = self.sample(tex, b.rgba, u, v);
+                let mask = if check_alpha && !alpha_pass(test, src) {
+                    if test >> 12 & 3 != 3 {
+                        // KEEP or ZB_ONLY, with no depth write.
+                        continue;
+                    }
+                    mask | 0xff000000 // RGB_ONLY
+                } else {
+                    mask
+                };
                 let old = if prim & 64 != 0 || mask != 0 {
                     self.raw_read(fb, x, y)
                 } else {
@@ -1153,6 +1167,58 @@ impl Raster {
             mask = pack16(mask)
         }
         self.raw_write(fb, x, y, src & !mask | old & mask)
+    }
+}
+
+#[test]
+fn sprite_alpha_failures_match_individual_pixels() {
+    let mut fast = super::Reference::new().unwrap();
+    let mut slow = super::Reference::new().unwrap();
+    let r = fast.raster.as_mut().unwrap();
+    let reference = slow.raster.as_mut().unwrap();
+    let a = Vertex::default();
+    let b = Vertex {
+        x: 512,
+        y: 256,
+        uv: [512, 256],
+        rgba: 0x80808080,
+        ..Vertex::default()
+    };
+    for gs in [&mut *r, &mut *reference] {
+        gs.regs[0x1a] = 1;
+        gs.regs[0x40] = 31 << 16 | 15 << 48;
+        gs.regs[0x42] = 0x44;
+        gs.regs[0x4e] = 1 << 32;
+        gs.regs[0x4a] = 1;
+        gs.regs[6] = 256 | 1 << 14 | 5 << 26 | 4 << 30 | 3 << 34;
+        for y in 0..16 {
+            for x in 0..32 {
+                let alpha = [0, 127, 128, 255][(x + y) & 3];
+                gs.raw_write(Surface::texture(gs.regs[6]), x, y, alpha << 24 | 0x113355);
+            }
+        }
+    }
+    for (format, blend, mask) in [(0, 0, 0), (1, 64, 255), (2, 0, 0), (10, 64, 0xff00)] {
+        for fail in 0..4 {
+            for compare in [0, 1, 6] {
+                for gs in [&mut *r, &mut *reference] {
+                    gs.regs[0] = 0x116 | blend;
+                    gs.regs[0x47] = 0x30001 | compare << 1 | 127 << 4 | fail << 12;
+                    gs.regs[0x4c] = 1 << 16 | format << 24 | mask << 32;
+                    gs.vram.as_mut_slice()[..8192].fill(0x42);
+                    gs.dirty.0.fill(0);
+                }
+                assert!(r.textured_sprite(a, b, 0..32, 0..16));
+                for y in 0..16 {
+                    for x in 0..32 {
+                        let uv = [(x * 16) as u16, (y * 16) as u16];
+                        reference.pixel(x, y, Vertex { uv, ..b });
+                    }
+                }
+                assert_eq!(r.dirty.0, reference.dirty.0);
+                assert!(r.vram.as_slice() == reference.vram.as_slice());
+            }
+        }
     }
 }
 
