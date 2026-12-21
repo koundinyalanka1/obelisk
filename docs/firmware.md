@@ -199,22 +199,55 @@ offsets exclude physical controller, display and audio latency. All eight
 states matched byte for byte after 180 fields. Picture and stereo
 fingerprints also matched through field 181 of each replay.
 
-Longer runs compared `0bed9a7` and `3baa552` over ten guest seconds per
-game. The script alternated stick directions, neutral input and repeated
+#### Indexed colors and transfers to the GS
+
+The renderer in `db4d12e` precomputes palette addresses while reading
+colors from live VRAM. Most routes used 32-bit CSM1 palettes. Robot Wars
+used a 16-bit CSM2 palette, where TEXCLUT selects the row. Computing the
+row address once per sample reduced graphics worker time in that scene
+from 65.59 to 62.85 ms per field in a separate instrumented comparison.
+
+At `97f043c`, the scheduler groups DIRECT and DIRECTHL data within a GIF
+packet. Images, register lists and packed register writes have different
+boundaries. SIGNAL, FINISH and LABEL still execute at the original bus
+cycle. The two comparisons below used the same M4 Pro protocol as above.
+The final two columns refer to `97f043c`.
+
+| Scene | `3baa552` → `db4d12e` fields/s | `db4d12e` → `97f043c` fields/s | p95 ms | Distinct scanouts/s |
+|---|---:|---:|---:|---:|
+| Dragon Ball Z | 18.82 → 18.84 | 18.89 → 19.58 | 100.36 | 9.79 |
+| Naruto | 18.80 → 18.81 | 18.78 → 19.31 | 104.84 | 10.14 |
+| Robot Wars | 9.50 → 9.58 | 9.56 → 9.60 | 112.70 | 9.60 |
+| Vice City | 14.90 → 15.30 | 15.36 → 15.46 | 82.50 | 15.46 |
+| San Andreas | 19.44 → 20.12 | 20.16 → 20.14 | 112.10 | 10.57 |
+| The Simpsons | 8.40 → 8.56 | 8.59 → 8.59 | 134.89 | 7.95 |
+| Tenchu | 19.96 → 20.27 | 20.30 → 20.30 | 50.37 | 20.30 |
+| Fullmetal Alchemist 3 | 18.52 → 18.58 | 18.60 → 19.07 | 85.82 | 10.01 |
+
+Fewer bus grants did not always shorten a field. San Andreas measured
+0.1% slower in the second comparison, and the rates in The Simpsons and
+Tenchu were unchanged to two decimal places. Every scene still exceeded
+the native field time budget.
+
+Longer runs compared `0bed9a7` with `3baa552`, then `3baa552` with
+`97f043c`, over ten guest seconds per game in each comparison.
+The script alternated stick directions, neutral input and repeated
 button presses. All 4,300 fields matched on picture and stereo fingerprints,
 including 3,841,440 stereo sample frames. Every field contained nonzero
 audio. Controller responses matched and all eight final machine states
 were byte-identical. This checks the generated audio before host playback.
 
-The Android ARM64 build of `3baa552` also ran in a local Android 16
-emulator with 16 KiB pages. The 320 gameplay fields matched the Mac
+The Android ARM64 builds of `3baa552`, `db4d12e` and `97f043c` also ran in
+a local Android 16 emulator with 16 KiB pages. For each build, 320
+gameplay fields matched the corresponding Mac
 build on picture and stereo fingerprints and SIO2 controller responses.
 The earlier Moto G60 measurements remain the latest physical phone results.
 
 A separate local Metal check on the M4 Pro compared the compute and
 fragment scanout paths with software for the same 320 fields. Each path
 matched all 91,041,280 pixels and the entire 4 MiB of GS memory after
-each field. A repeat of the compute check at `3baa552` also matched.
+each field. Repeats of the compute check at `3baa552`, `db4d12e` and
+`97f043c` also matched.
 Only Naruto and Fullmetal Alchemist 3 had deferred draws at
 scanout, with 4,520 records across 40 fields. The other fields exercised
 GPU scanout of draws already resolved on the CPU. This check measured
