@@ -1,21 +1,507 @@
-# Obelisk handbook for PlayStation and PlayStation 2
+# Obelisk technical reference for PS1 and PS2
 
-Obelisk exposes one library, `obelisk_psx_libretro`. Choose a file and the
-core selects the machine from its contents. For a firmware menu, choose the
-machine with **Console for no-content launch**. The frontend handles file
-access, physical input, display pacing, audio playback and save storage.
+Start at [one field through the core](#one-field-through-the-core) to trace a
+frontend call. For a hardware problem, follow the corresponding row down
+to the state that changes and the event that makes it observable.
 
-**Where to start**
+| Fault | PS1 starting point | PS2 starting point |
+|---|---|---|
+| Instruction runs too early | [R3000A and GTE](#ps1-execution-and-geometry) | [EE, IOP and vector units](#ee-iop-and-vector-execution) |
+| Drive spins while the game waits | [Drive and DMA](#ps1-drive-and-dma) | [CDVD, SIF and IPU](#ps2-drive-sif-and-ipu) |
+| Wrong texture or stale framebuffer | [GPU order and feedback](#ps1-command-order-and-feedback) | [GIF paths and GS memory](#ps2-packets-worker-and-gpu-work) |
+| Missing or discontinuous samples | [SPU](#ps1-spu) | [SPU2](#ps2-spu2) |
+| Pad initialization or card writes | [Serial transfers](#controllers-and-memory-card-transfers) | [SIO2 and card DMA](#controllers-and-memory-card-transfers) |
 
-| I want to… | Read |
+For reproduction, see [builds](#build-the-core), [media](#choose-what-to-open),
+[firmware](#firmware-and-settings), [save formats](#save-progress-and-restore-states)
+and [replay measurement](#measure-a-gameplay-replay). The
+[optimization plan](plan.md) records proposals and targets. The
+[implementation and measurements](results.md) identify tested paths and
+the limits of the evidence.
+
+## One field through the core
+
+A **field** is one interval of the guest's video clock. A **scanout** is
+the picture read from video memory for that interval. A game can hold a
+picture for several fields, change only one set of interlaced lines, or
+update its simulation independently of either. A **stereo frame** is one
+left and right sample pair. Keeping these units separate is essential to
+diagnosing slow play and choppy sound.
+
+### Workspace map
+
+| Component | Responsibility in the two machines |
 |---|---|
-| Play a game | [Files and discs](#choose-what-to-open) · [Firmware](#firmware-and-settings) · [Controls and options](#controls-and-core-options) |
-| Keep my progress | [Cards, settings and states](#save-progress-and-restore-states) |
-| Diagnose a black screen, missing audio or an input problem | [Troubleshooting](#troubleshooting) · [Known game issues](#compatibility-and-measurements) |
-| Build a core or test without private files | [Host setup](#build-the-core) · [Packages](#platform-packages) · [Verification](#verify-a-build) · [Afterglow](#playable-ps2-example) |
-| Integrate a frontend | [Session lifecycle](#one-field-through-the-core) · [Graphics](#rendering-and-presentation) · [Audio](#audio-from-guest-to-frontend) |
-| Work on emulation | [Clocks and processors](#clocks-and-processors) · [Transfers and movies](#disc-io-dma-and-movies) · [Regression tests](#change-and-review-a-hardware-path) |
-| Locate a regression | [Headless runs](#headless-firmware-tests) · [Replay procedure](#measure-a-gameplay-replay) · [Trace reference](#ps2-debug-build) |
+| [obelisk-abi](../crates/obelisk-abi/src/lib.rs) | C layouts, callback types and frontend graphics interfaces |
+| [obelisk-core-psx](../crates/obelisk-core-psx/src/lib.rs) | Libretro exports, content negotiation, shared session, console boards and devices |
+| [obelisk-media](../crates/obelisk-media/src/lib.rs) | Path resolution, sector formats, tracks, optical containers, boot records and ELF validation |
+| [cpu-r3000a](../crates/cpu-r3000a/src/lib.rs) | PS1 processor and the compatible processor inside the PS2 I/O Processor (IOP) |
+| [cpu-r5900](../crates/cpu-r5900/src/lib.rs) | PS2 EE, system control, packed arithmetic, floating point and vector units |
+| [gpu-hal](../crates/gpu-hal/src/lib.rs) | PS1 raster operations, PS2 Graphics Synthesizer (GS), Vulkan and Metal |
+| [audio-spu](../crates/audio-spu/src/lib.rs) | PS1 SPU, PS2 SPU2, ADPCM decoding, interpolation, gain envelopes and delay effects |
+| [emu-common](../crates/emu-common/src/lib.rs) | Page-backed memory, state streams and identity helpers |
+
+### Loading, running and unloading
+
+1. The frontend registers environment, input, video and audio callbacks.
+   The core requests full paths and negotiates the VFS. A guest owns
+   emulated addresses. The frontend retains ownership of its resources.
+2. [Media identification](../crates/obelisk-media/src/iso.rs) examines the
+   executable or disc boot record. The [session loader](../crates/obelisk-core-psx/src/playstation.rs)
+   selects a board, firmware, disc policy and graphics output before
+   publishing a live session.
+3. On `retro_run` the core polls input, samples both ports and begins
+   one guest field. [GuestMachine](../crates/obelisk-core-psx/src/playstation/machine.rs)
+   dispatches to the selected board. The board advances to device events
+   or yields a sector request with part of its field budget still available.
+4. A cached raw sector can satisfy a request immediately. On a host read
+   the session releases the guest lock before entering the VFS. If the
+   frontend resets or unloads during the callback, a generation check
+   discards the obsolete result. Otherwise the drive receives the data
+   and the same field resumes.
+5. The session stages the picture, drains PCM and collects rumble changes.
+   It announces a changed video rate through system AV information or a
+   size-only change through geometry before presenting that picture.
+   It then delivers interleaved audio through the batch callback, falling
+   back to individual left and right samples when necessary.
+6. Reset, load-state and unload invalidate work for the previous generation.
+   A running-frame guard protects staged memory across callbacks. Frontends
+   should copy anything they need after a callback returns and release any
+   cached core memory pointers when the session ends.
+
+The ABI exposes system RAM and save RAM through the Libretro memory calls.
+The scratchpad is a separate memory mapping. The core does not advertise
+achievement support. For frontend integration, exercise callback reentry
+and context loss as well as uninterrupted play.
+
+## Clocks and processors
+
+Both boards run interpreters. Each can group instructions when the result
+at the next observable event is the same as stepping the guest. A device
+register with read side effects, a possible exception or a transfer that
+can change a later operand can end such a group. Timers, pending loads,
+interrupts and branch delay slots must still agree at the boundary.
+
+| Property | PlayStation | PlayStation 2 |
+|---|---|---|
+| Main processor | R3000A, 33,868,800 system ticks/s | R5900 EE, 294,912,000 ticks/s |
+| Additional execution | COP2 geometry engine (GTE) | VU0, VU1 and an R3000A-compatible IOP at one tick per eight EE ticks |
+| Video budget | Derived from line length, number of lines and interlace mode | 60,000/1,001 fields/s for NTSC, 50 for PAL |
+| Sound clock | One stereo frame per 768 PS1 ticks | One stereo frame per 768 IOP ticks |
+| Video and sound memory | 1 MiB GPU VRAM, 512 KiB SPU RAM | 4 MiB GS VRAM, 2 MiB SPU2 RAM |
+| Other working memory | 2 MiB main RAM and 1 KiB scratchpad | 32 MiB EE RAM, 16 KiB scratchpad, 2 MiB IOP RAM, separate VU code and data |
+
+### Read a bus trace
+
+Identify the processor before interpreting an address. PS1 and IOP traces
+can show the same register address with different interrupt widths and
+device behavior. The following are selected physical register locations
+in the [PS1 bus](../crates/obelisk-core-psx/src/ps1/bus.rs), [EE bus](../crates/obelisk-core-psx/src/ps2/ee_bus.rs)
+and [IOP bus](../crates/obelisk-core-psx/src/ps2/iop_bus.rs).
+
+| Subsystem | PS1 | PS2 |
+|---|---|---|
+| Interrupts | I_STAT and I_MASK at `0x1f801070` and `0x1f801074` | IOP also has control at `0x1f801078`. EE INTC status and mask are `0x1000f000` and `0x1000f010`. |
+| DMA | Channel registers start at `0x1f801080` | IOP banks start at `0x1f801080` and `0x1f801500`. EE channels start at `0x10008000`. |
+| Graphics | GP0 at `0x1f801810`, GP1 at `0x1f801814` | EE GIF status at `0x10003020`. VIF0 and VIF1 status at `0x10003800` and `0x10003c00`. |
+| Optical drive | CD registers at `0x1f801800` | CDVD register window at `0x1f402000` |
+| Pad and card | SIO0 at `0x1f801040` | IOP SIO2 at `0x1f808200` |
+| Sound | SPU at `0x1f801c00` | SPU2 at `0x1f900000` |
+
+Check access width and direction as well as the address. Reading a status
+register can acknowledge an event, and a DMA transfer can change a word
+without any CPU store at the PC reported by a watch.
+
+### PS1 execution and geometry
+
+The [EXE loader](../crates/obelisk-core-psx/src/ps1/exe.rs) checks a
+2,048-byte header, maps the payload into RAM, checks the entry and stack,
+and initializes the zero-filled section. Firmware startup instead begins
+at reset. With firmware present the guest kernel handles exceptions.
+During direct boot a synchronous exception can halt execution. A refused
+bus access is reported with the PC and access details when available.
+
+The [PS1 board](../crates/obelisk-core-psx/src/ps1/mod.rs) latches the
+display mode at field start. The [raster clock](../crates/obelisk-core-psx/src/devices/raster.rs)
+uses integer sub-ticks. The model uses 263 NTSC or 314 PAL lines for
+non-interlaced modes. Interlaced modes alternate 262/263 or 312/313 lines.
+The reported field rate averages the pair. Video geometry and the audio
+remainder advance from this same clock. A CPU operation that crosses a
+field boundary carries its excess cost into the next budget.
+
+The [system bus](../crates/obelisk-core-psx/src/ps1/bus.rs) routes RAM
+mirrors, scratchpad, firmware, cache control and device registers.
+The interpreter accounts for load delay, branch delay, access faults and
+COP0 interrupt state. It can run plain RAM instructions through a bounded
+interval. The [counted-loop detector](../crates/cpu-r3000a/src/counted_loop.rs)
+tracks a changing counter and requires fixed addresses. If a side effect
+can become visible, the board returns to ordinary execution.
+
+A projection command on the [GTE](../crates/obelisk-core-psx/src/devices/gte.rs)
+updates its register FIFOs, arithmetic results, saturation flags and
+derived registers. The [COP2 port](../crates/obelisk-core-psx/src/devices/gte/port.rs)
+tracks transfer latency separately from command completion. CPU writes
+arrive three ticks after the transferred data becomes available. Other
+CPU work and DMA can cover part of a wait. If a GTE access is still
+blocked, the scheduler retries it before issuing a fresh CPU turn.
+This ordering matters when the game immediately reads projected vertices
+and sends a DMA list to the GPU.
+
+### EE, IOP and vector execution
+
+[Direct ELF boot](../crates/obelisk-core-psx/src/ps2/hle_elf.rs) initializes
+the entry, stack and global pointer, copies loadable segments and clears
+their remaining memory. The single-thread handler covers selected display,
+heap and interrupt operations. A firmware session starts both processors
+at ROM0 reset. The guest firmware and its IOP modules perform disc startup.
+
+The [EE interpreter](../crates/cpu-r5900/src/lib.rs) keeps 128-bit general
+registers, COP0 control and translation state, floating-point registers and
+branch state. Common packed integer instructions have host vector paths.
+A small translation cache keys successful 4 KiB translations by virtual
+page, address space and access kind. TLB writes and state loads invalidate
+it. Consecutive register transfers can reuse address translation within a
+page. Fetching each subsequent instruction after a store preserves writes
+to code.
+
+The [scheduler](../crates/obelisk-core-psx/src/ps2/scheduler.rs) carries
+fractional field and IOP time across calls. A grant ends at the earliest
+relevant timer, blanking edge, transfer, vector event, disc deadline or
+interrupt. A newly raised INTC or DMAC request takes eight EE ticks to
+reach the modeled CPU. Acknowledging it before that point can prevent a
+handler from running. This matters when a game polls vertical blanking
+with the same interrupt enabled. The two performance counters can count
+processor cycles under their privilege masks. Other events and counter
+overflow exceptions remain incomplete.
+
+The [read-only loop detector](../crates/cpu-r5900/src/wait.rs) can replay
+a short integer loop while the sampled words and register evolution stay
+predictable. It keeps the intermediate PC and delay-slot state for a grant
+that ends partway through the loop. A compact undo log
+restores PC, branch state and up to four GPR low halves after detection.
+A 16-entry table remembers promising PCs. A hit triggers a fresh proof
+against live code. The active proof watches physical pages containing
+instructions and loads. DMA writes to those pages invalidate it. Hash
+collisions cause conservative rechecking. During a proven wait the CPU
+updates COP0 clocks on each grant and records the number of pending loop
+ticks. The scheduler reconstructs the exact PC, branch slot and GPR
+values before invalidation, scalar execution, a trace observation,
+a disc yield or a field boundary. A pending interrupt stops skipping.
+A counted loop cannot advance through its final comparison.
+
+The beam keeps its fractional position across disc yields. The scheduler
+counts down the EE ticks left in the current line and recomputes the
+deadline on a horizontal blank or a change of display mode. The grant
+that writes the mode finishes at the previous beam rate.
+
+The [vector engine](../crates/cpu-r5900/src/vu.rs) implements VU0 and VU1
+with separate microprogram and data memories. VU0 has 4 KiB of each, VU1
+has 16 KiB of each. COP2 on the EE can issue VU0 macro operations. VU1
+normally runs microcode loaded through VIF1.
+
+* An upper and lower instruction issue together. A pending vector write
+  blocks dependent components for three cycles. A simultaneous upper write
+  wins across the destination register. Lower flag tests see delayed results.
+* VU0 has 512 cached dependency entries and VU1 has 2,048, one per pair
+  of instruction words. A hit requires both words to match live code.
+  Live operands, flags, branch targets and division state still belong to
+  the processor. A code upload can change the next instruction at the same PC.
+  The accelerated path rotates a cursor through three pending masks and
+  three flag snapshots, including stalls. A save orders those entries
+  oldest first. A paired lower VF result stays temporary until the upper
+  instruction has consumed its inputs. The upper write wins a collision.
+* A verified sequence can advance through a VIF wait until an observable
+  event. Crossing an IOP tick requires an idle IOP path and devices that
+  can safely defer. A kick, branch dependency, end marker or conflicting
+  transfer can shorten the grant.
+* [Floating-point conversion](../crates/cpu-r5900/src/float.rs) widens the
+  significand, handles exponent 255 and truncates when packing. MAX and
+  MINI select the operand bits, taking the right operand on a tie. Packing
+  the numeric result instead could erase a GIF descriptor carried in an
+  exponent-zero lane. AArch64 widens four inputs in pairs and computes
+  in double precision. The output kernel packs sign, magnitude and MAC
+  flags together. No change to the caller's floating-point mode is needed.
+
+## Disc I/O, DMA and movies
+
+The two boards share sector readers and portions of the processor and
+peripheral models. Their transfer protocols and interrupt timing differ.
+
+### PS1 drive and DMA
+
+The [CD controller](../crates/obelisk-core-psx/src/devices/cdrom.rs) has
+parameter, response and data queues. Command processing schedules the
+first response, and a later response can wait for an interrupt
+acknowledgement. A read yields a physical sector request when the drive
+is ready. The [track reader](../crates/obelisk-media/src/tracks.rs)
+supplies sector layout and track information. Data moves into the
+controller FIFO, while CD audio and [XA decoding](../crates/obelisk-core-psx/src/devices/cdrom/xa.rs)
+feed the sound path.
+
+The [DMA controller](../crates/obelisk-core-psx/src/devices/dma.rs) handles
+GPU lists, optical data, MDEC, SPU transfers and ordering-table clears.
+A channel's start bit alone cannot show whether its endpoint is ready.
+The board checks requests, transfer counts, device deadlines and the CPU
+turn between grants. A full GPU queue or empty decoder FIFO can postpone
+the next word. Completion and interrupt acknowledgement are distinct events.
+
+For movie playback the [MDEC](../crates/obelisk-core-psx/src/devices/mdec.rs)
+accepts compressed words through the same bounded input FIFO for CPU and
+DMA writes. Its transform and output packing feed a second FIFO for
+readback. A black movie can arise from a missing sector, a stalled DMA
+request, a decoder waiting for input or an incorrect display origin.
+Check those boundaries in order.
+
+### PS2 drive, SIF and IPU
+
+The [CDVD controller](../crates/obelisk-core-psx/src/ps2/cdvd.rs) keeps
+the normal and system command parameters separate. CD transfers can
+request 2,048, 2,328 or 2,340 bytes. A DVD transfer to IOP DMA channel 3
+uses a 2,064-byte frame with its 2,048-byte payload starting at byte 12.
+The current timing model approximates 24× CD and 4× DVD. It overlaps the
+next sector interval with DMA and holds an unread sector until consumed.
+Seek distance and spindle position are outside that model.
+[Cooked DVD reads](../crates/obelisk-media/src/tracks.rs) reuse the
+track's 16-sector buffer. A failing speculative read retries just the
+requested sector. Only the requested LBA reaches the guest CDVD controller.
+
+A newly asserted drive interrupt reason latches IOP interrupt 2 once.
+Polling a still-asserted reason must not produce a second callback.
+The [SIF](../crates/obelisk-core-psx/src/ps2/sif.rs) carries register
+signals and FIFO traffic between the processors. Follow the source tag,
+payload length, receiving DMA and interrupt on each side before diagnosing
+a blocked guest RPC.
+
+The [EE DMAC](../crates/obelisk-core-psx/src/ps2/dmac.rs) tracks channel
+control, tag addresses, payload counts and return stacks. The scratchpad
+can hold the bus, and a circular transfer can wait for its producer at the
+end of a packet. A stopped chain can still own part of a payload. On
+restart the controller finishes those words and observes the saved tag's
+end or interrupt condition before fetching another tag.
+
+| EE channel | Endpoint | Boundary that matters |
+|---|---|---|
+| 0, 1 | VIF0, VIF1 | An UNPACK can span tags. Stop before an IRQ, microprogram launch, wait or partial quadword. |
+| 2 | GIF PATH3 | Drain the oldest FIFO word before reusing its slot. Packed A+D writes may signal the EE. |
+| 3, 4 | IPU output, input | A full input FIFO or empty output FIFO blocks that direction. |
+| 5, 6 | SIF0, SIF1 | An armed empty receiver can sleep while another channel moves data. |
+| 8, 9 | Scratchpad from, to | A single burst master stalls EE fetches. Interleave skips and ring wrap still apply per word. |
+
+The scheduler caps a local transfer at 512 EE ticks. It checks the
+remaining field and beam time, timer deadlines, DMA phase, channel
+ownership and IOP activity before grouping words. While VIF1 or GIF
+consumes a source range, an overlapping EE access or a read of the
+moving DMA pointer ends the plain burst. An EE scalar instruction can
+reprogram the transfer. The next grant must derive the limits again.
+
+The [IPU](../crates/obelisk-core-psx/src/ps2/ipu.rs) receives compressed
+video on EE DMA channel 4 and emits data on channel 3. Its command state
+tracks the input FIFO, bit window, variable-length codes, quantization,
+inverse transform and color conversion. An all-DC block still
+rounds once per axis. For other blocks the transform shares the even and
+odd cosine terms of mirrored outputs. The vertical sum uses 64 bits.
+Two adjacent rows reuse the chroma contributions of eight Cb/Cr pairs. A decoder can wait mid-command
+for another transfer. A movie player can inspect `IPU_BP` to recover its
+position in the compressed stream. An incorrect bit count or premature
+chain advance can leave a game reading sectors while the visible movie
+stops.
+
+## Rendering and presentation
+
+The frontend and core agree on an output path at load. On non-iOS builds
+the hardware path requests [Vulkan](../crates/obelisk-core-psx/src/playstation_vulkan.rs).
+On iOS it negotiates the RetroPal Metal interface, trying queued submission
+(version 2) before synchronous rendering (version 1). The frontend supplies
+the destination and graphics context. PS2 can also negotiate XRGB8888
+software frames. A PS1 release session requires its hardware presenter.
+
+The [shader build](../crates/gpu-hal/shaders) uses shared sources for the
+two hardware backends. An accelerated presentation path can display a
+scene whose primitives were drawn mostly on the CPU. Profile the drawing,
+synchronization and presentation costs individually.
+
+### PS1 command order and feedback
+
+[GPU commands](../crates/obelisk-core-psx/src/devices/gpu.rs) arrive from
+the CPU or DMA. The command decoder tracks drawing area, offsets, texture
+page, palette, mask policy and blend mode. A surface can be used for a
+draw, then sampled as a texture and finally read back by DMA. Reordering
+any of these operations can change the guest.
+
+The [raster interface](../crates/gpu-hal/src/raster.rs) represents work
+as scanline spans with fixed-point color and texture increments. Fills,
+copies and draws share a 1,024 × 512 array of 16-bit VRAM words. Texture
+reads can use packed indices and a palette or direct color. Transparency,
+the source semi-transparency bit, dithering, destination mask checks and
+mask writes affect the final word. A transparent texel and a visible black
+texel can have different effects on a later draw.
+
+* [Independent draws](../crates/gpu-hal/src/raster/draw_list.rs) use
+  a conservative 16 × 16 tile map to exclude conflicting texture reads
+  and writes across workgroups.
+* [Ordered draws](../crates/gpu-hal/src/raster/ordered.rs) encode per-command
+  state, row links and completion data. VRAM, texture cache and palette
+  state can advance between primitives within the same dispatch.
+* [Readback tracking](../crates/gpu-hal/src/raster/readback.rs) records
+  affected ranges so a guest read observes required writes. The
+  [reference rasterizer](../crates/gpu-hal/src/raster/reference.rs)
+  supplies a comparison for tests.
+
+Display start, active range, depth and field parity determine the output
+window. A packed 24-bit display reads the same VRAM through a different
+byte layout. When investigating a misplaced or striped picture, first
+compare the guest VRAM words, then display origin, depth and field parity,
+and finally the filtered image.
+
+### PS2 packets, worker and GPU work
+
+[VIF0 and VIF1](../crates/obelisk-core-psx/src/ps2/vif.rs) unpack data,
+upload vector code and launch microprograms. A wait can suspend a transfer
+between words. The unmasked packet path expands V4-32, V3-32, V2-32,
+V4-16, V2-16, V4-8 and V4-5. It carries partial vectors into the next
+quadword and advances the destination across STCYCL gaps. Row updates,
+masks, fill and the terminating word use the word decoder. VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
+The three input paths converge on one GS command stream.
+
+| GIF path | Producer | Ordering constraint |
+|---|---|---|
+| PATH1 | VU1 XGKICK | A second kick waits for the outstanding packet. VU1 can execute independent work while the first packet drains. |
+| PATH2 | VIF1 DIRECT | A pending transfer must honor packet ownership and VIF waits. |
+| PATH3 | GIF DMA | The 16-quadword FIFO can accept data while delivery is masked. Unmasking must preserve packet order. |
+
+The [GS](../crates/gpu-hal/src/gs/mod.rs) maps textures, color, depth,
+palettes and transfers into the same 4 MiB of memory. The
+[address calculation](../crates/gpu-hal/src/gs/swizzle.rs) returns a
+word, shift and mask for each pixel. A partial write must preserve
+neighboring bits, including writes that occurred earlier in the same
+pixel operation. The [software rasterizer](../crates/gpu-hal/src/gs/draw.rs)
+can reject hidden fragments before expensive sampling, reuse palette
+addresses and handle independent sprite blocks together. Sampling from
+the current destination or modifying the palette can require pixel order.
+
+For disc boot the [graphics worker](../crates/gpu-hal/src/gs/worker.rs)
+uses 64 reusable buffers of 2,048 packed commands. The register byte and
+64-bit payload occupy 1,152 KiB across those buffers. The producer submits
+full buffers while the worker draws. One thread owns the rasterizer at a
+time. Before a read, state capture, reset, scanout or GPU submission, the
+producer waits for ownership and completes any final partial buffer.
+The serial path uses the same register and image operations.
+
+SIGNAL, FINISH and LABEL have EE-visible effects at submission. The
+interrupt controller latches an edge on the combined GS interrupt line.
+Acknowledging INTC while the GS source remains asserted cannot create a
+second edge. Keeping this logic on the emulation thread avoids making
+guest interrupt timing depend on host worker scheduling.
+
+The [compute batch](../crates/gpu-hal/src/gs/batch.rs) can defer up to
+4,096 eligible draws on one surface. The presenter transfers changed
+8 KiB pages, [bins](../crates/gpu-hal/shaders/ps2_gs_bin.comp) primitives
+into 16 × 16 tiles, [draws](../crates/gpu-hal/shaders/ps2_gs_draw.comp)
+in submission order and [scans out](../crates/gpu-hal/shaders/ps2_gs_scanout.comp)
+the display window.
+
+Eligible work includes flat points, triangles and sprites on supported
+24-bit and 32-bit targets, and selected PSMCT32 sprite copies and scales.
+The encoder also accepts constant depth with PSMZ32 or PSMZ24 and
+Gouraud triangles whose power-of-two area keeps the weighted channel
+sums exact in 32 bits. Z and color mappings must be disjoint. Each
+batch has separate 512-bit masks for color, depth and sampled pages.
+A conflict across records resolves older work before opening a new
+batch. A conflict within one draw needs the serial pixel path.
+Address bounds include neighbors with nonzero filter weights. A possible
+read/write overlap, incompatible draw, guest read, transfer, full batch
+or state save can force the CPU to replay pending work. This preserves a
+recoverable CPU image across context loss. Restoring a state invalidates
+the host copy. General textured geometry, interpolated depth, lines, transfers
+and packed 16-bit write targets still rely on CPU rendering.
+
+## Audio from guest to frontend
+
+Both systems mix signed 16-bit stereo samples. The [voice engine](../crates/audio-spu/src/voice.rs)
+combines block decoding, pitch, interpolation and envelope progression.
+Samples have to be generated in guest order even when a voice is muted
+or a game holds the same video image. A DMA reader can observe capture
+memory independently of what reaches the speakers.
+
+### PS1 SPU
+
+The [SPU](../crates/audio-spu/src/lib.rs) has 24 voices and 512 KiB of
+sound RAM. Key-on and key-off alter voice and ADSR state. Voice gains,
+noise, pitch modulation and ADPCM block flags affect subsequent samples.
+CD audio enters through separate volume and routing controls. An enabled
+send contributes to the reverb input. The return is mixed before the
+master gains. The capture rings can contain CD and voice samples even
+when a final mix sounds quiet.
+
+The [reverb engine](../crates/audio-spu/src/reverb.rs) operates on a
+work area in sound RAM. It filters the input, alternates channels,
+computes same-side and cross-channel reflections, combines delayed taps
+and applies two all-pass stages. It tracks read and write positions,
+wraparound and filter history. Those values matter when resuming a state
+in the middle of a decaying sound.
+
+### PS2 SPU2
+
+[SPU2](../crates/audio-spu/src/spu2.rs) runs two 24-voice cores sharing
+2 MiB of sound RAM. Voice and master sweeps advance at the sample clock.
+Each core has 512-sample rings for selected voices and the dry and wet
+voice sums. Core 0 also captures its output. AutoDMA feeds streaming
+audio through IOP DMA channels 4 and 7. A full buffer can delay the next
+write. Disabling the stream discards its queued input for that core.
+
+When both sound DMA channels are inactive and neither IRQ address
+is watched, the IOP accumulates sound clocks toward a 32-sample block.
+Sound accesses, DMA setup and scheduler exits flush outstanding clocks.
+The two cores still mix in sample order. The voice next-address register
+is published at the end of the block or when that voice goes inactive.
+An enabled IRQ watch or active AutoDMA restores the sample boundary.
+
+The dry path carries the direct sound. The wet path feeds the delay
+network. MMIX routes voice sums, AutoDMA and external inputs separately
+to each. Core 1 can receive the output of Core 0. Each effect has its
+own start and end registers, cursor, filter history and signed return
+gains. A delay-memory access can match either core's interrupt address.
+The return joins the direct signal before master volume. Old states
+without these histories initialize them empty.
+
+The SPU2 implementation shares fixed-point processing with the PS1
+effect, using PS2 register offsets, memory bounds and sample clock.
+Exact coefficient response, rounding and interrupt timing still need
+hardware comparison. For the register layout and routing, see the
+[SPU2 Overview, pp. 33–37, 51, 59–60 and 64](https://github.com/ninjadynamics/PS2Docs/blob/main/SPU2_Overview_Manual.pdf#page=33)
+and the [PS2SDK register definitions](https://akuhak.github.io/ps2sdk-doxy/iop/spu2regs_8h.html).
+
+### Verify timing and continuity
+
+At 48 kHz a 50 Hz PS2 field delivers 960 stereo frames. NTSC averages
+800.8, so 800 and 801 are both normal. Over 600 NTSC fields expect
+480,480 frames. At 44.1 kHz PS1 uses the latched field duration and carries
+the fraction onward. A frontend that requests exactly the same number of
+samples every video callback can accumulate a timing error.
+
+Check the PCM before playback for zero runs, channel differences, clipping,
+large steps at field boundaries and changes after a state restore. Then
+measure the frontend. The core prefers a batch callback and does not
+retry a partially accepted batch. A frontend should queue the complete
+batch, resample for its output device if needed and monitor underruns.
+Correct sample counts at half speed still supply only half the audio
+required per wall-clock second.
+
+## Controllers and memory-card transfers
+
+The [PS1 SIO0 model](../crates/obelisk-core-psx/src/devices/sio.rs)
+advances serial shifting, receive bytes, acknowledgement and interrupt
+timing. A transaction selects a pad or a card. The card protocol tracks
+sector number, payload, checksum and command progress. A readable save
+RAM pointer alone cannot confirm that a game completed a card exchange.
+
+The [PS2 SIO2 model](../crates/obelisk-core-psx/src/ps2/sio2.rs) uses
+descriptors to delimit exchanges. IOP DMA channel 11 ignores bytes past
+the descriptor's transmit length. Channel 12 pads the reply to the
+programmed block size. Preserving data already queued at START is essential
+for card detection. Polling a missing second pad must leave the first
+port usable. The model includes pressure setup and limited card
+authentication replies. Full authentication behavior remains incomplete.
 
 ## Choose what to open
 
@@ -388,433 +874,6 @@ and IOP paths by processor ID. The IOP reads sectors 16 through 39 of the
 [loader](../examples/ps2/loader.c) resolves the root BOOT2 file, loads
 its segment and clears BSS. This fixture is specific to that layout.
 
-## One field through the core
-
-A **field** is one interval of the guest's video clock. A **scanout** is
-the picture read from video memory for that interval. A game can hold a
-picture for several fields, change only one set of interlaced lines, or
-update its simulation independently of either. A **stereo frame** is one
-left and right sample pair. Keeping these units separate is essential to
-diagnosing slow play and choppy sound.
-
-### Workspace map
-
-| Component | Responsibility in the two machines |
-|---|---|
-| [obelisk-abi](../crates/obelisk-abi/src/lib.rs) | C layouts, callback types and frontend graphics interfaces |
-| [obelisk-core-psx](../crates/obelisk-core-psx/src/lib.rs) | Libretro exports, content negotiation, shared session, console boards and devices |
-| [obelisk-media](../crates/obelisk-media/src/lib.rs) | Path resolution, sector formats, tracks, optical containers, boot records and ELF validation |
-| [cpu-r3000a](../crates/cpu-r3000a/src/lib.rs) | PS1 processor and the compatible processor inside the PS2 I/O Processor (IOP) |
-| [cpu-r5900](../crates/cpu-r5900/src/lib.rs) | PS2 EE, system control, packed arithmetic, floating point and vector units |
-| [gpu-hal](../crates/gpu-hal/src/lib.rs) | PS1 raster operations, PS2 Graphics Synthesizer (GS), Vulkan and Metal |
-| [audio-spu](../crates/audio-spu/src/lib.rs) | PS1 SPU, PS2 SPU2, ADPCM decoding, interpolation, gain envelopes and delay effects |
-| [emu-common](../crates/emu-common/src/lib.rs) | Page-backed memory, state streams and identity helpers |
-
-### Loading, running and unloading
-
-1. The frontend registers environment, input, video and audio callbacks.
-   The core requests full paths and negotiates the VFS. A guest owns
-   emulated addresses. The frontend retains ownership of its resources.
-2. [Media identification](../crates/obelisk-media/src/iso.rs) examines the
-   executable or disc boot record. The [session loader](../crates/obelisk-core-psx/src/playstation.rs)
-   selects a board, firmware, disc policy and graphics output before
-   publishing a live session.
-3. On `retro_run` the core polls input, samples both ports and begins
-   one guest field. [GuestMachine](../crates/obelisk-core-psx/src/playstation/machine.rs)
-   dispatches to the selected board. The board advances to device events
-   or yields a sector request with part of its field budget still available.
-4. A cached raw sector can satisfy a request immediately. On a host read
-   the session releases the guest lock before entering the VFS. If the
-   frontend resets or unloads during the callback, a generation check
-   discards the obsolete result. Otherwise the drive receives the data
-   and the same field resumes.
-5. The session stages the picture, drains PCM and collects rumble changes.
-   It announces a changed video rate through system AV information or a
-   size-only change through geometry before presenting that picture.
-   It then delivers interleaved audio through the batch callback, falling
-   back to individual left and right samples when necessary.
-6. Reset, load-state and unload invalidate work for the previous generation.
-   A running-frame guard protects staged memory across callbacks. Frontends
-   should copy anything they need after a callback returns and release any
-   cached core memory pointers when the session ends.
-
-The ABI exposes system RAM and save RAM through the Libretro memory calls.
-The scratchpad is a separate memory mapping. The core does not advertise
-achievement support. For frontend integration, exercise callback reentry
-and context loss as well as uninterrupted play.
-
-## Clocks and processors
-
-Both boards run interpreters. Each can group instructions when the result
-at the next observable event is the same as stepping the guest. A device
-register with read side effects, a possible exception or a transfer that
-can change a later operand can end such a group. Timers, pending loads,
-interrupts and branch delay slots must still agree at the boundary.
-
-| Property | PlayStation | PlayStation 2 |
-|---|---|---|
-| Main processor | R3000A, 33,868,800 system ticks/s | R5900 EE, 294,912,000 ticks/s |
-| Additional execution | COP2 geometry engine (GTE) | VU0, VU1 and an R3000A-compatible IOP at one tick per eight EE ticks |
-| Video budget | Derived from line length, number of lines and interlace mode | 60,000/1,001 fields/s for NTSC, 50 for PAL |
-| Sound clock | One stereo frame per 768 PS1 ticks | One stereo frame per 768 IOP ticks |
-| Video and sound memory | 1 MiB GPU VRAM, 512 KiB SPU RAM | 4 MiB GS VRAM, 2 MiB SPU2 RAM |
-| Other working memory | 2 MiB main RAM and 1 KiB scratchpad | 32 MiB EE RAM, 16 KiB scratchpad, 2 MiB IOP RAM, separate VU code and data |
-
-### Read a bus trace
-
-Identify the processor before interpreting an address. PS1 and IOP traces
-can show the same register address with different interrupt widths and
-device behavior. The following are selected physical register locations
-in the [PS1 bus](../crates/obelisk-core-psx/src/ps1/bus.rs), [EE bus](../crates/obelisk-core-psx/src/ps2/ee_bus.rs)
-and [IOP bus](../crates/obelisk-core-psx/src/ps2/iop_bus.rs).
-
-| Subsystem | PS1 | PS2 |
-|---|---|---|
-| Interrupts | I_STAT and I_MASK at `0x1f801070` and `0x1f801074` | IOP also has control at `0x1f801078`. EE INTC status and mask are `0x1000f000` and `0x1000f010`. |
-| DMA | Channel registers start at `0x1f801080` | IOP banks start at `0x1f801080` and `0x1f801500`. EE channels start at `0x10008000`. |
-| Graphics | GP0 at `0x1f801810`, GP1 at `0x1f801814` | EE GIF status at `0x10003020`. VIF0 and VIF1 status at `0x10003800` and `0x10003c00`. |
-| Optical drive | CD registers at `0x1f801800` | CDVD register window at `0x1f402000` |
-| Pad and card | SIO0 at `0x1f801040` | IOP SIO2 at `0x1f808200` |
-| Sound | SPU at `0x1f801c00` | SPU2 at `0x1f900000` |
-
-Check access width and direction as well as the address. Reading a status
-register can acknowledge an event, and a DMA transfer can change a word
-without any CPU store at the PC reported by a watch.
-
-### PS1 execution and geometry
-
-The [EXE loader](../crates/obelisk-core-psx/src/ps1/exe.rs) checks a
-2,048-byte header, maps the payload into RAM, checks the entry and stack,
-and initializes the zero-filled section. Firmware startup instead begins
-at reset. With firmware present the guest kernel handles exceptions.
-During direct boot a synchronous exception can halt execution. A refused
-bus access is reported with the PC and access details when available.
-
-The [PS1 board](../crates/obelisk-core-psx/src/ps1/mod.rs) latches the
-display mode at field start. The [raster clock](../crates/obelisk-core-psx/src/devices/raster.rs)
-uses integer sub-ticks. The model uses 263 NTSC or 314 PAL lines for
-non-interlaced modes. Interlaced modes alternate 262/263 or 312/313 lines.
-The reported field rate averages the pair. Video geometry and the audio
-remainder advance from this same clock. A CPU operation that crosses a
-field boundary carries its excess cost into the next budget.
-
-The [system bus](../crates/obelisk-core-psx/src/ps1/bus.rs) routes RAM
-mirrors, scratchpad, firmware, cache control and device registers.
-The interpreter accounts for load delay, branch delay, access faults and
-COP0 interrupt state. It can run plain RAM instructions through a bounded
-interval. The [counted-loop detector](../crates/cpu-r3000a/src/counted_loop.rs)
-tracks a changing counter and requires fixed addresses. If a side effect
-can become visible, the board returns to ordinary execution.
-
-A projection command on the [GTE](../crates/obelisk-core-psx/src/devices/gte.rs)
-updates its register FIFOs, arithmetic results, saturation flags and
-derived registers. The [COP2 port](../crates/obelisk-core-psx/src/devices/gte/port.rs)
-tracks transfer latency separately from command completion. CPU writes
-arrive three ticks after the transferred data becomes available. Other
-CPU work and DMA can cover part of a wait. If a GTE access is still
-blocked, the scheduler retries it before issuing a fresh CPU turn.
-This ordering matters when the game immediately reads projected vertices
-and sends a DMA list to the GPU.
-
-### EE, IOP and vector execution
-
-[Direct ELF boot](../crates/obelisk-core-psx/src/ps2/hle_elf.rs) initializes
-the entry, stack and global pointer, copies loadable segments and clears
-their remaining memory. The single-thread handler covers selected display,
-heap and interrupt operations. A firmware session starts both processors
-at ROM0 reset. The guest firmware and its IOP modules perform disc startup.
-
-The [EE interpreter](../crates/cpu-r5900/src/lib.rs) keeps 128-bit general
-registers, COP0 control and translation state, floating-point registers and
-branch state. Common packed integer instructions have host vector paths.
-A small translation cache keys successful 4 KiB translations by virtual
-page, address space and access kind. TLB writes and state loads invalidate
-it. Consecutive register transfers can reuse address translation within a
-page. Fetching each subsequent instruction after a store preserves writes
-to code.
-
-The [scheduler](../crates/obelisk-core-psx/src/ps2/scheduler.rs) carries
-fractional field and IOP time across calls. A grant ends at the earliest
-relevant timer, blanking edge, transfer, vector event, disc deadline or
-interrupt. A newly raised INTC or DMAC request takes eight EE ticks to
-reach the modeled CPU. Acknowledging it before that point can prevent a
-handler from running. This matters when a game polls vertical blanking
-with the same interrupt enabled. The two performance counters can count
-processor cycles under their privilege masks. Other events and counter
-overflow exceptions remain incomplete.
-
-The [read-only loop detector](../crates/cpu-r5900/src/wait.rs) can replay
-a short integer loop while the sampled words and register evolution stay
-predictable. It keeps the intermediate PC and delay-slot state for a grant
-that ends partway through the loop. A DMA write, interrupt, scalar access
-or return from the scheduler invalidates the proof. A timeout counter
-cannot skip past its comparison boundary.
-
-The [vector engine](../crates/cpu-r5900/src/vu.rs) implements VU0 and VU1
-with separate microprogram and data memories. VU0 has 4 KiB of each, VU1
-has 16 KiB of each. COP2 on the EE can issue VU0 macro operations. VU1
-normally runs microcode loaded through VIF1.
-
-* An upper and lower instruction issue together. A pending vector write
-  blocks dependent components for three cycles. A simultaneous upper write
-  wins across the destination register. Lower flag tests see delayed results.
-* VU1 caches dependency masks after comparing both instruction words.
-  Live operands, flags, branch targets and division state still belong to
-  the processor. A code upload can change the next instruction at the same PC.
-* A verified sequence can advance through a VIF wait until an observable
-  event. Crossing an IOP tick requires an idle IOP path and devices that
-  can safely defer. A kick, branch dependency, end marker or conflicting
-  transfer can shorten the grant.
-* [Floating-point conversion](../crates/cpu-r5900/src/float.rs) widens the
-  significand, handles exponent 255 and truncates when packing. MAX and
-  MINI select the operand bits, taking the right operand on a tie. Packing
-  the numeric result instead could erase a GIF descriptor carried in an
-  exponent-zero lane.
-
-## Disc I/O, DMA and movies
-
-The two boards share sector readers and portions of the processor and
-peripheral models. Their transfer protocols and interrupt timing differ.
-
-### PS1 drive and DMA
-
-The [CD controller](../crates/obelisk-core-psx/src/devices/cdrom.rs) has
-parameter, response and data queues. Command processing schedules the
-first response, and a later response can wait for an interrupt
-acknowledgement. A read yields a physical sector request when the drive
-is ready. The [track reader](../crates/obelisk-media/src/tracks.rs)
-supplies sector layout and track information. Data moves into the
-controller FIFO, while CD audio and [XA decoding](../crates/obelisk-core-psx/src/devices/cdrom/xa.rs)
-feed the sound path.
-
-The [DMA controller](../crates/obelisk-core-psx/src/devices/dma.rs) handles
-GPU lists, optical data, MDEC, SPU transfers and ordering-table clears.
-A channel's start bit alone cannot show whether its endpoint is ready.
-The board checks requests, transfer counts, device deadlines and the CPU
-turn between grants. A full GPU queue or empty decoder FIFO can postpone
-the next word. Completion and interrupt acknowledgement are distinct events.
-
-For movie playback the [MDEC](../crates/obelisk-core-psx/src/devices/mdec.rs)
-accepts compressed words through the same bounded input FIFO for CPU and
-DMA writes. Its transform and output packing feed a second FIFO for
-readback. A black movie can arise from a missing sector, a stalled DMA
-request, a decoder waiting for input or an incorrect display origin.
-Check those boundaries in order.
-
-### PS2 drive, SIF and IPU
-
-The [CDVD controller](../crates/obelisk-core-psx/src/ps2/cdvd.rs) keeps
-the normal and system command parameters separate. CD transfers can
-request 2,048, 2,328 or 2,340 bytes. A DVD transfer to IOP DMA channel 3
-uses a 2,064-byte frame with its 2,048-byte payload starting at byte 12.
-The current timing model approximates 24× CD and 4× DVD. It overlaps the
-next sector interval with DMA and holds an unread sector until consumed.
-Seek distance and spindle position are outside that model.
-
-A newly asserted drive interrupt reason latches IOP interrupt 2 once.
-Polling a still-asserted reason must not produce a second callback.
-The [SIF](../crates/obelisk-core-psx/src/ps2/sif.rs) carries register
-signals and FIFO traffic between the processors. Follow the source tag,
-payload length, receiving DMA and interrupt on each side before diagnosing
-a blocked guest RPC.
-
-The [EE DMAC](../crates/obelisk-core-psx/src/ps2/dmac.rs) tracks channel
-control, tag addresses, payload counts and return stacks. The scratchpad
-can hold the bus, and a circular transfer can wait for its producer at the
-end of a packet. A stopped chain can still own part of a payload. On
-restart the controller finishes those words and observes the saved tag's
-end or interrupt condition before fetching another tag.
-
-The [IPU](../crates/obelisk-core-psx/src/ps2/ipu.rs) receives compressed
-video on EE DMA channel 4 and emits data on channel 3. Its command state
-tracks the input FIFO, bit window, variable-length codes, quantization,
-inverse transform and color conversion. A decoder can wait mid-command
-for another transfer. A movie player can inspect `IPU_BP` to recover its
-position in the compressed stream. An incorrect bit count or premature
-chain advance can leave a game reading sectors while the visible movie
-stops.
-
-## Rendering and presentation
-
-The frontend and core agree on an output path at load. On non-iOS builds
-the hardware path requests [Vulkan](../crates/obelisk-core-psx/src/playstation_vulkan.rs).
-On iOS it negotiates the RetroPal Metal interface, trying queued submission
-(version 2) before synchronous rendering (version 1). The frontend supplies
-the destination and graphics context. PS2 can also negotiate XRGB8888
-software frames. A PS1 release session requires its hardware presenter.
-
-The [shader build](../crates/gpu-hal/shaders) uses shared sources for the
-two hardware backends. An accelerated presentation path can display a
-scene whose primitives were drawn mostly on the CPU. Profile the drawing,
-synchronization and presentation costs individually.
-
-### PS1 command order and feedback
-
-[GPU commands](../crates/obelisk-core-psx/src/devices/gpu.rs) arrive from
-the CPU or DMA. The command decoder tracks drawing area, offsets, texture
-page, palette, mask policy and blend mode. A surface can be used for a
-draw, then sampled as a texture and finally read back by DMA. Reordering
-any of these operations can change the guest.
-
-The [raster interface](../crates/gpu-hal/src/raster.rs) represents work
-as scanline spans with fixed-point color and texture increments. Fills,
-copies and draws share a 1,024 × 512 array of 16-bit VRAM words. Texture
-reads can use packed indices and a palette or direct color. Transparency,
-the source semi-transparency bit, dithering, destination mask checks and
-mask writes affect the final word. A transparent texel and a visible black
-texel can have different effects on a later draw.
-
-* [Independent draws](../crates/gpu-hal/src/raster/draw_list.rs) use
-  a conservative 16 × 16 tile map to exclude conflicting texture reads
-  and writes across workgroups.
-* [Ordered draws](../crates/gpu-hal/src/raster/ordered.rs) encode per-command
-  state, row links and completion data. VRAM, texture cache and palette
-  state can advance between primitives within the same dispatch.
-* [Readback tracking](../crates/gpu-hal/src/raster/readback.rs) records
-  affected ranges so a guest read observes required writes. The
-  [reference rasterizer](../crates/gpu-hal/src/raster/reference.rs)
-  supplies a comparison for tests.
-
-Display start, active range, depth and field parity determine the output
-window. A packed 24-bit display reads the same VRAM through a different
-byte layout. When investigating a misplaced or striped picture, first
-compare the guest VRAM words, then display origin, depth and field parity,
-and finally the filtered image.
-
-### PS2 packets, worker and GPU work
-
-[VIF0 and VIF1](../crates/obelisk-core-psx/src/ps2/vif.rs) unpack data,
-upload vector code and launch microprograms. A wait can suspend a transfer
-between words. VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
-The three input paths converge on one GS command stream.
-
-| GIF path | Producer | Ordering constraint |
-|---|---|---|
-| PATH1 | VU1 XGKICK | A second kick waits for the outstanding packet. VU1 can execute independent work while the first packet drains. |
-| PATH2 | VIF1 DIRECT | A pending transfer must honor packet ownership and VIF waits. |
-| PATH3 | GIF DMA | The 16-quadword FIFO can accept data while delivery is masked. Unmasking must preserve packet order. |
-
-The [GS](../crates/gpu-hal/src/gs/mod.rs) maps textures, color, depth,
-palettes and transfers into the same 4 MiB of memory. The
-[address calculation](../crates/gpu-hal/src/gs/swizzle.rs) returns a
-word, shift and mask for each pixel. A partial write must preserve
-neighboring bits, including writes that occurred earlier in the same
-pixel operation. The [software rasterizer](../crates/gpu-hal/src/gs/draw.rs)
-can reject hidden fragments before expensive sampling, reuse palette
-addresses and handle independent sprite blocks together. Sampling from
-the current destination or modifying the palette can require pixel order.
-
-For disc boot the [graphics worker](../crates/gpu-hal/src/gs/worker.rs)
-uses 64 reusable buffers of 2,048 packed commands. The register byte and
-64-bit payload occupy 1,152 KiB across those buffers. The producer submits
-full buffers while the worker draws. One thread owns the rasterizer at a
-time. Before a read, state capture, reset, scanout or GPU submission, the
-producer waits for ownership and completes any final partial buffer.
-The serial path uses the same register and image operations.
-
-SIGNAL, FINISH and LABEL have EE-visible effects at submission. The
-interrupt controller latches an edge on the combined GS interrupt line.
-Acknowledging INTC while the GS source remains asserted cannot create a
-second edge. Keeping this logic on the emulation thread avoids making
-guest interrupt timing depend on host worker scheduling.
-
-The [compute batch](../crates/gpu-hal/src/gs/batch.rs) can defer up to
-1,024 eligible draws on one surface. The presenter transfers changed
-8 KiB pages, [bins](../crates/gpu-hal/shaders/ps2_gs_bin.comp) primitives
-into 16 × 16 tiles, [draws](../crates/gpu-hal/shaders/ps2_gs_draw.comp)
-in submission order and [scans out](../crates/gpu-hal/shaders/ps2_gs_scanout.comp)
-the display window.
-
-Eligible work includes flat points, triangles and sprites on supported
-24-bit and 32-bit targets, and selected PSMCT32 sprite copies and scales.
-Address bounds include neighbors with nonzero filter weights. A possible
-read/write overlap, incompatible draw, guest read, transfer, full batch
-or state save can force the CPU to replay pending work. This preserves a
-recoverable CPU image across context loss. Restoring a state invalidates
-the host copy. General textured geometry, depth writes, lines, transfers
-and varying vertex colors still rely heavily on CPU rendering.
-
-## Audio from guest to frontend
-
-Both systems mix signed 16-bit stereo samples. The [voice engine](../crates/audio-spu/src/voice.rs)
-combines block decoding, pitch, interpolation and envelope progression.
-Samples have to be generated in guest order even when a voice is muted
-or a game holds the same video image. A DMA reader can observe capture
-memory independently of what reaches the speakers.
-
-### PS1 SPU
-
-The [SPU](../crates/audio-spu/src/lib.rs) has 24 voices and 512 KiB of
-sound RAM. Key-on and key-off alter voice and ADSR state. Voice gains,
-noise, pitch modulation and ADPCM block flags affect subsequent samples.
-CD audio enters through separate volume and routing controls. An enabled
-send contributes to the reverb input. The return is mixed before the
-master gains. The capture rings can contain CD and voice samples even
-when a final mix sounds quiet.
-
-The [reverb engine](../crates/audio-spu/src/reverb.rs) operates on a
-work area in sound RAM. It filters the input, alternates channels,
-computes same-side and cross-channel reflections, combines delayed taps
-and applies two all-pass stages. It tracks read and write positions,
-wraparound and filter history. Those values matter when resuming a state
-in the middle of a decaying sound.
-
-### PS2 SPU2
-
-[SPU2](../crates/audio-spu/src/spu2.rs) runs two 24-voice cores sharing
-2 MiB of sound RAM. Voice and master sweeps advance at the sample clock.
-Each core has 512-sample rings for selected voices and the dry and wet
-voice sums. Core 0 also captures its output. AutoDMA feeds streaming
-audio through IOP DMA channels 4 and 7. A full buffer can delay the next
-write. Disabling the stream discards its queued input for that core.
-
-The dry path carries the direct sound. The wet path feeds the delay
-network. MMIX routes voice sums, AutoDMA and external inputs separately
-to each. Core 1 can receive the output of Core 0. Each effect has its
-own start and end registers, cursor, filter history and signed return
-gains. A delay-memory access can match either core's interrupt address.
-The return joins the direct signal before master volume. Old states
-without these histories initialize them empty.
-
-The SPU2 implementation shares fixed-point processing with the PS1
-effect, using PS2 register offsets, memory bounds and sample clock.
-Exact coefficient response, rounding and interrupt timing still need
-hardware comparison. For the register layout and routing, see the
-[SPU2 Overview, pp. 33–37, 51, 59–60 and 64](https://github.com/ninjadynamics/PS2Docs/blob/main/SPU2_Overview_Manual.pdf#page=33)
-and the [PS2SDK register definitions](https://akuhak.github.io/ps2sdk-doxy/iop/spu2regs_8h.html).
-
-### Verify timing and continuity
-
-At 48 kHz a 50 Hz PS2 field delivers 960 stereo frames. NTSC averages
-800.8, so 800 and 801 are both normal. Over 600 NTSC fields expect
-480,480 frames. At 44.1 kHz PS1 uses the latched field duration and carries
-the fraction onward. A frontend that requests exactly the same number of
-samples every video callback can accumulate a timing error.
-
-Check the PCM before playback for zero runs, channel differences, clipping,
-large steps at field boundaries and changes after a state restore. Then
-measure the frontend. The core prefers a batch callback and does not
-retry a partially accepted batch. A frontend should queue the complete
-batch, resample for its output device if needed and monitor underruns.
-Correct sample counts at half speed still supply only half the audio
-required per wall-clock second.
-
-## Controllers and memory-card transfers
-
-The [PS1 SIO0 model](../crates/obelisk-core-psx/src/devices/sio.rs)
-advances serial shifting, receive bytes, acknowledgement and interrupt
-timing. A transaction selects a pad or a card. The card protocol tracks
-sector number, payload, checksum and command progress. A readable save
-RAM pointer alone cannot confirm that a game completed a card exchange.
-
-The [PS2 SIO2 model](../crates/obelisk-core-psx/src/ps2/sio2.rs) uses
-descriptors to delimit exchanges. IOP DMA channel 11 ignores bytes past
-the descriptor's transmit length. Channel 12 pads the reply to the
-programmed block size. Preserving data already queued at START is essential
-for card detection. Polling a missing second pad must leave the first
-port usable. The model includes pressure setup and limited card
-authentication replies. Full authentication behavior remains incomplete.
-
 ## Headless firmware tests
 
 Use these commands from the repository root after [preparing dependencies](#prepare-for-offline-work).
@@ -926,14 +985,20 @@ disabled. The subshell confines the variables to this comparison.
   "$probe" "$ps2_rom" "$disc" 1240 - '1202:4000,1210:0000' 2>"$work/worker.log"
   OBELISK_PS2_SERIAL=1 "$probe" "$ps2_rom" "$disc" 1240 - \
     '1202:4000,1210:0000' 2>"$work/serial.log"
-  grep '^field=' "$work/worker.log" >"$work/worker.fields"
-  grep '^field=' "$work/serial.log" >"$work/serial.fields"
-  diff -u "$work/worker.fields" "$work/serial.fields"
+  python3 -I tests/bench-suite/compare_ps2.py "$work/worker.log" "$work/serial.log" --fields 40
 )
 ```
 
-Verify both files have 40 records. A matching comparison produces no diff.
-At checkpoint `1d8749a` the example produced 39 picture changes and
+The [comparator](../tests/bench-suite/compare_ps2.py) requires 40 consecutive
+field records on each side. It checks field index, rate, pixel and sample
+counts, both fingerprints and any recorded SIO2 pad polls in order. Zero
+recorded polls means there is no pad evidence in the logs. Pass
+`--states "$work/a.state" "$work/b.state"` to check two raw saves byte for
+byte as well. A divergent register can take many more fields to affect
+a picture. A mismatch exits with status 1 and reports the first different
+event or state offset.
+
+The tested example produced 39 picture changes and
 32,032 stereo frames on each path, including 30,657 nonzero pairs.
 For an input check, keep the same renderer and compare the action against
 `0:0` with no stick movement. The first different picture is a measure of
@@ -945,6 +1010,26 @@ second pass. Extend promising changes through 500 PAL or 600 NTSC fields,
 including transitions and sound. Save a second boundary to check machine
 state. To save immediately before field 1,240, run through 1,241 and
 exclude the extra field from the timing comparison.
+
+### Compare release binaries
+
+After the logs and saves agree, use [bench_ps2.py](../tests/bench-suite/bench_ps2.py)
+to run one checkpoint with two builds. Preserve the two
+`ps2_bringup` executables under distinct paths. The first pair runs
+baseline then candidate and the second reverses the order.
+
+```sh
+python3 -I tests/bench-suite/bench_ps2.py "$baseline" "$candidate" \
+  "$ps2_rom" "$disc" "$work/start.state" --start 1200 --fields 40 \
+  --buttons '1202:4000,1210:0000' --pairs 2 --require-sound
+```
+
+The runner clears inherited `OBELISK_PS2_` switches and prints CSV only
+after the runs agree on scanout changes, aggregate fingerprints, audio
+counts and peak. Omit `--require-sound` for an intentionally silent test.
+Use `--sticks`, `--pad2` and `--sticks2` for the other absolute input
+events. The measured range excludes the extra field used when saving.
+Keep individual passes to detect thermal drift or a slow outlier.
 
 ### Read the numbers
 
@@ -973,6 +1058,41 @@ builds leave it off. Use `reference,ps2-debug` for the example above.
 Many switches check whether a variable exists. **Unset** the variable to
 disable it. Setting it to `0` can leave the trace enabled. Bus traces can
 grow rapidly and include private guest data.
+
+### Attribute field costs
+
+Build the [headless example](../crates/obelisk-core-psx/examples/ps2_bringup.rs)
+with `ps2-metrics` for a separate profiling pass. It includes `ps2-debug`.
+With the variables from the [PS2 procedure](#ps2-procedure), use the same
+start boundary, buttons and exclusive end.
+
+```sh
+cargo build --release --locked --offline -p obelisk-core-psx \
+  --features reference,ps2-metrics --example ps2_bringup
+OBELISK_PS2_LOAD="1200:$work/start.state" OBELISK_PS2_BENCH=1 \
+  "$probe" "$ps2_rom" "$disc" 1240 - '1202:4000,1210:0000' 2>"$work/cost.log"
+grep '^render=' "$work/cost.log"
+```
+
+Each `metrics field=` line includes elapsed microseconds and the counters
+for that field. Reading them drains the counters. The final `render=`
+lines give nearest-rank percentiles for each populated group. Active means
+at least one GS draw. An idle field can still execute guest code, upload
+data and mix audio. The frontend trace uses 120-field windows and reports
+`idle_active_n_p50_p95_p99_us` in idle then active order.
+
+| Counters | Interpretation |
+|---|---|
+| `grants` | Scheduler turns by EE grant size, at most 2, 3–8, 9–32 and over 32 ticks |
+| `probes`, `hits`, `wait_ticks` | Loop detection attempts, grants with a skip and EE ticks advanced. One proof can serve multiple grants. |
+| `vu`, `stalls` | VU0 and VU1 cycles and time blocked on graphics kicks in guest cycles |
+| `dma`, `grouped` | Service counts by channel and the subset served in groups. Do not add the arrays. |
+| `unpack` | Scalar and bulk VIF input words, each 32 bits |
+| `iop_bursts`, `deferred`, `mix_blocks`, `macroblocks` | IOP dispatches, deferred ticks, SPU2 batches and IPU macroblocks |
+| `gs` | Draw and transfer counts plus host queue, worker and drain time. Queued draws can be replayed in software. |
+
+Worker execution overlaps the board. Summing both times double counts
+that overlap. Rebuild without `ps2-metrics` for throughput comparisons.
 
 ### Input, snapshots and comparisons
 
@@ -1027,11 +1147,9 @@ transfers.
 
 ## Compatibility and measurements
 
-The following results describe **checkpoint `1d8749a` on 21 December
-2026**. The host suite passed in all five C probe runs. The measured PS2
-scenes were playable enough to test input, pictures and PCM. None reached
-its native field rate. Full-game completion, stable speaker playback and
-sustained mobile performance remain unverified.
+See the [PS2 performance report](results.md) for the baseline, validation
+scope, measurements and remaining work. The following PS1 examples describe
+the public conformance suite recorded at `1d8749a`.
 
 ### PS1 evidence
 
@@ -1051,96 +1169,6 @@ programs. These are repeatable without a retail game.
 These counts describe correctness tests. The suite did not time a PS1
 retail set for this checkpoint. A game-specific performance claim needs
 a named scene, reproducible inputs and a measured host interval.
-
-### PS2 retail scenes
-
-The boot comparison started from reset with region-matched firmware,
-an analog first controller and a formatted slot 1 card. Tenchu Versus used
-two controllers. The field numbers below identify local checkpoints.
-Different settings, input sequences and revisions can shift them.
-
-| Disc revision | ROM0 | Interaction confirmed in the tested route | Limits or useful observations |
-|---|---|---|---|
-| Dragon Ball Z Budokai Tenkaichi 3, US | North America 1.60 | Dragon History reached the first battle. Square kicked and Start paused. | Parts of character geometry can disappear during attacks. |
-| Naruto Shippuden Ultimate Ninja 5, Europe | Europe 1.60 | Language choice, village dialogue and jumping after the tutorial | The village road, buildings and shadows depend on preserving packed VU register values. |
-| Robot Wars Arenas of Destruction, UK | Europe 1.60 | Saved a player, entered the arena, drove and paused | Attract video streams from CD. This gameplay mix is nearly mono. |
-| Grand Theft Auto Vice City, Europe 3.00 | Europe 2.00 | Reached the street tutorial, entered a car with Triangle and drove with Cross | Opening transitions can be black while the drive continues reading. |
-| Grand Theft Auto San Andreas, Europe 2.01 | Europe 2.00 | Reached Jefferson, jumped with Square and opened the map with Start | A prior street window was silent. The selected gameplay window has audio. |
-| The Simpsons Hit & Run, US | North America 1.60 | Yard tutorial, movement and jumping against an idle comparison | The legal screen and gameplay both run slowly. |
-| Tenchu Wrath of Heaven, Europe | Europe 1.60 | Each controller moved its own player in a split-screen Village match | Story mode still stalled in the forest. Versus is the measured route. |
-| Fullmetal Alchemist 3, English v1.1 co-op story variant | Japan 1.00 | Opening movie, movement tutorial, running and jumping | This replay exercises the new reverb return. An earlier tutorial segment was silent. |
-
-### PS2 host timing
-
-The Apple M4 Pro ran one title at a time with the release headless probe,
-graphics worker and software scanout. Each script changed direction and
-repeated an action over 500 PAL fields or 600 NTSC fields. These are single
-long runs of about ten **guest** seconds apiece. The wall-clock duration
-was longer. The figures include stereo mixing and exclude the frontend.
-
-| Scene | Guest Hz | Fields/s | p95 ms | Late fields | Unique pictures | Distinct pictures/s |
-|---|---:|---:|---:|---:|---:|---:|
-| Dragon Ball Z | 59.94 | 20.98 | 122.49 | 300 / 600 | 300 | 10.49 |
-| Naruto | 50 | 22.80 | 93.68 | 250 / 500 | 251 | 11.45 |
-| Robot Wars | 50 | 11.08 | 96.72 | 500 / 500 | 500 | 11.08 |
-| Vice City | 50 | 15.90 | 84.41 | 495 / 500 | 499 | 15.87 |
-| San Andreas | 50 | 19.96 | 103.21 | 309 / 500 | 251 | 10.02 |
-| The Simpsons | 59.94 | 9.42 | 120.06 | 600 / 600 | 536 | 8.42 |
-| Tenchu | 50 | 25.53 | 43.35 | 500 / 500 | 500 | 25.53 |
-| Fullmetal Alchemist 3 | 59.94 | 21.93 | 78.74 | 600 / 600 | 301 | 11.00 |
-
-Of 4,300 fields, 3,554 missed the native deadline. Dragon Ball Z shows
-why the median alone can mislead. Its median was 5.27 ms, but half the
-fields exceeded 16.68 ms and the 95th percentile was 122.49 ms.
-
-### Input and Android emulator comparison
-
-The first two numeric columns describe the guest script and the first
-picture that differed from a separate idle run. The last two columns
-show a **different experiment** on a local Android 16 ARM64 emulator
-with two virtual CPUs and 16 KiB pages. Four runs of 40 fields per game
-used worker, serial, serial, worker order. The rates are the means of
-each pair. The emulator ran a headless binary with software scanout.
-These rates do not predict phone throughput or display latency.
-
-| Scene | Start field | Guest fields to picture change | Serial fields/s | Worker fields/s |
-|---|---:|---:|---:|---:|
-| Dragon Ball Z | 10350 | 12 | 14.13 | 22.36 |
-| Naruto | 13350 | 5 | 15.32 | 20.65 |
-| Robot Wars | 9600 | 4 | 7.39 | 10.27 |
-| Vice City | 6450 | 2 | 13.48 | 17.17 |
-| San Andreas | 6000 | 9 | 14.20 | 22.91 |
-| The Simpsons | 6960 | 2 | 5.21 | 6.29 |
-| Tenchu | 4200 | 4 | 13.95 | 22.61 |
-| Fullmetal Alchemist 3 | 7200 | 5 | 15.29 | 18.87 |
-
-All 32 runs matched the expected picture and audio fingerprints. The
-worker had the higher mean in all eight scenes. The Simpsons ran first
-and its two worker results ranged from 4.00 to 8.59 fields/s. Treat its
-speed difference as inconclusive until repeated after warmup.
-
-### What the checkpoint verified
-
-* **Boot continuity.** Across 64,110 fields, all 43 checkpoint pictures
-  matched the preceding build. After accounting for the new effect state,
-  18 machine states matched byte for byte, 24 differed only inside the
-  previously traced BIOS reverb buffer and one Fullmetal Alchemist 3
-  checkpoint differed in Core 0 capture, effect memory and PCM. A later
-  game can overwrite only part of the BIOS buffer.
-* **Picture and audio.** All 4,300 field pictures and stereo frame counts
-  matched the prior build. The runs generated 3,841,440 stereo frames,
-  3,841,212 with a nonzero sample. The seven other games retained their
-  audio fingerprints. Fullmetal Alchemist 3 changed audio on 598 of 600
-  fields as the wet return entered the mix. Its new peak was 23,180.
-* **Graphics.** A separate Metal comparison matched 91,041,280 software
-  pixels and all 4 MiB of GS memory per field across 320 fields. Forty
-  fields contained deferred draws. The remaining fields still exercise
-  presentation, with limited evidence about compute drawing.
-* **Frontend callbacks.** A local Libretro harness replayed 80 fields per
-  game with batch audio and then with individual stereo callbacks after
-  restore. Across 1,280 fields and 1,152,384 stereo frames it checked
-  input polling, pixels, PCM, AV rates and matching end states. This
-  exercises delivery to the callback. It does not measure speaker output.
 
 ## Change and review a hardware path
 

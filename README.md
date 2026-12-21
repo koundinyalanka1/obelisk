@@ -34,8 +34,9 @@ The [combined PS1 and PS2 handbook](docs/README.md) covers
 [saves](docs/README.md#save-progress-and-restore-states),
 [the two machines](docs/README.md#one-field-through-the-core),
 [building and testing](docs/README.md#build-the-core),
-[replay measurements](docs/README.md#measure-a-gameplay-replay)
-and [current results](docs/README.md#compatibility-and-measurements).
+[replay measurements](docs/README.md#measure-a-gameplay-replay),
+[compatibility](docs/README.md#compatibility-and-measurements)
+and [PS2 optimization results](docs/results.md).
 
 Run `./scripts/build.sh check` for the host verification suite. It uses
 generated programs, synthetic media and public test vectors. Keep private
