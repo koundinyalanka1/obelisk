@@ -315,6 +315,32 @@ impl Cpu {
             && bus.instruction(top + 4) == Some(0)
     }
 
+    /// The PS2 scheduler encounters both halves of the BIOS idle loop
+    /// in consecutive tiny slices. Recheck both instructions in live IOP
+    /// RAM before advancing. Other callers require single-fetch semantics.
+    #[inline]
+    pub fn run_iop(&mut self, bus: &mut impl PlainMemory, budget: u32) -> u32 {
+        if budget >= 2 && self.idle_jump(bus) {
+            // J self / NOP alternates the same two PCs. Commit any
+            // preceding delayed load and reconstruct the exact slot
+            // metadata needed by an interrupt on the next grant.
+            let top = self.pc.min(self.next_pc);
+            let slot = (self.pc == top) == (budget & 1 == 1);
+            if self.pending.reg != 0 {
+                self.regs[usize::from(self.pending.reg)] = self.pending.value;
+            }
+            self.pending = Load::default();
+            self.pc = top + 4 * u32::from(slot);
+            self.next_pc = top + 4 * u32::from(!slot);
+            self.delay_slot = slot.then_some(DelaySlot {
+                branch_pc: top,
+                taken: true,
+            });
+            return budget;
+        }
+        self.run_plain(bus, budget)
+    }
+
     /// Return elapsed ticks (including waits) before the board's next event.
     /// Fetch each word from live memory, including after a guest store. Leave
     /// traps, MMIO and coprocessor instructions at their original PC so that

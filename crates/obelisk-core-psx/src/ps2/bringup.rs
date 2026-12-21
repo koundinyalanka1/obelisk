@@ -133,6 +133,10 @@ impl<F: ReadAt> Probe<F> {
         self.guest.gs().enable_compute();
     }
 
+    #[cfg(feature = "ps2-metrics")]
+    pub fn take_metrics(&mut self) -> super::FieldMetrics {
+        self.guest.take_metrics()
+    }
     /// Includes software scanout. Caller reuses both buffers across fields.
     pub fn measure_field(
         &mut self,

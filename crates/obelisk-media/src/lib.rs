@@ -113,6 +113,17 @@ enum Format<F: ReadAt> {
     Chd(Box<chd_image::ChdDisc<F>>),
 }
 
+impl<F: ReadAt> Disc<F> {
+    /// Guest controller read. Keep speculative DVD reads out of the
+    /// filesystem parser, which may run before a session is published.
+    pub fn stream_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
+        match &mut self.0 {
+            Format::Track(t) if t.dvd => t.stream_dvd(lba, dst),
+            _ => self.read_user_sector(lba, dst),
+        }
+    }
+}
+
 impl<F: ReadAt> SectorReader for Disc<F> {
     fn sector_count(&self) -> u32 {
         match &self.0 {

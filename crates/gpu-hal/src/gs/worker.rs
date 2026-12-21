@@ -51,7 +51,13 @@ impl Shared {
             let mut commands = q.draws.pop_front().unwrap();
             let mut raster = q.raster.take().unwrap();
             drop(q);
+            #[cfg(feature = "ps2-metrics")]
+            let start = std::time::Instant::now();
             raster.execute(&mut commands);
+            #[cfg(feature = "ps2-metrics")]
+            {
+                raster.activity.worker_ns += start.elapsed().as_nanos() as u64;
+            }
             q = self.queue.lock().unwrap();
             q.raster = Some(raster);
             q.free.push(commands);
@@ -88,6 +94,10 @@ impl Raster {
     #[inline]
     fn command(&mut self, id: u8, v: u64) {
         if id == IMAGE {
+            #[cfg(feature = "ps2-metrics")]
+            {
+                self.activity.upload_words += 1;
+            }
             self.upload(v);
         } else {
             self.reg(usize::from(id), v);
@@ -160,7 +170,13 @@ impl Reference {
             worker.pending.push(Command { id, value });
             if worker.pending.len() == WORDS {
                 // Wait for a recycled buffer only when the worker falls behind.
+                #[cfg(feature = "ps2-metrics")]
+                let start = std::time::Instant::now();
                 let mut q = worker.shared.wait_for_buffers(1);
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.wait_ns[0] += start.elapsed().as_nanos() as u64;
+                }
                 if self.raster.is_some() {
                     debug_assert!(q.raster.is_none());
                     q.raster = self.raster.take();
@@ -178,11 +194,23 @@ impl Reference {
     pub(super) fn finish(&mut self) {
         if let Some(worker) = &mut self.worker {
             if self.raster.is_none() {
+                #[cfg(feature = "ps2-metrics")]
+                let start = std::time::Instant::now();
                 let mut q = worker.shared.wait_for_buffers(BUFFERS - 1);
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.wait_ns[1] += start.elapsed().as_nanos() as u64;
+                }
                 self.raster = q.raster.take();
             }
             // Short lists and the final partial block need no round trip.
+            #[cfg(feature = "ps2-metrics")]
+            let start = std::time::Instant::now();
             self.raster.as_mut().unwrap().execute(&mut worker.pending);
+            #[cfg(feature = "ps2-metrics")]
+            {
+                self.raster.as_mut().unwrap().activity.tail_ns += start.elapsed().as_nanos() as u64;
+            }
         }
     }
 }

@@ -34,6 +34,11 @@ pub trait EeBus {
     fn merge_window(&self) -> u32 {
         u32::MAX
     }
+    /// The next word is another local transfer whose retirement will
+    /// check the same window. Never extend through a page or delay slot.
+    fn adjacent_local(&self, _address: u32) -> bool {
+        false
+    }
     /// Side-effect-free LW from a location whose value cannot change until
     /// the next scheduler deadline. Read-to-clear registers and FIFOs must
     /// return None, even if their current value happens to be zero.
@@ -45,6 +50,11 @@ pub trait EeBus {
     /// must not acknowledge a device or advance a FIFO.
     fn burst_word(&self, _address: u32) -> Option<u32> {
         None
+    }
+    /// Side-effect-free register sample for a proven repeating loop.
+    /// A status poll need not be safe for general burst execution.
+    fn wait_word(&self, address: u32) -> Option<u32> {
+        self.burst_word(address)
     }
     fn yield_requested(&self) -> bool {
         false
@@ -788,7 +798,12 @@ impl Cpu {
                     sample = None;
                     self.advance_pc();
                     elapsed += 1;
-                    if budget > window {
+                    if budget > window
+                        && (elapsed >= window
+                            || self.pc != pc.wrapping_add(4)
+                            || a & 4095 > 4088
+                            || !bus.adjacent_local(a + 4))
+                    {
                         break;
                     }
                     continue;
@@ -809,7 +824,12 @@ impl Cpu {
                     }
                     self.advance_pc();
                     elapsed += 1;
-                    if budget > window {
+                    if budget > window
+                        && (elapsed >= window
+                            || self.pc != pc.wrapping_add(4)
+                            || a & 4095 > 4088
+                            || !bus.adjacent_local(a + 4))
+                    {
                         break;
                     }
                     continue;

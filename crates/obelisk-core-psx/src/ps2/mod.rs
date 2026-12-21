@@ -22,6 +22,28 @@ mod iop_bus;
 mod ipu;
 #[cfg(feature = "ps2-debug")]
 mod profile;
+#[cfg(feature = "ps2-metrics")]
+/// Non-architectural field counters. Collect after display or software scanout.
+#[derive(Debug, Default)]
+pub struct FieldMetrics {
+    pub grants: [u64; 4],
+    pub scalar: u64,
+    pub exceptions: u64,
+    pub wait_ticks: u64,
+    pub probes: u64,
+    pub hits: u64,
+    pub vu: [u64; 2],
+    pub stalls: u64,
+    pub dma: [u64; 10],
+    pub grouped: [u64; 10],
+    pub unpack: [u64; 2],
+    pub iop_bursts: u64,
+    pub deferred: u64,
+    pub mix_blocks: u64,
+    pub macroblocks: u64,
+    pub gs: gpu_hal::gs::Activity,
+}
+
 mod scheduler;
 mod sif;
 mod sio2;
@@ -100,7 +122,7 @@ pub(crate) struct Machine {
     profile: Option<Box<profile::Profile>>,
 }
 
-// Host-only source guard for a burst of up to four DMA quadwords.
+// Host-only source guard. stream_bytes spans the verified source, including partial grants.
 #[derive(Clone, Copy)]
 enum DmaStream {
     Path3(u32),
@@ -114,12 +136,17 @@ struct Board {
     gs: Reference,
     vu0: Box<Vu0>,
     vu1: Box<Vu1>,
+    vu0_cache: Box<cpu_r5900::vu::AccessCache>,
     vu1_cache: Box<cpu_r5900::vu::AccessCache>,
     kick: Option<u16>,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
+    #[cfg(feature = "ps2-metrics")]
+    metrics: FieldMetrics,
     dma_writes: u64,
     stream: Option<DmaStream>,
+    stream_bytes: u32,
     iop_window: u32,
+    group_local: bool,
     // Verified VU1 cycles while every DMA channel is blocked.
     local_vu: u32,
     dmac: dmac::Dmac,
@@ -223,6 +250,24 @@ impl From<u8> for Medium {
 }
 
 impl Machine {
+    #[cfg(feature = "ps2-metrics")]
+    pub fn take_metrics(&mut self) -> FieldMetrics {
+        let b = &mut self.board;
+        let mut result = std::mem::take(&mut b.metrics);
+        result.gs = b.gs.take_activity();
+        result.mix_blocks = std::mem::take(&mut b.iop.mix_blocks);
+        result.macroblocks = std::mem::take(&mut b.ipu.macroblocks);
+        for v in &mut b.vif {
+            for (total, n) in result
+                .unpack
+                .iter_mut()
+                .zip(std::mem::take(&mut v.unpack_counts))
+            {
+                *total += n;
+            }
+        }
+        result
+    }
     pub fn load_elf(image: ElfImage) -> Option<Box<Self>> {
         let mut m = Self::new(None, Medium::EMPTY)?;
         m.identity = emu_common::sha1(&image.bytes);
@@ -254,11 +299,16 @@ impl Machine {
             gs: Reference::new()?,
             vu0: Box::default(),
             vu1: Box::default(),
+            vu0_cache: Box::default(),
             vu1_cache: Box::default(),
             kick: None,
+            #[cfg(feature = "ps2-metrics")]
+            metrics: Default::default(),
             dma_writes: 0,
             stream: None,
+            stream_bytes: 64,
             iop_window: 8,
+            group_local: false,
             local_vu: 0,
             dmac: Default::default(),
             gif: Default::default(),

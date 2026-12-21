@@ -1,6 +1,6 @@
 use super::{Raster, Surface, Vertex, channel, channels, expand};
 
-fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
+pub(super) fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
     (b.x - a.x) as i64 * (y - a.y) as i64 - (b.y - a.y) as i64 * (x - a.x) as i64
 }
 // Intersect a horizontal span with all three half planes using the
@@ -276,6 +276,10 @@ impl Raster {
                 self.count = 2
             }
             _ => self.count = 0,
+        }
+        #[cfg(feature = "ps2-metrics")]
+        if kick {
+            self.activity.draws += 1;
         }
         if kick && self.defer(kind, [a, b, c]) {
             return;

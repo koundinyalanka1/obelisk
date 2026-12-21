@@ -6,6 +6,8 @@ use gpu_hal::gs::Reference;
 
 #[derive(Default)]
 pub(super) struct Vif {
+    #[cfg(feature = "ps2-metrics")]
+    pub unpack_counts: [u64; 2],
     pub regs: [u32; 24],
     code: u32,
     left: u32,
@@ -63,9 +65,9 @@ impl Vif {
 
     // The packet continues after this quadword, so no new command,
     // interrupt or launch can occur between its four words.
-    pub fn payload(
+    pub fn payload<const C: usize, const D: usize>(
         &mut self,
-        v: &mut cpu_r5900::Vu1,
+        v: &mut VuCore<C, D>,
         gif: &mut Gif,
         gs: &mut Reference,
         data: u128,
@@ -79,12 +81,106 @@ impl Vif {
                 self.micro_word(&mut v.code, (data >> (i * 32)) as u32);
             }
             self.left -= 4;
-        } else {
+        } else if !self.unpack_packet(v, data) {
             for i in 0..4 {
                 self.unpack(v, (data >> (i * 32)) as u32);
             }
         }
         self.regs[6] = self.left & 255;
+    }
+
+    // Consume a complete interior quadword, retaining the exact bit
+    // residue. No row update, fill, mask, IRQ or command boundary may
+    // occur here. CL > WL still advances the destination across gaps.
+    fn unpack_packet<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        data: u128,
+    ) -> bool {
+        let op = self.code >> 24;
+        if op & 16 != 0 || self.regs[5] & 3 != 0 {
+            return false;
+        }
+        let (cl, wl) = self.cycle_lengths();
+        let (_, _, need) = self.unpack_shape();
+        if self.bits >= need || !matches!(op & 15, 4 | 5 | 8 | 12..=15) {
+            return false;
+        }
+        let unsigned = self.code & 0x4000 != 0;
+        let mut used = 0;
+        while 128 - used + self.bits >= need {
+            let f = self.packed | ((data >> used) << self.bits);
+            used += need - self.bits;
+            self.packed = 0;
+            self.bits = 0;
+            let xy = f as u64;
+            let bytes = match op & 15 {
+                12 => f.to_le_bytes(),
+                8 => ((f & (u128::MAX >> 32)) | (f << 96)).to_le_bytes(),
+                4 => (u128::from(xy) | u128::from(xy) << 64).to_le_bytes(),
+                kind => {
+                    let lanes: [u32; 4] = match kind {
+                        5 | 13 => {
+                            let word = if kind == 5 {
+                                (xy as u32 as u64) * 0x100000001
+                            } else {
+                                xy
+                            };
+                            let half = [
+                                word as u16,
+                                (word >> 16) as u16,
+                                (word >> 32) as u16,
+                                (word >> 48) as u16,
+                            ];
+                            if unsigned {
+                                half.map(u32::from)
+                            } else {
+                                half.map(|x| x as i16 as u32)
+                            }
+                        }
+                        14 => {
+                            let bytes = (xy as u32).to_le_bytes();
+                            if unsigned {
+                                bytes.map(u32::from)
+                            } else {
+                                bytes.map(|x| x as i8 as u32)
+                            }
+                        }
+                        _ => [
+                            (xy as u32 & 31) << 3,
+                            (xy as u32 >> 5 & 31) << 3,
+                            (xy as u32 >> 10 & 31) << 3,
+                            (xy as u32 >> 15 & 1) << 7,
+                        ],
+                    };
+                    let mut bytes = [0; 16];
+                    for (dst, lane) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
+                        *dst = lane.to_le_bytes();
+                    }
+                    bytes
+                }
+            };
+            let at = self.addr * 16 % D;
+            v.data[at..at + 16].copy_from_slice(&bytes);
+            self.advance_unpack(cl, wl);
+        }
+        self.bits = 128 - used;
+        self.packed = data.checked_shr(used as u32).unwrap_or(0);
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.unpack_counts[1] += 4;
+        }
+        true
+    }
+
+    fn advance_unpack(&mut self, cl: usize, wl: usize) {
+        self.left -= 1;
+        self.addr += 1;
+        self.cycle += 1;
+        if self.cycle == wl {
+            self.cycle = 0;
+            self.addr += cl.saturating_sub(wl)
+        }
     }
 
     // A DIRECT packet can straddle DMA quadwords. Inspect packed
@@ -250,6 +346,10 @@ impl Vif {
         }
     }
     fn unpack<const C: usize, const D: usize>(&mut self, v: &mut VuCore<C, D>, word: u32) {
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.unpack_counts[0] += 1;
+        }
         let op = self.code >> 24;
         let (n, size, need) = self.unpack_shape();
         let (cl, wl) = self.cycle_lengths();
@@ -304,13 +404,7 @@ impl Vif {
                 self.packed = self.packed.checked_shr(need as u32).unwrap_or(0);
                 self.bits -= need
             }
-            self.left -= 1;
-            self.addr += 1;
-            self.cycle += 1;
-            if self.cycle == wl {
-                self.cycle = 0;
-                self.addr += cl.saturating_sub(wl)
-            }
+            self.advance_unpack(cl, wl);
         }
         if self.left == 0 {
             self.packed = 0;
@@ -376,46 +470,48 @@ fn payload_grants_match_single_words_through_partial_packets() {
     // V3 data may be split across quadwords. Exercise all widths,
     // masking, row updates, strided writes and wrapping MPG uploads.
     for op in (0x60..=0x7f).chain([0x4a]) {
-        for prefix in 0..4 {
-            let mut a = Vif::default();
-            let mut b = Vif::default();
-            let mut va = cpu_r5900::Vu1::default();
-            let mut vb = cpu_r5900::Vu1::default();
-            for (v, vu) in [(&mut a, &mut va), (&mut b, &mut vb)] {
-                v.regs[4] = 0x0203;
-                v.regs[5] = 2;
-                v.regs[7] = 0xe41b00e4;
-                v.word(vu, &mut gif, &mut gs, op << 24 | 0x808007ff);
-                for i in 0..prefix {
-                    v.word(vu, &mut gif, &mut gs, 0xabcdef00 + i);
+        for (mode, flag) in [(2, 0), (0, 0), (0, 0x4000)] {
+            for prefix in 0..4 {
+                let mut a = Vif::default();
+                let mut b = Vif::default();
+                let mut va = cpu_r5900::Vu1::default();
+                let mut vb = cpu_r5900::Vu1::default();
+                for (v, vu) in [(&mut a, &mut va), (&mut b, &mut vb)] {
+                    v.regs[4] = 0x0203;
+                    v.regs[5] = mode;
+                    v.regs[7] = 0xe41b00e4;
+                    v.word(vu, &mut gif, &mut gs, op << 24 | 0x808007ff | flag);
+                    for i in 0..prefix {
+                        v.word(vu, &mut gif, &mut gs, 0xabcdef00 + i);
+                    }
                 }
-            }
-            let n = a.payload_grants();
-            assert!(n > 0);
-            for i in 0..n {
-                let word = 0x7f33cc55_39ca80f5_11223344_d098bcefu128 + u128::from(i);
-                a.payload(&mut va, &mut gif, &mut gs, word);
-                for j in 0..4 {
-                    b.word(&mut vb, &mut gif, &mut gs, (word >> (j * 32)) as u32);
+                let n = a.payload_grants();
+                assert!(n > 0);
+                for i in 0..n {
+                    let word = 0x7f33cc55_39ca80f5_11223344_d098bcefu128 + u128::from(i);
+                    a.payload(&mut va, &mut gif, &mut gs, word);
+                    for j in 0..4 {
+                        b.word(&mut vb, &mut gif, &mut gs, (word >> (j * 32)) as u32);
+                    }
+                    assert_eq!(a.payload_grants(), n - i - 1);
+                    assert!(!b.irq);
                 }
-                assert_eq!(a.payload_grants(), n - i - 1);
-                assert!(!b.irq);
-            }
-            let snapshot = |v: &mut Vif| {
-                let mut bytes = [0; 256];
-                v.state(&mut Stream::Write(&mut bytes)).unwrap();
-                bytes
-            };
-            assert_eq!(snapshot(&mut a), snapshot(&mut b));
-            assert!(va.data == vb.data && va.code == vb.code);
-            // The last partial or full quadword must retire normally.
-            for _ in 0..4 {
-                if a.irq {
-                    break;
+                let snapshot = |v: &mut Vif| {
+                    let mut bytes = [0; 256];
+                    v.state(&mut Stream::Write(&mut bytes)).unwrap();
+                    bytes
+                };
+                assert_eq!(snapshot(&mut a), snapshot(&mut b));
+                assert!(va.data == vb.data && va.code == vb.code);
+                // The last partial or full quadword must retire normally.
+                for _ in 0..4 {
+                    if a.irq {
+                        break;
+                    }
+                    a.word(&mut va, &mut gif, &mut gs, 0);
                 }
-                a.word(&mut va, &mut gif, &mut gs, 0);
+                assert!(a.irq);
             }
-            assert!(a.irq);
         }
     }
 }

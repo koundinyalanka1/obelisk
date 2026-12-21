@@ -76,17 +76,19 @@ impl Gif {
         }
         count
     }
-    pub fn path3_stream(&self) -> bool {
-        self.fifo.len != 0
-            && self.local_words(3, 4, |i| {
-                // A short FIFO can refill from DMA during this grant.
-                // Defer unknown A+D writes to a single transfer.
-                if i >= u32::from(self.fifo.len) {
-                    return None;
-                }
-                let slot = (self.fifo.head as usize + i as usize) & 15;
-                Some((self.fifo.data[slot] >> 64) as u8 & 127)
-            }) == 4
+    pub fn path3_words(&self, limit: u32) -> u32 {
+        if self.fifo.len == 0 {
+            return 0;
+        }
+        self.local_words(3, limit, |i| {
+            // A short FIFO can refill from DMA during this grant.
+            // Defer unknown A+D writes to a single transfer.
+            if i >= u32::from(self.fifo.len) {
+                return None;
+            }
+            let slot = (self.fifo.head as usize + i as usize) & 15;
+            Some((self.fifo.data[slot] >> 64) as u8 & 127)
+        })
     }
     pub fn path1_local(&self, ticks: u32) -> bool {
         // A running microprogram may replace PATH1 data until the

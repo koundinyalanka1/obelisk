@@ -145,6 +145,15 @@ fn main() -> Result<(), String> {
     let mut benchmark = env::var_os("OBELISK_PS2_BENCH").map(|_| Benchmark::new());
     #[cfg(feature = "ps2-debug")]
     let field_hashes = env::var_os("OBELISK_PS2_FIELD_HASHES").is_some();
+    #[cfg(feature = "ps2-metrics")]
+    let mut groups: [Vec<u64>; 2] =
+        std::array::from_fn(|_| Vec::with_capacity(fields.saturating_sub(first) as usize));
+    #[cfg(feature = "ps2-debug")]
+    if let Some(stats) = benchmark.as_mut() {
+        stats
+            .milliseconds
+            .reserve_exact(fields.saturating_sub(first) as usize);
+    }
     let start = Instant::now();
     for field in first..fields {
         #[cfg(feature = "ps2-debug")]
@@ -199,6 +208,13 @@ fn main() -> Result<(), String> {
             let (pixels, samples, rate) =
                 probe.measure_field(buttons, &mut stats.pixels, &mut stats.audio)?;
             let (video, audio) = stats.record(timer.elapsed(), pixels, samples, rate);
+            #[cfg(feature = "ps2-metrics")]
+            {
+                let m = probe.take_metrics();
+                let us = (stats.milliseconds.last().unwrap() * 1000.0).round() as u64;
+                groups[usize::from(m.gs.draws > 0)].push(us);
+                eprintln!("metrics field={field} us={us} {m:?}");
+            }
             if field_hashes {
                 eprintln!(
                     "field={field} hz={rate:.3} pixels={pixels} video={video:016x} samples={samples} audio={audio:016x}"
@@ -231,6 +247,16 @@ fn main() -> Result<(), String> {
         }
     }
     let elapsed = start.elapsed();
+    #[cfg(feature = "ps2-debug")]
+    #[cfg(feature = "ps2-metrics")]
+    for (name, mut times) in ["idle", "active"].into_iter().zip(groups) {
+        if !times.is_empty() {
+            times.sort_unstable();
+            let n = times.len();
+            let [p50, p95, p99] = [50, 95, 99].map(|q| times[(n * q).div_ceil(100) - 1]);
+            eprintln!("render={name} fields={n} p50_us={p50} p95_us={p95} p99_us={p99}");
+        }
+    }
     #[cfg(feature = "ps2-debug")]
     if let Some(stats) = benchmark {
         stats.report();

@@ -23,7 +23,40 @@ pub fn pack(v: f64) -> u32 {
         raw.min(0x7fffffff) as u32
     }
 }
+// Keep the portable path on targets without a baseline double-precision
+// square root. Preserve the widened input, including PS2 exponent 255.
+#[inline]
 pub fn sqrt(x: f64) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: the baseline includes Advanced SIMD.
+        use core::arch::aarch64::{vdup_n_f64, vget_lane_f64, vsqrt_f64};
+        unsafe { vget_lane_f64::<0>(vsqrt_f64(vdup_n_f64(x.abs()))) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
+        // SAFETY: SSE2 is part of the x86-64 baseline.
+        unsafe {
+            let v = _mm_set_sd(x.abs());
+            _mm_cvtsd_f64(_mm_sqrt_sd(v, v))
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    portable_sqrt(x)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))
+))]
+fn portable_sqrt(x: f64) -> f64 {
     let x = x.abs();
     if x == 0. {
         return 0.;
@@ -143,4 +176,24 @@ fn widening_and_truncation_preserve_signed_zero_and_extended_range() {
             }
         }
     }
+}
+
+#[test]
+fn packed_square_roots_and_cancellation() {
+    for exponent in 0..256 {
+        for frac in [0, 1, 0x123456, 0x400000, 0x7ffffe, 0x7fffff] {
+            let x = unpack(exponent << 23 | frac);
+            for y in [x, -x] {
+                assert_eq!(pack(sqrt(y)), pack(portable_sqrt(y)));
+                if x != 0. {
+                    assert_eq!(pack(1. / sqrt(y)), pack(1. / portable_sqrt(y)));
+                }
+            }
+        }
+    }
+    // Even ordinary inputs do not permit truncation before accumulation.
+    let a = unpack(0x3f800001);
+    let b = unpack(0x3f7ffffe);
+    assert_eq!(pack(a * b - 1.), 0xa8800000);
+    assert_ne!(pack(a * b - 1.), pack(unpack(pack(a * b)) - 1.));
 }

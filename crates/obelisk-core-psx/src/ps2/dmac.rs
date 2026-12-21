@@ -74,6 +74,16 @@ impl Dmac {
     pub fn spr_burst(&self) -> bool {
         self.global[0] & 3 == 1 && self.enable & 65536 == 0 && self.armed & 0x300 != 0
     }
+    // A single SPR master owns the bus. A tag, an empty QWC or a
+    // competing SPR master still needs its own arbitration point.
+    pub fn spr_words(&self) -> u32 {
+        let n = match self.armed & 0x300 {
+            0x100 => 8,
+            0x200 => 9,
+            _ => return 0,
+        };
+        self.ch[n].regs[2].min(256)
+    }
     pub fn poll(&self, at: u32) -> Option<u32> {
         match at {
             0xe000 => Some(self.global[0]),
@@ -133,13 +143,13 @@ impl Dmac {
     }
     // Forward VIF1 transfers with a linear source in main RAM. Stop
     // before a tag, a final quadword, an empty MFIFO or a ring wrap.
-    pub fn vif_source(&self) -> Option<(u32, u32)> {
+    pub fn vif_source(&self, max_words: u32) -> Option<(u32, u32)> {
         let ch = &self.ch[1];
         let [ctrl, addr, count, ..] = ch.regs;
         if ctrl & 9 != 1 || ch.lane != 0 || addr > 0x1ffffc0 || count <= 2 {
             return None;
         }
-        let mut n = (count - 1).min(4);
+        let mut n = (count - 1).min(max_words).min((0x2000000 - addr) / 16);
         if self.global[0] >> 2 & 3 == 2 && ctrl & 12 == 4 {
             let producer = self.ch[8].regs[1];
             if ch.reference_tag() {
@@ -164,7 +174,7 @@ impl Dmac {
     }
     // The FIFO drains and refills at the same rate during linear PATH3
     // transfers. Stay before QWC completion, tags and any address wrap.
-    pub fn path3_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<u32> {
+    pub fn path3_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<(u32, u32)> {
         if self.global[0] & 1 == 0
             || self.enable & 65536 != 0
             || self.global[0] >> 2 & 3 == 3
@@ -175,7 +185,10 @@ impl Dmac {
             return None;
         }
         let [ctrl, addr, count, ..] = self.ch[2].regs;
-        (ctrl & 8 == 0 && addr <= 0x1ffffc0 && count > 4).then_some(addr & !15)
+        if ctrl & 8 != 0 || addr > 0x1ffffc0 || count <= 4 {
+            return None;
+        }
+        Some((addr & !15, (count - 1).min((0x2000000 - addr) / 16)))
     }
     pub fn irq(&self) -> bool {
         let status = self.global[1];
@@ -314,7 +327,12 @@ impl Board {
         u128::from_le_bytes(data[..16].try_into().unwrap())
     }
     fn dma_write(&mut self, addr: u32, v: u128) {
-        self.dma_writes = self.dma_writes.wrapping_add(1);
+        let physical = if addr >> 31 != 0 {
+            0x70000000 | addr & 0x3ff0
+        } else {
+            addr & 0x1fffff0
+        };
+        self.dma_writes |= cpu_r5900::WaitLoop::page_bit(physical);
         let data = if addr >> 31 != 0 {
             &mut self.scratch.as_mut_slice()[addr as usize & 0x3ff0..]
         } else {
@@ -325,7 +343,7 @@ impl Board {
     // No other channel can advance before this PATH3 grant expires.
     // Even a one-word FIFO must drain before each corresponding refill.
     pub fn stream_path3(&mut self, grants: u32) {
-        debug_assert!(grants <= 4 && self.gif.path3_stream());
+        debug_assert_eq!(self.gif.path3_words(grants), grants);
         let addr = self.dmac.ch[2].regs[1];
         for i in 0..grants {
             self.gif.drain_one(&mut self.gs);
@@ -334,6 +352,13 @@ impl Board {
             debug_assert!(queued);
         }
         self.dmac.ch[2].regs[1] += grants * 16;
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.metrics.dma[2] += u64::from(grants);
+            if grants > 1 {
+                self.metrics.grouped[2] += u64::from(grants);
+            }
+        }
         self.dmac.ch[2].regs[2] -= grants;
     }
 
@@ -349,12 +374,19 @@ impl Board {
     }
     pub fn stream_vif(&mut self, grants: u32) {
         let addr = self.dmac.ch[1].regs[1];
-        debug_assert!(grants <= 4 && self.vif_grants(addr, grants) == grants);
+        debug_assert_eq!(self.vif_grants(addr, grants), grants);
         for i in 0..grants {
             let data = self.dma_read(addr + 16 * i);
             self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, data);
         }
         self.dmac.ch[1].regs[1] += grants * 16;
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.metrics.dma[1] += u64::from(grants);
+            if grants > 1 {
+                self.metrics.grouped[1] += u64::from(grants);
+            }
+        }
         self.dmac.ch[1].regs[2] -= grants;
     }
 
@@ -465,6 +497,13 @@ impl Board {
                                 self.gs.download() as u128 | (self.gs.download() as u128) << 64;
                             self.dma_write(a, value);
                         }
+                        0 | 1 if ch.lane == 0 && self.vif[n].payload_grants() != 0 => {
+                            if n == 0 {
+                                self.vif[0].payload(&mut self.vu0, &mut self.gif, &mut self.gs, v);
+                            } else {
+                                self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, v);
+                            }
+                        }
                         0 | 1 => {
                             // A launch or flush can stall between any two
                             // words, even FLUSH and MSCNT in one quadword.
@@ -512,6 +551,13 @@ impl Board {
                         _ => {
                             self.dmac.global[1] |= 0x8000;
                             break;
+                        }
+                    }
+                    #[cfg(feature = "ps2-metrics")]
+                    {
+                        self.metrics.dma[n] += 1;
+                        if ticks >= 4 {
+                            self.metrics.grouped[n] += 1;
                         }
                     }
                     ch.regs[2] -= 1;

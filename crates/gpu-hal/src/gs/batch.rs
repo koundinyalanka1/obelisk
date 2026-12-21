@@ -5,28 +5,52 @@
 use super::Reference;
 use super::{Raster, Surface, Vertex};
 
-const CAPACITY: usize = 1024;
+const CAPACITY: usize = 4096;
 const HEADER: usize = (4 << 20) + 24;
 const RECORDS: usize = HEADER + 16;
 const RECORD_BYTES: usize = 64;
 // One bit per primitive, one bin per 16x16 tile in the GS coordinate range.
 pub const GS_BUFFER_SIZE: usize = RECORDS + CAPACITY * RECORD_BYTES + 128 * 128 * (CAPACITY / 8);
 
+// GS pages wrap every four MiB. Include both ends of a wrapped
+// surface. A range may conservatively include untouched columns.
+#[derive(Default, Clone, Copy)]
+struct Pages([u64; 8]);
+impl Pages {
+    fn span(start: usize, end: usize) -> Self {
+        let mut bits = Self::default();
+        for page in start..end.min(start + 512) {
+            bits.0[page / 64 % 8] |= 1u64 << (page % 64);
+        }
+        bits
+    }
+    fn intersects(self, other: Self) -> bool {
+        self.0.iter().zip(other.0).any(|(a, b)| a & b != 0)
+    }
+    fn insert(&mut self, other: Self) {
+        for (dest, bits) in self.0.iter_mut().zip(other.0) {
+            *dest |= bits;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     records: Vec<[u32; 16]>,
     base: u64,
-    // Page ranges covering every draw in the batch. Sources below the
-    // framebuffer constrain writes to stop before VRAM wraps at page 512.
-    write_end: usize,
-    read_start: Option<usize>,
+    color: Pages,
+    depth: Pages,
+    texture: Pages,
+    zbase: Option<u32>,
 }
 impl Batch {
     pub fn clear(&mut self) {
         self.base = self.base.wrapping_add(self.records.len() as u64);
         self.records.clear();
-        self.write_end = 0;
-        self.read_start = None;
+        self.color = Pages::default();
+        self.depth = Pages::default();
+        self.texture = Pages::default();
+        self.zbase = None;
     }
 }
 
@@ -181,11 +205,14 @@ impl Raster {
         let zbuf = self.regs[0x4e + ctx];
         // Other draws and texture feedback are resolved in guest order
         // through the scalar pixel pipeline. Never read a stale CPU page.
+        let depth = test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0);
+        let gouraud =
+            prim & 8 != 0 && matches!(kind, 3..=5) && v.iter().any(|p| p.rgba != v[2].rgba);
         if prim & (32 | 128) != 0
-            || prim & 8 != 0 && matches!(kind, 3..=5) && v.iter().any(|p| p.rgba != v[2].rgba)
             || fb.format > 1
             || fb.width == 0
-            || test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0)
+            || depth
+                && (zbuf >> 24 & 15 > 1 || matches!(kind, 3..=5) && v.iter().any(|p| p.z != v[2].z))
         {
             return false;
         }
@@ -208,6 +235,14 @@ impl Raster {
             .any(|p| !(0..=32767).contains(&p.x) || !(0..=32767).contains(&p.y))
         {
             return false;
+        }
+        // Integer barycentrics match the f64 reference exactly for a
+        // power-of-two area. Limit the largest channel numerator to u32.
+        if gouraud {
+            let area = super::draw::edge(v[0], v[1], v[2].x, v[2].y).unsigned_abs();
+            if !area.is_power_of_two() || area > 1 << 24 {
+                return false;
+            }
         }
         let sc = self.regs[0x40 + ctx];
         let bounds = |f: fn(&Vertex) -> i32, clip: u64| {
@@ -236,8 +271,20 @@ impl Raster {
         if records.len() == CAPACITY || records.first().is_some_and(|r| r[2] != frame as u32) {
             self.checkpoint();
         }
-        let write_end = fb.base / 32 + y1.div_ceil(32) as usize * fb.width;
-        let read_start = copy.map(|r| {
+        let pages = |base: usize| {
+            Pages::span(
+                base + y0 as usize / 32 * fb.width,
+                base + y1.div_ceil(32) as usize * fb.width,
+            )
+        };
+        let color = pages(fb.base / 32);
+        let zbase = zbuf as u32 & 511;
+        let z = if depth {
+            pages(zbase as usize)
+        } else {
+            Pages::default()
+        };
+        let texture = copy.map_or_else(Pages::default, |r| {
             let src = Surface::texture(r[0] as u64);
             let offset = y1 - 1 - v[0].y as u32 / 16;
             let advance = offset * (r[2] >> 16);
@@ -249,23 +296,34 @@ impl Raster {
                 ((r[1] >> 16) + advance / rows + if r[4] == 2 { 15 } else { 0 }) >> 4
             };
             let end = src.base / 32 + (last_row as usize / 32 + 1) * src.width;
-            if end <= fb.base / 32 {
-                512
-            } else {
-                src.base / 32
-            }
+            Pages::span(src.base / 32, end)
         });
-        if self.batch.read_start.is_some_and(|start| write_end > start)
-            || read_start.is_some_and(|start| self.batch.write_end.max(write_end) > start)
-        {
+        // A different Z mapping can send two screen coordinates to one
+        // address. Reject that case and both directions of texture feedback.
+        if color.intersects(z) || texture.intersects(color) || texture.intersects(z) {
             return false;
         }
-        self.batch.write_end = self.batch.write_end.max(write_end);
-        if let Some(start) = read_start {
-            self.batch.read_start = Some(self.batch.read_start.unwrap_or(start).min(start));
+        let batch = &mut self.batch;
+        if depth && batch.zbase.is_some_and(|base| base != zbase)
+            || color.intersects(batch.depth)
+            || z.intersects(batch.color)
+            || texture.intersects(batch.color)
+            || texture.intersects(batch.depth)
+            || batch.texture.intersects(color)
+            || batch.texture.intersects(z)
+        {
+            self.checkpoint();
+        }
+        self.batch.color.insert(color);
+        self.batch.depth.insert(z);
+        self.batch.texture.insert(texture);
+        if depth {
+            self.batch.zbase = Some(zbase);
         }
         let alpha = self.regs[0x42 + ctx];
         let flags = (prim as u32 & 2047 & !8)
+            | (u32::from(gouraud) << 3)
+            | (u32::from(depth) << 16)
             | ((self.regs[0x22] as u32 & 3) << 11)
             | ((self.regs[0x4a + ctx] as u32 & 1) << 13)
             | ((self.regs[0x49] as u32 & 1) << 14)
@@ -293,6 +351,15 @@ impl Raster {
         }
         if let Some(copy) = copy {
             record[11..16].copy_from_slice(&copy);
+        } else {
+            record[12] = v[0].rgba;
+            record[13] = v[1].rgba;
+            record[14] = v[last].z;
+            record[15] = zbase | ((zbuf >> 24 & 1) as u32) << 9 | ((zbuf >> 32 & 1) as u32) << 10;
+        }
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.activity.queued += 1;
         }
         self.batch.records.push(record);
         true
@@ -305,6 +372,10 @@ impl Raster {
             return;
         }
         let registers = self.regs;
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.activity.replayed += self.batch.records.len() as u64;
+        }
         let mut batch = core::mem::take(&mut self.batch);
         for r in &batch.records {
             let flags = r[4];
@@ -324,11 +395,22 @@ impl Raster {
             self.regs[0x4c + ctx] = r[2] as u64 | (r[3] as u64) << 32;
             self.regs[0x42 + ctx] = r[6] as u64 | (r[7] as u64) << 32;
             self.regs[0x47 + ctx] = r[8] as u64;
-            self.regs[0x4e + ctx] = 1 << 32;
+            self.regs[0x4e + ctx] = if flags & 65536 != 0 {
+                u64::from(r[15] & 511)
+                    | (u64::from(r[15] >> 9 & 1) << 24)
+                    | (u64::from(r[15] >> 10 & 1) << 32)
+            } else {
+                1 << 32
+            };
             let v = core::array::from_fn(|n| Vertex {
                 x: (r[9 + n] & 65535) as i32,
                 y: (r[9 + n] >> 16) as i32,
-                rgba: r[5],
+                rgba: if prim & 8 != 0 && n < 2 {
+                    r[12 + n]
+                } else {
+                    r[5]
+                },
+                z: r[14],
                 ..Vertex::default()
             });
             if prim & 16 != 0 {

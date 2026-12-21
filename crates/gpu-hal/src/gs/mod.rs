@@ -43,7 +43,25 @@ impl emu_common::state::State for Dirty {
     }
 }
 
+#[cfg(feature = "ps2-metrics")]
+/// Work since the last completed presentation. Queued records can still
+/// require CPU replay. Worker time overlaps the emulation thread.
+#[derive(Default, Debug)]
+pub struct Activity {
+    pub draws: u64,
+    pub queued: u64,
+    pub replayed: u64,
+    pub staged_bytes: u64,
+    pub upload_words: u64,
+    pub worker_ns: u64,
+    pub tail_ns: u64,
+    pub queue_ns: u64,
+    pub drain_ns: u64,
+}
+
 struct Raster {
+    #[cfg(feature = "ps2-metrics")]
+    activity: Activity,
     #[cfg(feature = "ps2-debug")]
     watch: Option<(i32, i32)>,
     batch: batch::Batch,
@@ -59,6 +77,8 @@ struct Raster {
 /// Privileged registers stay on the emulation thread. The rasterizer
 /// and its single VRAM allocation move together at command boundaries.
 pub struct Reference {
+    #[cfg(feature = "ps2-metrics")]
+    wait_ns: [u64; 2],
     raster: Option<Box<Raster>>,
     worker: Option<Box<worker::Worker>>,
     pub display: [u64; 16],
@@ -98,9 +118,20 @@ impl emu_common::state::State for Reference {
 }
 
 impl Reference {
+    #[cfg(feature = "ps2-metrics")]
+    pub fn take_activity(&mut self) -> Activity {
+        self.finish();
+        let mut result = std::mem::take(&mut self.raster.as_mut().unwrap().activity);
+        [result.queue_ns, result.drain_ns] = std::mem::take(&mut self.wait_ns);
+        result
+    }
     pub fn new() -> Option<Self> {
         let mut gs = Self {
+            #[cfg(feature = "ps2-metrics")]
+            wait_ns: [0; 2],
             raster: Some(Box::new(Raster {
+                #[cfg(feature = "ps2-metrics")]
+                activity: Default::default(),
                 #[cfg(feature = "ps2-debug")]
                 watch: std::env::var("OBELISK_PS2_PIXEL").ok().and_then(|s| {
                     let (x, y) = s.split_once(',')?;
@@ -150,7 +181,7 @@ impl Reference {
         r.held = 0;
     }
     /// Local memory after pending work, for `ps2-debug` dumps.
-    #[cfg(feature = "ps2-debug")]
+    #[cfg(any(feature = "ps2-debug", test))]
     pub fn debug_vram(&mut self) -> &[u8] {
         self.checkpoint();
         self.raster.as_ref().unwrap().vram.as_slice()
@@ -563,7 +594,7 @@ fn channels(f: impl Fn(u32) -> u32) -> u32 {
 impl Reference {
     /// Stage a fresh device's complete input before replaying the same
     /// pending commands on the CPU. Used by the headless comparison probe.
-    #[cfg(feature = "ps2-debug")]
+    #[cfg(any(feature = "ps2-debug", test))]
     pub fn debug_submission(&mut self) -> (Vec<u8>, [u32; 2]) {
         let mut buffer = vec![0; GS_BUFFER_SIZE];
         let mut submission = Submission::default();
@@ -586,6 +617,10 @@ impl Reference {
             if page < 512 && r.dirty.0[page / 64] & (1 << (page % 64)) != 0 {
                 start.get_or_insert(page * 8192);
             } else if let Some(offset) = start.take() {
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    r.activity.staged_bytes += (page * 8192 - offset) as u64;
+                }
                 copy(offset, &r.vram.as_slice()[offset..page * 8192]);
             }
         }

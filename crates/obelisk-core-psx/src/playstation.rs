@@ -38,7 +38,7 @@ impl DiscRequest {
         match self {
             Self::Cd2352(lba) => reader.read_cd_sector(lba, sector),
             Self::User2048(lba) => {
-                reader.read_user_sector(lba, sector.first_chunk_mut().unwrap())?;
+                reader.stream_user_sector(lba, sector.first_chunk_mut().unwrap())?;
                 Ok(obelisk_media::SectorFormat::Cooked)
             }
         }

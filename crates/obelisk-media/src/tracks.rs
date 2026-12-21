@@ -63,6 +63,28 @@ impl<F: ReadAt> Track<F> {
         })
     }
 
+    // Only controller traffic can prime this window. Format detection
+    // and boot metadata reads must leave the first VFS transfer visible.
+    pub(super) fn stream_dvd(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
+        debug_assert!(self.dvd && self.mode == Mode::Cooked);
+        if lba >= self.count {
+            return Err(MediaError::Truncated);
+        }
+        if !self.cached.contains(&lba) {
+            let pos = self.byte_start + u64::from(lba) * SECTOR_SIZE as u64;
+            self.fill_cache(
+                self.data_file,
+                lba,
+                pos,
+                SECTOR_SIZE,
+                u64::from(self.count - lba),
+            )?;
+        }
+        let start = (lba - self.cached.start) as usize * SECTOR_SIZE;
+        dst.copy_from_slice(&self.ahead[start..start + SECTOR_SIZE]);
+        Ok(())
+    }
+
     pub(super) fn cached_cd(
         &self,
         lba: u32,
@@ -119,6 +141,18 @@ impl<F: ReadAt> Track<F> {
                 )
             }
         };
+        self.fill_cache(file, lba, offset, stride, left)?;
+        self.cached_cd(lba, dst).ok_or(MediaError::Invalid)?
+    }
+
+    fn fill_cache(
+        &mut self,
+        file: usize,
+        lba: u32,
+        offset: u64,
+        stride: usize,
+        left: u64,
+    ) -> MediaResult<()> {
         self.cached = 0..0;
         let mut count = left.min(16) as u32;
         if let Err(err) =
@@ -132,7 +166,7 @@ impl<F: ReadAt> Track<F> {
             count = 1;
         }
         self.cached = lba..lba.checked_add(count).ok_or(MediaError::Limit)?;
-        self.cached_cd(lba, dst).ok_or(MediaError::Invalid)?
+        Ok(())
     }
 }
 

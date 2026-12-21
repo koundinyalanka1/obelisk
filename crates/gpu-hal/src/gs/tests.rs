@@ -525,7 +525,17 @@ fn blended_sprite_from_lower_pages_matches_scalar_through_a_later_wrap() {
         gs.reg(5, 1024 | (1024 << 16));
     }
     submission.stage(&mut gpu, true, |_, _| {});
-    assert_eq!(submission.grid, [0; 2]);
+    // The dependent primitive starts a new batch after the source
+    // has been resolved. Only that final solid sprite remains queued.
+    assert_eq!(submission.grid, [4, 2]);
+    assert_eq!(
+        u32::from_le_bytes(
+            gpu.debug_submission().0[(4 << 20) + 24..(4 << 20) + 28]
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
     for y in 0..64 {
         for x in 0..64 {
             assert_eq!(gpu.read(fb, x, y), scalar.read(fb, x, y), "{x},{y}");
@@ -621,7 +631,17 @@ fn compute_rejects_feedback_and_out_of_bounds_texture_samples() {
     gs.reg(5, (32 * 16) << 16);
     gs.reg(5, 1024 | (1024 << 16));
     submission.stage(&mut gs, true, |_, _| {});
-    assert_eq!(submission.grid, [0; 2]);
+    // The dependent primitive starts a new batch after the source
+    // has been resolved. Only that final solid sprite remains queued.
+    assert_eq!(submission.grid, [4, 2]);
+    assert_eq!(
+        u32::from_le_bytes(
+            gs.debug_submission().0[(4 << 20) + 24..(4 << 20) + 28]
+                .try_into()
+                .unwrap()
+        ),
+        1
+    );
 }
 
 #[test]
@@ -845,5 +865,42 @@ fn image_groups_preserve_unwritten_bits_and_match_streaming_uploads() {
                 "format {format:x} at {x},{y} width {w}"
             );
         }
+    }
+}
+
+#[test]
+fn ordered_depth_gouraud_and_alpha_fail_match_serial_vram() {
+    for format in [0u64, 1] {
+        let mut fast = Reference::new().unwrap();
+        fast.enable_compute();
+        let mut slow = Reference::new().unwrap();
+        for gs in [&mut fast, &mut slow] {
+            gs.reg(0x40, 63 << 16 | 63 << 48);
+            gs.reg(0x4c, 1 << 16);
+            gs.reg(0x4e, 4 | format << 24);
+            for i in 0..16u64 {
+                let z = (i ^ 3) << 32;
+                gs.reg(0x47, 0x10000 | ((i & 3) << 17) | ((i >> 2) << 12) | 1);
+                gs.reg(0, 6);
+                gs.reg(1, 0x808000ff);
+                gs.reg(5, z);
+                gs.reg(5, z | 1024 | 1024 << 16);
+            }
+            gs.reg(0x47, 0x50000);
+            gs.reg(0, 11);
+            for (xy, c) in [
+                (0, 0x80112233),
+                (1024, 0x7faa22bb),
+                (1024 << 16, 0x90887766),
+            ] {
+                gs.reg(1, c);
+                gs.reg(5, xy | 20 << 32);
+            }
+        }
+        let mut submission = Submission::default();
+        submission.stage(&mut fast, true, |_, _| {});
+        assert_eq!(submission.grid, [4, 4]);
+        fast.checkpoint();
+        assert!(fast.debug_vram() == slow.debug_vram());
     }
 }

@@ -1,7 +1,7 @@
 #version 450
 #include "ps2_gs_batch.glsl"
 layout(local_size_x=8,local_size_y=8) in;
-shared uint bin[32];
+shared uint bin[128];
 
 int edge(ivec2 a, ivec2 b, ivec2 p) {
     ivec2 d=b-a, q=p-a;
@@ -63,12 +63,34 @@ uint spriteSample(uint r,uvec2 p) {
     }
     return ((sum.x>>8)&0xff00ffu)|(sum.y&0xff00ff00u);
 }
+uvec4 rgba(uint c) {return uvec4(c,c>>8,c>>16,c>>24)&255u;}
+uint shaded(uint r,ivec2 p) {
+    ivec2 a=ivec2(xy(words[r+9u])), b=ivec2(xy(words[r+10u])), c=ivec2(xy(words[r+11u]));
+    uint area=uint(abs(edge(a,b,c)));
+    uint wb=uint(abs(edge(c,a,p))), wc=uint(abs(edge(a,b,p)));
+    uvec4 v=(rgba(words[r+12u])*(area-wb-wc)+rgba(words[r+13u])*wb+rgba(words[r+5u])*wc)/area;
+    return v.x|(v.y<<8)|(v.z<<16)|(v.w<<24);
+}
 uint apply(uint r, uvec2 p, uint old, bool rgb24) {
     if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) return old;
     uint f=words[r+4u], prim=f&7u;
     if(((f>>11)&3u)==2u+(p.y&1u)) return old;
     if(prim>=3u && prim<=5u && !triangle(r,ivec2(p)*16)) return old;
     uint src=words[r+5u], test=words[r+8u], mask=words[r+3u];
+    if((f&8u)!=0u) src=shaded(r,ivec2(p)*16);
+    bool writeZ=false;
+    uint za=0u, oldZ=0u, zmask=0xffffffffu;
+    if((f&65536u)!=0u) {
+        uint zb=words[r+15u], mode=(test>>17)&3u;
+        if(mode==0u) return old;
+        // PSMZ32/24 use the CT32 column mapping with block bits 3,4 toggled.
+        za=gsAddress(zb&511u,(words[r+2u]>>16)&63u,0u,p.x,p.y)^1536u;
+        oldZ=words[za];
+        zmask=(zb&512u)!=0u ? 0xffffffu : 0xffffffffu;
+        uint z=words[r+14u], previous=oldZ&zmask;
+        if((mode==2u && z<previous)||(mode==3u && z<=previous)) return old;
+        writeZ=(zb&1024u)==0u;
+    }
     // The host proves that all sampled pages are disjoint from the
     // entire batch of render targets. Integer UV strides include field
     // copies that sample every second source scanline.
@@ -80,9 +102,12 @@ uint apply(uint r, uvec2 p, uint old, bool rgb24) {
     if(!rgb24 && (test&16384u)!=0u && (dst>>31)!=((test>>15)&1u)) return old;
     if(!alphaTest(test,src>>24)) {
         uint fail=(test>>12)&3u;
-        if(fail==0u || fail==2u) return old;
+        if(fail==0u) return old;
+        if(fail==2u) mask=0xffffffffu;
+        else writeZ=false;
         if(fail==3u) mask|=0xff000000u;
     }
+    if(writeZ) words[za]=(oldZ&~zmask)|(words[r+14u]&zmask);
     if((f&64u)!=0u && ((f&16384u)==0u || (src>>31)!=0u)) {
         uint alpha=words[r+6u], sel=(alpha>>4)&3u;
         int factor=int(sel==0u ? src>>24 : (sel==1u ? dst>>24 : words[r+7u]&255u));
@@ -99,9 +124,9 @@ uint apply(uint r, uvec2 p, uint old, bool rgb24) {
 }
 void main(){
     uint lane=gl_LocalInvocationIndex;
-    if(lane<32u) bin[lane]=words[tileStart()+lane];
-    barrier();
     uint groups=(words[HEADER]+31u)/32u;
+    for(uint i=lane;i<groups;i+=64u) bin[i]=words[tileStart()+i];
+    barrier();
     uint frame=words[RECORDS+2u], fmt=(frame>>24)&63u;
     for(uint j=0u;j<4u;j++){
         uvec2 p=origin()+gl_LocalInvocationID.xy+uvec2(j&1u,j>>1)*8u;

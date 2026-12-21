@@ -370,19 +370,45 @@ impl EeBus for Board {
         }
         self.mapped_word(a)
     }
+    #[inline(always)]
     fn local_ram(&self, a: u32, n: usize) -> bool {
         // Naturally aligned accesses cannot straddle the ends of the
-        // apertures or the four quadwords bound for PATH3 or VIF1.
+        // apertures or the quadword-aligned range for PATH3 or VIF1.
         // Retire conflicting stores at their own bus boundaries.
         debug_assert_eq!(a as usize & (n - 1), 0);
         matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
             && self.stream.is_none_or(|stream| {
                 let (DmaStream::Path3(src) | DmaStream::Vif1(src)) = stream;
-                a.wrapping_sub(src) >= 64
+                a.wrapping_sub(src) >= self.stream_bytes
             })
     }
     fn merge_window(&self) -> u32 {
         self.iop_window
+    }
+    fn adjacent_local(&self, addr: u32) -> bool {
+        self.group_local
+            && self
+                .plain(addr)
+                .is_some_and(|w| matches!(w >> 26, 18 | 26 | 27 | 34 | 38 | 42 | 44..=46 | 54 | 62))
+    }
+    fn wait_word(&self, a: u32) -> Option<u32> {
+        match (self.stream, a) {
+            // Stable status registers have no read-to-clear effects.
+            // A grouped stream must not hide its intermediate updates.
+            (None, 0x10003020)
+                if !self.gif.can_drain() && self.kick.is_none() && !self.vu1.running =>
+            {
+                Some(self.gif.status())
+            }
+            (None, 0x10003800) => Some(self.vif[0].regs[0]),
+            (None, 0x10003c00) => Some(self.vif[1].regs[0]),
+            (None, 0x12001000)
+                if !self.gif.can_drain() && self.kick.is_none() && !self.vu1.running =>
+            {
+                Some(self.gs.csr as u32)
+            }
+            _ => self.burst_word(a),
+        }
     }
     fn burst_word(&self, a: u32) -> Option<u32> {
         match (self.stream, a) {
@@ -482,6 +508,32 @@ fn ee_stores_reach_the_iop_sif_port_with_iop_semantics() {
     assert!(b.store(0x1f8010c4, 4, 0x0001_0010));
     assert!(b.store(0x1f8010c6, 2, 0x20));
     assert_eq!(b.load(0x1f8010c4, 4), Some(0x0020_0010));
+}
+
+#[test]
+fn wait_samples_do_not_extend_ordinary_mmio_bursts() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let status = [0x10003020, 0x10003800, 0x10003c00, 0x12001000];
+    // A single LW must yield even if this register is stable enough
+    // to be sampled by a proven periodic read-only loop.
+    assert!(b.store(0, 4, 0x8c220000)); // LW v0, 0(at)
+    for addr in status {
+        assert!(b.wait_word(addr).is_some());
+        assert_eq!(b.burst_word(addr), None);
+        let mut cpu = Cpu::new(0);
+        cpu.gpr[1] = u128::from(addr);
+        assert_eq!(cpu.run_plain_until_scalar(b, 8), 0);
+        assert_eq!(cpu.pc, 0);
+    }
+    b.stream = Some(DmaStream::Vif1(0));
+    for addr in status {
+        assert_eq!(b.wait_word(addr), None);
+    }
+    b.stream = None;
+    b.vu1.running = true;
+    assert_eq!(b.wait_word(0x10003020), None);
+    assert_eq!(b.wait_word(0x12001000), None);
 }
 
 #[test]

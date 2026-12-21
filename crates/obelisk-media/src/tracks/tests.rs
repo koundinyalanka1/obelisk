@@ -593,3 +593,35 @@ fn controller_readahead_stays_inside_the_track_and_serves_sixteen_sectors() {
     assert_eq!(track.cached, 16..18);
     assert!(track.cached_cd(18, &mut dst).is_none());
 }
+
+#[test]
+fn dvd_read_ahead_stops_at_leadout_and_recovers_from_a_short_read() {
+    struct DiscFile(Vec<usize>);
+    impl ReadAt for DiscFile {
+        fn byte_len(&self) -> u64 {
+            35 * COOKED
+        }
+        fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> MediaResult<()> {
+            self.0.push(dst.len() / SECTOR_SIZE);
+            if offset == 16 * COOKED && dst.len() > SECTOR_SIZE {
+                dst.fill(255);
+                return Err(MediaError::Truncated);
+            }
+            for (i, part) in dst.as_chunks_mut::<SECTOR_SIZE>().0.iter_mut().enumerate() {
+                part.fill((offset / COOKED) as u8 + i as u8);
+            }
+            Ok(())
+        }
+    }
+    let mut t = Track::window(DiscFile(Vec::new()), Mode::Cooked, 0, 35).unwrap();
+    t.dvd = true;
+    let mut sector = [0; SECTOR_SIZE];
+    t.read_user_sector(0, &mut sector).unwrap();
+    assert!(t.cached.is_empty());
+    for n in 0..35 {
+        t.stream_dvd(n, &mut sector).unwrap();
+        assert!(sector.iter().all(|&v| v == n as u8));
+    }
+    assert!(t.stream_dvd(35, &mut sector).is_err());
+    assert_eq!(t.files[0].0, [1, 16, 16, 1, 16, 2]);
+}

@@ -88,6 +88,8 @@ enum Unit<T> {
 }
 
 pub(super) struct Ipu {
+    #[cfg(feature = "ps2-metrics")]
+    pub(super) macroblocks: u64,
     fifo: [u128; 8],
     head: u8,
     ifc: u8,
@@ -194,6 +196,8 @@ emu_common::state_fields!(
 impl Default for Ipu {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "ps2-metrics")]
+            macroblocks: 0,
             fifo: [0; 8],
             head: 0,
             ifc: 0,
@@ -640,6 +644,10 @@ impl Ipu {
         if self.pending() != 0 {
             return Flow::Wait;
         }
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.macroblocks += 1;
+        }
         if self.command >> 28 == 2 {
             for (bytes, v) in self.out.as_chunks_mut::<2>().0.iter_mut().zip(self.mb) {
                 *bytes = v.to_le_bytes();
@@ -854,27 +862,33 @@ impl Ipu {
         let rgb16 = self.command & 1 << 27 != 0;
         let dither = self.command & 1 << 26 != 0;
         let [th0, th1] = self.threshold;
-        for i in 0..256 {
-            let (y, x) = (i / 16, i % 16);
-            let c = y / 2 * 8 + x / 2;
-            let mut px = rgb(ycc[i], ycc[256 + c], ycc[320 + c]);
-            let below = |t: u16| px[..3].iter().all(|&v| u16::from(v) < t);
-            let (clear, translucent) = (th0 > 0 && below(th0), below(th1));
-            if clear {
-                px = [0; 4];
-            } else if translucent {
-                px[3] = 0x40;
-            }
-            if sign {
-                for v in &mut px[..3] {
-                    *v ^= 0x80;
+        // Both rows of the 4:2:0 block share eight chroma pairs.
+        for row in 0..8 {
+            let offsets: [_; 8] = std::array::from_fn(|col| {
+                let c = 8 * row + col;
+                chroma(ycc[256 + c], ycc[320 + c])
+            });
+            for i in row * 32..row * 32 + 32 {
+                let (y, x) = (i / 16, i % 16);
+                let mut px = rgb(ycc[i], offsets[x / 2]);
+                let below = |t: u16| px[..3].iter().all(|&v| u16::from(v) < t);
+                let (clear, translucent) = (th0 > 0 && below(th0), below(th1));
+                if clear {
+                    px = [0; 4];
+                } else if translucent {
+                    px[3] = 0x40;
                 }
-            }
-            if rgb16 {
-                let v = to_rgb16(px, x, y, dither);
-                self.out[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
-            } else {
-                self.out[4 * i..4 * i + 4].copy_from_slice(&px);
+                if sign {
+                    for v in &mut px[..3] {
+                        *v ^= 0x80;
+                    }
+                }
+                if rgb16 {
+                    let v = to_rgb16(px, x, y, dither);
+                    self.out[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                } else {
+                    self.out[4 * i..4 * i + 4].copy_from_slice(&px);
+                }
             }
         }
         if rgb16 { 512 } else { 1024 }
@@ -935,6 +949,67 @@ fn dequantise(level: i32, weight: i32, intra: bool, mpeg1: bool) -> i16 {
 
 /// Separable integer IDCT. The row pass keeps six fraction bits.
 fn idct(coef: &[i16; 64]) -> [i32; 64] {
+    if coef[1..].iter().all(|&c| c == 0) {
+        let row = (i32::from(coef[0]) * COSINE[0][0] + 64) >> 7;
+        let dc = (i64::from(row) * i64::from(COSINE[0][0]) + (1 << 18)) >> 19;
+        return [dc as i32; 64];
+    }
+    // Mirrored columns have equal even terms and opposite odd terms.
+    // Keep the two rounding points. Horizontal sums fit i32 even at
+    // i16 extremes, while vertical products need the wider accumulator.
+    let mut rows = [[0i32; 8]; 8];
+    for (row, f) in rows.iter_mut().zip(coef.as_chunks::<8>().0) {
+        if *f == [0; 8] {
+            continue;
+        }
+        let f = f.map(i32::from);
+        for x in 0..4 {
+            let even = f[0] * COSINE[0][x]
+                + f[2] * COSINE[2][x]
+                + f[4] * COSINE[4][x]
+                + f[6] * COSINE[6][x]
+                + 64;
+            let odd = f[1] * COSINE[1][x]
+                + f[3] * COSINE[3][x]
+                + f[5] * COSINE[5][x]
+                + f[7] * COSINE[7][x];
+            row[x] = (even + odd) >> 7;
+            row[7 - x] = (even - odd) >> 7;
+        }
+    }
+    let mut out = [0; 64];
+    for y in 0..4 {
+        for x in 0..8 {
+            let term = |i: usize| i64::from(rows[i][x]) * i64::from(COSINE[i][y]);
+            let even = term(0) + term(2) + term(4) + term(6) + (1 << 18);
+            let odd = term(1) + term(3) + term(5) + term(7);
+            out[8 * y + x] = ((even + odd) >> 19) as i32;
+            out[8 * (7 - y) + x] = ((even - odd) >> 19) as i32;
+        }
+    }
+    out
+}
+
+#[test]
+fn butterfly_matches_matrix_on_sparse_dense_and_extreme_blocks() {
+    let mut seed = 0x3247615au32;
+    for k in 0..1024 {
+        let f = std::array::from_fn(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            match k {
+                0 => i16::MIN,
+                1 => i16::MAX,
+                2..=65 if i != k - 2 => 0,
+                _ if k % 4 == 0 && i != 0 => 0,
+                _ => (seed >> 16) as i16,
+            }
+        });
+        assert_eq!(idct(&f), matrix_idct(&f));
+    }
+}
+
+#[cfg(test)]
+fn matrix_idct(coef: &[i16; 64]) -> [i32; 64] {
     let mut rows = [[0i32; 8]; 8];
     let mut used = 0u8;
     for (v, row) in rows.iter_mut().enumerate() {
@@ -961,16 +1036,18 @@ fn idct(coef: &[i16; 64]) -> [i32; 64] {
 }
 
 /// ITU-R BT.601 studio range to full range, with 7-bit fraction weights.
-fn rgb(y: u8, cb: u8, cr: u8) -> [u8; 4] {
-    let lum = (0x95 * (i32::from(y) - 16).max(0)) >> 6;
+fn chroma(cb: u8, cr: u8) -> [i32; 3] {
     let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
-    let channel = |c: i32| ((c + 1) >> 1).clamp(0, 255) as u8;
     [
-        channel(lum + ((0xcc * cr) >> 6)),
-        channel(lum + ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6)),
-        channel(lum + ((0x102 * cb) >> 6)),
-        0x80,
+        (0xcc * cr) >> 6,
+        ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6),
+        (0x102 * cb) >> 6,
     ]
+}
+fn rgb(y: u8, offsets: [i32; 3]) -> [u8; 4] {
+    let lum = (0x95 * (i32::from(y) - 16).max(0)) >> 6;
+    let [r, g, b] = offsets.map(|c| ((lum + c + 1) >> 1).clamp(0, 255) as u8);
+    [r, g, b, 0x80]
 }
 
 /// The alpha bit marks translucent pixels.

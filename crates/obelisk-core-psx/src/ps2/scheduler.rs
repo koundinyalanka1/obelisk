@@ -56,7 +56,7 @@ impl Machine {
             })
             .collect();
         let mut wait = cpu_r5900::WaitLoop::default();
-        let mut generation = b.dma_writes;
+        b.dma_writes = 0;
         // Plain EE execution cannot observe a timer between edges.
         // Accumulate short DMA grants until the first observable tick.
         let mut timer_ticks = 0;
@@ -87,6 +87,15 @@ impl Machine {
                 request & seen
             };
             self.cpu.irq(line & 1 != 0, line & 2 != 0);
+            #[cfg(feature = "ps2-metrics")]
+            {
+                b.metrics.grants[match budget {
+                    0..=2 => 0,
+                    3..=8 => 1,
+                    9..=32 => 2,
+                    _ => 3,
+                }] += 1;
+            }
             let mut spent = budget;
             if b.dmac.spr_burst() {
                 // Fetches use the bus in this cacheless interpreter.
@@ -97,15 +106,20 @@ impl Machine {
                 } else if b.regs.waiting == 0 || self.interrupted.is_some() {
                     // Only ROM boots have an uninterrupted EE register file
                     // outside scalar dispatch. No hint crosses run_budget.
-                    if generation != b.dma_writes {
-                        wait.clear();
-                        generation = b.dma_writes;
+                    if b.dma_writes != 0 {
+                        wait.invalidate_pages(std::mem::take(&mut b.dma_writes));
                     }
                     spent = if b.rom.is_some() {
                         wait.run(&mut self.cpu, b, budget)
                     } else {
                         0
                     };
+                    #[cfg(feature = "ps2-metrics")]
+                    {
+                        b.metrics.probes += std::mem::take(&mut wait.probes);
+                        b.metrics.wait_ticks += u64::from(spent);
+                        b.metrics.hits += u64::from(spent != 0);
+                    }
                     if spent == 0 {
                         #[cfg(feature = "ps2-debug")]
                         {
@@ -125,6 +139,10 @@ impl Machine {
                     // Newly armed DMA must not inherit cycles prior to STR.
                     if spent == 0 {
                         wait.clear();
+                        #[cfg(feature = "ps2-metrics")]
+                        {
+                            b.metrics.scalar += 1;
+                        }
                         // Scalar instructions can read or reprogram the timers.
                         if timer_ticks != 0 {
                             b.advance_timers(timer_ticks, false);
@@ -136,6 +154,10 @@ impl Machine {
                         if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
                             && let Step::Exception(code) = self.cpu.step(b)
                         {
+                            #[cfg(feature = "ps2-metrics")]
+                            {
+                                b.metrics.exceptions += 1;
+                            }
                             #[cfg(feature = "ps2-debug")]
                             if !matches!(code, 0 | 8) && super::debug_env("OBELISK_PS2_EXCEPTION") {
                                 let cp0 = &self.cpu.cop0.regs;
@@ -238,7 +260,11 @@ impl Machine {
                             left -= 1;
                             continue;
                         }
-                        left -= self.iop_cpu.run_plain(&mut bus, left);
+                        #[cfg(feature = "ps2-metrics")]
+                        {
+                            b.metrics.iop_bursts += 1;
+                        }
+                        left -= self.iop_cpu.run_iop(&mut bus, left);
                         if left > 0 {
                             if cfg!(feature = "ps2-debug") {
                                 super::iop_bus::DEBUG_IOP_PC
@@ -291,6 +317,10 @@ impl Machine {
                             left -= 1
                         }
                     }
+                }
+                #[cfg(feature = "ps2-metrics")]
+                if !hblank && ticks < b.iop.clock_limit {
+                    b.metrics.deferred += u64::from(ticks);
                 }
                 b.iop.advance(ticks, hblank);
                 #[cfg(feature = "ps2-debug")]
@@ -352,26 +382,56 @@ impl Board {
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
         self.regs.stat |= 1 << 3;
     }
+    // Only a verified J/NOP idle loop can cross an IOP tick.
+    // A scalar operation, timer/SIF edge or reset cancels the extension.
+    fn local_window(&mut self, limit: u32, credit: u32, iop: Option<&cpu_r3000a::Cpu>) -> u32 {
+        let narrow = 8 - credit;
+        let wide = limit.min(512);
+        if wide > narrow
+            && !self.iop.sif.reset
+            && self.iop.can_defer((wide + credit) / 8)
+            && let (Some(cpu), Some(rom)) = (iop, &self.rom)
+            && cpu.idle_jump(&IopBus(&mut self.iop, rom))
+        {
+            wide
+        } else {
+            narrow.min(limit)
+        }
+    }
+
     // During a PATH3 transfer, the FIFO can keep its occupancy
-    // through four consecutive bus grants. A pending XGKICK cannot take
+    // through consecutive bus grants. A pending XGKICK cannot take
     // PATH1 here. Stop before a running VU can end or issue another kick.
-    fn path3_grant(&mut self, bus: u32, mut limit: u32) -> u32 {
+    fn path3_grant(
+        &mut self,
+        bus: u32,
+        mut limit: u32,
+        credit: u32,
+        iop: Option<&cpu_r3000a::Cpu>,
+    ) -> u32 {
         if limit <= bus
-            || !self.gif.path3_stream()
+            || self.gif.path3_words(4) != 4
             || self.vu0.running
             || self.ipu.irq
             || self.iop.sif.reset
         {
             return bus;
         }
-        let Some(src) = self.dmac.path3_source(&self.iop.sif, self.vif_blocked(1)) else {
+        let Some((src, count)) = self.dmac.path3_source(&self.iop.sif, self.vif_blocked(1)) else {
             return bus;
         };
+        if !self.vu1.running && self.kick.is_none() {
+            let words = self.gif.path3_words(count.min(256));
+            limit = self.local_window(limit.min(2 * words - (credit & 1)), credit, iop);
+        } else {
+            limit = limit.min(8 - credit);
+        }
         if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
             limit = self.vu1.local_cycles(&self.vu1_cache, limit);
         }
         if limit > bus {
             self.stream = Some(DmaStream::Path3(src));
+            self.stream_bytes = 16 * ((limit + (credit & 1)) / 2).max(4);
         }
         bus.max(limit)
     }
@@ -394,7 +454,22 @@ impl Board {
         }
         let bus = 2 - (credit & 1);
         if self.gif.can_drain() {
-            limit = limit.min(self.path3_grant(bus, (8 - credit).min(limit)));
+            limit = limit.min(self.path3_grant(bus, limit, credit, iop_cpu));
+        } else if self.dmac.spr_burst()
+            && !self.vu0.running
+            && !self.vu1.running
+            && self.kick.is_none()
+            && !self.ipu.irq
+        {
+            // No EE instruction can observe an intermediate write. Preserve
+            // the DMA bus phase, including after a one-tick timer cut.
+            let words = self.dmac.spr_words();
+            let span = if words > 1 {
+                self.local_window(limit.min(2 * words - (credit & 1)), credit, iop_cpu)
+            } else {
+                bus
+            };
+            limit = limit.min(span.max(bus));
         } else if self.dmac.active(&self.iop.sif, &self.ipu) {
             // Combine VIF1 grants only while no other device can
             // release a wait or observe intermediate results.
@@ -421,34 +496,38 @@ impl Board {
                 && self.vu1.running
                 && self.vif[1].waiting(true, &self.gif)
             {
-                // Limit lookahead to four IOP ticks. The EE may stop
-                // early, leaving the rest of the scan unused.
-                let local = self.vu1.local_cycles(&self.vu1_cache, limit.min(32));
-                // Cross an IOP tick only when neither processor can
-                // change shared memory or signal the other. A scalar EE
-                // instruction always ends its grant after one cycle.
-                self.local_vu = if local > until_iop
-                    && self.iop.can_defer((local + credit) / 8)
-                    && let (Some(cpu), Some(rom)) = (iop_cpu, &self.rom)
-                    && cpu.idle_jump(&IopBus(&mut self.iop, rom))
-                {
-                    local
-                } else {
-                    local.min(until_iop)
-                };
+                // Limit the proof before scanning microcode. Searching up to
+                // 128 pairs on each two-tick DMA grant wastes most of the
+                // work when the IOP can only defer through its next tick.
+                let safe = self
+                    .iop
+                    .clock_limit
+                    .saturating_mul(8)
+                    .saturating_sub(credit + 1);
+                let window = self.local_window(limit.min(128).min(safe), credit, iop_cpu);
+                self.local_vu = self
+                    .vu1
+                    .local_cycles(&self.vu1_cache, window.max(until_iop));
                 self.local_vu
             } else if vif_alone
                 && (self.kick.is_none() || streaming)
                 && !self.vu1.running
                 && until_iop > bus
-                && let Some((src, count)) = self.dmac.vif_source()
+                && let Some((src, count)) = self.dmac.vif_source(limit.div_ceil(2).clamp(4, 256))
             {
-                // Stay inside one packet, before completion or the next
-                // IOP tick. No microprogram can see intermediate writes.
+                // Stay inside one packet. PATH1 overlap requires the original
+                // interleaving, even when the IOP is idle.
                 let grants = self.vif_grants(src, count);
                 if grants >= 2 {
                     self.stream = Some(DmaStream::Vif1(src));
-                    until_iop.min(grants * 2 - (credit & 1))
+                    let span = limit.min(grants * 2 - (credit & 1));
+                    let window = if self.kick.is_none() {
+                        self.local_window(span, credit, iop_cpu)
+                    } else {
+                        until_iop.min(span)
+                    };
+                    self.stream_bytes = 16 * ((window + (credit & 1)) / 2).max(4);
+                    window
                 } else {
                     bus
                 }
@@ -464,6 +543,16 @@ impl Board {
         if let Some(n) = self.iop.cdvd.ticks_to_read() {
             limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
         }
+        // Group only consecutive local operations before the next IOP
+        // tick. Extending arbitrary code across that edge can shift the
+        // IOP interrupt phase even if a J/NOP loop was idle at entry.
+        self.group_local = limit > self.iop_window
+            && self.stream.is_none()
+            && !self.vu0.running
+            && !self.vu1.running
+            && self.kick.is_none()
+            && !self.iop.sif.reset
+            && !self.dmac.spr_burst();
         limit
     }
 
@@ -567,7 +656,26 @@ impl Board {
             if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
                 break;
             }
-            if self.vu0.running && self.vu0.step_scalar().is_err() {
+            if left > 1 && self.vu0.running && !self.vu1.running && self.kick.is_none() {
+                let (used, event) = self.vu0.run_cached(&mut self.vu0_cache, left);
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.metrics.vu[0] += u64::from(used);
+                }
+                if event.is_err() {
+                    self.vu0.running = false;
+                    self.regs.stat |= 1 << 6;
+                }
+                left -= used;
+                continue;
+            }
+            #[cfg(feature = "ps2-metrics")]
+            {
+                self.metrics.vu[0] += u64::from(self.vu0.running);
+                self.metrics.stalls +=
+                    u64::from(self.vu1.running && self.kick.is_some() && self.vu1.next_is_kick());
+            }
+            if self.vu0.running && self.vu0.step_cached(&mut self.vu0_cache).is_err() {
                 self.vu0.running = false;
                 self.regs.stat |= 1 << 6
             }
@@ -577,6 +685,10 @@ impl Board {
                 // cannot observe another vector write until the next kick.
                 if left > 1 && self.kick.is_none() && !self.vu0.running {
                     let (used, event) = self.vu1.run_cached(&mut self.vu1_cache, left);
+                    #[cfg(feature = "ps2-metrics")]
+                    {
+                        self.metrics.vu[1] += u64::from(used);
+                    }
                     self.finish_vu1_step(event);
                     if used == left
                         && ticks <= self.local_vu
@@ -588,6 +700,10 @@ impl Board {
                     }
                     left -= used;
                     continue;
+                }
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.metrics.vu[1] += 1;
                 }
                 let event = self.vu1.step_cached(&mut self.vu1_cache);
                 self.finish_vu1_step(event);
@@ -996,12 +1112,14 @@ fn vif_wait_crosses_only_verified_idle_iop_ticks() {
     b.vif_word(1, 0x14000000);
     let cpu = cpu_r3000a::Cpu::new(0);
     b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
+    // Keep the next sample observable even when both DMA channels sleep.
+    b.iop.store(0x1f90019a, 2, 64);
     // The first grant must establish the timer and sound deadlines.
     assert_eq!(b.device_deadline(16, 0, Some(&cpu)), 8);
     b.iop.advance(1, false);
     for credit in 0..8 {
         assert_eq!(b.device_deadline(64, credit, None), 8 - credit);
-        assert_eq!(b.device_deadline(64, credit, Some(&cpu)), 32);
+        assert_eq!(b.device_deadline(64, credit, Some(&cpu)), 64);
         assert_eq!(b.iop_window, 8 - credit);
     }
     assert_eq!(b.device_deadline(12, 3, Some(&cpu)), 12);
@@ -1486,5 +1604,46 @@ fn path3_grants_inspect_live_packed_addresses_before_refilling_the_fifo() {
             assert!(b.gif.enqueue(u128::from(id) << 64));
         }
         assert_eq!(b.deadline(1024, 0), limit);
+    }
+}
+
+#[test]
+fn long_dma_windows_protect_source_and_stop_at_the_last_word() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.rom = Some(super::firmware::Rom::new().unwrap());
+    let cpu = cpu_r3000a::Cpu::new(0);
+    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
+    b.iop.advance(1, false);
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9010, Some(0x400));
+    b.dmac.reg(0x9020, Some(65));
+    b.dmac.reg(0x9000, Some(257));
+    b.vif_word(1, 0xec410000);
+    assert_eq!(b.device_deadline(512, 0, Some(&cpu)), 128);
+    assert!(!b.local_ram(0x7f0, 16));
+    assert!(b.local_ram(0x800, 16));
+    b.advance(128, false, 0);
+    assert!(!b.vif[1].irq);
+    assert_eq!(b.dmac.reg(0x9020, None), 1);
+    assert_eq!(b.device_deadline(512, 0, Some(&cpu)), 2);
+    b.advance(2, false, 0);
+    assert!(b.vif[1].irq);
+}
+
+#[test]
+fn adjacent_merge_operations_stop_at_the_original_iop_edge() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for n in 0..6 {
+        assert!(b.store(n * 4, 4, 0x88220003));
+    }
+    for phase in 0..8 {
+        let mut cpu = Cpu::new(0);
+        cpu.gpr[1] = 1024;
+        let limit = b.device_deadline(512, phase, None);
+        assert_eq!(cpu.run_plain_until_scalar(b, limit), 6.min(8 - phase));
     }
 }

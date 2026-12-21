@@ -110,7 +110,16 @@ impl Spu2 {
         self.regs[at / 2] = (v >> 16) as u16 & 15;
         self.regs[at / 2 + 1] = v as u16
     }
+    /// Either core can watch any word of the shared sound RAM.
+    #[inline]
+    pub fn irq_watch(&self) -> bool {
+        (self.regs[0x19a / 2] | self.regs[0x59a / 2]) & 64 != 0
+    }
+    #[inline]
     fn check(&mut self, addr: usize) {
+        if !self.irq_watch() {
+            return;
+        }
         for base in [0, 0x400] {
             if self.regs[(base + 0x19a) / 2] & 64 != 0 && self.address(base + 0x19c) == addr {
                 self.irq = true;
@@ -281,7 +290,11 @@ impl Spu2 {
         }
         out
     }
+    #[cfg(test)]
     fn mix(&mut self, c: usize, external: [i16; 2]) -> [i16; 2] {
+        self.mix_sample(c, external, true)
+    }
+    fn mix_sample(&mut self, c: usize, external: [i16; 2], publish: bool) -> [i16; 2] {
         self.clock_gains(c);
         let base = c * 1024;
         let ctrl = self.regs[(base + 0x19a) / 2];
@@ -335,7 +348,11 @@ impl Spu2 {
                 let addr = self.address(loop_at);
                 self.cores[c].voices[id].set_address(addr);
             }
-            self.set_address(loop_at + 4, self.cores[c].voices[id].address());
+            // NAX is only externally visible after the block. A stopped
+            // voice leaves the active set and needs its final write now.
+            if publish || self.cores[c].active & (1 << id) == 0 {
+                self.set_address(loop_at + 4, self.cores[c].voices[id].address());
+            }
             for l in 0..2 {
                 let scaled = (sample as i32 * self.regs[at + 6 + l] as i16 as i32) >> 15;
                 if dry[l] {
@@ -421,9 +438,10 @@ impl Spu2 {
     pub fn advance(&mut self, ticks: u32) {
         let elapsed = self.ticks as u64 + ticks as u64;
         self.ticks = (elapsed % SAMPLE_TICKS as u64) as u32;
-        for _ in 0..elapsed / SAMPLE_TICKS as u64 {
-            let first = self.mix(0, [0; 2]);
-            let sample = self.mix(1, first);
+        let count = elapsed / SAMPLE_TICKS as u64;
+        for i in 0..count {
+            let first = self.mix_sample(0, [0; 2], i + 1 == count);
+            let sample = self.mix_sample(1, first, i + 1 == count);
             self.capture = (self.capture + 1) % 512;
             if self.len < 1024 {
                 self.samples[self.len] = sample;
@@ -832,4 +850,31 @@ fn effect_reads_signal_the_other_core_only_when_enabled() {
     spu.mix(0, [0; 2]);
     assert!(spu.take_irq());
     assert_eq!(spu.read(0x7c2) & 12, 8);
+}
+
+#[test]
+fn batched_voice_addresses_and_pcm_match_single_samples() {
+    use emu_common::state::{State, Stream};
+    let snapshot = |batched: bool| {
+        let mut s = Spu2::new().unwrap();
+        for base in [0, 0x400] {
+            s.write(base + 0x19a, 0x8000);
+            s.write(base + 0x1c2, 0x4000);
+            s.write(base + 4, 0x3fff);
+            s.write(base + 0x1a0, 1);
+        }
+        for size in [1, 8, 16, 30, 32, 63, 64] {
+            if batched {
+                s.advance(SAMPLE_TICKS * size)
+            } else {
+                for _ in 0..size {
+                    s.advance(SAMPLE_TICKS);
+                }
+            }
+        }
+        let mut bytes = vec![0; 3 << 20];
+        s.state(&mut Stream::Write(&mut bytes)).unwrap();
+        bytes
+    };
+    assert!(snapshot(true) == snapshot(false));
 }

@@ -116,6 +116,7 @@ pub struct VuCore<const C: usize, const D: usize> {
     end: bool,
     division: Option<(u8, u32)>,
     // The lower flag checks see the result from four cycles earlier.
+    head: usize,
     flag_pipe: [Flags; 3],
     m_bit: bool,
     // One nibble per VF register. Results issued in the preceding three
@@ -145,6 +146,9 @@ impl<const C: usize, const D: usize> State for VuCore<C, D> {
         self.end.state(s)?;
         self.division.state(s)?;
         if self.running {
+            // The stream always runs oldest first, including mid-stall
+            // saves. No host cursor is serialized.
+            self.canonicalize();
             self.flag_pipe.state(s)?;
             // Older running snapshots store only M (0 or 1) here.
             let mut flags = 2 | u8::from(self.m_bit);
@@ -191,6 +195,7 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             branch: None,
             end: false,
             division: None,
+            head: 0,
             flag_pipe: [Flags::default(); 3],
             m_bit: false,
             pending: [0; 3],
@@ -208,6 +213,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
     pub fn start(&mut self, pc: u16) {
         // A stopped microprogram has drained the flag pipeline.
+        self.head = 0;
         self.flag_pipe = [self.flags(); 3];
         self.pending = [0; 3];
         self.m_bit = false;
@@ -272,10 +278,10 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             0x38 => self.start((w >> 6 & 0x7fff) as u16),
             0x39 => self.start(self.cmsar0),
             0x30..=0x35 => {
-                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags())?;
+                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags(), &mut [0; 4])?;
             }
             60..=63 if special(w) >= 0x30 => {
-                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags())?;
+                self.lower::<false>(w & 0x1ffffff | 0x80000000, self.flags(), &mut [0; 4])?;
                 if let Some((_, q)) = self.division.take() {
                     self.q = q
                 }
@@ -456,7 +462,12 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let addr = n as usize * 16 % D;
         u128::from_le_bytes(self.data[addr..addr + 16].try_into().unwrap())
     }
-    fn lower<const FAST: bool>(&mut self, w: u32, visible: Flags) -> Result<Option<u16>, u8> {
+    fn lower<const FAST: bool>(
+        &mut self,
+        w: u32,
+        visible: Flags,
+        out: &mut [u32; 4],
+    ) -> Result<Option<u16>, u8> {
         let op = w >> 25;
         let s = (w >> 11 & 31) as usize;
         let t = (w >> 16 & 31) as usize;
@@ -493,7 +504,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 if store {
                     words.copy_from_slice(&self.vf[reg].map(u32::to_le_bytes));
                 } else {
-                    self.vf[reg] = core::array::from_fn(|i| u32::from_le_bytes(words[i]));
+                    *out = core::array::from_fn(|i| u32::from_le_bytes(words[i]));
                 }
                 return Ok(None);
             }
@@ -506,7 +517,8 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 if store {
                     word.copy_from_slice(&self.vf[reg][l].to_le_bytes())
                 } else {
-                    self.vf[reg][l] = u32::from_le_bytes(word.try_into().unwrap())
+                    (if FAST { &mut *out } else { &mut self.vf[reg] })[l] =
+                        u32::from_le_bytes(word.try_into().unwrap())
                 }
             }
         } else if matches!(op, 4 | 5) || ext && matches!(sub, 0x3e | 0x3f) {
@@ -531,7 +543,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                     let src = self.vf[s];
                     for l in 0..4 {
                         if lanes & (8 >> l) != 0 {
-                            self.vf[t][l] = match sub {
+                            (if FAST { &mut *out } else { &mut self.vf[t] })[l] = match sub {
                                 0x30 => src[l],
                                 0x31 => src[(l + 1) & 3],
                                 0x3d => a as i16 as u32,
@@ -636,6 +648,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
     /// Returns an XGKICK data address to the board, which owns GIF arbitration.
     pub fn step_scalar(&mut self) -> Result<Option<u16>, u8> {
+        self.canonicalize();
         self.step_pair::<false>(|_, pair| Access::decode(pair))
     }
 
@@ -737,6 +750,12 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
 
     #[inline(always)]
+    fn canonicalize(&mut self) {
+        self.flag_pipe.rotate_left(self.head);
+        self.pending.rotate_left(self.head);
+        self.head = 0;
+    }
+
     fn step_pair<const FAST: bool>(
         &mut self,
         decode: impl FnOnce(usize, u64) -> Access,
@@ -746,15 +765,24 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         }
         // Advance on WAITQ stalls too. At issue the newest result is
         // from cycle N-1, so three more stages expose N-4 to the lower op.
-        let visible = self.flag_pipe[0];
-        self.flag_pipe.rotate_left(1);
-        self.flag_pipe[2] = self.flags();
+        let slot = self.head;
+        let visible = self.flag_pipe[slot];
+        let [a, b, c] = self.pending;
+        let write_slot = if FAST {
+            self.head = if slot == 2 { 0 } else { slot + 1 };
+            slot
+        } else {
+            self.flag_pipe.rotate_left(1);
+            self.pending.rotate_left(1);
+            2
+        };
+        self.flag_pipe[write_slot] = self.flags();
+        self.pending[write_slot] = 0;
         let at = self.pc as usize * 8 % C;
         let pair = u64::from_le_bytes(self.code[at..at + 8].try_into().unwrap());
         let lo = pair as u32;
         let hi = (pair >> 32) as u32;
-        let [a, b, c] = self.pending;
-        self.pending = [b, c, 0];
+
         if let Some((n, q)) = self.division {
             if n <= 1 {
                 self.q = q;
@@ -774,7 +802,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         if access.read & (a | b | c) != 0 {
             return Ok(None);
         }
-        self.pending[2] = access.write;
+        self.pending[write_slot] = access.write;
         self.m_bit = hi & (1 << 29) != 0;
         let branch = self.branch.take();
         self.pc = self.pc.wrapping_add(1);
@@ -783,36 +811,43 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let lower = hi >> 31 == 0 && (!FAST || lo != 0x8000033c);
         let upper = !FAST || hi & 0x7ff != 0x2ff;
         let dst = access.lower as usize;
-        let old = self.vf[dst];
+
+        // In a paired issue the upper half still sees the previous VF.
+        // Defer only the VF result. Pointer bumps and flags are immediate.
+        let mut result = if !FAST || dst != 0 {
+            self.vf[dst]
+        } else {
+            ZERO
+        };
         let kick = if lower {
-            self.lower::<FAST>(lo, visible)?
+            self.lower::<FAST>(lo, visible, &mut result)?
         } else {
             None
         };
         if upper {
-            let after = self.vf[dst];
-            if lower {
-                self.vf[dst] = old;
+            if !FAST && lower {
+                core::mem::swap(&mut result, &mut self.vf[dst]);
             }
             let lower_flags = self.flags();
             self.upper::<FAST>(hi)?;
-            // An explicit flag setter takes priority over the paired upper op.
             if lower {
                 match lo >> 25 {
                     0x11 => self.clip = lower_flags.clip,
                     0x15 => self.status = lower_flags.status,
                     _ => (),
                 }
-                if !access.discard && dst != 0 {
-                    self.vf[dst] = after;
-                }
             }
+        }
+        if lower && !access.discard && dst != 0 {
+            self.vf[dst] = result;
         }
         if hi >> 31 != 0 {
             self.i = lo
         }
         self.vi[0] = 0;
-        self.vf[0] = ZERO;
+        if !FAST {
+            self.vf[0] = ZERO;
+        }
         if let Some(pc) = branch {
             self.pc = pc
         }
@@ -933,12 +968,54 @@ fn local_lower_ops_cover_every_changed_branch_operand() {
         };
         vu.vi = core::array::from_fn(|i| i as u16 * 101);
         let before = vu.vi;
-        assert_eq!(vu.lower::<false>(w, Flags::default()), Ok(None), "{w:x}");
+        assert_eq!(
+            vu.lower::<false>(w, Flags::default(), &mut [0; 4]),
+            Ok(None),
+            "{w:x}"
+        );
         for (i, old) in before.into_iter().enumerate().skip(1) {
             if old != vu.vi[i] {
                 assert_eq!(mask, 1 << i, "missing VI{i} for {w:x}");
             }
         }
+    }
+}
+
+// Widen the normal lanes before the multiply. Treat exponent 255 as
+// finite and flush exponent zero with its original sign, independently
+// of the host FP control register.
+#[inline(always)]
+fn widen(bits: [u32; 4]) -> [f64; 4] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: the two loads/stores span exactly four source/result lanes.
+        unsafe {
+            let raw = vld1q_u32(bits.as_ptr());
+            let exp = vandq_u32(raw, vdupq_n_u32(0x7f800000));
+            if vmaxvq_u32(exp) != 0x7f800000 {
+                let normalized =
+                    vbicq_u32(raw, vandq_u32(vceqzq_u32(exp), vdupq_n_u32(0x007fffff)));
+                let lanes = vreinterpretq_f32_u32(normalized);
+                let mut result = [0.0; 4];
+                vst1q_f64(result.as_mut_ptr(), vcvt_f64_f32(vget_low_f32(lanes)));
+                vst1q_f64(result.as_mut_ptr().add(2), vcvt_high_f64_f32(lanes));
+                return result;
+            }
+        }
+    }
+    bits.map(unpack)
+}
+
+#[test]
+fn widening_preserves_every_exponent_and_sign() {
+    for e in 0..256 {
+        let raw = e << 23;
+        let bits = [raw, raw | 0x80123456, raw | 0x7fffff, 0x80000001];
+        assert_eq!(
+            widen(bits).map(f64::to_bits),
+            bits.map(unpack).map(f64::to_bits)
+        );
     }
 }
 
@@ -958,17 +1035,76 @@ fn arithmetic(
         0..=0x1b => [unpack(t[(f & 3) as usize]); 4],
         0x1c | 0x20 | 0x21 | 0x24 | 0x25 => [unpack(q); 4],
         0x1e | 0x22 | 0x23 | 0x26 | 0x27 => [unpack(i); 4],
-        _ => t.map(unpack),
+        _ => widen(t),
     };
-    let x = s.map(unpack);
+    let x = widen(s);
     let values: [f64; 4] = match f {
         0..=3 | 0x20 | 0x22 | 0x28 => core::array::from_fn(|l| x[l] + y[l]),
         4..=7 | 0x24 | 0x26 | 0x2c => core::array::from_fn(|l| x[l] - y[l]),
-        8..=11 | 0x21 | 0x23 | 0x29 => core::array::from_fn(|l| unpack(acc[l]) + x[l] * y[l]),
-        12..=15 | 0x25 | 0x27 | 0x2d => core::array::from_fn(|l| unpack(acc[l]) - x[l] * y[l]),
+        8..=11 | 0x21 | 0x23 | 0x29 => {
+            let a = widen(acc);
+            core::array::from_fn(|l| a[l] + x[l] * y[l])
+        }
+        12..=15 | 0x25 | 0x27 | 0x2d => {
+            let a = widen(acc);
+            core::array::from_fn(|l| a[l] - x[l] * y[l])
+        }
         0x18..=0x1c | 0x1e | 0x2a => core::array::from_fn(|l| x[l] * y[l]),
         _ => return None,
     };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        Some(pack_vector(values))
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        Some(pack_scalar(values))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn pack_vector(values: [f64; 4]) -> ([u32; 4], u16) {
+    use core::arch::aarch64::*;
+    // SAFETY: each load reads two f64s and the store writes four u32s.
+    // Exponent comparisons use all 64 bits. In particular a product just
+    // above the maximum can set overflow without changing its packed bits.
+    unsafe {
+        let a = vreinterpretq_u64_f64(vld1q_f64(values.as_ptr()));
+        let b = vreinterpretq_u64_f64(vld1q_f64(values.as_ptr().add(2)));
+        let top = vuzp2q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b));
+        let sign = vandq_u32(top, vdupq_n_u32(1 << 31));
+        let zero = vcltq_u32(vbicq_u32(top, sign), vdupq_n_u32(897 << 20));
+        let mag = |v| vandq_u64(v, vdupq_n_u64(u64::MAX >> 1));
+        let overflow = |v| vcgtq_u64(mag(v), vdupq_n_u64(unpack(0x7fffffff).to_bits()));
+        let exact_zero = |v| vceqzq_u64(mag(v));
+        let over = vmovn_high_u64(vmovn_u64(overflow(a)), overflow(b));
+        let under = vbicq_u32(
+            zero,
+            vmovn_high_u64(vmovn_u64(exact_zero(a)), exact_zero(b)),
+        );
+        let shifted = vshrn_high_n_u64::<29>(vshrn_n_u64::<29>(a), b);
+        let raw = vsubq_u32(shifted, vdupq_n_u32(896 << 23));
+        let clipped = vbslq_u32(over, vdupq_n_u32(0x7fffffff), raw);
+        let mut packed = [0u32; 4];
+        vst1q_u32(
+            packed.as_mut_ptr(),
+            vorrq_u32(sign, vbicq_u32(clipped, zero)),
+        );
+        let lanes = vld1q_u32([8, 4, 2, 1].as_ptr());
+        let flags = |v, mask| vandq_u32(v, mask);
+        let negative = vreinterpretq_u32_s32(vshrq_n_s32::<31>(vreinterpretq_s32_u32(sign)));
+        let zs = vorrq_u32(flags(zero, lanes), flags(negative, vshlq_n_u32::<4>(lanes)));
+        let uo = vorrq_u32(
+            flags(under, vshlq_n_u32::<8>(lanes)),
+            flags(over, vshlq_n_u32::<12>(lanes)),
+        );
+        (packed, vaddvq_u32(vorrq_u32(zs, uo)) as u16)
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn pack_scalar(values: [f64; 4]) -> ([u32; 4], u16) {
     let packed = values.map(pack);
     let flags: [u16; 4] = core::array::from_fn(|l| {
         let v = values[l];
@@ -979,10 +1115,10 @@ fn arithmetic(
             | u16::from(v != 0. && zero) << 8
             | u16::from(v.abs() > unpack(0x7fffffff)) << 12
     });
-    Some((
+    (
         packed,
         flags[0] << 3 | flags[1] << 2 | flags[2] << 1 | flags[3],
-    ))
+    )
 }
 
 #[test]
@@ -1060,6 +1196,24 @@ fn wide_arithmetic_matches_scalar_registers_and_flags() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+#[test]
+fn vector_pack_matches_sign_zero_underflow_and_overflow_boundaries() {
+    for e in 0u64..=2046 {
+        for frac in [
+            0,
+            1,
+            (1 << 52) - 1,
+            0x7fffffu64 << 29,
+            (0x7fffffu64 << 29) + 1,
+        ] {
+            let x = f64::from_bits((e << 52) | frac);
+            let input = [x, -x, -0., 0.];
+            assert_eq!(pack_vector(input), pack_scalar(input));
         }
     }
 }

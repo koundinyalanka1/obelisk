@@ -77,6 +77,8 @@ impl FieldWork {
 
 #[derive(Default)]
 pub(super) struct Window {
+    #[cfg(feature = "ps2-metrics")]
+    draw_samples: [(Samples, usize); 2],
     field: u64,
     halted: bool,
     count: usize,
@@ -105,7 +107,7 @@ impl Window {
 
     pub(super) fn ps2(
         &mut self,
-        m: &crate::ps2::Machine,
+        m: &mut crate::ps2::Machine,
         work: FieldWork,
         frames: usize,
     ) -> Option<[Line; 6]> {
@@ -114,9 +116,37 @@ impl Window {
         self.totals.present_us += work.present_us;
         self.totals.reads += work.reads;
         self.audio_frames += frames as u64;
+        #[cfg(feature = "ps2-metrics")]
+        {
+            let metrics = m.take_metrics();
+            let (samples, n) = &mut self.draw_samples[usize::from(metrics.gs.draws != 0)];
+            samples.0[*n] = (work.board_us + work.present_us).min(u64::from(u32::MAX)) as u32;
+            *n += 1;
+        }
         if !self.field.is_multiple_of(FIELDS as u64) {
             return None;
         }
+        #[cfg(feature = "ps2-metrics")]
+        let split = self.draw_samples.each_mut().map(|(samples, n)| {
+            let times = &mut samples.0[..std::mem::take(n)];
+            times.sort_unstable();
+            let len = times.len();
+            let [p50, p95, p99] = [50, 95, 99].map(|q| {
+                if len == 0 {
+                    0
+                } else {
+                    times[(len * q).div_ceil(100) - 1]
+                }
+            });
+            (len, p50, p95, p99)
+        });
+        #[cfg(not(feature = "ps2-metrics"))]
+        let read_line = Line::new(format_args!("reads={}", self.totals.reads));
+        #[cfg(feature = "ps2-metrics")]
+        let read_line = Line::new(format_args!(
+            "reads={} idle_active_n_p50_p95_p99_us={split:?}",
+            self.totals.reads
+        ));
         Some([
             Line::new(format_args!("fields={} pc={:#x}", self.field, m.pc())),
             Line::new(format_args!(
@@ -125,7 +155,7 @@ impl Window {
             )),
             Line::new(format_args!("board_us={}", self.totals.board_us)),
             Line::new(format_args!("present_us={}", self.totals.present_us)),
-            Line::new(format_args!("reads={}", self.totals.reads)),
+            read_line,
             Line::new(format_args!("audio_frames={}", self.audio_frames)),
         ])
     }

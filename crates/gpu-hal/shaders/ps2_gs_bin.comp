@@ -5,11 +5,14 @@ layout(local_size_x=32) in;
 void main() {
     uvec2 lo=origin();
     uint lane=gl_LocalInvocationIndex;
-    uint first=lane*32u, count=words[HEADER], bits=0u;
-    for(uint i=first;i<min(first+32u,count);i++) {
-        uint r=RECORDS+16u*i;
-        if (all(lessThan(xy(words[r]),lo+16u)) && all(greaterThan(xy(words[r+1u]),lo)))
-            bits|=1u<<(i-first);
+    uint count=words[HEADER];
+    for(uint group=lane;group<(count+31u)/32u;group+=32u) {
+        uint first=group*32u, bits=0u;
+        for(uint i=first;i<min(first+32u,count);i++) {
+            uint r=RECORDS+16u*i;
+            if (all(lessThan(xy(words[r]),lo+16u)) && all(greaterThan(xy(words[r+1u]),lo)))
+                bits|=1u<<(i-first);
+        }
+        words[tileStart()+group]=bits;
     }
-    words[tileStart()+lane]=bits;
 }

@@ -22,7 +22,12 @@ pub(super) struct Iop {
     wide: [[u32; 4]; 3],
     // Local to a scheduler run. All exits synchronize before exposing state.
     pending_ticks: u32,
-    clock_limit: u32,
+    // Sound RAM is private to SPU2. Defer mixing only when neither
+    // DMA channel nor an IRQ watch can observe intermediate samples.
+    audio_ticks: u32,
+    #[cfg(feature = "ps2-metrics")]
+    pub(super) mix_blocks: u64,
+    pub(super) clock_limit: u32,
     dma: [[u32; 4]; 13],
     dpcr: [u32; 2],
     dicr: [u32; 2],
@@ -47,6 +52,9 @@ impl Iop {
             timers: Timers::new(false, false),
             wide: [[0; 4]; 3],
             pending_ticks: 0,
+            audio_ticks: 0,
+            #[cfg(feature = "ps2-metrics")]
+            mix_blocks: 0,
             clock_limit: 0,
             dma: [[0; 4]; 13],
             dpcr: [0; 2],
@@ -67,6 +75,7 @@ impl Iop {
         self.timers = Timers::new(false, false);
         self.wide = [[0; 4]; 3];
         self.pending_ticks = 0;
+        self.audio_ticks = 0;
         self.clock_limit = 0;
         self.dma = [[0; 4]; 13];
         self.dpcr = [0; 2];
@@ -111,10 +120,10 @@ impl Iop {
                 return 0;
             }
         }
-        let mut limit = self
-            .spu
-            .ticks_to_sample()
-            .min(self.timers.horizon(u16::MAX, None));
+        let mut limit = self.timers.horizon(u16::MAX, None);
+        if !self.private_audio() {
+            limit = limit.min(self.spu.ticks_to_sample());
+        }
         for (i, &[count, mode, target, phase]) in self.wide.iter().enumerate() {
             if i == 0 && mode & 256 != 0 {
                 continue; // Horizontal blanking always ends the batch.
@@ -132,7 +141,27 @@ impl Iop {
         }
         limit
     }
+    fn private_audio(&self) -> bool {
+        (self.dma[4][2] | self.dma[7][2]) & 0x1000000 == 0 && !self.spu.irq_watch()
+    }
+    fn mix_pending(&mut self) {
+        let ticks = std::mem::take(&mut self.audio_ticks);
+        #[cfg(feature = "ps2-metrics")]
+        if ticks >= self.spu.ticks_to_sample() {
+            self.mix_blocks += 1;
+        }
+        self.spu.advance(ticks);
+        if self.spu.take_irq() {
+            self.interrupts.latch(1 << 9)
+        }
+    }
     pub(super) fn sync_clocks(&mut self) {
+        self.sync_timers();
+        if self.audio_ticks != 0 {
+            self.mix_pending();
+        }
+    }
+    fn sync_timers(&mut self) {
         self.clock_limit = 0;
         let elapsed = std::mem::take(&mut self.pending_ticks);
         if elapsed != 0 {
@@ -176,9 +205,10 @@ impl Iop {
                 }
             }
         }
-        self.spu.advance(ticks);
-        if self.spu.take_irq() {
-            self.interrupts.latch(1 << 9)
+        let batch = 32 * 768;
+        self.audio_ticks += ticks;
+        if self.audio_ticks >= batch || !self.private_audio() {
+            self.mix_pending();
         }
     }
     pub fn advance(&mut self, ticks: u32, hblank: bool) {
@@ -405,7 +435,13 @@ impl Iop {
     }
     /// A write carries its value and the byte lanes it drives.
     fn access(&mut self, a: u32, write: Option<(u32, u32)>) -> u32 {
-        self.sync_clocks();
+        // DMA programming, sound MMIO and IRQ acknowledgments must
+        // see the exact current sample. Ordinary timer reads need not.
+        if (0x1f801100..0x1f801130).contains(&a) || (0x1f801480..0x1f8014b0).contains(&a) {
+            self.sync_timers();
+        } else {
+            self.sync_clocks();
+        }
         let (v, lanes) = write.unwrap_or_default();
         let w = write.is_some();
         let merge = |old: u32| (old & !lanes) | (v & lanes);
@@ -1124,4 +1160,21 @@ fn wide_timers_keep_fractional_ticks_across_bursts() {
             assert_eq!(iop.wide[1][3], elapsed % div);
         }
     }
+}
+
+#[test]
+fn private_audio_flushes_before_sound_dma_and_irq_programming() {
+    let mut iop = Iop::new(0).unwrap();
+    iop.advance(1, false);
+    iop.advance(768 * 16 + 2, true);
+    assert_eq!(iop.audio_ticks, 768 * 16 + 3);
+    iop.store(0x1f90019a, 2, 64);
+    assert_eq!(iop.audio_ticks, 0);
+    assert_eq!(iop.spu.ticks_to_sample(), 765);
+    iop.advance(1, false);
+    assert!(!iop.can_defer(764));
+    iop.store(0x1f90019a, 2, 0);
+    iop.advance(768, true);
+    iop.store(0x1f8010c8, 4, 0x0100_0201);
+    assert_eq!(iop.audio_ticks, 0);
 }

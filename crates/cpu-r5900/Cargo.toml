@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [features]
 ps2-debug = []
+ps2-metrics = ["ps2-debug"]
 
 [dependencies]
 emu-common.workspace = true
