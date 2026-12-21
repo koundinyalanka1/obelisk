@@ -113,6 +113,38 @@ The same 40-field gameplay windows ran on an Apple M4 Pro at `cb371dd` with the 
 | Tenchu | 16.31 | 62.33 |
 | Fullmetal Alchemist 3 | 14.54 | 109.57 |
 
+#### IOP clock and EE memory transfer tests
+
+New checkpoints covered the same eight gameplay scenarios at different points in
+each game. The two builds below used identical starting states and controller
+scripts. Each column reports the median of four 40-field runs on an Apple M4
+Pro with the graphics worker and software scanout. The order of the builds
+was reversed between runs. The p95 column gives the median of the four
+per-run 95th percentiles at `9d74b83`.
+
+| Scene | `bcbb0d6` fields/s | `9d74b83` fields/s | p95 ms | Changed scanouts / 39 | Nonzero stereo frames / total |
+|---|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 16.28 | 16.64 | 118.40 | 19 | 32,022 / 32,032 |
+| Naruto | 15.95 | 16.09 | 125.92 | 20 | 38,400 / 38,400 |
+| Robot Wars | 7.88 | 8.55 | 126.28 | 39 | 38,387 / 38,400 |
+| Vice City | 13.18 | 13.71 | 97.81 | 39 | 38,400 / 38,400 |
+| San Andreas | 16.73 | 17.68 | 126.00 | 20 | 38,390 / 38,400 |
+| The Simpsons | 6.62 | 7.26 | 156.60 | 36 | 32,032 / 32,032 |
+| Tenchu | 16.49 | 17.31 | 59.41 | 39 | 38,400 / 38,400 |
+| Fullmetal Alchemist 3 | 15.33 | 16.09 | 99.65 | 20 | 32,032 / 32,032 |
+
+All eight scenes matched the baseline video and stereo fingerprints. In
+separate checks the saved machine states matched byte for byte after 40
+fields, and the input and idle runs produced different pictures in every
+scene. In Vice City, grouping unaligned transfers across IOP ticks had delayed
+a DMA interrupt by 14 ticks even when the first pictures and audio matched.
+The EE now limits grouping to the current IOP clock window.
+
+Each test spans less than one second of guest time. Even the fastest run
+falls short of native timing. Repeated scanouts reduce the number of distinct
+pictures, and the headless audio measurements do not test speaker playback.
+The phone results above predate these changes.
+
 ## Choose the content file
 
 | Input | Use |
