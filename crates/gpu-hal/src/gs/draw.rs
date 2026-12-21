@@ -85,23 +85,54 @@ fn filtered(horizontal: Axis, vertical: Axis, read: impl Fn(usize, usize) -> u32
     bilinear([a, b, read(x, bottom), read(right, bottom)], u, v)
 }
 
-// For (Cs - Cd) * A / 128 + Cd the terms can be rearranged as a
-// nonnegative weighted sum when A <= 128. Truncating the sum gives the
-// same result as the signed arithmetic shift, including negative deltas.
-// Red and blue have 16-bit lanes. Green fits between bits 8 and 22.
 #[inline]
 fn blend(src: u32, dst: u32, alpha: u64, clamp: bool) -> u32 {
-    if alpha & 0xcf == 0x44 {
-        let a = match alpha >> 4 & 3 {
-            0 => src >> 24,
-            1 => dst >> 24,
-            _ => (alpha >> 32) as u8 as u32,
-        };
-        if a <= 128 {
-            let b = 128 - a;
-            let mix = |mask| (((src & mask) * a + (dst & mask) * b) >> 7) & mask;
-            return (src & 0xff000000) | mix(0xff00ff) | mix(0xff00);
+    let a = match alpha >> 4 & 3 {
+        0 => src >> 24,
+        1 => dst >> 24,
+        _ => (alpha >> 32) as u8 as u32,
+    };
+    let with_alpha = |rgb| (src & 0xff000000) | (rgb & 0xffffff);
+    // Ignore the factor selector once we have its value.
+    let mode = alpha & 0xcf;
+    if mode == 0x44 && a <= 128 {
+        // (Cs - Cd) * A / 128 + Cd becomes a nonnegative weighted
+        // sum. Truncation agrees with the original arithmetic shift.
+        if a == 128 {
+            return src;
         }
+        let b = 128 - a;
+        let mix = |mask| (((src & mask) * a + (dst & mask) * b) >> 7) & mask;
+        return with_alpha(mix(0xff00ff) | mix(0xff00));
+    }
+    if a == 0 || mode == 0x4a {
+        // The product vanishes. Keep the source alpha even for Cd.
+        return with_alpha(match alpha >> 6 & 3 {
+            0 => src,
+            1 => dst,
+            _ => 0,
+        });
+    }
+    if matches!(mode, 0x48 | 0x88 | 0x89) {
+        // Cs * A / 128 + Cd, Cs * A / 128, or Cd * A / 128.
+        let color = if mode == 0x89 { dst } else { src };
+        if mode != 0x48 && a == 128 {
+            return with_alpha(color);
+        }
+        // Each 16-bit lane holds up to 255 * 255. Drop fractional
+        // bits before adding the destination so the sum fits too.
+        let wide = |v: u32| u64::from(v & 0xff00ff) | u64::from(v & 0xff00) << 24;
+        let mut rgb = ((wide(color) * u64::from(a)) >> 7) & 0x01ff_01ff_01ff;
+        if mode == 0x48 {
+            rgb += wide(dst);
+        }
+        if clamp {
+            // The maximum is 508 + 255, so bits 8 and 9 detect all
+            // overflows. Set just the affected low bytes to 255.
+            let overflow = (rgb >> 8 | rgb >> 9) & 0x0001_0001_0001;
+            rgb |= overflow * 255;
+        }
+        return with_alpha((rgb as u32 & 0xff00ff) | ((rgb >> 24) as u32 & 0xff00));
     }
     blend_general(src, dst, alpha, clamp)
 }
@@ -982,7 +1013,21 @@ impl Raster {
                 _ => filtered(horizontal, vertical, |x, y| self.texel(tex, surface, x, y)),
             }
         } else {
-            self.texel(tex, surface, x, y)
+            // With one tap, specialize the color and depth layouts
+            // directly. Indexed formats still need a live palette read.
+            let sample = |format| {
+                let fmt = Surface { format, ..surface };
+                self.expand_texel(self.raw_read(fmt, x, y), fmt)
+            };
+            match surface.format {
+                0 => sample(0),
+                1 => sample(1),
+                2 => sample(2),
+                10 => sample(10),
+                0x31 => sample(0x31),
+                0x32 => sample(0x32),
+                _ => self.texel(tex, surface, x, y),
+            }
         };
         match tex >> 34 & 7 {
             3 => return color,
@@ -1433,7 +1478,10 @@ fn packed_blends_match_signed_math_including_overbright_factors() {
         for a in 0..=255u32 {
             let src = seed & 0xffffff | a << 24;
             let dst = seed.rotate_right(12) & 0xffffff | (255 - a) << 24;
-            for control in [0x44, 0x54, 0x64, 0x74] {
+            for control in [
+                0x44, 0x54, 0x64, 0x74, 0x48, 0x58, 0x68, 0x78, 0x88, 0x98, 0xa8, 0xb8, 0x89, 0x99,
+                0xa9, 0xb9, 0x4a, 0x46, 0x11, 0x04, 0x42, 0x52, 0x62, 0xf3,
+            ] {
                 let alpha = control | u64::from(a) << 32;
                 for clamp in [false, true] {
                     assert_eq!(
@@ -1502,7 +1550,7 @@ fn filtered_texels_match_four_reads_at_page_and_clamp_edges() {
     r.regs[0x3b] = 0xf00000804f;
     r.regs[0x1c] = 4 | (13 << 6) | (127 << 12);
     let window = (18 << 51) | (31 << 56);
-    for (format, palette) in [0, 1, 2, 10, 19, 20, 27, 36, 44]
+    for (format, palette) in [0, 1, 2, 10, 19, 20, 27, 36, 44, 48, 49, 50, 58]
         .into_iter()
         .map(|f| (f, 0))
         .chain([(19, window), (20, window)])
