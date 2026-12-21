@@ -229,25 +229,59 @@ Fewer bus grants did not always shorten a field. San Andreas measured
 Tenchu were unchanged to two decimal places. Every scene still exceeded
 the native field time budget.
 
-Longer runs compared `0bed9a7` with `3baa552`, then `3baa552` with
-`97f043c`, over ten guest seconds per game in each comparison.
+#### Alpha-tested sprites and EE loop detection
+
+Two 120-field runs per build revisited the three near-flat transfer
+results above, reversing the order for the second pass. From `db4d12e`
+to `97f043c`, The Simpsons went from 8.70 to 8.75 fields/s, Tenchu
+from 21.24 to 21.25 and San Andreas from 19.18 to 19.12.
+
+At `1a84eca` the GS reuses texture coordinates across rows of sprites
+that need per-pixel alpha tests. At `279083b` the EE checks the opcode
+before testing whether an instruction can start a recognized idle or
+polling loop. The first two columns of rates use the paired 40-field
+protocol above. The other columns are from a single longer run per scene
+at `279083b`, timed one game at a time on the M4 Pro. Each used the
+alternating input script over 500 PAL or 600 NTSC fields. Late fields
+exceeded their native 20 ms or 16.68 ms budget. The last column divides
+the number of unique scanout fingerprints by measured host seconds.
+
+| Scene | `97f043c` → `1a84eca` fields/s | `1a84eca` → `279083b` fields/s | Long run fields/s | p95 ms | Late fields | Unique scanouts | Distinct scanouts/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 19.54 → 20.82 | 20.72 → 21.02 | 18.79 | 140.38 | 300 / 600 | 300 | 9.40 |
+| Naruto | 19.18 → 20.24 | 20.26 → 20.41 | 22.05 | 96.63 | 250 / 500 | 251 | 11.07 |
+| Robot Wars | 9.62 → 9.92 | 9.88 → 10.06 | 9.95 | 110.01 | 500 / 500 | 500 | 9.95 |
+| Vice City | 15.38 → 15.42 | 15.34 → 15.80 | 14.40 | 89.46 | 495 / 500 | 499 | 14.37 |
+| San Andreas | 20.12 → 20.23 | 20.08 → 20.18 | 17.90 | 119.18 | 312 / 500 | 251 | 8.99 |
+| The Simpsons | 8.58 → 8.59 | 8.56 → 8.70 | 8.86 | 132.60 | 600 / 600 | 536 | 7.91 |
+| Tenchu | 20.34 → 21.13 | 21.10 → 21.30 | 23.34 | 47.48 | 500 / 500 | 500 | 23.34 |
+| Fullmetal Alchemist 3 | 19.10 → 19.14 | 19.12 → 19.36 | 20.50 | 83.79 | 600 / 600 | 301 | 10.28 |
+
+The longer runs still missed real time in every game. For example, Dragon
+Ball Z produced 300 different pictures in 600 fields. Half the fields
+exceeded the NTSC budget, and the 95th percentile reached 140.38 ms.
+A controller comparison with idle input confirmed the same first visible
+responses as above, two to twelve fields after the script changed input.
+
+Successive ten-second gameplay checks compared `0bed9a7`, `3baa552`,
+`97f043c`, `1a84eca` and `279083b`.
 The script alternated stick directions, neutral input and repeated
 button presses. All 4,300 fields matched on picture and stereo fingerprints,
 including 3,841,440 stereo sample frames. Every field contained nonzero
 audio. Controller responses matched and all eight final machine states
 were byte-identical. This checks the generated audio before host playback.
 
-The Android ARM64 builds of `3baa552`, `db4d12e` and `97f043c` also ran in
-a local Android 16 emulator with 16 KiB pages. For each build, 320
-gameplay fields matched the corresponding Mac
-build on picture and stereo fingerprints and SIO2 controller responses.
+The Android ARM64 builds of `3baa552`, `db4d12e`, `97f043c`, `1a84eca`
+and `279083b` ran in a local Android 16 emulator with 16 KiB pages. For
+each build, 320 gameplay fields matched the corresponding Mac build on
+picture and stereo fingerprints and SIO2 controller responses.
 The earlier Moto G60 measurements remain the latest physical phone results.
 
 A separate local Metal check on the M4 Pro compared the compute and
 fragment scanout paths with software for the same 320 fields. Each path
 matched all 91,041,280 pixels and the entire 4 MiB of GS memory after
-each field. Repeats of the compute check at `3baa552`, `db4d12e` and
-`97f043c` also matched.
+each field. Repeats of the compute check at `3baa552`, `db4d12e`, `97f043c`,
+`1a84eca` and `279083b` also matched.
 Only Naruto and Fullmetal Alchemist 3 had deferred draws at
 scanout, with 4,520 records across 40 fields. The other fields exercised
 GPU scanout of draws already resolved on the CPU. This check measured
