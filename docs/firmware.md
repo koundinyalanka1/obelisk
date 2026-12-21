@@ -147,42 +147,75 @@ The phone results above predate these changes.
 
 #### VIF1 waits, controller response and GPU output
 
-At `9c137e9`, replaying the eight routes from power-on reproduced all 43
-saved checkpoints across 64,110 guest fields. The following tests started
-at the gameplay checkpoints. The scheduler in `1801548` can group up to
+Replaying all eight routes from power-on at `9c137e9`, `0bed9a7` and `fe7bcfe`
+reproduced all 43 saved checkpoints across 64,110 guest fields per build.
+The performance tests below started at the gameplay checkpoints.
+The scheduler in `1801548` can group up to
 32 EE cycles while VIF1 waits on VU1. A full AutoDMA buffer on either
 SPU2 core can stay blocked until the next sample or register access.
 Treating every active sound channel as immediately ready had excluded
 Vice City, Naruto, Dragon Ball Z and Tenchu from this optimization.
 
-The rates below are the medians of two 40-field runs per scheduler on an
-Apple M4 Pro with the graphics worker and software scanout. The second
-pass reversed the build order. A separate check compared each field with
-an idle-controller replay. All eight games read the new input over SIO2
-in the field where the script changed it. The last column counts guest
-fields from that change to the first different picture.
+The EE in `0bed9a7` groups operations on an idle VU0 and accesses main
+RAM directly. The scheduler in `4461d8d` follows VU1 branches when earlier
+pairs leave their inputs unchanged. The change in `fe7bcfe` also groups
+VIF1 uploads while VU1 is idle.
+The Simpsons transfers data through a circular buffer. Its tag address
+can stay constant during a referenced payload but moves during inline
+CNT and END transfers. Checking that distinction preserves polling loops.
+At `3baa552` a stable PATH1 packet can overlap a VIF1 upload. The GS
+reads each quadword before a simultaneous upload to the same VU1 memory.
 
-| Scene | Guest Hz | Earlier fields/s | Longer waits, fields/s | Unique scanouts / 40 | Fields to visible change |
-|---|---:|---:|---:|---:|---:|
-| Dragon Ball Z | 59.94 | 15.96 | 16.84 | 20 | 12 |
-| Naruto | 50 | 15.76 | 17.06 | 21 | 5 |
-| Robot Wars | 50 | 8.24 | 8.76 | 40 | 4 |
-| Vice City | 50 | 13.28 | 13.84 | 40 | 2 |
-| San Andreas | 50 | 17.51 | 18.54 | 21 | 9 |
-| The Simpsons | 59.94 | 7.08 | 7.72 | 37 | 2 |
-| Tenchu | 50 | 16.67 | 17.74 | 40 | 4 |
-| Fullmetal Alchemist 3 | 59.94 | 15.96 | 17.28 | 21 | 5 |
+Each pair below gives guest fields per second before and after a change
+on an Apple M4 Pro with the graphics worker and software scanout. Each
+comparison used two 40-field runs per build, reversing the order on the
+second pass. The table shows medians. The two `fe7bcfe` columns come from
+separate comparisons. The p95 column gives the median of the two
+95th-percentile field times for `3baa552`.
 
-These windows yielded about 7.1 to 17.7 distinct scanouts per host
-second. A changed scanout can include interlacing effects. The guest
+A separate check compared each field with an idle-controller replay. All
+eight games read the new input over SIO2 in the field where the script
+changed it. The last column counts guest fields from that change to the
+first different picture.
+
+| Scene | Guest Hz | `9c137e9` → `1801548` | `0bed9a7` → `fe7bcfe` | `fe7bcfe` → `3baa552` | p95 ms | Unique scanouts / 40 | Fields to visible change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dragon Ball Z | 59.94 | 15.96 → 16.84 | 18.47 → 18.66 | 18.54 → 18.62 | 105.18 | 20 | 12 |
+| Naruto | 50 | 15.76 → 17.06 | 18.26 → 18.52 | 18.22 → 18.66 | 108.46 | 21 | 5 |
+| Robot Wars | 50 | 8.24 → 8.76 | 9.24 → 9.44 | 9.36 → 9.46 | 115.14 | 40 | 4 |
+| Vice City | 50 | 13.28 → 13.84 | 14.88 → 14.85 | 14.71 → 14.79 | 87.18 | 40 | 2 |
+| San Andreas | 50 | 17.51 → 18.54 | 19.02 → 19.32 | 19.26 → 19.26 | 120.21 | 21 | 9 |
+| The Simpsons | 59.94 | 7.08 → 7.72 | 7.99 → 8.28 | 8.24 → 8.40 | 138.38 | 37 | 2 |
+| Tenchu | 50 | 16.67 → 17.74 | 19.00 → 19.31 | 19.22 → 19.70 | 52.58 | 40 | 4 |
+| Fullmetal Alchemist 3 | 59.94 | 15.96 → 17.28 | 18.32 → 18.56 | 18.40 → 18.40 | 89.71 | 21 | 5 |
+
+At `3baa552` these windows yielded about 7.8 to 19.7 distinct scanouts
+per host second. Vice City was 0.2% slower in the second comparison.
+The third comparison ranged from effectively unchanged in San Andreas
+and Fullmetal Alchemist 3 to a 2.5% increase in Tenchu.
+These short samples cannot establish sustained real-time gameplay.
+A changed scanout can include interlacing effects. The guest
 offsets exclude physical controller, display and audio latency. All eight
 states matched byte for byte after 180 fields. Picture and stereo
 fingerprints also matched through field 181 of each replay.
 
+Longer runs compared `0bed9a7` and `3baa552` over ten guest seconds per
+game. The script alternated stick directions, neutral input and repeated
+button presses. All 4,300 fields matched on picture and stereo fingerprints,
+including 3,841,440 stereo sample frames. Every field contained nonzero
+audio. Controller responses matched and all eight final machine states
+were byte-identical. This checks the generated audio before host playback.
+
+The Android ARM64 build of `3baa552` also ran in a local Android 16
+emulator with 16 KiB pages. The 320 gameplay fields matched the Mac
+build on picture and stereo fingerprints and SIO2 controller responses.
+The earlier Moto G60 measurements remain the latest physical phone results.
+
 A separate local Metal check on the M4 Pro compared the compute and
 fragment scanout paths with software for the same 320 fields. Each path
 matched all 91,041,280 pixels and the entire 4 MiB of GS memory after
-each field. Only Naruto and Fullmetal Alchemist 3 had deferred draws at
+each field. A repeat of the compute check at `3baa552` also matched.
+Only Naruto and Fullmetal Alchemist 3 had deferred draws at
 scanout, with 4,520 records across 40 fields. The other fields exercised
 GPU scanout of draws already resolved on the CPU. This check measured
 output agreement, with a full upload and readback for validation.
