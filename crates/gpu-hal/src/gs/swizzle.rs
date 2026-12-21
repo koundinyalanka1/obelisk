@@ -8,6 +8,8 @@ pub struct Surface {
     pub format: u8,
 }
 impl Surface {
+    const DEPTH_XOR: usize = 24 * 64;
+
     pub fn texture(reg: u64) -> Self {
         Self {
             base: reg as usize & 16383,
@@ -92,7 +94,7 @@ impl Surface {
         };
         let word = self.base * 64 + page * 2048 + ((bits as usize) >> 5);
         let depth = if self.format & 0x30 == 0x30 {
-            24 * 64
+            Self::DEPTH_XOR
         } else {
             0
         };
@@ -106,6 +108,28 @@ impl Surface {
             shift,
             u32::MAX >> (32 - self.bits()),
         )
+    }
+
+    // FRAME supplies the stride for both surfaces. For matching layouts,
+    // undo the depth block permutation and change the base in word units.
+    // A 24-bit depth surface also has the 32-bit word layout.
+    #[inline(always)]
+    pub(super) fn frame_address(
+        self,
+        x: usize,
+        y: usize,
+        zb: Self,
+        depth: (usize, usize, u32),
+    ) -> (usize, usize, u32) {
+        debug_assert_eq!(self.width, zb.width);
+        let mask = match (self.format, zb.format) {
+            (0, 0x30 | 0x31) => u32::MAX,
+            (2, 0x32) => 0xffff,
+            _ => return self.address(x, y),
+        };
+        let delta = self.base.wrapping_sub(zb.base).wrapping_mul(64);
+        let word = (depth.0 ^ Self::DEPTH_XOR).wrapping_add(delta) & 0xfffff;
+        (word, depth.1, mask)
     }
 
     pub(super) const fn scalar_address(self, x: usize, y: usize) -> (usize, usize, u32) {

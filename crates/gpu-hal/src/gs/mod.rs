@@ -27,6 +27,13 @@ state_fields!(Vertex,x,y,z,rgba,uv,stq,fog; |v| (-65535..=65535).contains(&v.x)&
 /// Upload tracking is host state. Restoring any snapshot invalidates the
 /// GPU copy without changing a byte in the serialized representation.
 struct Dirty([u64; 8]);
+impl Dirty {
+    #[inline(always)]
+    fn mark(&mut self, word: usize) {
+        let page = word >> 11;
+        self.0[page / 64] |= 1 << (page % 64);
+    }
+}
 impl emu_common::state::State for Dirty {
     fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
         if s.reading() {
@@ -208,7 +215,7 @@ impl Raster {
     }
     #[inline(always)]
     fn write_at(&mut self, (word, shift, mask): (usize, usize, u32), v: u32) {
-        self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
+        self.dirty.mark(word);
         let p = &mut self.vram.as_mut_slice()[word * 4..][..4];
         // A full-word surface always starts at bit zero. For partial
         // writes, preserve neighboring bits as they are now, including
@@ -249,6 +256,80 @@ impl Raster {
         }
         self.checkpoint();
         let dst = Surface::transfer(self.regs[0x50] >> 32);
+        // A complete IMAGE word in one row can share its coordinate
+        // calculation, page lookup and dirty bit across the whole group.
+        if self.held == 0 && self.pack == 0 && self.upload_group(dst, v) {
+            return;
+        }
+        self.upload_partial(dst, v);
+    }
+
+    #[inline]
+    fn upload_group(&mut self, dst: Surface, v: u64) -> bool {
+        let count = match dst.format {
+            0 | 0x30 => 2,
+            2 | 10 | 0x32 | 0x3a => 4,
+            19 => 8,
+            20 => 16,
+            _ => return false,
+        };
+        let width = self.regs[0x52] as usize & 4095;
+        let start_x = (self.regs[0x51] >> 32) as usize;
+        // Aligned rows and an aligned cursor keep all pixels in
+        // one 256-byte block, even when X wraps at 2048.
+        if (self.cursor | width | start_x) & (count - 1) != 0 {
+            return false;
+        }
+        let Some((x, y)) = self.coord(true) else {
+            return true;
+        };
+        let (word, shift, _) = dst.address(x, y);
+        self.cursor += count;
+        self.dirty.mark(word);
+        let ram = self.vram.as_mut_slice();
+        if count == 2 {
+            // Even X places the two 32-bit pixels in adjacent words.
+            ram[word * 4..][..8].copy_from_slice(&v.to_le_bytes());
+            return true;
+        }
+        // Merge the same lanes of two consecutive VRAM words.
+        // A group of four pixels consists of two pairs four words apart.
+        let mut merge = |at: usize, bits: u64, mask: u64| {
+            let bytes = &mut ram[at * 4..][..8];
+            let old = u64::from_le_bytes((&*bytes).try_into().unwrap());
+            let value = (old & !(mask << shift)) | ((bits & mask) << shift);
+            bytes.copy_from_slice(&value.to_le_bytes());
+        };
+        if count == 4 {
+            for i in 0..2 {
+                let pair = v >> (32 * i);
+                merge(
+                    word + i * 4,
+                    (pair & 0xffff) | (pair << 16),
+                    0x0000_ffff_0000_ffff,
+                );
+            }
+        } else {
+            for i in 0..4 {
+                // The second set of four indices toggles bit 3 even
+                // when the swizzled row has permuted the two groups.
+                let at = (word ^ ((i & 2) * 4)) + (i & 1) * 4;
+                if count == 8 {
+                    let pair = v >> (16 * i);
+                    merge(at, (pair & 0xff) | (pair << 24), 0x0000_00ff_0000_00ff);
+                } else {
+                    // PSMT4 pixels eight columns apart are in the same
+                    // word, eight bits apart in corresponding bytes.
+                    let four = v >> (8 * i);
+                    let packed = (four & 0xff) | ((four >> 24) & 0xff00);
+                    merge(at, packed | (packed << 28), 0x0000_0f0f_0000_0f0f);
+                }
+            }
+        }
+        true
+    }
+
+    fn upload_partial(&mut self, dst: Surface, v: u64) {
         self.pack |= (v as u128) << self.held;
         self.held += 64;
         while self.held >= dst.bits() {

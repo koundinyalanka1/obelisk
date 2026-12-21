@@ -31,6 +31,31 @@ fn every_format_packs_a_page_without_overlaps() {
 }
 
 #[test]
+fn frame_addresses_match_independent_swizzles_across_depth_layouts() {
+    for (color, z, width) in [(0, 0, 0), (0, 511, 7), (511, 3, 63)] {
+        for format in [0, 1, 2, 10, 0x30, 0x31, 0x32, 0x3a] {
+            let fb = Surface::frame(color | width << 16 | format << 24);
+            for depth_format in [0x30, 0x31, 0x32, 0x3a] {
+                let zb = Surface {
+                    base: z * 32,
+                    width: fb.width,
+                    format: depth_format,
+                };
+                for y in [0, 7, 31, 32, 63, 64, 2047] {
+                    for x in (0..128).chain([2047]) {
+                        assert_eq!(
+                            fb.frame_address(x, y, zb, zb.address(x, y)),
+                            fb.scalar_address(x, y),
+                            "color {format:x}, depth {depth_format:x} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn solid_sprites_match_pixel_pipeline_across_clip_and_wrap() {
     let mut fast = Reference::new().unwrap();
     let mut reference = Reference::new().unwrap();
@@ -765,6 +790,60 @@ fn scanout_matches_per_pixel_mix_across_fields_and_odd_rows() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn image_groups_preserve_unwritten_bits_and_match_streaming_uploads() {
+    let mut a = Reference::new().unwrap();
+    let mut b = Reference::new().unwrap();
+    let fast = a.raster.as_mut().unwrap();
+    let slow = b.raster.as_mut().unwrap();
+    let mut seed = 0x1321_f104_5152_aaadu64;
+    for format in [0, 1, 2, 10, 19, 20, 27, 36, 44, 48, 49, 50, 58] {
+        // A non-page-aligned base near VRAM's end exercises page crossing,
+        // depth XOR, and wrapping. Fill unused bytes before partial writes.
+        for r in [&mut *fast, &mut *slow] {
+            r.vram.as_mut_slice().fill(0xa5);
+            r.regs[0x50] = (0x3fff | 3 << 16 | format << 24) << 32;
+        }
+        let dst = Surface::transfer(fast.regs[0x50] >> 32);
+        for (x, y, w, h, held) in [
+            (0, 0, 128, 128, 0),
+            (16, 16, 64, 8, 8),
+            (2016, 2045, 64, 11, 0),
+            (1, 2, 48, 5, 0),
+            (10, 17, 19, 6, 0),
+            (0, 3, 1, 1, 0),
+            (4, 11, 0, 3, 0),
+            (0, 0, 64, 0, 0),
+        ] {
+            for r in [&mut *fast, &mut *slow] {
+                r.regs[0x51] = (x | y << 16) << 32;
+                r.regs[0x52] = w | h << 32;
+                r.reg(0x53, 0);
+                r.dirty.0.fill(0);
+                if held != 0 {
+                    // Resume a partial IMAGE word after a format change.
+                    r.held = held;
+                    r.pack = 0xc3;
+                }
+            }
+            for _ in 0..((w * h) as usize * dst.bits()).div_ceil(64) + 2 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                fast.upload(seed);
+                slow.upload_partial(dst, seed);
+                assert_eq!(
+                    (fast.cursor, fast.held, fast.pack),
+                    (slow.cursor, slow.held, slow.pack)
+                );
+            }
+            assert_eq!(fast.dirty.0, slow.dirty.0);
+            assert!(
+                fast.vram.as_slice() == slow.vram.as_slice(),
+                "format {format:x} at {x},{y} width {w}"
+            );
         }
     }
 }

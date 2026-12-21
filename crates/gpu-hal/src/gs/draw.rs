@@ -234,7 +234,7 @@ impl Raster {
             for x in xs.clone().step_by(width as usize) {
                 let (word, _, _) = fb.address(x as usize, y as usize);
                 debug_assert_eq!(word & 63, 0);
-                self.dirty.0[word >> 17] |= 1 << ((word >> 11) & 63);
+                self.dirty.mark(word);
                 let block = &mut self.vram.as_mut_slice()[word * 4..][..256];
                 let words = block.as_chunks_mut::<4>().0;
                 if mask == 0 {
@@ -810,7 +810,7 @@ impl Raster {
             for x in xs.clone().step_by(8) {
                 let (dest, shift, _) = fb.address(x as usize, y as usize);
                 let (source, _, _) = src.address(x as usize, y as usize);
-                self.dirty.0[dest >> 17] |= 1 << ((dest >> 11) & 63);
+                self.dirty.mark(dest);
                 let vram = self.vram.as_mut_slice().as_chunks_mut::<256>().0;
                 let [dst, indices] = vram.get_disjoint_mut([dest / 64, source / 64]).unwrap();
                 let pairs = dst
@@ -1157,8 +1157,16 @@ impl Raster {
                 _ => (),
             }
         }
-        let addr = fb.address(x, y);
-        let old = self.read_at(addr);
+        let addr = fb.frame_address(x, y, zb, depth);
+        // RGB_ONLY on a failed alpha test preserves destination alpha
+        // even when FRAME enables every bit. Read before writing depth
+        // in case the color and depth surfaces overlap.
+        let rgb_only = test & 0x3001 == 0x3001;
+        let old = if rgb_only || prim & 64 != 0 || frame >> 32 != 0 || test & 0x4000 != 0 {
+            self.read_at(addr)
+        } else {
+            0
+        };
         if test & 0x4000 != 0
             && fb.bits() != 24
             && (expand(old, fb) >> 31) != ((test >> 15) as u32 & 1)
@@ -1689,6 +1697,27 @@ fn triangle_depth_and_scan_masks_match_per_pixel_tests() {
                 r.vram.as_slice() == reference.vram.as_slice(),
                 "test={test:x} mask={mask} scan={scan}"
             );
+        }
+    }
+}
+
+#[test]
+fn rgb_only_alpha_failure_preserves_alpha_without_a_frame_mask() {
+    let mut gs = super::Reference::new().unwrap();
+    let r = gs.raster.as_mut().unwrap();
+    let rgba = 0x0012_34ef;
+    for (format, color, alpha) in [(0, rgba, 0xab00_0000), (2, pack16(rgba), 0x8000)] {
+        r.regs[0x4c] = 511 | 3 << 16 | format << 24;
+        r.regs[0x4e] = format << 24;
+        let fb = Surface::frame(r.regs[0x4c]);
+        for (test, expected) in [(0x3001, color | alpha), (0x3000, color)] {
+            r.regs[0x47] = test;
+            r.raw_write(fb, 72, 65, alpha | 123);
+            r.fragment(72, 65, 0, |_| Vertex {
+                rgba,
+                ..Vertex::default()
+            });
+            assert_eq!(r.raw_read(fb, 72, 65), expected);
         }
     }
 }
