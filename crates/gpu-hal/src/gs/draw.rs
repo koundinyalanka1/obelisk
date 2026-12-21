@@ -943,109 +943,108 @@ impl Raster {
         self.sample(tex, p.rgba, axis(0), axis(1))
     }
 
-    fn sample(&self, tex: u64, rgba: u32, horizontal: Axis, vertical: Axis) -> u32 {
-        let surface = Surface::texture(tex);
-        let x = usize::from(horizontal.first);
-        let y = usize::from(vertical.first);
-        let color = if tex >> 51 & 31 == 0 && matches!(surface.format, 19 | 20 | 27 | 36 | 44) {
-            let base = (tex >> 37) as usize & 16383;
-            let start = ((tex >> 56) as usize & 31) * 16;
-            let indexed = |format| {
-                filtered(horizontal, vertical, |x, y| {
-                    let index = self.raw_read(Surface { format, ..surface }, x, y) as u8;
-                    self.palette32(base, start + usize::from(index))
-                })
+    // Keep the format constant inside each read so the compiler can
+    // specialize the swizzle and alpha expansion for every filter tap.
+    // Palette entries still come from live VRAM for framebuffer feedback.
+    #[inline(always)]
+    fn direct_taps<const FORMAT: u8>(&self, surface: Surface, h: Axis, v: Axis) -> u32 {
+        filtered(h, v, |x, y| {
+            let fmt = Surface {
+                format: FORMAT,
+                ..surface
             };
-            match surface.format {
-                19 => indexed(19),
-                20 => indexed(20),
-                _ => indexed(surface.format),
-            }
-        } else if tex >> 51 & 31 == 18 && matches!(surface.format, 19 | 20) {
-            // CSM2 stores its 16-bit colors on one row selected by TEXCLUT.
-            let clut = self.regs[0x1c];
-            let palette = Surface {
-                base: (tex >> 37) as usize & 16383,
-                width: clut as usize & 63,
+            self.expand_texel(self.raw_read(fmt, x, y), fmt)
+        })
+    }
+
+    #[inline(always)]
+    fn indexed_taps<const FORMAT: u8>(&self, tex: u64, h: Axis, v: Axis) -> u32 {
+        let base = (tex >> 37) as usize & 16383;
+        let start = ((tex >> 56) as usize & 31) * 16;
+        filtered(h, v, |x, y| {
+            let surface = Surface {
+                format: FORMAT,
+                ..Surface::texture(tex)
+            };
+            let index = self.raw_read(surface, x, y) as u8;
+            self.palette32(base, start + usize::from(index))
+        })
+    }
+
+    #[inline(always)]
+    fn indexed_row<const FORMAT: u8>(&self, tex: u64, horizontal: Axis, vertical: Axis) -> u32 {
+        // CSM2 stores its 16-bit colors on one row selected by TEXCLUT.
+        let clut = self.regs[0x1c];
+        let palette = Surface {
+            base: (tex >> 37) as usize & 16383,
+            width: clut as usize & 63,
+            format: 2,
+        };
+        let start = (((clut >> 6) as usize & 63) + ((tex >> 56) as usize & 31)) * 16;
+        let row = (clut >> 12) as usize & 1023;
+        // Within a PSMCT16 row, X and Y select disjoint block and
+        // halfword bits. Add the row base once before filtering.
+        static COLUMNS: [u32; 2048] = {
+            let s = Surface {
+                base: 0,
+                width: 1,
                 format: 2,
             };
-            let start = (((clut >> 6) as usize & 63) + ((tex >> 56) as usize & 31)) * 16;
-            let row = (clut >> 12) as usize & 1023;
-            // Within a PSMCT16 row, X and Y select disjoint block and
-            // halfword bits. Add the row base once before filtering.
-            static COLUMNS: [u32; 2048] = {
-                let s = Surface {
-                    base: 0,
-                    width: 1,
-                    format: 2,
-                };
-                let mut offsets = [0; 2048];
-                let mut x = 0;
-                while x < offsets.len() {
-                    let (word, shift, _) = s.scalar_address(x, 0);
-                    offsets[x] = (word * 2 + shift / 16) as u32;
-                    x += 1;
-                }
-                offsets
-            };
-            let origin = palette.address(0, row).0 * 2;
-            let indexed = |format| {
-                filtered(horizontal, vertical, |x, y| {
-                    let index = self.raw_read(Surface { format, ..surface }, x, y) as u8;
-                    let at = (origin + COLUMNS[start + usize::from(index)] as usize) & 0x1fffff;
-                    let bytes = self.vram.as_slice().as_chunks::<2>().0[at];
-                    self.expand_texel(u32::from(u16::from_le_bytes(bytes)), palette)
-                })
-            };
-            if surface.format == 19 {
-                indexed(19)
-            } else {
-                indexed(20)
+            let mut offsets = [0; 2048];
+            let mut x = 0;
+            while x < offsets.len() {
+                let (word, shift, _) = s.scalar_address(x, 0);
+                offsets[x] = (word * 2 + shift / 16) as u32;
+                x += 1;
             }
-        } else if horizontal.weight | vertical.weight != 0 {
-            // Fix the format before fetching all four neighbors. Keep
-            // the per-texel alpha expansion ahead of the filter.
+            offsets
+        };
+        let origin = palette.address(0, row).0 * 2;
+        filtered(horizontal, vertical, |x, y| {
+            let src = Surface {
+                format: FORMAT,
+                ..Surface::texture(tex)
+            };
+            let index = self.raw_read(src, x, y) as u8;
+            let at = (origin + COLUMNS[start + usize::from(index)] as usize) & 0x1fffff;
+            let bytes = self.vram.as_slice().as_chunks::<2>().0[at];
+            self.expand_texel(
+                u32::from(u16::from_le_bytes(bytes)),
+                Surface {
+                    format: 2,
+                    ..palette
+                },
+            )
+        })
+    }
+
+    fn sample(&self, tex: u64, rgba: u32, horizontal: Axis, vertical: Axis) -> u32 {
+        let surface = Surface::texture(tex);
+        let color = if tex >> 51 & 31 == 0 && matches!(surface.format, 19 | 20 | 27 | 36 | 44) {
             match surface.format {
-                0 => filtered(horizontal, vertical, |x, y| {
-                    self.raw_read(
-                        Surface {
-                            format: 0,
-                            ..surface
-                        },
-                        x,
-                        y,
-                    )
-                }),
-                1 | 2 => {
-                    let sample = |format| {
-                        filtered(horizontal, vertical, |x, y| {
-                            let fmt = Surface { format, ..surface };
-                            self.expand_texel(self.raw_read(fmt, x, y), fmt)
-                        })
-                    };
-                    if surface.format == 1 {
-                        sample(1)
-                    } else {
-                        sample(2)
-                    }
-                }
-                _ => filtered(horizontal, vertical, |x, y| self.texel(tex, surface, x, y)),
+                19 => self.indexed_taps::<19>(tex, horizontal, vertical),
+                20 => self.indexed_taps::<20>(tex, horizontal, vertical),
+                27 => self.indexed_taps::<27>(tex, horizontal, vertical),
+                36 => self.indexed_taps::<36>(tex, horizontal, vertical),
+                _ => self.indexed_taps::<44>(tex, horizontal, vertical),
+            }
+        } else if tex >> 51 & 31 == 18 && matches!(surface.format, 19 | 20) {
+            if surface.format == 19 {
+                self.indexed_row::<19>(tex, horizontal, vertical)
+            } else {
+                self.indexed_row::<20>(tex, horizontal, vertical)
             }
         } else {
-            // With one tap, specialize the color and depth layouts
-            // directly. Indexed formats still need a live palette read.
-            let sample = |format| {
-                let fmt = Surface { format, ..surface };
-                self.expand_texel(self.raw_read(fmt, x, y), fmt)
-            };
+            // The format fixes both the swizzle and alpha expansion.
+            // Read and expand each texel before filtering.
             match surface.format {
-                0 => sample(0),
-                1 => sample(1),
-                2 => sample(2),
-                10 => sample(10),
-                0x31 => sample(0x31),
-                0x32 => sample(0x32),
-                _ => self.texel(tex, surface, x, y),
+                0 => self.direct_taps::<0>(surface, horizontal, vertical),
+                1 => self.direct_taps::<1>(surface, horizontal, vertical),
+                2 => self.direct_taps::<2>(surface, horizontal, vertical),
+                10 => self.direct_taps::<10>(surface, horizontal, vertical),
+                0x31 => self.direct_taps::<0x31>(surface, horizontal, vertical),
+                0x32 => self.direct_taps::<0x32>(surface, horizontal, vertical),
+                _ => filtered(horizontal, vertical, |x, y| self.texel(tex, surface, x, y)),
             }
         };
         match tex >> 34 & 7 {
