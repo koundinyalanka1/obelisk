@@ -401,11 +401,26 @@ impl Board {
             let until_iop = (8 - credit).min(limit);
             let vif_alone = limit > bus
                 && !self.vu0.running
-                && self.kick.is_none()
                 && !self.ipu.irq
                 && !self.iop.sif.reset
                 && self.dmac.only_vif1(&self.iop.sif, &self.gif);
-            let grant = if vif_alone && self.vu1.running && self.vif[1].waiting(true, &self.gif) {
+            // A packet with stable ownership can keep VIF1 blocked.
+            // A running VU must also stay local for the whole grant.
+            let streaming = vif_alone
+                && self.kick.is_some()
+                && until_iop > bus
+                && self.gif.path1_local(until_iop);
+            let grant = if streaming && self.vif_blocked(1) {
+                if self.vu1.running {
+                    self.vu1.local_cycles(&self.vu1_cache, until_iop)
+                } else {
+                    until_iop
+                }
+            } else if vif_alone
+                && self.kick.is_none()
+                && self.vu1.running
+                && self.vif[1].waiting(true, &self.gif)
+            {
                 // Limit lookahead to four IOP ticks. The EE may stop
                 // early, leaving the rest of the scan unused.
                 let local = self.vu1.local_cycles(&self.vu1_cache, limit.min(32));
@@ -423,6 +438,7 @@ impl Board {
                 };
                 self.local_vu
             } else if vif_alone
+                && (self.kick.is_none() || streaming)
                 && !self.vu1.running
                 && until_iop > bus
                 && let Some((src, count)) = self.dmac.vif_source()
@@ -515,13 +531,38 @@ impl Board {
             t[0] = value & 65535;
         }
     }
+    #[inline]
+    fn advance_path1(&mut self) {
+        if let Some(pos) = self.kick
+            && self.gif.ready(1)
+        {
+            self.kick = if self.gif.push(&mut self.gs, 1, self.vu1.quad(pos)) {
+                None
+            } else {
+                Some(pos.wrapping_add(1))
+            }
+        }
+    }
     fn advance_devices(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
         if hblank {
             self.gs.csr |= 4
         }
         // A single scalar instruction can reprogram VIF, DMA or VU memory.
-        // Only a multi-cycle plain burst preserves the verified wait. Run
-        // VU1 without polling the blocked devices on each cycle.
+        // Only a multi-cycle plain burst preserves the verified grant.
+        if ticks > 1 && self.kick.is_some() && matches!(self.stream, Some(DmaStream::Vif1(_))) {
+            self.stream = None;
+            // VIF writes can overlap the following GIF source. Consume
+            // one PATH1 quadword each EE cycle, then the half-rate DMA.
+            for i in 0..ticks {
+                self.advance_path1();
+                if (i + dma_phase) & 1 != 0 {
+                    self.stream_vif(1);
+                }
+            }
+            self.sample_gs_irq();
+            return;
+        }
+        // Run VU1 without polling the blocked devices on each cycle.
         let mut left = ticks;
         if ticks > 1 && ticks <= self.local_vu {
             while left != 0 {
@@ -545,15 +586,7 @@ impl Board {
                 self.vu0.running = false;
                 self.regs.stat |= 1 << 6
             }
-            if let Some(pos) = self.kick
-                && self.gif.ready(1)
-            {
-                self.kick = if self.gif.push(&mut self.gs, 1, self.vu1.quad(pos)) {
-                    None
-                } else {
-                    Some(pos.wrapping_add(1))
-                }
-            }
+            self.advance_path1();
             if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
                 let result = self.vu1.step_cached(&mut self.vu1_cache);
                 self.finish_vu1_step(result);
@@ -1259,4 +1292,71 @@ fn vif_mfifo_grants_preserve_the_producer_and_tag_address() {
     assert_eq!(b.poll_word(0x10009030), Some(0x140));
     b.dmac.reg(0xd010, Some(0x140));
     assert_eq!(b.deadline(1024, 0), 2); // next tag at producer
+}
+
+#[test]
+fn path1_reads_see_vif_uploads_on_their_actual_bus_cycle() {
+    use cpu_r5900::EeBus;
+    use emu_common::state::{State, Stream};
+    let run = |phase: u32, dest: u32, single: bool| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        // Packed ST records leave the last Q in the GIF state. An upload to
+        // the same VU quadword can reach it before or after the last read.
+        assert!(!b.gif.push(&mut b.gs, 1, 2u128 << 64 | 1 << 60 | 0x8010));
+        b.kick = Some(0);
+        for i in 0..4 {
+            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1) << 64));
+        }
+        b.vif_word(1, 0x6c100000 | dest);
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x80));
+        b.dmac.reg(0x9020, Some(8));
+        b.dmac.reg(0x9000, Some(257));
+        let n = 8 - phase;
+        if single {
+            for tick in 0..n {
+                b.advance(1, false, (tick + phase) & 1);
+            }
+        } else {
+            assert_eq!(b.deadline(1024, phase), n);
+            b.advance(n, false, phase);
+        }
+        assert_eq!(b.kick, Some(n as u16));
+        assert_eq!(b.dmac.reg(0x9020, None), 4);
+        assert_eq!(b.vu1.quad(dest as u16 + 3), 4 << 64);
+        let mut state = [0; 128];
+        b.gif.state(&mut Stream::Write(&mut state)).unwrap();
+        state
+    };
+    for phase in [0, 1] {
+        let last = 7 - phase;
+        let early = run(phase, last, true);
+        let late = run(phase, last - 3, true);
+        assert_ne!(early, late);
+        assert_eq!(run(phase, last, false), early);
+        assert_eq!(run(phase, last - 3, false), late);
+    }
+}
+
+#[test]
+fn path1_grants_end_before_address_data_registers_and_eop() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0x9000, Some(257));
+    b.kick = Some(0);
+    b.vif_word(1, 0x11000000); // FLUSH
+    for (mode, reg, count, ticks) in [
+        (0, 2, 9, 8),
+        (0, 2, 8, 2),
+        (0, 14, 9, 2),
+        (1, 1, 17, 8),
+        (1, 1, 16, 2),
+    ] {
+        b.gif = Default::default();
+        let tag = (reg as u128) << 64 | 1 << 60 | (mode as u128) << 58 | 0x8000 | count as u128;
+        assert!(!b.gif.push(&mut b.gs, 1, tag));
+        assert_eq!(b.deadline(1024, 0), ticks);
+    }
 }

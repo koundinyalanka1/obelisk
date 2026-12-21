@@ -54,6 +54,21 @@ impl Gif {
     pub fn image_stream(&self) -> bool {
         self.path == 3 && self.fifo.len != 0 && self.tag >> 59 & 1 != 0 && self.left > 4
     }
+    // Keep PATH1 ownership until after this grant. Packed A+D can
+    // write SIGNAL or FINISH, both of which can interrupt the EE.
+    pub fn path1_local(&self, ticks: u32) -> bool {
+        self.path == 1
+            && !self.stopped
+            && self.left > ticks
+            && match self.tag >> 58 & 3 {
+                0 => {
+                    let n = self.nreg();
+                    self.index < n && (0..n).all(|i| self.tag >> (64 + 4 * i) & 15 != 14)
+                }
+                1 => self.left > 2 * ticks,
+                _ => false,
+            }
+    }
     pub fn flush_pending(&self, all: bool) -> bool {
         // Masked data in the FIFO cannot request PATH3 until unmasked.
         // An in-flight packet retains ownership through its EOP.
