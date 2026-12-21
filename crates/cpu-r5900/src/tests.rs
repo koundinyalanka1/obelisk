@@ -1083,3 +1083,48 @@ fn vu_lookahead_tracks_link_and_slot_writes_across_jumps() {
         assert_eq!(vu.local_cycles(&cache, 8), if reg == 2 { 3 } else { 8 });
     }
 }
+
+#[test]
+fn vector_bursts_stop_at_the_first_visible_event() {
+    use emu_common::state::{State, Stream};
+    let mut cache = crate::vu::AccessCache::default();
+    for (lo, hi) in [
+        (0x800006fc, 0x2ff),      // XGKICK
+        (0x800006fc, 0x800002ff), // immediate with the same bits
+        (0x8000033c, 0x400002ff), // E and its delay slot
+        (0x8000033c, 0x1e00030),  // reserved upper
+        (0xfe000000, 0x2ff),      // reserved lower
+    ] {
+        let code = program(&[
+            0x8000033c, 0x010108e8, // VF3.x = VF1.x + VF1.x
+            0x8000033c, 0x01031968, // wait for VF3.x
+            0x40000002, 0x2ff, // branch past the first kick
+            0x10010001, 0x2ff, // delay slot
+            0x800006fc, 0x2ff, // unreachable XGKICK
+            lo, hi, // branch target
+            0x10020002, 0x2ff, // also the end delay slot when E is set
+            0x8000033c, 0x400002ff, // E
+            0x10030003, 0x2ff, // last integer write
+        ]);
+        for limit in 0..=16 {
+            let mut slow = Vu1::default();
+            let mut fast = Vu1::default();
+            for vu in [&mut slow, &mut fast] {
+                vu.code[..72].copy_from_slice(&code.0[..72]);
+                vu.vf[1] = [2f32.to_bits(); 4];
+                vu.start(0);
+            }
+            let mut event = Ok(None);
+            let mut used = 0;
+            while used < limit && slow.running && event == Ok(None) {
+                event = slow.step_scalar();
+                used += 1;
+            }
+            assert_eq!(fast.run_cached(&mut cache, limit), (used, event));
+            let (mut a, mut b) = ([0; 35000], [0; 35000]);
+            slow.state(&mut Stream::Write(&mut a)).unwrap();
+            fast.state(&mut Stream::Write(&mut b)).unwrap();
+            assert!(a == b, "different VU state at {limit} for {hi:x}/{lo:x}");
+        }
+    }
+}

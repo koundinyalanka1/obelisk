@@ -657,16 +657,34 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     /// Issue one cycle with cached register masks. Pipeline contents,
     /// operands, branch targets and flags are always read live.
     pub fn step_cached(&mut self, cache: &mut AccessCache) -> Result<Option<u16>, u8> {
-        self.step_pair::<true>(|index, pair| {
-            let entry = &mut cache.0[index % 512];
-            if entry.pair != pair {
-                *entry = Access::decode(pair);
-            }
-            *entry
-        })
+        self.run_cached(cache, 1).1
     }
 
-    #[inline]
+    /// Issue until the cycle limit, an XGKICK, an exception, or
+    /// microprogram end. A stalled pipeline still consumes one cycle.
+    pub fn run_cached(
+        &mut self,
+        cache: &mut AccessCache,
+        limit: u32,
+    ) -> (u32, Result<Option<u16>, u8>) {
+        let mut elapsed = 0;
+        while elapsed < limit && self.running {
+            let event = self.step_pair::<true>(|index, pair| {
+                let entry = &mut cache.0[index % 512];
+                if entry.pair != pair {
+                    *entry = Access::decode(pair);
+                }
+                *entry
+            });
+            elapsed += 1;
+            if event != Ok(None) {
+                return (elapsed, event);
+            }
+        }
+        (elapsed, Ok(None))
+    }
+
+    #[inline(always)]
     fn step_pair<const FAST: bool>(
         &mut self,
         decode: impl FnOnce(usize, u64) -> Access,

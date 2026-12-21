@@ -836,7 +836,15 @@ impl Cpu {
                     let base = self.gpr[(w >> 21 & 31) as usize] as u32;
                     let addr = base.wrapping_add_signed(w as i16 as i32);
                     let rt = (w >> 16 & 31) as usize;
-                    if self.transfer::<true>(bus, op, rt, addr).is_err() {
+                    // Fold width and register class for the common word transfers.
+                    let result = match op {
+                        35 => self.transfer::<true>(bus, 35, rt, addr),
+                        43 => self.transfer::<true>(bus, 43, rt, addr),
+                        49 => self.transfer::<true>(bus, 49, rt, addr),
+                        57 => self.transfer::<true>(bus, 57, rt, addr),
+                        _ => self.transfer::<true>(bus, op, rt, addr),
+                    };
+                    if result.is_err() {
                         break;
                     }
                     self.advance_pc();

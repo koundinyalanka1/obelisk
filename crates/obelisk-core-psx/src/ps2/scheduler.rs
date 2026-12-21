@@ -562,23 +562,8 @@ impl Board {
             self.sample_gs_irq();
             return;
         }
-        // Run VU1 without polling the blocked devices on each cycle.
         let mut left = ticks;
-        if ticks > 1 && ticks <= self.local_vu {
-            while left != 0 {
-                left -= 1;
-                let result = self.vu1.step_cached(&mut self.vu1_cache);
-                if result != Ok(None) || !self.vu1.running {
-                    self.finish_vu1_step(result);
-                    break;
-                }
-                if left == 0 {
-                    self.sample_gs_irq();
-                    return;
-                }
-            }
-        }
-        for _ in 0..left {
+        while left != 0 {
             if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
                 break;
             }
@@ -588,9 +573,26 @@ impl Board {
             }
             self.advance_path1();
             if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
-                let result = self.vu1.step_cached(&mut self.vu1_cache);
-                self.finish_vu1_step(result);
+                // PATH1 has consumed this cycle's word. Once idle, it
+                // cannot observe another vector write until the next kick.
+                if left > 1 && self.kick.is_none() && !self.vu0.running {
+                    let (used, event) = self.vu1.run_cached(&mut self.vu1_cache, left);
+                    self.finish_vu1_step(event);
+                    if used == left
+                        && ticks <= self.local_vu
+                        && self.vu1.running
+                        && event == Ok(None)
+                    {
+                        self.sample_gs_irq();
+                        return;
+                    }
+                    left -= used;
+                    continue;
+                }
+                let event = self.vu1.step_cached(&mut self.vu1_cache);
+                self.finish_vu1_step(event);
             }
+            left -= 1;
         }
         let dma_ticks = (ticks + dma_phase) & !1;
         match self.stream.take() {
@@ -691,8 +693,14 @@ fn masked_vu_max_copies_packed_gif_registers_through_path1() {
         dst.copy_from_slice(&word.to_le_bytes());
     }
     b.vu1.start(0);
-    b.advance(10, false, 0);
+    // XGKICK issues on cycle six. PATH1 reads the tag one cycle later
+    // while the E delay slot runs, then the FINISH payload on cycle eight.
+    b.advance(7, false, 0);
     assert_eq!(b.vu1.quad(0), 0xe1000000000008001);
+    assert!(!b.vu1.running);
+    assert_eq!(b.kick, Some(1));
+    assert_eq!(b.gs.csr & 2, 0);
+    b.advance(1, false, 1);
     assert_eq!(b.kick, None);
     assert_eq!(b.gs.csr & 2, 2);
 }

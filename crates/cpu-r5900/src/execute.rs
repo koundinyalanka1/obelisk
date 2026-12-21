@@ -271,6 +271,7 @@ impl Cpu {
 
     // For a burst, leave alignment faults, TLB misses and device accesses
     // completely untouched. The scheduler will retry them with step().
+    #[inline(always)]
     pub(crate) fn transfer<const BURST: bool>(
         &mut self,
         bus: &mut impl EeBus,
