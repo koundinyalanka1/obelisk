@@ -143,6 +143,8 @@ fn main() -> Result<(), String> {
     });
     #[cfg(feature = "ps2-debug")]
     let mut benchmark = env::var_os("OBELISK_PS2_BENCH").map(|_| Benchmark::new());
+    #[cfg(feature = "ps2-debug")]
+    let field_hashes = env::var_os("OBELISK_PS2_FIELD_HASHES").is_some();
     let start = Instant::now();
     for field in first..fields {
         #[cfg(feature = "ps2-debug")]
@@ -196,7 +198,12 @@ fn main() -> Result<(), String> {
             let timer = Instant::now();
             let (pixels, samples, rate) =
                 probe.measure_field(buttons, &mut stats.pixels, &mut stats.audio)?;
-            stats.record(timer.elapsed(), pixels, samples, rate);
+            let (video, audio) = stats.record(timer.elapsed(), pixels, samples, rate);
+            if field_hashes {
+                eprintln!(
+                    "field={field} hz={rate:.3} pixels={pixels} video={video:016x} samples={samples} audio={audio:016x}"
+                );
+            }
         } else {
             probe.field(buttons)?;
         }
@@ -285,7 +292,13 @@ impl Benchmark {
             budget: 0.0,
         }
     }
-    fn record(&mut self, elapsed: std::time::Duration, pixels: usize, samples: usize, rate: f64) {
+    fn record(
+        &mut self,
+        elapsed: std::time::Duration,
+        pixels: usize,
+        samples: usize,
+        rate: f64,
+    ) -> (u64, u64) {
         let ms = elapsed.as_secs_f64() * 1000.;
         self.milliseconds.push(ms);
         self.late += usize::from(ms > 1000. / rate);
@@ -308,11 +321,15 @@ impl Benchmark {
                 self.repeats = 0;
             }
         }
+        let mut stereo = 0u64;
         for &[l, r] in &self.audio[..samples] {
-            self.audio_hash = mix(self.audio_hash, l as u16 as u32 | (r as u32) << 16);
+            let pair = l as u16 as u32 | (r as u32) << 16;
+            self.audio_hash = mix(self.audio_hash, pair);
+            stereo = mix(stereo, pair);
             self.audible += usize::from(l != 0 || r != 0);
             self.peak = self.peak.max(l.unsigned_abs()).max(r.unsigned_abs());
         }
+        (frame, stereo)
     }
     fn report(mut self) {
         let n = self.milliseconds.len();
@@ -354,6 +371,28 @@ fn analog_events_preserve_wire_order_and_reject_incomplete_axes() {
     for bad in ["12:00ff", "12:1ff000000", "x:00000000", "10:+1111111"] {
         assert!(stick_script(bad).is_err());
     }
+}
+
+#[cfg(all(test, feature = "ps2-debug"))]
+#[test]
+fn field_fingerprints_are_independent_of_previous_fields_and_unused_samples() {
+    let mut stats = Benchmark::new();
+    let record = |stats: &mut Benchmark| stats.record(std::time::Duration::ZERO, 1, 1, 50.);
+    stats.pixels[0] = 42;
+    stats.audio[0] = [-1, 2];
+    let first = record(&mut stats);
+    assert_eq!(first, (stats.video_hash, stats.audio_hash));
+    stats.pixels[0] = 7;
+    stats.audio[0] = [2, -1];
+    let second = record(&mut stats);
+    assert_ne!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+    stats.pixels[0] = 42;
+    stats.audio[0] = [-1, 2];
+    stats.pixels[1] = 8;
+    stats.audio[1] = [9, 10];
+    assert_eq!(record(&mut stats), first);
+    assert_ne!(first, (stats.video_hash, stats.audio_hash));
 }
 
 #[cfg(all(test, feature = "ps2-debug"))]

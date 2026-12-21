@@ -150,6 +150,8 @@ The example measures 40 fields starting at field 1,200. It reports fields per se
 
 The `scanout` line compares adjacent field images using their pixel counts and fingerprints. For 40 fields there are 39 transitions. A still image produces zero changes and a longest repeat of 39. A change can come from interlacing, a menu animation or a moving camera. Verify control by replaying the same interval with and without input and checking the resulting scene.
 
+Set `OBELISK_PS2_FIELD_HASHES=1` alongside `OBELISK_PS2_BENCH=1` to print a line to stderr for each field. The field number matches the input script. Each line gives the guest field rate, pixel and stereo frame counts, and independent fingerprints of that field's picture and audio. Compare two runs from the same checkpoint to locate the first field affected by a button or stick change. The offset measures guest response through software scanout. Physical controller, display and speaker latency require separate measurements. Leave field logging off when timing runs.
+
 A field can repeat the previous picture. The native budgets are about 16.68 ms at 59.94 Hz and 20 ms at 50 Hz. Check visual progress and audio as well as timing. A fast idle loop may indicate a stalled guest. The headless timings exclude frontend presentation, GPU execution and the audio device.
 
 ## Platform packages
