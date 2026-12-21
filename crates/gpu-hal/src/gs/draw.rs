@@ -34,6 +34,12 @@ fn triangle_span(
     lo as i32..hi as i32
 }
 
+#[inline]
+fn depth_at([a, b, c]: [Vertex; 3], wb: f64, wc: f64) -> u32 {
+    let base = f64::from(a.z);
+    (base + wb * (f64::from(b.z) - base) + wc * (f64::from(c.z) - base)) as u32
+}
+
 fn alpha_pass(test: u64, src: u32) -> bool {
     let a = src >> 24;
     let r = (test >> 4) as u8 as u32;
@@ -350,7 +356,8 @@ impl Raster {
                 let dy = b.y - a.y;
                 let n = ((dx.abs().max(dy.abs()) + 15) / 16).max(1);
                 for i in 0..n {
-                    let p = self.interpolate([a, b, b], i as f64 / n as f64, 0.);
+                    let wb = i as f64 / n as f64;
+                    let p = self.interpolate([a, b, b], wb, 0., depth_at([a, b, b], wb, 0.));
                     self.pixel((a.x + dx * i / n) >> 4, (a.y + dy * i / n) >> 4, p)
                 }
             }
@@ -411,14 +418,27 @@ impl Raster {
                     return;
                 }
                 if kind != 6 {
+                    let test = self.regs[0x47 + ctx];
+                    let zbuf = self.regs[0x4e + ctx];
+                    // ALWAYS with a masked Z buffer cannot use the depth.
+                    let needs_depth =
+                        test & 65536 != 0 && (test >> 17 & 3 != 1 || zbuf >> 32 & 1 == 0);
+                    let vertices = [a, b, c];
                     for y in ys {
-                        for x in triangle_span([a, b, c], area, xs.clone(), y) {
-                            let p = self.interpolate(
-                                [a, b, c],
-                                edge(c, a, x * 16, y * 16) as f64 / area as f64,
-                                edge(a, b, x * 16, y * 16) as f64 / area as f64,
-                            );
-                            self.pixel(x, y, p);
+                        // The span is already scissored. Apply SCANMSK once per row.
+                        if self.regs[0x22] & 3 == 2 + (y & 1) as u64 {
+                            continue;
+                        }
+                        for x in triangle_span(vertices, area, xs.clone(), y) {
+                            let wb = edge(c, a, x * 16, y * 16) as f64 / area as f64;
+                            let wc = edge(a, b, x * 16, y * 16) as f64 / area as f64;
+                            let (x, y) = (x as usize, y as usize);
+                            let z = if needs_depth {
+                                depth_at(vertices, wb, wc)
+                            } else {
+                                c.z
+                            };
+                            self.fragment(x, y, z, |r| r.interpolate(vertices, wb, wc, z));
                         }
                     }
                     return;
@@ -592,7 +612,8 @@ impl Raster {
         true
     }
 
-    fn interpolate(&self, v: [Vertex; 3], wb: f64, wc: f64) -> Vertex {
+    #[inline(always)]
+    fn interpolate(&self, v: [Vertex; 3], wb: f64, wc: f64, z: u32) -> Vertex {
         // Interpolate differences so constant alpha and depth stay exact.
         // Independently rounded weights can otherwise sum to just under 1,
         // losing a unit on truncation and failing an equality test.
@@ -602,9 +623,7 @@ impl Raster {
         };
         let mut p = v[2];
         let prim = self.prim();
-        if self.regs[0x47 + (prim as usize >> 9 & 1)] & 65536 != 0 {
-            p.z = f(&|v| v.z as f64) as u32;
-        }
+        p.z = z;
         if prim & 32 != 0 {
             p.fog = f(&|v| v.fog as f64) as u8;
         }
@@ -1106,6 +1125,15 @@ impl Raster {
         if self.regs[0x22] & 3 == 2 + (y & 1) as u64 {
             return;
         }
+        self.fragment(x, y, p.z, |_| p);
+    }
+
+    // Triangles can delay interpolation of color, fog and texture
+    // coordinates until both destination tests have passed. Points,
+    // lines and sprites already have a vertex at this point.
+    fn fragment(&mut self, x: usize, y: usize, z: u32, vertex: impl FnOnce(&Self) -> Vertex) {
+        let prim = self.prim();
+        let ctx = (prim >> 9) as usize & 1;
         let frame = self.regs[0x4c + ctx];
         let zbuf = self.regs[0x4e + ctx];
         let fb = Surface::frame(frame);
@@ -1120,8 +1148,8 @@ impl Raster {
         if test & 65536 != 0 {
             match test >> 17 & 3 {
                 0 => return,
-                2 if p.z < self.raw_read(zb, x, y) => return,
-                3 if p.z <= self.raw_read(zb, x, y) => return,
+                2 if z < self.raw_read(zb, x, y) => return,
+                3 if z <= self.raw_read(zb, x, y) => return,
                 _ => (),
             }
         }
@@ -1132,6 +1160,7 @@ impl Raster {
         {
             return;
         }
+        let p = vertex(self);
         let mut src = if prim & 16 != 0 {
             self.texture(ctx, p)
         } else {
@@ -1584,6 +1613,76 @@ fn filtered_texels_match_four_reads_at_page_and_clamp_edges() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn triangle_depth_and_scan_masks_match_per_pixel_tests() {
+    let mut fast = super::Reference::new().unwrap();
+    let mut slow = super::Reference::new().unwrap();
+    let r = fast.raster.as_mut().unwrap();
+    let reference = slow.raster.as_mut().unwrap();
+    let [a, b, c] = [
+        (-31, 9, 3, 0xff302010),
+        (497, 503, 439, 0x71203040),
+        (655, -63, 215, 0x94113017),
+    ]
+    .map(|(x, y, z, rgba)| Vertex {
+        x,
+        y,
+        z,
+        rgba,
+        ..Vertex::default()
+    });
+    let area = edge(a, b, c.x, c.y);
+    for (test, mask) in [
+        (0, 0),
+        (0x10000, 0),
+        (0x30000, 0),
+        (0x30000, 1),
+        (0x50000, 0),
+        (0x70000, 1),
+        (0x5c000, 0),
+    ] {
+        for scan in [0, 2, 3] {
+            for gs in [&mut *r, &mut *reference] {
+                gs.regs[0] = 3 | 8 | 64 | 512;
+                gs.regs[0x22] = scan;
+                gs.regs[0x41] = 3 | 28 << 16 | 2 << 32 | 25 << 48;
+                gs.regs[0x43] = 0x44;
+                gs.regs[0x48] = test;
+                gs.regs[0x4d] = 1 << 16;
+                gs.regs[0x4f] = 1 | mask << 32;
+                let fb = Surface::frame(gs.regs[0x4d]);
+                let zb = Surface {
+                    base: 32,
+                    width: 1,
+                    format: 0x30,
+                };
+                for y in 0..32 {
+                    for x in 0..32 {
+                        gs.raw_write(fb, x, y, 0x2468ac | (x as u32) << 31);
+                        gs.raw_write(zb, x, y, 170);
+                    }
+                }
+                gs.dirty.0.fill(0);
+            }
+            r.primitive(3, [a, b, c]);
+            for y in 0..32 {
+                for x in triangle_span([a, b, c], area, 0..32, y) {
+                    let wb = edge(c, a, x * 16, y * 16) as f64 / area as f64;
+                    let wc = edge(a, b, x * 16, y * 16) as f64 / area as f64;
+                    let z = (3. + wb * 436. + wc * 212.) as u32;
+                    let p = reference.interpolate([a, b, c], wb, wc, z);
+                    reference.pixel(x, y, p);
+                }
+            }
+            assert_eq!(r.dirty.0, reference.dirty.0);
+            assert!(
+                r.vram.as_slice() == reference.vram.as_slice(),
+                "test={test:x} mask={mask} scan={scan}"
+            );
         }
     }
 }
