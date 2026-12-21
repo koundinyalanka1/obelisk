@@ -604,21 +604,46 @@ fn decoded_pages_observe_live_stores_alignment_and_stream_guards() {
     assert_eq!(cpu.run_plain_until_scalar(b, 2), 2);
     assert_eq!(cpu.gpr[3], 2);
     for (base, off) in [(0x1000u32, 4088), (0x70003000, 4088)] {
-        for (store, load, width) in [(43u32, 35u32, 4u32), (63, 55, 8)] {
+        for (store, load) in [
+            (40u32, 32u32),
+            (40, 36),
+            (41, 33),
+            (41, 37),
+            (43, 35),
+            (43, 39),
+            (63, 55),
+            (57, 49),
+        ] {
             assert!(b.store(0, 4, u128::from(store << 26 | 1 << 21 | 2 << 16)));
             assert!(b.store(4, 4, u128::from(load << 26 | 1 << 21 | 3 << 16)));
             cpu = Cpu::new(0);
             cpu.gpr[1] = u128::from(base + off);
-            cpu.gpr[2] = 0x12345678_f0f0aa55;
+            cpu.gpr[2] = 0x12345678_f0f0aab5;
+            // LWC1 and SWC1 preserve even a payload that arithmetic flushes.
+            cpu.fpr[2] = 0x80001234;
             cpu.gpr[3] = 1 << 100;
             assert_eq!(cpu.run_plain_until_scalar(b, 2), 2);
-            let value = if width == 4 {
-                0xfffffffff0f0aa55
-            } else {
-                0x12345678f0f0aa55
+            let value = match load {
+                32 => 0xffffffffffffffb5,
+                36 => 0xb5,
+                33 => 0xffffffffffffaab5,
+                37 => 0xaab5,
+                35 => 0xfffffffff0f0aab5,
+                39 => 0xf0f0aab5,
+                55 => 0x12345678f0f0aab5,
+                _ => 0,
             };
-            assert_eq!(cpu.gpr[3], 1 << 100 | value);
+            if load == 49 {
+                assert_eq!(cpu.fpr[3], 0x80001234);
+                assert_eq!(cpu.gpr[3], 1 << 100);
+            } else {
+                assert_eq!(cpu.gpr[3], 1 << 100 | value);
+                assert_eq!(cpu.fpr[3], 0);
+            }
             for bad in [base + off + 1, base + off] {
+                if store == 40 && bad != base + off {
+                    continue; // Every byte address is aligned.
+                }
                 cpu = Cpu::new(0);
                 cpu.gpr[1] = bad.into();
                 if bad == base + off {

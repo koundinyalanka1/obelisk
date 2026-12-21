@@ -698,8 +698,18 @@ impl Cpu {
                 continue;
             }
             let left = (budget - elapsed).min(before_compare.wrapping_sub(elapsed));
-            let decoded = bus.decode(a, w);
             let op = w >> 26;
+            // COP1 arithmetic uses the floating-point register fields
+            // directly. It can neither issue a branch nor write a GPR.
+            if op == 17 && matches!(w >> 21 & 31, 16 | 20) {
+                if self.floating(w).is_err() {
+                    break;
+                }
+                sample = None;
+                pipe.advance();
+                elapsed += 1;
+                continue;
+            }
             // Only J, BEQ, ADDIU and LW can start a loop recognized below.
             if matches!(op, 2 | 4 | 9 | 35)
                 && !pipe.delay
@@ -750,7 +760,10 @@ impl Cpu {
                     continue;
                 }
             }
-            if decoded.integer(self, &mut pipe) {
+            // SPECIAL and integer control flow benefit from the flattened
+            // dispatch. Transfers already identify the operation in the
+            // primary opcode and need only the two adjacent register fields.
+            if op <= 25 && bus.decode(a, w).integer(self, &mut pipe) {
                 elapsed += 1;
                 if pipe.delay && pipe.next_pc < pipe.pc && left > 64 {
                     pipe.commit(self);
@@ -760,6 +773,7 @@ impl Cpu {
             }
             // Only retire instructions which cannot trap or touch a device.
             // Leave the faulting PC and delay slot intact for step().
+            let decoded = DecodedOp::new(w);
             let plain = match op {
                 0 => {
                     matches!(w & 63, 4|6|7|10|11|15..=20|22..=27|40|41|56|58..=60|62|63)
@@ -770,19 +784,17 @@ impl Cpu {
                     sample = None;
                     true
                 }
-                17 | 28 => {
+                28 => {
                     sample = None;
-                    // Both decoders reject reserved operations before any
-                    // writeback. Neither reads the PC or accesses the bus.
-                    let rs = (w >> 21 & 31) as usize;
-                    let result = if op == 28 {
-                        self.mmi(w, rs, (w >> 16 & 31) as usize, (w >> 11 & 31) as usize)
-                    } else if matches!(rs, 16 | 20) {
-                        self.floating(w)
-                    } else {
-                        break;
-                    };
-                    if result.is_err() {
+                    if self
+                        .mmi(
+                            w,
+                            decoded.rs as usize,
+                            decoded.rt as usize,
+                            (w >> 11 & 31) as usize,
+                        )
+                        .is_err()
+                    {
                         break;
                     }
                     self.gpr[0] = 0;

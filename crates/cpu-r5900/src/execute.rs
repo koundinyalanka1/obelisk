@@ -310,13 +310,28 @@ impl Cpu {
         // Cop0::cached already tags its 4 KiB pages by ASID and permission.
         // Borrow by offset only after local_ram checks the live DMA window.
         if BURST
-            && matches!(op, 35 | 43 | 55 | 63)
+            && matches!(op, 32 | 33 | 35..=37 | 39..=41 | 43 | 49 | 55 | 57 | 63)
             && let Some(page) = bus.local_page((p & !4095) as usize)
         {
             let offset = (p & 4095) as usize;
             let bytes = &mut page[offset..];
             match op {
+                32 => self.write(rt, bytes[0] as i8 as u64),
+                33 => self.write(rt, i16::from_le_bytes(*bytes.first_chunk().unwrap()) as u64),
+                36 => self.write(rt, u64::from(bytes[0])),
+                37 => self.write(
+                    rt,
+                    u64::from(u16::from_le_bytes(*bytes.first_chunk().unwrap())),
+                ),
+                39 => self.write(
+                    rt,
+                    u64::from(u32::from_le_bytes(*bytes.first_chunk().unwrap())),
+                ),
+                40 => bytes[0] = self.gpr[rt] as u8,
+                41 => bytes[..2].copy_from_slice(&(self.gpr[rt] as u16).to_le_bytes()),
                 35 => self.write(rt, sx(u32::from_le_bytes(*bytes.first_chunk().unwrap()))),
+                49 => self.fpr[rt] = u32::from_le_bytes(*bytes.first_chunk().unwrap()),
+                57 => bytes[..4].copy_from_slice(&self.fpr[rt].to_le_bytes()),
                 55 => self.write(rt, u64::from_le_bytes(*bytes.first_chunk().unwrap())),
                 43 => bytes[..4].copy_from_slice(&(self.gpr[rt] as u32).to_le_bytes()),
                 _ => bytes[..8].copy_from_slice(&(self.gpr[rt] as u64).to_le_bytes()),
