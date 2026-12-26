@@ -9,7 +9,7 @@ use cpu_r5900::{EeBus, WaitLoop};
 pub(super) const BURST_LIMIT: u32 = 256;
 const STRETCH_LIMIT: u32 = 1024;
 // Most microprograms kick or end sooner.
-const LEAD_LIMIT: u32 = 2048;
+pub(super) const LEAD_LIMIT: u32 = 2048;
 
 /// VU1 executes up to its next kick or its end at once. An access to its
 /// memory that does not commute with those cycles takes them back.
@@ -461,7 +461,16 @@ impl Board {
         if shared || limit > due {
             self.vu1.mark();
         }
-        let (n, event) = self.vu1.run_to_kick(&mut self.vu1_cache, limit);
+        let predicted = if (shared || limit > due) && self.predicting() {
+            self.take_vu1_prediction(limit)
+        } else {
+            None
+        };
+        let (n, event) = if let Some(n) = predicted {
+            (n, Ok(()))
+        } else {
+            self.vu1.run_to_kick(&mut self.vu1_cache, limit)
+        };
         if n == 0 {
             self.vu1.unmark();
         }
@@ -774,6 +783,9 @@ impl Board {
                     for i in 1..=words.min(1023) {
                         eprintln!("PATH1 {i:03x} {:032x}", v.quad(addr.wrapping_add(i)));
                     }
+                }
+                if cfg!(any(test, feature = "ps2-debug")) {
+                    self.vif[1].kicks = self.vif[1].kicks.wrapping_add(1);
                 }
                 self.kick = Some(addr);
             }

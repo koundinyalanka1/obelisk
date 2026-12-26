@@ -11,6 +11,40 @@ A state contains the timing history of the build that created it. A shared
 state can isolate a code change inside a scene but misses failures in boot,
 the movie transition and the first load.
 
+### VU1 worker
+
+The probe can predict sections of a VU1 program on a second thread.
+It snapshots a bounded prefix of a VIF1 transfer and resumes long chains
+as results drain. In MFIFO mode it follows inline data across wrap only up
+to the producer. The board performs the real DMA, VIF launches, kicks and
+interrupts. It checks the microcode revision, launch and kick order,
+cycle budget, pipeline, registers and every touched input quadword before
+copying any result. A late or different result leaves the interpreter
+in charge. Accepted stores can still be undone on a PATH1 or VIF1 conflict.
+
+A first attempt only used channel starts and skipped MFIFO. In 40 fields
+of each scene it supplied no work in five scenes and below 4% of VU1
+cycles in the other three. After continuing chains, following the ring
+and matching the kick within a launch, a second 40-field pass gave the
+following counts. All eight picture and PCM digests matched the previous
+implementation on the same input states.
+
+| Scene | Cycles accepted / VU1 cycles |
+|---|---:|
+| The Simpsons | 30.2% |
+| Robot Wars | 28.3% |
+| Vice City | 4.2% |
+| San Andreas | 18.5% |
+| Dragon Ball Z | 34.5% |
+| Fullmetal Alchemist 3 | 20.2% |
+| Tenchu | 5.0% |
+| Naruto | 23.8% |
+
+The numerator includes accepted work that may later be rewound. Arrival
+order depends on scheduling. These ratios do not measure a speedup.
+The worker stays off by default. See the [probe instructions](README.md#ps2-debug-build)
+for the switches and counters.
+
 ### Disc identification and controls
 
 A cooked CHD can contain a CD volume even when its container carries the DVD

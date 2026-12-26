@@ -1349,6 +1349,19 @@ a variable exists. **Unset** the variable to disable it. Setting it to `0`
 can leave the trace enabled. Bus traces can grow rapidly and include
 private guest data.
 
+For the experimental VU1 thread build the probe with
+`--features reference,ps2-debug`. Set `OBELISK_PS2_VU_WORKER=1` before
+launch and check for `PS2 VU1 worker enabled`. This requires disc boot
+and is disabled by lockstep, serial execution or the VU trace. Keep the
+variable unset for the baseline. Use the same snapshot and input in
+both runs. Alternate the order in pairs and repeat if the rate of either
+configuration varies by over 3%. Also check a separate cold boot.
+
+In a separate `ps2-metrics` run, `vu_worker` counts DMA snapshots,
+accepted sections, cycles in those sections, rejected sections and
+stale results skipped while looking for a match. An accepted section
+can still be rewound. These counters describe work, not elapsed time.
+
 ### PS2 compatibility checks
 
 The standalone release probe with `reference` prints a `ps2-gap` line to

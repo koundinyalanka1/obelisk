@@ -207,6 +207,62 @@ impl Dmac {
             _ => true,
         }
     }
+    /// Snapshot a bounded prefix without advancing the actual channel.
+    /// A transfer may change at any time after this copy. Only the live
+    /// VU inputs, never the predicted DMA path, authorize a result.
+    pub(super) fn preview_vif1(&self, ram: &[u8], scratch: &[u8], bytes: &mut Vec<u8>) {
+        bytes.clear();
+        let mut ch = self.ch[1];
+        let drain = self.drains(1);
+        if !self.armed(1) || ch.regs[0] & 9 != 1 || ch.lane != 0 {
+            return;
+        }
+        // Zero-length tags can form cycles without filling the buffer.
+        let mut tags = 256;
+        while bytes.len() < bytes.capacity() {
+            let room = bytes.capacity() - bytes.len();
+            if ch.regs[2] != 0 {
+                let inline = drain && !ch.reference_tag();
+                let mut words = ch.regs[2].min(65535);
+                if inline {
+                    words = words.min(self.ring_words(ch.regs[1]));
+                }
+                if words == 0 {
+                    break;
+                }
+                let data = dma_span(ram, scratch, ch.regs[1], words);
+                if data.len() >= room {
+                    bytes.extend_from_slice(&data[..room]);
+                    break;
+                }
+                bytes.extend_from_slice(data);
+                ch.regs[2] -= (data.len() / 16) as u32;
+                ch.regs[1] = ch.regs[1].wrapping_add(data.len() as u32);
+                if inline {
+                    ch.regs[1] = self.wrap(ch.regs[1]);
+                }
+            } else if ch.regs[0] & 4 != 0 && !ch.end && tags > 0 {
+                if drain && ch.regs[3] == self.ch[8].regs[1] {
+                    break;
+                }
+                tags -= 1;
+                let data = dma_span(ram, scratch, ch.regs[3], 1);
+                ch.tag(u128::from_le_bytes(data.try_into().unwrap()), false);
+                if drain {
+                    ch.regs[3] = self.wrap(ch.regs[3]);
+                    if ch.regs[2] != 0 && !ch.reference_tag() {
+                        ch.regs[1] = self.wrap(ch.regs[1]);
+                    }
+                }
+                if ch.regs[0] & 64 != 0 {
+                    bytes.extend_from_slice(&data[8..8 + room.min(8)]);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Payload ahead of the quadword that completes a plain GIF transfer.
     pub fn path3_words(&self) -> u32 {
         let [ctrl, _, count, ..] = self.ch[2].regs;
@@ -662,6 +718,9 @@ impl Board {
             }
             moved = true;
             let mut ch = self.dmac.ch[n];
+            if n == 1 && ch.regs[2] == 0 && ch.lane == 0 && self.predicting() {
+                self.predict_vu1(false);
+            }
             let mode = ch.regs[0] >> 2 & 3;
             let from = matches!(n, 3 | 5 | 8);
             let sq = self.dmac.global[3];
@@ -1309,4 +1368,57 @@ fn source_end_tag_stays_at_tadr_while_madr_moves_to_the_payload() {
     assert!(channel.end);
     assert_eq!(channel.regs[1], 0x130);
     assert_eq!(channel.regs[3], 0x120);
+}
+
+#[test]
+fn vif_prediction_follows_tag_payloads_and_bounds_empty_cycles() {
+    let mut dmac = Dmac::default();
+    let mut ram = [0u8; 128];
+    let mut scratch = [0u8; 16384];
+    let mut out = Vec::with_capacity(64);
+    // REF points to scratch, END has inline data.
+    ram[0..8].copy_from_slice(&0x80000010_30000001u64.to_le_bytes());
+    ram[8..16].fill(1);
+    scratch[16..32].fill(2);
+    ram[16..20].copy_from_slice(&0x70000001u32.to_le_bytes());
+    ram[24..32].fill(3);
+    ram[32..48].fill(4);
+    dmac.reg(0x9000, Some(0x145));
+    dmac.preview_vif1(&ram, &scratch, &mut out);
+    assert_eq!(
+        out,
+        [[1; 8], [2; 8], [2; 8], [3; 8], [4; 8], [4; 8]].concat()
+    );
+    assert_eq!(dmac.reg(0x9030, None), 0);
+    assert_eq!(dmac.reg(0x9020, None), 0);
+    // A NEXT tag that jumps to itself without transferring any words.
+    ram[0..8].copy_from_slice(&0x20000000u64.to_le_bytes());
+    dmac.reg(0x9000, Some(0x105));
+    dmac.preview_vif1(&ram, &scratch, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn vif_prediction_stops_at_mfifo_producer_across_wrap() {
+    let mut dmac = Dmac::default();
+    let mut ram = [0u8; 512];
+    let scratch = [0u8; 16384];
+    let mut out = Vec::with_capacity(128);
+    dmac.reg(0xe000, Some(1 | 2 << 2));
+    dmac.reg(0xe040, Some(0x30));
+    dmac.reg(0xe050, Some(0x100));
+    dmac.reg(0x9030, Some(0x120));
+    dmac.reg(0x9000, Some(0x105));
+    // Three inline words wrap, but only two are ready.
+    ram[0x120..0x124].copy_from_slice(&0x70000003u32.to_le_bytes());
+    ram[0x130..0x140].fill(1);
+    ram[0x100..0x110].fill(2);
+    ram[0x110..0x120].fill(3);
+    dmac.reg(0xd010, Some(0x110));
+    dmac.preview_vif1(&ram, &scratch, &mut out);
+    assert_eq!(out, [[1; 16], [2; 16]].concat());
+    assert_eq!(dmac.reg(0x9030, None), 0x120);
+    dmac.reg(0xd010, Some(0x120));
+    dmac.preview_vif1(&ram, &scratch, &mut out);
+    assert!(out.is_empty());
 }

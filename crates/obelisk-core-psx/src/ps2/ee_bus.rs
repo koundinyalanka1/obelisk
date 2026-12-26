@@ -357,7 +357,13 @@ impl Board {
                 self.ipu.push(v);
                 0
             }
-            0x8000..=0xe06f => self.dmac.reg(at, w),
+            0x8000..=0xe06f => {
+                let value = self.dmac.reg(at, w);
+                if at == 0x9000 && self.predicting() && w.is_some_and(|v| v & 0x101 == 0x101) {
+                    self.predict_vu1(true);
+                }
+                value
+            }
             0xf000 => {
                 if let Some(v) = w {
                     self.regs.stat &= !v

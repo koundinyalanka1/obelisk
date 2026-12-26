@@ -7,6 +7,8 @@ use issue::{PairCache, sets_mac, upper_op};
 
 mod issue;
 mod lanes;
+mod preview;
+pub use preview::Preview;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -91,7 +93,7 @@ fn sticky(status: u16) -> u32 {
 /// What a microprogram changes, besides its data memory.
 macro_rules! registers {
     ($($field:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq)]
         struct Registers {
             $($field: $ty),+
         }
@@ -161,6 +163,8 @@ pub struct VuCore<const C: usize, const D: usize> {
     pending: [u128; 3],
     // Host-only. The epoch names one state of the micro memory of one core.
     epoch: u64,
+    // Only shadow cores hold a revision borrowed from a different core.
+    source: Option<u64>,
     undo: Undo,
     // What the first store since the mark replaced, for each quadword.
     old: [u8; D],
@@ -243,6 +247,7 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             m_bit: false,
             pending: [0; 3],
             epoch: u64::from(CORES.fetch_add(1, Ordering::Relaxed)) << 40,
+            source: None,
             undo: Undo::default(),
             old: [0; D],
             spare: [0; 16],
@@ -259,6 +264,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     }
     /// The micro memory for writing. Decoded lines are compared again.
     pub fn code_mut(&mut self) -> &mut [u8; C] {
+        self.source = None;
         self.epoch += 1;
         &mut self.code
     }

@@ -4,8 +4,11 @@ use super::gif::Gif;
 use cpu_r5900::vu::VuCore;
 use gpu_hal::gs::Reference;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Vif {
+    // Only for ordering worker predictions. Never used for guest timing.
+    pub launches: u64,
+    pub kicks: u32,
     #[cfg(feature = "ps2-metrics")]
     pub unpack_counts: [u64; 2],
     pub regs: [u32; 24],
@@ -465,6 +468,10 @@ impl Vif {
                 v.vi
             );
         }
+        if cfg!(any(test, feature = "ps2-debug")) {
+            self.launches = self.launches.wrapping_add(1);
+            self.kicks = 0;
+        }
         v.itop = self.regs[9] as u16;
         v.top = self.regs[14] as u16;
         self.regs[15] = v.top as u32;
@@ -492,6 +499,31 @@ impl Vif {
         running: bool,
         gif: &mut Gif,
         gs: &mut Reference,
+        w: u32,
+    ) {
+        self.decode(v, running, gif, Some(gs), w);
+    }
+
+    /// Predict only supported data and launch commands. Leave program
+    /// changes to the board. DIRECT data has no effect on VU memory.
+    pub fn preview(&mut self, vu: &mut cpu_r5900::Vu1, gif: &mut Gif, w: u32) -> bool {
+        let op = (if self.left == 0 { w } else { self.code }) >> 24 & 127;
+        if self.stalled()
+            || !matches!(op, 0..=7 | 0x10 | 0x11 | 0x13..=0x15 | 0x17 | 0x20 | 0x30 | 0x31 | 0x50 | 0x51 | 0x60..=0x7f)
+            || op >= 0x60 && matches!(op & 15, 3 | 7 | 11)
+        {
+            return false;
+        }
+        self.decode(vu, false, gif, None, w);
+        true
+    }
+
+    fn decode<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        running: bool,
+        gif: &mut Gif,
+        gs: Option<&mut Reference>,
         w: u32,
     ) {
         // Only the EE can write past a command that holds up the stream.
@@ -580,7 +612,9 @@ impl Vif {
                     self.packed |= (w as u128) << self.bits;
                     self.bits += 32;
                     if self.bits == 128 {
-                        gif.push(gs, 2, self.packed);
+                        if let Some(gs) = gs {
+                            gif.push(gs, 2, self.packed);
+                        }
                         self.bits = 0;
                         self.packed = 0
                     }

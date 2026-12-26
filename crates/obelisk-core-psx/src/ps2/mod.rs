@@ -36,6 +36,8 @@ pub struct FieldMetrics {
     pub concurrent_unpack: u64,
     /// VIF1 conflicts, cycles replayed on rewind and speculative cycles discarded.
     pub vif_rewinds: [u64; 3],
+    /// DMA snapshots, accepted runs and cycles, misses, stale results.
+    pub vu_worker: [u64; 5],
     pub probes: u64,
     pub hits: u64,
     pub vu: [u64; 2],
@@ -54,6 +56,7 @@ mod scheduler;
 mod sif;
 mod sio2;
 mod vif;
+mod vu_worker;
 
 /// Whether the `ps2-debug` trace named by the environment variable `name`
 /// is on. Without the feature this is a constant `false`, so the traces
@@ -202,6 +205,7 @@ struct Board {
     // spaced 4 KiB apart and repeatedly loses the verified VIF window.
     vu1_cache: Box<cpu_r5900::vu::Vu1Cache>,
     lead: bus::Lead,
+    vu_worker: Option<Box<vu_worker::Worker>>,
     kick: Option<u16>,
     lockstep: bool,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
@@ -370,6 +374,15 @@ impl Machine {
         m.initialize();
         if medium.kind != 0 && !debug_env("OBELISK_PS2_SERIAL") {
             m.board.gs.enable_threaded();
+            if debug_env("OBELISK_PS2_VU_WORKER")
+                && !m.board.lockstep()
+                && !debug_env("OBELISK_PS2_VU")
+            {
+                m.board.vu_worker = vu_worker::Worker::new();
+                if m.board.vu_worker.is_some() {
+                    eprintln!("PS2 VU1 worker enabled");
+                }
+            }
         }
         Some(m)
     }
@@ -392,6 +405,7 @@ impl Machine {
             vu0_cache: Box::default(),
             vu1_cache: Box::default(),
             lead: Default::default(),
+            vu_worker: None,
             kick: None,
             lockstep: debug_env("OBELISK_PS2_LOCKSTEP"),
             #[cfg(feature = "ps2-metrics")]
