@@ -560,7 +560,7 @@ static void check_identity(void)
     core.retro_get_system_info(&info);
     CHECK(info.library_name && strcmp(info.library_name, "Obelisk PSX") == 0);
     CHECK(info.library_version && info.library_version[0] != '\0');
-    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|elf|cue|chd|iso|bin|m3u") == 0);
+    CHECK(info.valid_extensions && strcmp(info.valid_extensions, "exe|elf|cue|chd|iso|cso|zso|bin|m3u") == 0);
     CHECK(info.need_fullpath);
     info = (struct retro_system_info){0};
 }

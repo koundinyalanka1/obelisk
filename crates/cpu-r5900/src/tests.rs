@@ -1297,3 +1297,43 @@ fn branch_in_a_delay_slot_uses_its_own_address_for_the_target() {
         assert_eq!(cpu.pc, 28);
     }
 }
+
+#[test]
+fn performance_selectors_alias_by_parity_and_only_zero_sets_the_control() {
+    for selector in 0..32 {
+        let mut cpu = Cpu::new(0);
+        let mut bus = program(&[
+            0x4081_c800, // MTPS
+            0x4082_c800 | selector << 1,
+            0x4003_c800 | selector << 1,
+            0x4084_c801 | selector << 1,
+            0x4005_c801 | (selector & 1) << 1,
+        ]);
+        cpu.write(1, 0x7fff_ffff);
+        cpu.write(2, 0x8020);
+        cpu.write(4, 0x1234);
+        for _ in 0..5 {
+            assert_eq!(cpu.step(&mut bus), Step::Retired);
+        }
+        assert_eq!(cpu.gpr[3], if selector == 0 { 0x8020 } else { 0x000f_fbfe });
+        assert_eq!(cpu.gpr[5], 0x1234);
+        assert_eq!(cpu.cop0.pcr[(selector as usize & 1) ^ 1], 0);
+    }
+}
+
+#[test]
+fn macro_control_writes_preserve_current_flags_and_read_the_rng_mantissa() {
+    let mut cpu = Cpu::new(0);
+    let mut vu = crate::Vu0::default();
+    vu.set_control(16, 0x13);
+    cpu.write(1, u64::MAX);
+    let ctc = |rd: u32| 0x48c1_0000 | rd << 11;
+    let cfc = |rd: u32| 0x4842_0000 | rd << 11;
+    cpu.cop2(&mut vu, false, ctc(16)).unwrap();
+    cpu.cop2(&mut vu, false, cfc(16)).unwrap();
+    assert_eq!(cpu.gpr[2], 0xfd3);
+    cpu.cop2(&mut vu, false, ctc(20)).unwrap();
+    cpu.cop2(&mut vu, false, cfc(20)).unwrap();
+    assert_eq!(cpu.gpr[2], 0x7fffff);
+    assert_eq!(vu.control(20), 0x3fffffff);
+}

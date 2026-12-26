@@ -689,8 +689,47 @@ impl Raster {
             self.regs[0] & 7 | self.regs[0x1b] & !7
         }
     }
+    /// TEX1.LCM selects a fixed signed 7.4 bias K. For a fixed LOD
+    /// the filter can be resolved once, including for GPU submissions.
+    /// Use the same selection when bounding the possible texture taps.
+    fn linear_filter(&self, ctx: usize) -> bool {
+        let tex1 = self.regs[0x14 + ctx];
+        let mag = tex1 & 32 != 0;
+        if tex1 & 1 == 0 || tex1 & (1 << 43) != 0 {
+            return mag;
+        }
+        match tex1 >> 6 & 7 {
+            0 | 2 | 3 => false,
+            1 | 4 | 5 => true,
+            _ => mag,
+        }
+    }
     pub fn reg(&mut self, id: usize, v: u64) {
         let id = id & 127;
+        // Decode once on the GS worker, including A+D and REGLIST.
+        #[cfg(feature = "reference")]
+        match id {
+            0x14 | 0x15 => {
+                let mmin = (v >> 6 & 7) as u32;
+                if mmin > 1 || v & 1 == 0 && u64::from(mmin) != v >> 5 & 1 {
+                    emu_common::probe::gap("GS-TEX1-MMIN", mmin);
+                }
+                if v & 0x1c != 0 {
+                    emu_common::probe::gap("GS-TEX1-MXL", (v >> 2 & 7) as u32);
+                }
+            }
+            0..=10
+            | 12..=15
+            | 0x16..=0x1c
+            | 0x22
+            | 0x34..=0x37
+            | 0x3b
+            | 0x3d
+            | 0x3f..=0x54
+            | 0x60..=0x62
+            | 0x7f => (),
+            _ => emu_common::probe::gap("GS-register", id as u32),
+        }
         // ps2-debug: texture and transfer setup. Without the feature the
         // condition is a constant false.
         #[cfg(feature = "ps2-debug")]

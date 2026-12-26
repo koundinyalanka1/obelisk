@@ -647,3 +647,32 @@ impl ElfImage {
         })
     }
 }
+
+/// Some dual-layer dumps contain a separate ISO volume on each layer.
+/// A short first volume alone can also mean trailing padding. Require a
+/// second primary descriptor at the inferred boundary before trusting it.
+pub(super) fn layer_break(disc: &mut impl SectorReader) -> Option<u32> {
+    let mut data = [0; BLOCK];
+    let total = disc.sector_count();
+    let mut base = 0u32;
+    let mut first = None;
+    for _ in 0..2 {
+        let at = base.checked_add(FIRST_DESCRIPTOR)?;
+        if at >= total {
+            return None;
+        }
+        disc.read_user_sector(at, &mut data).ok()?;
+        if &data[..7] != b"\x01CD001\x01" {
+            return None;
+        }
+        let blocks = Volume::primary(&data).ok()?.blocks;
+        if !(FIRST_DESCRIPTOR + 1..=crate::SINGLE_LAYER_DVD_MAX_SECTORS).contains(&blocks)
+            || blocks > total - base
+        {
+            return None;
+        }
+        first.get_or_insert(blocks);
+        base += blocks;
+    }
+    first
+}

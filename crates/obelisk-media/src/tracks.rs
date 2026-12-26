@@ -262,6 +262,19 @@ pub(super) fn open<S: Source>(
         (Some(Err(error)), false) => return Err(error),
         (None, false) => return cue::open(fs, path, file, prefix),
     };
+    image(file, mode, frames)
+}
+
+pub(super) fn compressed<F: ReadAt>(file: F) -> MediaResult<Track<super::cso::Image<F>>> {
+    let mut file = super::cso::Image::open(file)?;
+    if !cooked_signature(&mut file)? {
+        return Err(MediaError::Invalid);
+    }
+    let frames = file.byte_len() / SECTOR_SIZE as u64;
+    image(file, Mode::Cooked, frames)
+}
+
+fn image<F: ReadAt>(mut file: F, mode: Mode, frames: u64) -> MediaResult<Track<F>> {
     let dvd = mode == Mode::Cooked
         && dvd_layout(frames, |lba, id| {
             file.read_exact_at(lba * SECTOR_SIZE as u64, id)

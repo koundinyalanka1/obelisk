@@ -137,12 +137,17 @@ impl Board {
     fn bus_active(&self) -> bool {
         self.gif.can_drain()
             || self.dmac.active(&self.iop.sif, &self.ipu)
-            || self.vif.iter().any(super::vif::Vif::launching)
+            || self
+                .vif
+                .iter()
+                .any(|v| v.launching() || v.pending() && !v.stalled())
     }
 
     // Only VU1 and PATH1 report when they release a held launch.
     fn launch_due(&self) -> bool {
-        self.vif[0].launching() || self.vif[1].launching() && !self.vif_blocked(1)
+        self.vif[0].launching()
+            || self.vif[1].launching() && !self.vif_blocked(1)
+            || self.vif.iter().any(|v| v.pending() && !v.stalled())
     }
 
     /// Something on the EE side of the board can change on its own.
@@ -189,7 +194,9 @@ impl Board {
         }
         let phase = self.phase;
         let bus = 2 - phase;
-        if limit <= bus || self.lockstep() {
+        // The next queued command can launch a VU or raise another IRQ.
+        // An interrupt-held FIFO can now also finish a DMA on this grant.
+        if limit <= bus || self.lockstep() || self.vif.iter().any(|v| v.pending() || v.stalled()) {
             return limit.min(bus);
         }
         let mut limit = limit.min(self.stretch);
@@ -381,9 +388,9 @@ impl Board {
     }
 
     /// VIF1 is about to write what remains of a packet.
-    pub(super) fn claim_vu1(&mut self) {
+    pub(super) fn claim_vu1(&mut self, bits: usize) {
         if self.lead.left != 0 {
-            let (start, len) = self.vif[1].span();
+            let (start, len) = self.vif[1].span(bits);
             if self.vu1.touched(start, len) {
                 self.yield_vu1();
             }
@@ -519,7 +526,7 @@ impl Board {
             && !(self.dmac.armed(0) && self.vu0.running)
             && self.dmac.channels().all(|n| {
                 !self.dmac.can_use_bus(n, &self.iop.sif, &self.ipu)
-                    || n <= 1 && self.vif_blocked(n)
+                    || n <= 1 && self.vif_dma_blocked(n)
                     || n == 2 && self.gif.full()
             })
     }
@@ -531,7 +538,7 @@ impl Board {
             && self.dmac.channels().all(|m| {
                 m == n
                     || !self.dmac.can_use_bus(m, &self.iop.sif, &self.ipu)
-                    || m == 1 && self.vif_blocked(1)
+                    || m == 1 && self.vif_dma_blocked(1)
                     || m == 2 && self.gif.full()
             })
     }
@@ -572,7 +579,6 @@ impl Board {
                 n = n.min(if image { words } else { 0 });
             }
         }
-        let (start, len) = self.vif[1].span();
         if self.vu1_running() {
             // A held kick keeps VU1 still up to the end of the packet.
             if self.lead.left == 0 && !(self.kick.is_some() && self.vu1.next_is_kick()) {
@@ -581,9 +587,13 @@ impl Board {
             } else if self.lead.left != 0 {
                 n = n.min(self.lead.left / 2);
             }
-            if self.lead.left != 0 && self.vu1.touched(start, len) {
-                return 0;
-            }
+        }
+        if n < 2 {
+            return 0;
+        }
+        let (start, len) = self.vif[1].span(128 * n as usize);
+        if self.lead.left != 0 && self.vu1.touched(start, len) {
+            return 0;
         }
         // PATH1 reads the next quadwords, one per cycle.
         if let Some(pos) = self.kick
@@ -594,7 +604,7 @@ impl Board {
                 return 0;
             }
         }
-        if n < 2 { 0 } else { n }
+        n
     }
 
     /// Advance every device by `ticks` cycles, or up to the end of the bus
@@ -730,4 +740,27 @@ impl Board {
             }
         }
     }
+}
+
+#[test]
+fn a_future_upload_does_not_revoke_a_lead_until_the_conflicting_word() {
+    let mut machine = super::Machine::new(None, 0).unwrap();
+    let b = &mut machine.board;
+    let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+    pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+    pairs[6] = 0x000002ff_01e20041u64.to_le_bytes(); // LQ vf2, 65(vi0)
+    b.vu1.start(0);
+    b.vif_word(1, 0x6c100040); // V4-32, row 64
+    b.horizon = 8;
+    b.busy = true;
+    b.lead_vu1(0, true);
+    assert_eq!(b.lead.left, 8);
+    for value in 1..8 {
+        b.vif_word(1, value);
+        assert_eq!(b.lead.left, 8);
+    }
+    b.vif_word(1, 8);
+    assert_eq!(b.lead.left, 0);
+    b.run_units(8);
+    assert_eq!(b.vu1.vf[2], [5, 6, 7, 8]);
 }

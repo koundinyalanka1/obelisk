@@ -68,6 +68,10 @@ impl Source for Files {
     }
 }
 fn main() -> Result<(), String> {
+    emu_common::probe::enable();
+    if !cfg!(feature = "ps2-debug") && env::var_os("OBELISK_PS2_LOCKSTEP").is_some() {
+        return Err("OBELISK_PS2_LOCKSTEP requires --features reference,ps2-debug".into());
+    }
     let args: Vec<_> = env::args().collect();
     if !(2..=6).contains(&args.len()) {
         return Err(
@@ -402,13 +406,6 @@ fn main() -> Result<(), String> {
                 probe.pcs().1
             );
             prev_sectors = probe.sectors;
-        }
-        if let Some(cmd) = probe.take_unsupported_drive_command() {
-            eprintln!(
-                "Field {}: unsupported CDVD command {cmd:#04x} after {} guest sector reads",
-                field + 1,
-                probe.sectors,
-            );
         }
     }
     let elapsed = start.elapsed();

@@ -17,6 +17,9 @@ impl Board {
         let r = self
             .io(a, None, n)
             .map(|v| v & (u128::MAX >> (128 - 8 * n)));
+        if r.is_none() {
+            emu_common::probe::gap("EE-unmapped-read", a);
+        }
         if r.is_none() && super::debug_env("OBELISK_PS2_TRACE") {
             eprintln!("EE unmapped load {a:#010x} n={n}");
         }
@@ -40,6 +43,9 @@ impl Board {
             0x1c000000..=0x1c1fffff => &mut self.iop.ram.as_mut_slice()[a & 0x1fffff..],
             _ => {
                 let ok = self.io(addr, Some(v), n).is_some();
+                if !ok {
+                    emu_common::probe::gap("EE-unmapped-write", addr);
+                }
                 if !ok && super::debug_env("OBELISK_PS2_TRACE") {
                     eprintln!("EE unmapped store {addr:#010x} n={n} v={v:#x}");
                 }
@@ -111,7 +117,7 @@ impl Board {
             let running = self.vu0.running;
             self.vif[0].word(&mut self.vu0, running, &mut self.gif, &mut self.gs, w)
         } else {
-            self.claim_vu1();
+            self.claim_vu1(32);
             let running = self.vu1_running();
             self.vif[1].word(&mut self.vu1, running, &mut self.gif, &mut self.gs, w)
         }
@@ -145,7 +151,12 @@ impl Board {
         };
         if addr >> 16 == 0x1200 {
             return Some(match at & !15 {
-                0..=0xf0 => reg(&mut self.gs.display[id]),
+                0..=0xf0 => {
+                    if at & !15 == 0xd0 && w.is_some_and(|v| v & 1 != 0) {
+                        emu_common::probe::gap("GS-EXTWRITE", 1);
+                    }
+                    reg(&mut self.gs.display[id])
+                }
                 0x1000 => {
                     // ps2-debug: GS CSR accesses.
                     if super::debug_env("OBELISK_PS2_CSR") {
@@ -182,7 +193,10 @@ impl Board {
                 }
                 0x1040 => reg(&mut self.gs.busdir),
                 0x1080 => reg(&mut self.gs.siglbl),
-                _ => 0,
+                _ => {
+                    emu_common::probe::register(addr, w.is_some());
+                    0
+                }
             });
         }
         if (0x1f402000..=0x1f40203f).contains(&addr) {
@@ -290,6 +304,9 @@ impl Board {
                         vif.regs[0] &= !0x3f00
                     }
                 }
+                if w.is_some() && ix == 3 {
+                    vif.regs[0] &= !(1 << 6);
+                }
                 let Some(r) = vif.regs.get_mut(ix) else {
                     return Some(0);
                 };
@@ -313,7 +330,16 @@ impl Board {
                 if write.is_some() {
                     self.sync_vu1();
                     for i in 0..(n / 4).max(1) {
-                        self.vif_word(at as usize >> 12 & 1, (v >> (32 * i)) as u32)
+                        let port = at as usize >> 12 & 1;
+                        let word = (v >> (32 * i)) as u32;
+                        let vif = &mut self.vif[port];
+                        if vif.stalled() || vif.pending() {
+                            if !vif.enqueue(port, word) {
+                                emu_common::probe::gap("VIF-FIFO-full", port as u32);
+                            }
+                        } else {
+                            self.vif_word(port, word);
+                        }
                     }
                 } else if at >= 0x5000 {
                     return Some(self.gs.download() as u128 | ((self.gs.download() as u128) << 64));
@@ -391,7 +417,10 @@ impl Board {
                 }
                 self.dmac.enable
             }
-            _ => 0,
+            _ => {
+                emu_common::probe::register(addr, w.is_some());
+                0
+            }
         };
         Some(value as u128)
     }
@@ -518,9 +547,24 @@ impl EeBus for Board {
             _ => self.burst_word(a, 0),
         }
     }
+    fn burst_store(&mut self, a: u32, value: u32, elapsed: u32) -> bool {
+        if self.lockstep() {
+            return false;
+        }
+        match a {
+            0x10008000..=0x1000d430 => self.dmac.setup_word(a & 65535, value),
+            // Only acknowledge masked sources at the start of a grant.
+            // Even a masked edge could have arrived in elapsed cycles.
+            0x1000f000 if elapsed == 0 && value & self.regs.mask == 0 => {
+                self.regs.stat &= !value;
+                true
+            }
+            _ => false,
+        }
+    }
     fn burst_word(&self, a: u32, elapsed: u32) -> Option<u32> {
-        // DMA registers change only on a grant or an EE write. Both
-        // terminate the burst, even when an MFIFO wait spans a branch.
+        // Idle-channel setup writes are immediately visible to EE reads
+        // and prevent loop reuse. Active channels still require a grant.
         if (0x10008000..=0x1000e010).contains(&a)
             && (elapsed < self.exact || self.dmac.settled(a & 65535))
         {

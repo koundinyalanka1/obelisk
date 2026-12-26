@@ -36,6 +36,9 @@ pub(super) struct Iop {
     // RAM words, with their previous contents, that the processor has
     // changed ahead of the board.
     pub(super) undo: Vec<(u32, u32)>,
+    // EE address and length of pending FILEIO console writes.
+    #[cfg(feature = "ps2-debug")]
+    pub(super) tty: Option<Vec<(u32, u32)>>,
 }
 state_fields!(
     Iop, ram, scratch, sif, cdvd, sio, spu, interrupts, control, timers, wide, dma, dpcr, dicr,
@@ -65,6 +68,8 @@ impl Iop {
             left: [0; 13],
             sif_tag: [0; 2],
             undo: Vec::new(),
+            #[cfg(feature = "ps2-debug")]
+            tty: std::env::var_os("OBELISK_PS2_TTY").map(|_| Vec::new()),
         })
     }
     pub fn reset(&mut self) {
@@ -321,6 +326,13 @@ impl Iop {
                         };
                         for (i, b) in v.to_le_bytes()[..size].iter().enumerate() {
                             ram[(at + i) & 0x1fffff] = *b
+                        }
+                        #[cfg(feature = "ps2-debug")]
+                        if *left == 4
+                            && let Some(output) = self.tty.as_mut()
+                            && let Some(buf) = console_write(ram, at)
+                        {
+                            output.push(buf);
                         }
                         // ps2-debug: the first quadwords of each SIF RPC packet.
                         if super::debug_env("OBELISK_PS2_RPC") {
@@ -638,7 +650,21 @@ impl Iop {
                     self.spu.read(a as usize) as u32
                 }
             }
-            _ => 0,
+            _ => {
+                if matches!(a, 0x1a000000..=0x1a00ffff | 0x1f801000..=0x1f809fff) {
+                    emu_common::probe::register(a, w);
+                } else {
+                    emu_common::probe::gap(
+                        if w {
+                            "IOP-unmapped-write"
+                        } else {
+                            "IOP-unmapped-read"
+                        },
+                        a,
+                    );
+                }
+                0
+            }
         }
     }
 }
@@ -684,7 +710,10 @@ impl<const UNDO: bool> PlainMemory for IopBus<'_, UNDO> {
 }
 impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
     fn fetch32(&mut self, a: u32) -> Result<u32, BusFault> {
-        self.instruction(a).ok_or(BusFault::Unmapped)
+        self.instruction(a).ok_or_else(|| {
+            emu_common::probe::gap("IOP-unmapped-fetch", a);
+            BusFault::Unmapped
+        })
     }
     fn read(&mut self, a: u32, w: Width) -> Result<u32, BusFault> {
         let n = width(w);
@@ -1201,4 +1230,68 @@ fn private_audio_flushes_before_sound_dma_and_irq_programming() {
     iop.advance(768, true);
     iop.store(0x1f8010c8, 4, 0x0100_0201);
     assert_eq!(iop.audio_ticks, 0);
+}
+
+/// Observe a PS2SDK FILEIO write after the last quadword of its RPC
+/// request has arrived in IOP RAM. Only stdout and stderr are of interest.
+/// This is passive. The ROM still processes and replies to the request.
+#[cfg(feature = "ps2-debug")]
+fn console_write(ram: &[u8], last: usize) -> Option<(u32, u32)> {
+    let words =
+        |at: usize| -> Option<u32> { Some(u32::from_le_bytes(*ram.get(at..)?.first_chunk()?)) };
+    let packet = last.checked_sub(48)?;
+    if words(packet)? & 255 != 64 || words(packet + 8)? != 0x8000000a || words(packet + 32)? != 3 {
+        return None;
+    }
+    let server = words(packet + 52)? as usize;
+    if words(server)? != 0x80000001 {
+        return None;
+    }
+    let buf = words(server + 8)? as usize;
+    if !matches!(words(buf)?, 1 | 2) {
+        return None;
+    }
+    Some((words(buf + 4)? & 0x1fffffff, words(buf + 8)?))
+}
+
+/// Keep guest bytes separate from host diagnostics and terminal controls.
+#[cfg(feature = "ps2-debug")]
+pub(super) fn print_tty(data: &[u8]) {
+    use std::fmt::Write;
+    for chunk in data.chunks(512) {
+        let mut line = String::with_capacity(chunk.len() * 2);
+        for byte in chunk {
+            let _ = write!(line, "{byte:02x}");
+        }
+        eprintln!("ps2-tty {line}");
+    }
+}
+
+#[cfg(all(test, feature = "ps2-debug"))]
+#[test]
+fn console_trace_requires_fileio_write_and_a_console_descriptor() {
+    let mut ram = [0u8; 160];
+    for (offset, value) in [
+        (0, 64u32),
+        (8, 0x8000000a),
+        (32, 3),
+        (52, 64),
+        (64, 0x80000001),
+        (72, 128),
+        (128, 1),
+        (132, 0x20000040),
+        (136, 100),
+    ] {
+        ram[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(console_write(&ram, 48), Some((64, 100)));
+    assert_eq!(console_write(&ram, 47), None);
+    for len in 0..140 {
+        assert_eq!(console_write(&ram[..len], 48), None);
+    }
+    for offset in [0, 8, 32, 52, 64, 72, 128] {
+        ram[offset] ^= 0x80;
+        assert_eq!(console_write(&ram, 48), None);
+        ram[offset] ^= 0x80;
+    }
 }

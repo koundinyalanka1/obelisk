@@ -101,6 +101,14 @@ pub trait EeBus {
     fn poll_word(&self, address: u32) -> Option<u32> {
         self.plain(address)
     }
+    /// Attempt one aligned SW at this point in a burst. A successful
+    /// store must commute with every outstanding device grant and must
+    /// preserve the current deadlines and interrupt lines. A refusal
+    /// has no side effects. The caller retries it after synchronization.
+    fn burst_store(&mut self, _address: u32, _value: u32, _elapsed: u32) -> bool {
+        false
+    }
+
     /// An aligned register read that can retire in a plain burst. The
     /// value must still be exact this many cycles into the burst and the
     /// read must not acknowledge a device or advance a FIFO.

@@ -846,7 +846,7 @@ impl Raster {
             || fb.bits() == 16 && self.regs[0x45] & 1 != 0
             || tex >> 51 & 1023 != 0
             || !(tex >> 34 & 7 == 3 || tex >> 34 & 7 == 1 && b.rgba == 0x80808080)
-            || self.regs[0x14 + ctx] & 32 != 0
+            || self.linear_filter(ctx)
             || self.regs[8 + ctx] & 10 != 0
             || (xs.start | xs.end | ys.start | ys.end) & 7 != 0
             || xs.end as usize > src.width.min(fb.width) * 64
@@ -979,7 +979,7 @@ impl Raster {
             return true;
         }
         let clamp = self.regs[8 + ctx];
-        let linear = self.regs[0x14 + ctx] & 32 != 0;
+        let linear = self.linear_filter(ctx);
         let axis = |i: usize, pos: i32, start: i32, end: i32| {
             let fixed = sprite_uv(a.uv[i], b.uv[i], pos * 16 - start, end - start);
             Axis::new(tex, clamp, linear, i, i32::from(fixed))
@@ -1019,7 +1019,7 @@ impl Raster {
     fn texture(&self, ctx: usize, p: Vertex) -> u32 {
         let tex = self.regs[6 + ctx];
         let clamp = self.regs[8 + ctx];
-        let linear = self.regs[0x14 + ctx] & 32 != 0;
+        let linear = self.linear_filter(ctx);
         let axis = |i: usize| {
             let fixed = if self.prim() & 256 != 0 {
                 p.uv[i] as i32

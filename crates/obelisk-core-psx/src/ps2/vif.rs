@@ -16,9 +16,38 @@ pub(super) struct Vif {
     packed: u128,
     bits: usize,
     pub irq: bool,
+    // DMAC can fill the input FIFO even when VIS holds the decoder.
+    // VIF0 holds eight quadwords, VIF1 sixteen. Retain only unread words.
+    queued: u8,
+    fifo: [[u32; 32]; 2],
 }
-emu_common::state_fields!(Vif,regs,code,left,addr,cycle,packed,bits,irq;
- |v|v.bits<=96&&v.left<=262144&&v.addr<=1<<22&&v.cycle<=256);
+
+impl emu_common::state::State for Vif {
+    fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        use emu_common::state::InvalidState;
+        self.regs.state(s)?;
+        self.code.state(s)?;
+        self.left.state(s)?;
+        self.addr.state(s)?;
+        self.cycle.state(s)?;
+        self.packed.state(s)?;
+        self.bits.state(s)?;
+        // A zero count preserves the original IRQ byte and record length.
+        let mut header = u8::from(self.irq) | self.queued << 1;
+        header.state(s)?;
+        if self.bits > 96
+            || self.left > 262144
+            || self.addr > 1 << 22
+            || self.cycle > 256
+            || header >> 1 > 64
+        {
+            return Err(InvalidState);
+        }
+        self.irq = header & 1 != 0;
+        self.queued = header >> 1;
+        self.fifo.as_flattened_mut()[..self.queued as usize].state(s)
+    }
+}
 
 /// The lengths of a write cycle, CL and WL.
 fn cycle_lengths(cycle: u32) -> (usize, usize) {
@@ -107,6 +136,28 @@ impl Scan {
 }
 
 impl Vif {
+    pub fn pending(&self) -> bool {
+        self.queued != 0
+    }
+    pub fn space(&self, n: usize) -> usize {
+        (32usize << n).saturating_sub(usize::from(self.queued))
+    }
+    pub fn enqueue(&mut self, n: usize, word: u32) -> bool {
+        if self.space(n) == 0 {
+            return false;
+        }
+        self.fifo.as_flattened_mut()[self.queued as usize] = word;
+        self.queued += 1;
+        true
+    }
+    pub fn dequeue(&mut self) -> u32 {
+        let q = self.fifo.as_flattened_mut();
+        let w = q[0];
+        q.copy_within(1..usize::from(self.queued), 0);
+        self.queued -= 1;
+        w
+    }
+
     fn micro_word<const C: usize>(&mut self, code: &mut [u8; C], word: u32) {
         let at = (self.addr % C) & !3;
         code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -159,14 +210,23 @@ impl Vif {
         })
     }
 
-    /// Data quadwords that the rest of an UNPACK can write.
-    pub fn span(&self) -> (usize, usize) {
-        let rows = self.left as usize;
+    /// Bound the VU data writes that this many input bits can cause.
+    /// Every later grant checks the outstanding lead again. A fill can
+    /// generate extra rows without consuming data, so keep its full span.
+    pub fn span(&self, bits: usize) -> (usize, usize) {
+        let mut rows = self.left as usize;
         if self.code >> 24 & 127 < 0x60 || rows == 0 {
             return (0, 0);
         }
         let (cl, wl) = cycle_lengths(self.regs[4]);
-        let gaps = (self.cycle + rows) / wl;
+        if cl >= wl {
+            rows = rows.min((bits + self.bits) / unpack_shape(self.code).2);
+            if rows == 0 {
+                return (0, 0);
+            }
+        }
+        // No write occupies the gap after the final row.
+        let gaps = (self.cycle + rows - 1) / wl;
         (self.addr, rows + gaps * cl.saturating_sub(wl))
     }
 
@@ -348,7 +408,7 @@ impl Vif {
                 2 | 1 << 2
             } else if self.awaits_gif(gif) {
                 2 | 1 << 3
-            } else if self.launching() {
+            } else if self.launching() || self.stalled() && self.pending() {
                 2
             } else if self.left != 0 && self.code >> 24 & 127 >= 0x60 {
                 1 // UNPACK is waiting for data.
@@ -420,7 +480,10 @@ impl Vif {
                 4 => self.regs[9] = imm & 1023,
                 5 => self.regs[5] = imm & 3,
                 6 => gif.mask = imm & 0x8000 != 0,
-                7 => self.regs[3] = imm,
+                7 => {
+                    self.regs[3] = imm;
+                    self.regs[0] |= 1 << 6;
+                }
                 0x14 | 0x15 | 0x17 => {
                     self.left = 1;
                     if !self.waiting(running, gif) {
@@ -433,6 +496,9 @@ impl Vif {
                     self.left = words(w)
                 }
                 0x60..=0x7f => {
+                    if matches!(w >> 24 & 15, 3 | 7 | 11) {
+                        emu_common::probe::gap("VIF-UNPACK-format", w >> 24 & 15);
+                    }
                     self.addr = (imm & 1023) as usize
                         + if imm & 0x8000 != 0 {
                             self.regs[14] as usize & 1023
@@ -441,7 +507,15 @@ impl Vif {
                         };
                     self.left = number(w)
                 }
-                _ => self.left = words(w),
+                op => {
+                    if !matches!(
+                        op,
+                        0 | 0x10 | 0x11 | 0x13 | 0x20 | 0x30 | 0x31 | 0x50 | 0x51
+                    ) {
+                        emu_common::probe::gap("VIF-command", op);
+                    }
+                    self.left = words(w);
+                }
             }
         } else {
             let op = self.code >> 24 & 127;
@@ -824,4 +898,49 @@ fn unpack_reports_full_num_and_payload_wait_until_data_arrives() {
     }
     assert_eq!(vif.status(false, &gif) & 3, 0);
     assert_eq!(vif.regs[6], 0);
+}
+
+#[test]
+fn unpack_span_covers_only_rows_ready_from_the_input() {
+    let mut vif = Vif {
+        code: 0x6c100040,
+        left: 16,
+        addr: 64,
+        ..Vif::default()
+    };
+    assert_eq!(vif.span(32), (0, 0));
+    assert_eq!(vif.span(256), (64, 2));
+    vif.bits = 96;
+    assert_eq!(vif.span(32), (64, 1));
+    vif.regs[4] = 0x0205;
+    assert_eq!(vif.span(256), (64, 2));
+    assert_eq!(vif.span(288), (64, 6));
+    vif.cycle = 1;
+    assert_eq!(vif.span(256), (64, 5));
+    vif.regs[4] = 0x0502;
+    assert_eq!(vif.span(32), (64, 16));
+}
+
+#[test]
+fn stalled_words_are_bounded_and_survive_snapshot_restore_in_order() {
+    use emu_common::state::{State, Stream};
+    for n in 0..2 {
+        let mut vif = Vif::default();
+        let cap = 32 << n;
+        for i in 0..cap {
+            assert!(vif.enqueue(n, i));
+        }
+        assert!(!vif.enqueue(n, 99));
+        let mut data = [0; 512];
+        let mut write = Stream::Write(&mut data);
+        vif.state(&mut write).unwrap();
+        let len = 512 - write.remaining();
+        let mut copy = Vif::default();
+        copy.state(&mut Stream::Read(&data[..len])).unwrap();
+        for i in 0..cap {
+            assert_eq!(copy.dequeue(), i);
+        }
+        assert!(!copy.pending());
+        assert!(copy.state(&mut Stream::Read(&data[..len - 1])).is_err());
+    }
 }

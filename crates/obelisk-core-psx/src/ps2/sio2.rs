@@ -106,7 +106,11 @@ impl Sio2 {
             0x68 => s.ctrl,
             0x6c => s.status,
             0x70 => 15,
-            _ => 0,
+            0x64 => 0, // receive FIFO empty
+            _ => {
+                emu_common::probe::register(0x1f808200 | at as u32, false);
+                0
+            }
         }
     }
     /// A transfer descriptor, for `ps2-debug` DMA traces.
@@ -200,6 +204,9 @@ impl Sio2 {
                     // Ports 2/3 select the memory card sockets of pads 0/1.
                     card_command(self.card.as_mut_slice(), s, &mut reply[..m])
                 } else {
+                    if !matches!(s.tx[0], 1 | 0x81) {
+                        emu_common::probe::gap("SIO2-device", s.tx[0].into());
+                    }
                     s.status |= 0xc000 | (1 << (16 + s.slot))
                 }
                 // ps2-debug: pad and memory card transfers.
@@ -252,7 +259,7 @@ impl Sio2 {
                     return true;
                 }
             }
-            _ => (),
+            _ => emu_common::probe::register(0x1f808200 | at as u32, true),
         }
         false
     }
@@ -350,7 +357,9 @@ fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
             let block = s.cursor / 528 / 16 * 8192;
             card[block..block + 8192].fill(255)
         }
-        _ => (),
+        // Commands for which the default ACK and terminator suffice.
+        0x11 | 0x12 | 0x81 => (),
+        _ => emu_common::probe::gap("SIO2-card-command", cmd.into()),
     }
 }
 

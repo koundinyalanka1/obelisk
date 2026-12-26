@@ -602,3 +602,21 @@ fn standalone_elf_rejects_bad_entry_and_overrunning_bss() {
         assert!(ElfImage::read(&mut file).is_err());
     }
 }
+
+#[test]
+fn layer_boundary_needs_two_consistent_volumes_and_bounded_reads() {
+    let split = 2_150_400;
+    let mut disc = Sparse::new(split, ROOT);
+    disc.count = 4_000_000;
+    assert_eq!(layer_break(&mut disc), None);
+    let mut second = Sparse::new(disc.count - split, ROOT).data[&16];
+    disc.data.insert(split + 16, second);
+    assert_eq!(layer_break(&mut disc), Some(split));
+    second[84] ^= 1;
+    disc.data.insert(split + 16, second);
+    assert_eq!(layer_break(&mut disc), None);
+    disc.count = split + 16;
+    disc.reads.clear();
+    assert_eq!(layer_break(&mut disc), None);
+    assert_eq!(disc.reads, [16]);
+}

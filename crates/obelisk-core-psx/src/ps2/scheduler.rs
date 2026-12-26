@@ -283,6 +283,21 @@ impl Machine {
             }
             let request = b.clock_iop(ticks, hblank, &bps);
             #[cfg(feature = "ps2-debug")]
+            if let Some(output) = b.iop.tty.as_mut()
+                && !output.is_empty()
+            {
+                for (at, len) in output.drain(..) {
+                    if let Some(buf) = b
+                        .ram
+                        .as_slice()
+                        .get(at as usize..)
+                        .and_then(|buf| buf.get(..len as usize))
+                    {
+                        super::iop_bus::print_tty(buf);
+                    }
+                }
+            }
+            #[cfg(feature = "ps2-debug")]
             if trace_iop_irq && previous != b.iop.interrupts.status() {
                 eprintln!(
                     "IOP IRQ t={} pc={:#010x} status={previous:#010x}->{:#010x} grant={ticks} ee={:#010x}",
@@ -2322,4 +2337,59 @@ fn zero_compare_and_overflow_can_latch_together_on_divided_clocks() {
         assert_eq!(b.regs.stat & 512, 512);
         b.regs.stat &= !512;
     }
+}
+
+#[test]
+fn idle_dma_setup_retires_in_a_burst_and_str_remains_a_boundary() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let mut cpu = Cpu::new(0);
+    cpu.gpr[1] = 0x10009000;
+    cpu.gpr[2] = 0x80001230;
+    cpu.gpr[3] = 0x10002;
+    cpu.gpr[4] = 0x101;
+    for (i, word) in [
+        0xac220010u32,
+        0xac230020,
+        0x8c250010,
+        0x8c260020,
+        0xac240000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(b.store(i as u32 * 4, 4, word.into()));
+    }
+    assert_eq!(cpu.run_plain_until_scalar(b, 5), 4);
+    assert_eq!(cpu.pc, 16);
+    assert_eq!(cpu.gpr[5] as u64, 0xffff_ffff_8000_1230);
+    assert_eq!(cpu.gpr[6], 2);
+    assert!(!b.dmac.armed(1));
+    cpu.step(b);
+    assert!(b.dmac.armed(1));
+    assert!(!b.burst_store(0x10009010, 0, 0));
+    assert_eq!(b.dmac.reg(0x9010, None), 0x80001230);
+    assert!(!b.burst_store(0x1000d010, 0x100, 2));
+    assert!(!b.burst_store(0x1000e010, u32::MAX, 0));
+    assert!(!b.burst_store(0x1000a014, 5, 0));
+}
+
+#[test]
+fn grouped_acknowledgement_never_moves_across_a_pending_edge() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.regs.stat = 7;
+    b.regs.mask = 2;
+    assert!(!b.burst_store(0x1000f000, 1, 1));
+    assert!(!b.burst_store(0x1000f000, 2, 0));
+    assert!(!b.burst_store(0x1000f010, 1, 0));
+    assert_eq!(b.regs.stat, 7);
+    assert!(b.burst_store(0x1000f000, 1, 0));
+    assert_eq!(b.regs.stat, 6);
+    b.lockstep = true;
+    assert!(!b.burst_store(0x1000f000, 4, 0));
+    assert!(!b.burst_store(0x10009010, 1, 0));
+    assert_eq!(b.regs.stat, 6);
 }

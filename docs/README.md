@@ -790,6 +790,7 @@ authentication replies. Full authentication behavior remains incomplete.
 | `.cue` | Cue sheet with readable track files | Preserves the track layout, including separate audio tracks |
 | `.bin` | Complete raw data image with 2,352-byte sectors | Reads the disc boot record |
 | `.iso` | Cooked 2,048-byte sectors | Reads the disc boot record |
+| `.cso`, `.zso` | Version 1 compressed ISO, 2–64 KiB power-of-two blocks and index shift 0–4 | Reads stored, raw DEFLATE (CSO) or LZ4 (ZSO) blocks on demand |
 | `.chd` | Standalone version 5 optical image using a supported codec | Reads sectors through the CHD reader |
 | `.m3u` | UTF-8 list of relative disc paths for a single console | Mounts the initial image and registers the others for disc changes |
 | No file | Frontend supports launching without content | Starts the selected console firmware with an empty tray in the normal core |
@@ -1347,6 +1348,37 @@ unset flags add no per-grant `getenv` overhead. Many switches check whether
 a variable exists. **Unset** the variable to disable it. Setting it to `0`
 can leave the trace enabled. Bus traces can grow rapidly and include
 private guest data.
+
+### PS2 compatibility checks
+
+The standalone release probe with `reference` prints a `ps2-gap` line to
+standard error the first time it encounters each instrumented operation
+and identifier. It distinguishes reads from writes and includes reports
+from graphics workers. Coverage includes unhandled bus accesses and
+selected disc, controller, image, VIF and GS operations. Other branches
+still return defaults silently. A clean log cannot establish compatibility.
+
+For hardware comparisons, use a separate checkout of
+[ps2autotests](https://github.com/unknownbrackets/ps2autotests) at
+`97469ffbed8631277b94e28d01dabd702aa97ef3`. Set `suite` to its root and
+`bios` to the firmware image. Install `genisoimage`, set `PS2SDK` to an
+installed SDK and put its EE compiler and strip tool on the search path.
+
+```sh
+cargo build --release --locked -p obelisk-core-psx \
+  --features reference,ps2-debug --example ps2_bringup
+probe=target/release/examples/ps2_bringup
+python3 tests/bench-suite/ps2_autotests.py --probe "$probe" \
+  --bios "$bios" --suite "$suite" --diff
+```
+
+The runner builds temporary test discs, boots firmware and compares output
+with the suite's expected text. For a first check use `--filter` with part
+of a test name. The default run shares a boot state at field 635 and ends
+at 690. Set `--start` and `--end` for other firmware. Use `--cold` to boot
+each disc individually. The EE path observes file I/O messages with
+`OBELISK_PS2_TTY`. IOP module output uses a firmware breakpoint and
+single stepping. Exclude these diagnostic runs from speed comparisons.
 
 ### Attribute field costs
 

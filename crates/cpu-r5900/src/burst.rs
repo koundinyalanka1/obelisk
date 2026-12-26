@@ -232,6 +232,9 @@ impl Cpu {
             30..=33 | 35..=37 | 39..=41 | 43 | 49 | 55 | 57 | 63 => {
                 if self.transfer::<true>(bus, op, rt, addr).is_ok() {
                     true
+                } else if op == 43 {
+                    self.translate_aligned(addr, true, 4)
+                        .is_ok_and(|p| bus.burst_store(p, self.gpr[rt] as u32, elapsed))
                 } else if op == 35
                     && let Ok(p) = self.translate_aligned(addr, false, 4)
                     && let Some(value) = bus.burst_word(p, elapsed)

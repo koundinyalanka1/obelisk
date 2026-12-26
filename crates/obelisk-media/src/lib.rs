@@ -5,6 +5,7 @@ use std::ffi::CStr;
 
 mod cd;
 mod chd_image;
+mod cso;
 pub use cd::{CdSector, DiscSerial, DiscToc, Region, SectorFormat, parse_serial};
 mod iso;
 mod tracks;
@@ -106,19 +107,28 @@ pub trait SectorReader {
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()>;
 }
 
-pub struct Disc<F: ReadAt>(Format<F>);
+pub struct Disc<F: ReadAt>(Format<F>, Option<u32>);
+
+pub const SINGLE_LAYER_DVD_MAX_SECTORS: u32 = 2_295_104;
 
 enum Format<F: ReadAt> {
     Track(tracks::Track<F>),
+    Compressed(Box<tracks::Track<cso::Image<F>>>),
     Chd(Box<chd_image::ChdDisc<F>>),
 }
 
 impl<F: ReadAt> Disc<F> {
+    /// First LBA of layer one for an image with two verified ISO volumes.
+    pub fn layer_break(&self) -> Option<u32> {
+        self.1
+    }
+
     /// Guest controller read. Keep speculative DVD reads out of the
     /// filesystem parser, which may run before a session is published.
     pub fn stream_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
         match &mut self.0 {
             Format::Track(t) if t.dvd => t.stream_dvd(lba, dst),
+            Format::Compressed(t) if t.dvd => t.stream_dvd(lba, dst),
             _ => self.read_user_sector(lba, dst),
         }
     }
@@ -128,6 +138,7 @@ impl<F: ReadAt> SectorReader for Disc<F> {
     fn sector_count(&self) -> u32 {
         match &self.0 {
             Format::Track(track) => track.sector_count(),
+            Format::Compressed(track) => track.sector_count(),
             Format::Chd(chd) => chd.sector_count(),
         }
     }
@@ -135,6 +146,7 @@ impl<F: ReadAt> SectorReader for Disc<F> {
     fn disc_span(&self) -> u32 {
         match &self.0 {
             Format::Track(track) => track.disc_span(),
+            Format::Compressed(track) => track.disc_span(),
             Format::Chd(chd) => chd.disc_span(),
         }
     }
@@ -142,6 +154,7 @@ impl<F: ReadAt> SectorReader for Disc<F> {
     fn read_user_sector(&mut self, lba: u32, dst: &mut Sector) -> MediaResult<()> {
         match &mut self.0 {
             Format::Track(track) => track.read_user_sector(lba, dst),
+            Format::Compressed(track) => track.read_user_sector(lba, dst),
             Format::Chd(chd) => chd.read_user_sector(lba, dst),
         }
     }
@@ -168,10 +181,17 @@ impl DiscPolicy {
         let format = match &magic {
             b"PS-X EXE" => return Ok(Content::PsxExe(file)),
             [0x7f, b'E', b'L', b'F', ..] => return ElfImage::read(&mut file).map(Content::Ps2Elf),
+            [b'C' | b'Z', b'I', b'S', b'O', ..] => {
+                Format::Compressed(Box::new(tracks::compressed(file)?))
+            }
             b"MComprHD" => Format::Chd(Box::new(chd_image::ChdDisc::open(file, self)?)),
             _ => Format::Track(tracks::open(source, path, file)?),
         };
-        Ok(Content::Disc(Disc(format)))
+        let mut disc = Disc(format, None);
+        if disc.dvd() && disc.sector_count() > SINGLE_LAYER_DVD_MAX_SECTORS {
+            disc.1 = iso::layer_break(&mut disc);
+        }
+        Ok(Content::Disc(disc))
     }
 }
 

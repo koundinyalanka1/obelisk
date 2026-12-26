@@ -118,7 +118,7 @@ impl Board {
         self.iop.drive(|cd| cd.advance(due))
     }
 
-    fn step_iop(&mut self, ticks: u32, breakpoints: &[u32]) {
+    fn step_iop(&mut self, ticks: u32, _breakpoints: &[u32]) {
         let Some(rom) = &self.rom else { return };
         let cpu = &mut self.iop_cpu;
         let mut bus = IopBus::<false>(&mut self.iop, rom);
@@ -126,21 +126,31 @@ impl Board {
         while left != 0 {
             cpu.set_external_irq(bus.0.irq());
             // ps2-debug: single steps, reporting the listed addresses.
-            if !breakpoints.is_empty() {
+            #[cfg(feature = "ps2-debug")]
+            if !_breakpoints.is_empty() {
                 let pc = cpu.pc();
-                if breakpoints.contains(&pc) {
+                if _breakpoints.contains(&pc) {
                     let r = |i| cpu.reg(i);
-                    eprintln!(
-                        "IOPBP {pc:#x} v0={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ra={:#x} s0={:#x} s1={:#x}",
-                        r(2),
-                        r(4),
-                        r(5),
-                        r(6),
-                        r(7),
-                        r(31),
-                        r(16),
-                        r(17)
-                    );
+                    if std::env::var_os("OBELISK_PS2_IOP_TTY").is_some() {
+                        let at = (r(5) & 0x1fffff) as usize;
+                        if matches!(r(4), 1 | 2)
+                            && let Some(data) = bus.0.ram.as_slice()[at..].get(..r(6) as usize)
+                        {
+                            super::iop_bus::print_tty(data);
+                        }
+                    } else {
+                        eprintln!(
+                            "IOPBP {pc:#x} v0={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ra={:#x} s0={:#x} s1={:#x}",
+                            r(2),
+                            r(4),
+                            r(5),
+                            r(6),
+                            r(7),
+                            r(31),
+                            r(16),
+                            r(17)
+                        );
+                    }
                 }
                 cpu.step(&mut bus);
                 left -= 1;

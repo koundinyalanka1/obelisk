@@ -358,7 +358,11 @@ impl Ipu {
                 self.threshold = [(v & 511) as u16, (v >> 16 & 511) as u16];
                 IDLE
             }
-            _ => IDLE,
+            7 | 8 => IDLE,
+            op => {
+                emu_common::probe::gap("IPU-command", op);
+                IDLE
+            }
         };
         if self.phase == IDLE {
             self.finish();

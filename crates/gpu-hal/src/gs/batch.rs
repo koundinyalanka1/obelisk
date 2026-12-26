@@ -1044,7 +1044,7 @@ impl Raster {
             3 => u32::MAX,
             _ => return None,
         };
-        let linear = self.regs[0x14 + ctx] & 32 != 0;
+        let linear = self.linear_filter(ctx);
         let mut scaled = false;
         let mut origin = 0;
         let mut stride = 0;
@@ -1186,7 +1186,7 @@ impl Raster {
             | (u32::from(gouraud) << 3)
             | (u32::from(depth) << 16)
             | (u32::from(copy.is_some()) << 17)
-            | ((self.regs[0x14 + ctx] as u32 & 32) << 13)
+            | (u32::from(self.linear_filter(ctx)) << 18)
             | ((self.regs[0x45] as u32 & 1) << 19)
             | (u32::from(matches!(kind, 1..=5) && depth && verts.iter().any(|p| p.z != v[last].z))
                 << 20)

@@ -1,12 +1,121 @@
 # PS2 optimization results
 
-The first eight sections describe steps on the way from
+The eight historical sections starting at [GS front end on its own thread](#gs-front-end-on-its-own-thread) describe steps on the way from
 [d8458ea](https://github.com/koundinyalanka1/obelisk/commit/d8458ea) to one
 commit, newest first. Each was measured before that commit.
 
+## Power-on and hardware checks
+
+Always start a new run from firmware as well as checking saved gameplay.
+A state contains the timing history of the build that created it. A shared
+state can isolate a code change inside a scene but misses failures in boot,
+the movie transition and the first load.
+
+### Disc identification and controls
+
+A cooked CHD can contain a CD volume even when its container carries the DVD
+tag. The original probe reached the firmware browser after two guest reads
+in Robot Wars. Applying the same disc layout checks used for ISO images let
+the CHD boot directly. The states and pictures at fields 500 and 1,000
+agreed with the extracted image. The cold run reached the arena at 9,600.
+Replays of 40 and 180 fields matched the earlier picture and PCM digests.
+
+Tenchu reached split-screen play after scripted input on both controllers.
+The 40 and 180 field PCM digests matched. Video differed from the recorded
+references at both lengths. Reloading the same state for the first 40 fields
+on the original build and in lockstep gave the same local pictures and
+sound. That comparison does not establish cross-platform agreement. Keep
+the existing references until the cause is known.
+
+These were software-rendered correctness runs sharing CPU time with other
+jobs. None establishes a sustained field rate or measures audio delivery
+by a frontend.
+
+### Scheduling and timer edges
+
+A directed PATH1 test found that a grouped VIF1 upload could still be
+pending when VU1 started a second speculative run. The run now returns
+after the conflicting cycle. The scheduler applies transfers in guest order
+before attempting another group. Four separate tests exercise the DMA tag,
+DMA payload, EE code page and VU flag guards. Each failed with its guard
+removed.
+
+In The Simpsons, a cold boot of `3a468ae` stopped issuing reads at 29,609
+by field 6,514 and stayed there through 6,700. The last 19 sectors were
+present byte for byte in EE memory. The loading thread armed a 60-line
+alarm and went to sleep. The firmware uses timer 3 with HBLANK as the
+clock, compare enabled and overflow interrupts disabled. When the target
+straddles the counter wrap, the firmware first asks for a comparison at
+zero. The previous code could only see a match when the old count was
+strictly below the target. No unsigned count is below zero.
+
+The timer now compares at the transition from 0xffff to zero. Compare and
+overflow have independent enables and sticky flags. Clearing INTC alone
+cannot produce another edge. Tests cover the HBLANK sequence and all three
+divided clocks, including zero-return mode.
+
+With the same buttons, the parent `d8458ea` reached 30,838 reads and the
+garden at field 6,700. Replaying the broken build's state from field 6,500
+with only the timer change resumed reads at 6,518 and reached the same
+sector count and scene. This is a check of the failure mechanism. A cold
+boot is an independent requirement.
+
+### Disc formats and hardware comparison
+
+An independent encoder produced CSO and ZSO copies of a 220,170-sector
+disc. Each decoded sector matched the ISO. Replaying the same 40 fields
+from CHD, CSO and ZSO gave identical scanout, PCM and final pictures.
+For discs larger than a single-layer DVD, two valid ISO volumes can
+identify an asymmetric layer boundary. Synthetic tests check the boundary,
+a corrupt descriptor, reset and tray changes. Images without that evidence
+retain the midpoint estimate and report `DVD-layer-break`. A physical
+dual-layer reference remains untested.
+
+The [hardware comparison](README.md#ps2-compatibility-checks) matched
+55 of 78 programs initially and 70 of 78 after correcting EE integer and
+floating-point behavior, branch delay slots, VU transfers, DMA addressing
+and VIF unpacking. All 23 IOP tests matched. Two further tests passed
+individually after correcting the performance register selectors and
+letting normal forward DMA fill a VIF input FIFO during an interrupt
+stall. The following programs still need investigation.
+
+| Component | Tests that differ |
+|---|---|
+| EE floating point | `cpu/ee_fpu/branchdelay`, `muldiv`, `sqrt` |
+| VU | `cpu/vu0_macro/transfer`, `vu/games/triace`, `vu/lower/efu` |
+
+A comparison checks the emitted text. It does not prove interrupt timing or
+coverage of untested hardware. For the VIF1 range change, paired short
+runs in Robot Wars and Tenchu agreed field by field in video and audio.
+Their end states also matched lockstep byte for byte. The timing benefit
+needs a separate measurement.
+
+### Boundaries of the latest changes
+
+* The two remaining VU0 transfer mismatches are reads of reserved
+  registers 19 and 24. The status write mask and the 23-bit random
+  register readback now agree with hardware. Returning the reference
+  constants for the reserved registers would conceal an unknown behavior.
+* A VIF interrupt holds the decoder. A normal forward transfer can keep
+  filling the input queue until it reaches eight or sixteen quadwords.
+  Cancelling the stall releases those words in order. Queued data travels
+  with a save state. Empty queues keep the old encoding. Tags, MFIFO and
+  reverse transfers still use the conservative stall path.
+* Idle-channel address and count writes stay inside an EE burst. The
+  MFIFO producer pointer, channel starts and writes to running channels
+  stay at bus boundaries. A masked INTC acknowledgement at the first
+  cycle cannot clear an edge from a later cycle. Separate replays of
+  Robot Wars and Tenchu matched the prior path and lockstep in 21 field
+  digests, the last picture and a state saved after 20 fields.
+* TEX1 with a fixed level of detail uses the signed bias to choose the
+  within-level filter. Texture bounds, scalar sampling and compute draw
+  records share the decision. Tests exercise both sides of zero and
+  compare scaled copies. Variable level of detail, mip selection,
+  between-level filtering and EXTBUF write-back remain open.
+
 ## GS front end on its own thread
 
-Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+Measured the working tree on the reference host on 26 December 2026. This is
 part of Step 5 of the
 [plan](plan.md#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd).
 The [technical reference](README.md#ps2-packets-worker-and-gpu-work) describes
@@ -138,7 +247,7 @@ not add up to it:
 * **The other open items** of the plan are worth a few percent each.
 
 Phones are slower than this machine. If a core does 0.35–0.42 times the work
-of an M4 Pro core, an average field takes 82–98 ms in The Simpsons, 46–56 ms in
+of a reference core, an average field takes 82–98 ms in The Simpsons, 46–56 ms in
 Robot Wars and 25–42 ms in the other scenes. The field budget is 16.7 or 20 ms.
 This is an estimate. No phone was measured.
 
@@ -177,7 +286,7 @@ everything that the program loaded still has the same value.
 
 ## EE chains and longer windows
 
-Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+Measured the working tree on the reference host on 26 December 2026. This is
 Step 4 of the [plan](plan.md#step-4--ee-instruction-chains-and-direct-data-pages)
 and the scheduler part of Step 5. The
 [technical reference](README.md#ee-iop-and-vector-execution) describes the
@@ -347,7 +456,7 @@ the wait for the pages of the blur.
 
 ## VU1 lines
 
-Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+Measured the working tree on the reference host on 26 December 2026. This is
 Step 3 of the [plan](plan.md#step-3--vu1-lines-and-undo-deduplication). The
 [technical reference](README.md#ee-iop-and-vector-execution) describes the
 design.
@@ -427,7 +536,7 @@ fields/s.
 
 ## Raw uploads, GPU fallbacks, two staging regions and larger passes
 
-Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+Measured the working tree on the reference host on 25 December 2026. These
 changes build on the
 [exact fast path and one-pixel lanes](#exact-interpolation-fast-path-one-pixel-lanes-and-grouped-gpu-uploads)
 below. They complete Step 2 of the
@@ -708,7 +817,7 @@ numbers for Steps 3 and 4.
 * **Failed submissions.** If a Metal command buffer fails, for example because
   the app moved to the background, the core stops presenting pictures, and
   pages that only the device had are lost. Step 7 of the plan tests this.
-* **Phones.** The draw kernel has 1 MB of SPIR-V. On the M4 Pro, Metal needs about 1.0 s for
+* **Phones.** The draw kernel has 1 MB of SPIR-V. On the reference host, Metal needs about 1.0 s for
   the library and 1.5 s for the pipeline at the first launch, and about 1 ms
   once they are cached. A phone needs longer. That is not measured yet.
 
@@ -719,7 +828,7 @@ numbers for Steps 3 and 4.
 
 ## Exact interpolation fast path, one-pixel lanes and grouped GPU uploads
 
-Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+Measured the working tree on the reference host on 25 December 2026. These
 changes build on the
 [asynchronous kicks](#hardware-gs-parity-metal-timing-and-asynchronous-gpu-kicks)
 below. They complete item 5 of Step 2 in the
@@ -926,7 +1035,7 @@ changes what the kernel draws with 256 lanes.
 
 ## Hardware GS parity, Metal timing and asynchronous GPU kicks
 
-Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+Measured the working tree on the reference host on 25 December 2026. These
 changes build on the
 [GPU checkpoint resolve](#gs-gpu-checkpoint-resolve-dirty-page-readback-and-shader-coverage)
 below. They complete Step 1 of the
@@ -1318,7 +1427,7 @@ for the first pass through the [plan](plan.md).
 
 **All eight scenes reproduced the reference gameplay, audio and final
 machine state. The median gain across games was 3.67%.** Long runs on
-the Apple M4 Pro delivered **10.24–28.22 fields/s** with software scanout.
+the reference host delivered **10.24–28.22 fields/s** with software scanout.
 All eight missed native cadence. The separate Metal comparison measured
 correctness and how much drawing reached the device.
 
@@ -1516,7 +1625,7 @@ silicon rounding differences.
 | Short replays | All eight passed the 180-field state comparison, the 80-field controller and audio check, and the 40-field state comparison with deferred GS work enabled. |
 | Libretro | The release C harness replayed 80 fields twice per title. All 1,280 video callbacks, stereo output, input checks and repeat saves passed. |
 | Android emulator | All eight 40-field tests matched on the offline arm64-v8a emulator with 16 KiB pages. Temporary replay files were removed. |
-| Metal | 320 fields matched all 4 MiB of GS local memory per field and 91,041,280 output pixels. Another 24 synthetic gradient and upload combinations and four stress cases up to 4,096 draws matched on the M4 Pro. |
+| Metal | 320 fields matched all 4 MiB of GS local memory per field and 91,041,280 output pixels. Another 24 synthetic gradient and upload combinations and four stress cases up to 4,096 draws matched on the reference host. |
 | Builds and tests | Formatting, Clippy, five core conformance runs and 16 cross-target type checks passed. Focused tests passed for R5900 (55), PS2 board (95), GPU (89), audio (29), media (51) and R3000A instruction pairs (24). Two opt-in tests stayed ignored in the audio and instruction-pair suites. |
 
 In the [individual measurements](ps2-bench.csv), the series prefix
@@ -1543,7 +1652,7 @@ The [plan](plan.md) describes the proposed design. The
 
 **The eight gameplay replays retained picture, audio, input and end-state
 parity. Native cadence remains out of reach in this build.** Rates over
-the long runs were **9.65–27.25 fields/s** on the M4 Pro.
+the long runs were **9.65–27.25 fields/s** on the reference host.
 The host runs reproduced the same 3,138 distinct pictures summed across
 the eight scenes. See [paired timings](#paired-timings) for per-game changes
 and [verification](#other-checks) for the limits of the tests.
@@ -1586,7 +1695,7 @@ in Fullmetal Alchemist. Its p95 fell by about 5.8 ms.
 
 #### Longer runs
 
-Each game ran alone on an Apple M4 Pro with the GS worker
+Each game ran alone on a reference host with the GS worker
 and software scanout. Each row covers about ten seconds of **guest** time.
 The measured interval includes emulation, sector requests, mixing and
 scanout. Hashing, frontend presentation and physical audio playback are
@@ -1738,7 +1847,7 @@ host-specific timing table selects a workaround.
 | Headless replays | 8/8 matched at the 40-field and 180-field state boundaries. All eight 80-field input and audio comparisons passed. The longer 4,300-field run found zero silent fields. |
 | Release Libretro | Two 80-field runs per game delivered 1,280 video callbacks in all. The C harness checked input polling, dimensions, pictures, 48 kHz stereo, regional cadence and identical serialized end states after replay. |
 | Local Android emulator | 8/8 passed on arm64-v8a with 16 KiB pages. Each 40-field sequence matched host picture, PCM and controller events. The read-only emulator used sparse disc inputs and shut down after temporary-file cleanup. |
-| Apple M4 Pro Metal | 320/320 fields agreed on all 4 MiB of GS memory per field and 91,041,280 output pixels in total. 40 fields had pending commands at submission. The submitted record count rose from 4,520 to 4,540. |
+| Reference Metal | 320/320 fields agreed on all 4 MiB of GS memory per field and 91,041,280 output pixels in total. 40 fields had pending commands at submission. The submitted record count rose from 4,520 to 4,540. |
 | Synthetic shader cases | Two 17-record cases plus 1,031 and 4,096 records on a 64 × 64 target each produced zero differing VRAM bytes and zero differing pixels. |
 | Public fixture | Afterglow from field 1,200 produced 40 distinct pictures and 32,032 stereo frames. Worker, serial and metrics builds agreed. |
 

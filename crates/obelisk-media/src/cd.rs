@@ -152,12 +152,14 @@ impl<F: super::ReadAt> super::Disc<F> {
     pub fn dvd(&self) -> bool {
         match &self.0 {
             super::Format::Track(t) => t.dvd,
+            super::Format::Compressed(t) => t.dvd,
             super::Format::Chd(c) => c.dvd(),
         }
     }
     pub fn toc(&self) -> &DiscToc {
         match &self.0 {
             super::Format::Track(t) => &t.toc,
+            super::Format::Compressed(t) => &t.toc,
             super::Format::Chd(c) => c.toc(),
         }
     }
@@ -169,6 +171,7 @@ impl<F: super::ReadAt> super::Disc<F> {
     ) -> Option<MediaResult<SectorFormat>> {
         match &mut self.0 {
             super::Format::Track(t) => t.cached_cd(lba, dst),
+            super::Format::Compressed(t) => t.cached_cd(lba, dst),
             super::Format::Chd(c) => c.cached_cd(lba, dst),
         }
     }
@@ -177,6 +180,7 @@ impl<F: super::ReadAt> super::Disc<F> {
     pub fn read_cd_sector(&mut self, lba: u32, dst: &mut CdSector) -> MediaResult<SectorFormat> {
         match &mut self.0 {
             super::Format::Track(t) => t.read_cd(lba, dst),
+            super::Format::Compressed(t) => t.read_cd(lba, dst),
             super::Format::Chd(c) => c.read_cd(lba, dst),
         }
     }

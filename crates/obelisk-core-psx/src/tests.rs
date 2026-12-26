@@ -20,7 +20,7 @@ fn identity_is_available_before_init_and_no_console_is_faked() {
         assert_eq!(CStr::from_ptr(info.library_name), c"Obelisk PSX");
         assert_eq!(
             CStr::from_ptr(info.valid_extensions),
-            c"exe|elf|cue|chd|iso|bin|m3u"
+            c"exe|elf|cue|chd|iso|cso|zso|bin|m3u"
         );
         assert!(info.need_fullpath);
     }

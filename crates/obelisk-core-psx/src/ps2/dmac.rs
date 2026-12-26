@@ -144,6 +144,26 @@ impl Dmac {
                 .position(|&base| at.wrapping_sub(base) < 0x90)
                 .is_none_or(|n| !self.armed(n))
     }
+    /// Setup words on an idle channel cannot affect a grant until STR
+    /// is written. SPR_FROM.MADR is also the MFIFO producer pointer, so
+    /// even an idle producer can change a live drain's next grant.
+    pub(super) fn setup_word(&mut self, at: u32, value: u32) -> bool {
+        if at & 15 != 0 || at == 0xd010 {
+            return false;
+        }
+        let Some(n) = BASES
+            .iter()
+            .position(|&base| matches!(at.wrapping_sub(base), 0x10 | 0x20 | 0x30))
+        else {
+            return false;
+        };
+        if self.armed(n) {
+            return false;
+        }
+        self.reg(at, Some(value));
+        true
+    }
+
     pub fn armed(&self, n: usize) -> bool {
         self.armed & 1 << n != 0
     }
@@ -275,12 +295,16 @@ impl Dmac {
             return self.global[i];
         }
         let Some(n) = BASES.iter().position(|&base| at.wrapping_sub(base) < 0x90) else {
+            emu_common::probe::register(0x10000000 | at, value.is_some());
             return 0;
         };
         let ch = &mut self.ch[n];
         let i = (at - BASES[n]) as usize / 16;
         if let Some(v) = value {
             if i == 0 {
+                if v & 0x10c == 0x10c {
+                    emu_common::probe::gap("DMAC-reserved-mode", n as u32);
+                }
                 self.armed = (self.armed & !(1 << n)) | (((v >> 8 & 1) as u16) << n);
             }
             // Stopping a running chain clears STR but keeps the tag latched
@@ -391,6 +415,18 @@ impl Board {
         };
         self.vif[n].waiting(running, &self.gif) || self.vif[n].direct() && !self.gif.ready(2)
     }
+    /// Only regular EE-to-VIF data can enter the queue while the
+    /// decoder is stalled. Keep tags, reverse reads and MFIFO drains
+    /// on the existing word-accurate path.
+    pub(super) fn vif_dma_blocked(&self, n: usize) -> bool {
+        let ch = &self.dmac.ch[n];
+        if self.vif[n].stalled() {
+            return ch.regs[0] & 0xc != 0
+                || n == 1 && ch.regs[0] & 1 == 0
+                || self.vif[n].space(n) < 4;
+        }
+        self.vif[n].pending() || self.vif_blocked(n)
+    }
     /// A launch command that holds up its VIF starts the microprogram on
     /// the first bus grant that finds the unit and the GIF paths idle.
     pub(super) fn service_vif(&mut self) -> bool {
@@ -404,6 +440,14 @@ impl Board {
                     self.vif[1].launch(&mut self.vu1);
                 }
                 self.raise_vif(n, asserted);
+                moved = true;
+            }
+            for _ in 0..4 {
+                if !self.vif[n].pending() || self.vif_blocked(n) {
+                    break;
+                }
+                let word = self.vif[n].dequeue();
+                self.vif_word(n, word);
                 moved = true;
             }
         }
@@ -610,7 +654,7 @@ impl Board {
             // A stalled channel cannot use its first grant. In particular
             // an empty SIF0 destination can stay armed for entire fields.
             // Keep zero-length completions eligible even with an empty FIFO.
-            if n <= 1 && self.vif_blocked(n)
+            if n <= 1 && self.vif_dma_blocked(n)
                 || n == 2 && self.gif.full()
                 || !self.dmac.can_use_bus(n, &self.iop.sif, &self.ipu)
             {
@@ -625,7 +669,7 @@ impl Board {
             let drain = ring && n != 8 && mode == 1;
             let producer = self.dmac.ch[8].regs[1];
             'grant: for _ in 0..ticks.div_ceil(2) {
-                if n == 2 && self.gif.full() || n <= 1 && self.vif_blocked(n) {
+                if n == 2 && self.gif.full() || n <= 1 && self.vif_dma_blocked(n) {
                     break;
                 }
                 if n <= 1 && ch.lane == TAG_WORD {
@@ -704,7 +748,7 @@ impl Board {
                             if n == 0 {
                                 self.vif[0].payload(&mut self.vu0, &mut self.gif, &mut self.gs, v);
                             } else {
-                                self.claim_vu1();
+                                self.claim_vu1(128);
                                 self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, v);
                             }
                         }
@@ -712,10 +756,16 @@ impl Board {
                             // A launch or flush can stall between any two
                             // words, even FLUSH and MSCNT in one quadword.
                             while ch.lane < 4 {
-                                if self.vif_blocked(n) {
+                                let word = (v >> (32 * ch.lane)) as u32;
+                                if self.vif[n].stalled() && mode == 0 {
+                                    if !self.vif[n].enqueue(n, word) {
+                                        break 'grant;
+                                    }
+                                } else if self.vif_blocked(n) {
                                     break 'grant;
+                                } else {
+                                    self.vif_word(n, word);
                                 }
-                                self.vif_word(n, (v >> (32 * ch.lane)) as u32);
                                 ch.lane += 1;
                             }
                             ch.lane = 0;
@@ -1128,7 +1178,7 @@ fn mfifo_waits_for_inline_data_across_wrap_and_preserves_external_refs() {
 }
 
 #[test]
-fn vif_interrupt_stops_the_dma_lane_until_stall_cancel() {
+fn vif_interrupt_stops_the_decoder_but_dma_can_finish() {
     use cpu_r5900::EeBus;
     for (channel, dma, vif) in [(0, 0x8000, 0x10003800), (1, 0x9000, 0x10003c00)] {
         let mut m = super::Machine::new(None, 0).unwrap();
@@ -1143,15 +1193,20 @@ fn vif_interrupt_stops_the_dma_lane_until_stall_cancel() {
         assert_eq!(b.vif[channel].regs[7], 0x11112222);
         assert_eq!(b.vif[channel].regs[4], 0);
         assert_eq!(b.vif[channel].regs[0] & 0xc00, 0xc00);
-        assert_eq!(b.dmac.ch[channel].lane, 2);
+        assert_eq!(b.dmac.ch[channel].lane, 0);
+        assert_eq!(b.dmac.reg(dma, None) & 256, 0);
+        assert_eq!(b.dmac.reg(dma + 16, None), 0x110);
+        assert_eq!(b.load(vif, 4).unwrap() & 0xc03, 0xc02);
+        // Reusing the DMA source cannot alter data already in the FIFO.
+        b.dma_write(0x100, 0);
         let bit = 1 << (4 + channel);
         assert_ne!(b.regs.stat & bit, 0);
         assert!(b.store(0x1000f000, 4, u128::from(bit)));
         b.service_dma(16);
-        assert_eq!(b.dmac.ch[channel].lane, 2);
+        assert_eq!(b.vif[channel].regs[4], 0);
         assert_eq!(b.regs.stat & bit, 0);
         assert!(b.store(vif + 16, 4, 8));
-        b.service_dma(2);
+        assert!(b.service_vif());
         assert_eq!(b.vif[channel].regs[0] & 0xc00, 0);
         assert_eq!(b.vif[channel].regs[4], 0x102);
         assert_eq!(b.dmac.reg(dma, None) & 256, 0);
@@ -1172,7 +1227,10 @@ fn masked_vif_interrupts_and_interrupting_marks_allow_following_words() {
     assert!(b.store(0x10003c20, 4, 0));
     b.vif_word(1, 0x87000023);
     assert_eq!(b.vif[1].regs[3], 0x23);
-    assert_eq!(b.vif[1].regs[0] & 0xc00, 0x800);
+    assert_eq!(b.vif[1].regs[0] & 0xc40, 0x840);
+    assert!(b.store(0x10003c30, 4, 0x4567));
+    assert_eq!(b.vif[1].regs[3], 0x4567);
+    assert_eq!(b.vif[1].regs[0] & 0xc40, 0x800);
     assert_ne!(b.regs.stat & 32, 0);
     assert!(!b.vif_blocked(1));
     assert!(b.store(0x1000f000, 4, 32));

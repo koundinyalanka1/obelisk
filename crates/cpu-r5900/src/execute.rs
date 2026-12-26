@@ -156,17 +156,23 @@ impl Cpu {
                 },
             ),
             16 if !BURST => match rs {
-                0 if rd == 25 && matches!(w & 0x7ff, 1 | 3) => {
+                // MFPC/MTPC use the low selector bit for the counter.
+                // MFPS aliases PCCR for all selectors. MTPS only writes
+                // selector zero, with two nine-bit fields and CTE.
+                0 if rd == 25 && w & 1 != 0 => {
                     self.write(rt, sx(self.cop0.pcr[(w >> 1 & 1) as usize]))
                 }
-                4 if rd == 25 && matches!(w & 0x7ff, 1 | 3) => {
-                    self.cop0.pcr[(w >> 1 & 1) as usize] = y
-                }
+                4 if rd == 25 && w & 1 != 0 => self.cop0.pcr[(w >> 1 & 1) as usize] = y,
                 0 => self.write(rt, sx(self.cop0.regs[rd])),
                 4 => {
                     let r = &mut self.cop0.regs;
                     match rd {
                         15 => (),
+                        25 => {
+                            if w & 0x7ff == 0 {
+                                r[25] = y & 0x800f_fbfe;
+                            }
+                        }
                         13 => r[13] = (r[13] & !0x300) | (y & 0x300),
                         11 => {
                             r[13] &= !0x8000;
@@ -225,10 +231,20 @@ impl Cpu {
             1 => self.gpr[rt] = vu.vector(rd),
             2 => {
                 let other = if rd == 29 { u32::from(busy) << 8 } else { 0 };
-                self.write(rt, sx(vu.control(rd) | other))
+                // The random number generator keeps an implicit exponent
+                // internally. CFC2 exposes only its 23-bit shift register.
+                let mask = if rd == 20 { 0x007f_ffff } else { u32::MAX };
+                self.write(rt, sx(vu.control(rd) & mask | other))
             }
             5 => vu.set_vector(rd, self.gpr[rt]),
-            6 => vu.set_control(rd, self.gpr[rt] as u32),
+            6 => {
+                let mut value = self.gpr[rt] as u32;
+                if rd == 16 {
+                    // CTC2 writes the sticky flags, not the current results.
+                    value = vu.control(rd) & 0x3f | value & 0xfc0;
+                }
+                vu.set_control(rd, value)
+            }
             16..=31 => vu.macro_op(w)?,
             _ => return Err(10),
         }

@@ -6,7 +6,7 @@ const NO_DISC: u8 = 0x12;
 const INVALID_LENGTH: u8 = 0x21;
 const INVALID_PARAMETER: u8 = 0x22;
 
-const SINGLE_LAYER_DVD_MAX_SECTORS: u32 = 2_295_104;
+use obelisk_media::SINGLE_LAYER_DVD_MAX_SECTORS;
 
 // Nominal peak transfer rates. Model one sector of latency even on the
 // first read, without trying to predict seek time or spindle position.
@@ -23,6 +23,7 @@ pub(super) struct Cdvd {
     serial_letters: [u8; 4],
     serial_number: u32,
     leadout: u32,
+    layer_break: Option<u32>,
     tracks: [u32; 99],
     track_count: u8,
     cmd: u8,
@@ -75,6 +76,7 @@ impl Cdvd {
             serial_letters: medium.serial_letters,
             serial_number: medium.serial_number,
             leadout: medium.leadout,
+            layer_break: medium.layer_break,
             tracks: medium.tracks,
             track_count: medium.track_count,
             cmd: 0,
@@ -119,6 +121,7 @@ impl Cdvd {
             serial_letters: self.serial_letters,
             serial_number: self.serial_number,
             leadout: self.leadout,
+            layer_break: self.layer_break,
             tracks: self.tracks,
             track_count: self.track_count,
         };
@@ -143,6 +146,7 @@ impl Cdvd {
         self.serial_letters = medium.serial_letters;
         self.serial_number = medium.serial_number;
         self.leadout = medium.leadout;
+        self.layer_break = medium.layer_break;
         self.tracks = medium.tracks;
         self.track_count = medium.track_count;
         self.lba = 0;
@@ -286,7 +290,14 @@ impl Cdvd {
                 [0x01, 0x02, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00]
             };
             self.data[12..20].copy_from_slice(&layout);
-            let layer_sectors = if dual { self.leadout / 2 } else { self.leadout };
+            let layer_sectors = if dual {
+                self.layer_break.unwrap_or_else(|| {
+                    emu_common::probe::gap("DVD-layer-break", 0);
+                    self.leadout / 2
+                })
+            } else {
+                self.leadout
+            };
             let end_psn = layer_sectors.max(1).saturating_sub(1).wrapping_add(0x30000);
             self.data[20..24].copy_from_slice(&end_psn.to_be_bytes());
         } else {
@@ -396,7 +407,11 @@ impl Cdvd {
             0x38 => self.key[15],
             0x39 => self.key_xor,
             0x3a => self.dec_set,
-            _ => 0,
+            24 => 0, // reply FIFO empty
+            _ => {
+                emu_common::probe::register(0x1f402000 | r, false);
+                0
+            }
         }
     }
     pub fn write(&mut self, r: u32, v: u8) {
@@ -460,6 +475,7 @@ impl Cdvd {
                         self.load_key(arg2);
                     }
                     _ => {
+                        emu_common::probe::gap("CDVD-NCMD", u32::from(v));
                         self.unsupported.get_or_insert(v);
                         self.error = UNSUPPORTED_COMMAND;
                     }
@@ -621,11 +637,14 @@ impl Cdvd {
                         self.block = 0;
                         1
                     }
-                    _ => 1,
+                    _ => {
+                        emu_common::probe::gap("CDVD-SCMD", u32::from(v));
+                        1
+                    }
                 };
                 self.scount = 0;
             }
-            _ => (),
+            _ => emu_common::probe::register(0x1f402000 | r, true),
         }
     }
 }
@@ -634,6 +653,26 @@ impl Cdvd {
 mod tests {
     use super::*;
     use emu_common::state::{State, Stream};
+
+    #[test]
+    fn dual_layer_toc_follows_the_disc_across_reset_and_tray_changes() {
+        let mut drive = Cdvd::new(Medium {
+            kind: 0x14,
+            leadout: 4_000_000,
+            layer_break: Some(2_150_400),
+            ..Medium::EMPTY
+        });
+        drive.reset();
+        drive.build_toc();
+        assert_eq!(
+            drive.data[20..24],
+            (0x30000u32 + 2_150_400 - 1).to_be_bytes()
+        );
+        drive.mount(test_medium(0x14));
+        drive.build_toc();
+        assert_eq!(drive.data[20..24], (0x30000u32 + 200_000 - 1).to_be_bytes());
+        assert_eq!(drive.layer_break, None);
+    }
 
     fn test_medium(kind: u8) -> Medium {
         Medium {

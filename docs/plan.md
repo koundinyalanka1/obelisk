@@ -7,7 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **Speed on the M4 Pro with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
+> - **Earlier saved-scene speed on the reference host with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
 > - **Completed & unit-verified (Phases 0–2, Steps 1–4, most of Step 5):**
 >   - *Zero-overhead release replay & macOS Metal (`Phase 0`):* `OnceLock` startup caching for all `OBELISK_PS2_*` / `OBELISK_GS_TRACE` flags; release `--features reference` snapshot loading (`OBELISK_PS2_LOAD`), benchmarking (`OBELISK_PS2_BENCH`), and DualShock scripts without `ps2-debug`; headless macOS Metal GS compute and per-field GPU-vs-CPU scanout/VRAM verification (`OBELISK_PS2_METAL=1`, `OBELISK_PS2_VERIFY_GPU=1`) while keeping packaged `macos/obelisk_psx_libretro.dylib` free of `Metal.framework`.
 >   - *GPU-resident GS memory with demand-only readback (`Phase 1`):* `GsBackend` + `GsResidency` (`OnContextDestroy` on Metal V1/V2 and controlled-destroy Vulkan v5; `BeforeFrontend` on other Vulkan hosts, where a batch stays in host memory until the CPU has its results); batches of up to `16,384` records and `64` passes, with at most `4,096` records per pass; full batches go to the device without a wait or a readback, and the CPU reads back only the pages that it needs.
@@ -18,11 +18,11 @@
 >   - *EE chains (`Step 4`):* static tables hold one function per operation, and each function calls the next. This replaces the decode cache. Data pages, `COP0`, interrupts and VU0 programs are handled inside a burst.
 >   - *Longer windows and a GS thread (`Step 5`):* in five scenes the scheduler takes less than half as many turns per field as before. The `obelisk-gs` thread decodes the GIF packets, and builds and submits the GPU batches.
 > - **Next queued items (see [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps) for full end-to-end execution details):**
->   1. A possible gap when `PATH1` takes VU1 back, and tests for four checks that only random programs cover (Step 5).
->   2. VU1 leads that are taken back without a real conflict (Step 5). A first version exists, but is not in the tree.
+>   1. Check startup and gameplay separately. Include the timer wrap, interrupted VIF1 transfers and controller input on both ports. See the [power-on checks](results.md#power-on-and-hardware-checks).
+>   2. Measure how often VIF1 still rewinds VU1 after limiting checks to the next upload. Check both address and cycle overlap before extending this optimization.
 >   3. VU1 on a thread of its own (Step 5). VU work takes `28–43%` of the emulation thread, and a simulation predicts `8–42%` more speed.
 >   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).
->   5. A smaller draw kernel. It takes about `2.5 s` to compile at the first launch on the M4 Pro.
+>   5. A smaller draw kernel. It takes about `2.5 s` to compile at the first launch on the reference host.
 >   6. Physical Android Vulkan and iOS Metal runs, including first launch and sustained thermal qualification (Step 7). No phone GPU has run these kernels.
 
 ## 1. Overall Architecture & End-to-End Assessment
@@ -100,7 +100,7 @@ flowchart TD
 
 Release measurements across the 8 archived gameplay scenes establish the baseline before optimization:
 
-| Workload | Region / Cadence | M4 Pro Rate | M4 Pro Median | M4 Pro P95 | Unique Pictures | Android ARM64 Emu Rate |
+| Workload | Region / Cadence | Reference Rate | Reference Median | Reference P95 | Unique Pictures | Android ARM64 Emu Rate |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | *Dragon Ball Z: Budokai Tenkaichi 3* | NTSC (`59.94 Hz`) | `20.98 fields/s` | `5.27 ms` | `122.49 ms` | `265 / 600` | `15.72 fields/s` |
 | *Naruto Shippuden: Ultimate Ninja 5* | PAL (`50.00 Hz`) | `22.80 fields/s` | `13.28 ms` | `93.68 ms` | `273 / 500` | `15.32 fields/s` |
@@ -113,11 +113,11 @@ Release measurements across the 8 archived gameplay scenes establish the baselin
 
 #### Bimodal Field Cost & Mid-Tier Mobile Scaling
 
-Half-rate (`30 fps` / `25 fps`) titles such as *Dragon Ball Z* (`265 / 600` unique pictures) alternate between an **idle VBlank-wait field** (`5.27 ms` on M4 Pro) and an **active 3D render field** (`85–122.49 ms` on M4 Pro). Full-rate (`60/50 fps`) and FMV titles such as *The Simpsons: Hit & Run* (`108.16 ms` median, `120.06 ms` P95) and *Robot Wars* (`91.85 ms` median) pay the active-render cost on **every field**.
+Half-rate (`30 fps` / `25 fps`) titles such as *Dragon Ball Z* (`265 / 600` unique pictures) alternate between an **idle VBlank-wait field** (`5.27 ms` on the reference host) and an **active 3D render field** (`85–122.49 ms` on the reference host). Full-rate (`60/50 fps`) and FMV titles such as *The Simpsons: Hit & Run* (`108.16 ms` median, `120.06 ms` P95) and *Robot Wars* (`91.85 ms` median) pay the active-render cost on **every field**.
 
-Under a sustained 2.5–3.5 W mobile SoC thermal envelope, a mid-tier ARM64 big core sustains ~`0.35×–0.42×` the single-thread scalar throughput of an M4 Pro performance core:
-- Current `85–122 ms` M4 Pro active fields correspond to **`~210–320 ms` on a mid-tier phone** → requires a **14×–20× active-field host CPU reduction** (`< 5.5 ms` P95 on desktop/M4 Pro, `≤ 16.0 ms` P95 on mid-tier phones).
-- Current `5.27 ms` M4 Pro idle fields correspond to **`~13–15 ms` on a mid-tier phone** → requires a **3× idle-field reduction** (`< 4.5 ms` on mid-tier phones) to preserve thermal headroom.
+Under a sustained 2.5–3.5 W mobile SoC thermal envelope, a mid-tier ARM64 big core sustains ~`0.35×–0.42×` the single-thread scalar throughput of a reference performance core:
+- Current `85–122 ms` Reference active fields correspond to **`~210–320 ms` on a mid-tier phone** → requires a **14×–20× active-field host CPU reduction** (`< 5.5 ms` P95 on the reference host, `≤ 16.0 ms` P95 on mid-tier phones).
+- Current `5.27 ms` Reference idle fields correspond to **`~13–15 ms` on a mid-tier phone** → requires a **3× idle-field reduction** (`< 4.5 ms` on mid-tier phones) to preserve thermal headroom.
 
 #### Target Per-Field Host Budget on Mid-Tier Mobile (`16.68 ms` NTSC Field)
 
@@ -429,7 +429,7 @@ flowchart LR
      3. Add a minimal synthetic regression test to [`gs/tests.rs`](../crates/gpu-hal/src/gs/tests.rs) for every fixed edge case before re-running all 8 games.
 
 3. **Capture Post-GPU Paired Timings & Per-Subsystem Attribution:**
-   - Run `bench_ps2.py --candidate-metal --pairs 2 --fields 60` (and full 500/600-field movement sequences) across all 8 scenes to establish hardware GPU field rates (`fields/s`, `p50_ms`, `p95_ms`, `late`) on the M4 Pro.
+   - Run `bench_ps2.py --candidate-metal --pairs 2 --fields 60` (and full 500/600-field movement sequences) across all 8 scenes to establish hardware GPU field rates (`fields/s`, `p50_ms`, `p95_ms`, `late`) on the reference host.
    - Run a separate `--features reference,ps2-metrics` pass with `OBELISK_PS2_METAL=1` across 40 fields per game and record:
      - Total GS draws deferred to GPU vs. residual CPU `sync_for_cpu` fallbacks (broken down by reason).
      - Mid-field `resolve_gs` calls/field and demanded readback pages/bytes per field.
@@ -471,7 +471,7 @@ flowchart LR
 
 Open after this step:
 
-- **Phones:** no phone GPU has run these kernels. Check the first launch as well as the speed. The draw kernel has 1 MB of SPIR-V, and Metal needs about `2.5 s` to compile it on the M4 Pro.
+- **Phones:** no phone GPU has run these kernels. Check the first launch as well as the speed. The draw kernel has 1 MB of SPIR-V, and Metal needs about `2.5 s` to compile it on the reference host.
 - **The *San Andreas* blur** samples its own target one pixel away. The software GS shows each pixel the results of the ones before it. Hardware probably samples an older copy from its texture cache. Test that on hardware before changing the reference.
 - **Failed submissions:** if the device rejects a command buffer, for example because an iOS app is in the background, the core stops presenting pictures and loses pages that only the device had. Step 7 tests this.
 
@@ -540,11 +540,11 @@ The former tasks of this step were measured one by one. A larger translation cac
      - `VIF0`: non-stalling `UNPACK`/`NOP` words up to the next `MSCAL`/`MSCNT`/`FLUSH` or tag `IRQ` while `vu0_window` is updated to the exact launch cycle.
      - `MFIFO`: exact ring byte distance between `Ch8.MADR` and the draining channel's `TADR`/`MADR` so ring-empty `MEIS` fires on the exact bus grant.
 
-2. **Conditional FMV & Audio Kernels (Execute Only Where Post-GPU Profile Shows `> 0.85 ms` M4 Pro / `> 2.2 ms` Mobile-Equivalent Cost):**
+2. **Conditional FMV & Audio Kernels (Execute Only Where Post-GPU Profile Shows `> 0.85 ms` Reference / `> 2.2 ms` Mobile-Equivalent Cost):**
    - **AArch64 NEON `IPU` Butterfly IDCT & 16-Pixel YCbCr→RGBA CSC ([`ipu.rs`](../crates/obelisk-core-psx/src/ps2/ipu.rs)):** Vectorize the separable 1D integer butterfly transform (`int16x8_t` / `int32x4_t`) and `Ipu::colour` BT.601 conversion + 4×4 RGB16 dithering on `#[cfg(target_arch = "aarch64")]`, keeping the portable integer butterfly implementation for all other targets and differential tests (targeting *Robot Wars* and *Fullmetal Alchemist 3*).
    - **Wider `IOP` `quiet_ticks` Horizon ([`iop_lead.rs`](../crates/obelisk-core-psx/src/ps2/iop_lead.rs)) & Vectorized `SPU2` Interpolation ([`spu2.rs`](../crates/audio-spu/src/spu2.rs)):** Raise `quiet_ticks` cap from `128` to `256–512` IOP ticks when timer, `CDVD`, `SIO2`, and `SPU2` AutoDMA deadlines allow, and vectorize 4-tap Gaussian voice interpolation + stereo reverb FIR taps on `aarch64`.
 
-**Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on M4 Pro with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
+**Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on the reference host with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
 
 **Step 5 status (26 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
 
@@ -556,17 +556,17 @@ The former tasks of this step were measured one by one. A larger translation cac
 | `VIF1` interrupts | Done. A window follows the DMA chain and the packet lengths up to the next command that interrupts, instead of stopping `8` ticks after each grant |
 | Longer windows | Done. The limit doubles from `256` to `1,024` ticks while the EE uses all of it |
 | GS front end on its own thread | Done. The emulation thread passes raw GIF packets on. The `obelisk-gs` thread decodes them, builds the batches and submits them, also with a GPU backend. The paired runs gained `9–30%`. This revises [Decision 1](#2-locked-architectural-decisions-cross-platform--device-general) |
-| A lead that follows a yield | Open, first. If `PATH1` takes VU1 back in the middle of a grouped `VIF1` transfer, the next lead can run past the end of the old one. It can then load rows that the group writes only at its end (`run_units` in [`bus.rs`](../crates/obelisk-core-psx/src/ps2/bus.rs)). This follows from the code. No test and no scene shows it. It needs a test, and then the group or the lead has to end there |
-| Checks that only random programs cover | Open. [Four checks](results.md#ee-chains-and-longer-windows) are in the code, but the tests notice only by chance if one is missing. Each needs a test of its own |
-| VU1 leads that are taken back | Started, not in the tree. They waste up to `9%` of a field, often without a real conflict, because the board compares addresses but not times. Comparing the cycles as well saves `2–7%` in three scenes, but still costs up to `3%` in *Fullmetal Alchemist 3* |
+| A lead that follows a yield | Fixed. When a PATH1 read forces VU1 to rewind, `run_units` ends the group. VIF1 commits its writes before VU1 can see a new window. The regression test reads 42 in both modes. It read zero with the old grouped path |
+| Checks previously covered only by random programs | Each now has a directed test. They cover a changed DMA tag, a changed DMA payload, an EE page boundary and a late flag read through a primed VU cache. Removing each guard failed its test |
+| VU1 leads that are taken back | VIF1 now checks the span covered by the input available to the current group. Fill cycles keep the conservative span. A full comparison of cycles is still open. Previously, unnecessary rewinds cost up to `9%` of a field. In a separate experiment, comparing the cycles as well saved `2–7%` in three scenes, but still cost up to `3%` in *Fullmetal Alchemist 3* |
 | VU1 on its own thread | Open. [A simulation](results.md#a-thread-for-vu1-simulated) predicts `8–42%`, but only if the worker starts with the DMA that carries the data. It would follow the chain, decode `VIF1` and run VU1 on its own copy, section by section up to each `XGKICK`. The emulation thread takes over a section only if everything that it loaded still has the same value |
-| `DMAC` and `INTC` register writes | Open. Each one still ends a burst, up to `5,400` times per field in *The Simpsons* |
+| `DMAC` and `INTC` register writes | Partial. Idle DMA setup can retire in a burst. STR, live channels and the MFIFO producer pointer still synchronize. An INTC acknowledgement can retire at the start of a grant if it only clears masked sources. Measure the remaining boundaries before widening either rule |
 | Guarded `VIF0` / `MFIFO` windows | Open. They no longer limit many grants in these scenes |
 | `IPU` and `SPU2` kernels | Not needed so far. The IOP and `SPU2` take at most `2.3%` of the emulation thread |
 
 **What this step can reach.** The gate asks for a P95 below `5.5 ms`. It is `14.4–35.4 ms` now, so that takes another factor of `2.6–6.4`. The rest of this step does not add up to that: a VU1 thread may bring `8–42%`, and the other open items a few percent each.
 
-If a phone core does `0.35–0.42` times the work of an M4 Pro core, an average field takes `82–98 ms` in *The Simpsons*, `46–56 ms` in *Robot Wars* and `25–42 ms` in the other scenes, against `16.7` or `20 ms`. This is an estimate. No phone was measured.
+If a phone core does `0.35–0.42` times the work of a reference core, an average field takes `82–98 ms` in *The Simpsons*, `46–56 ms` in *Robot Wars* and `25–42 ms` in the other scenes, against `16.7` or `20 ms`. This is an estimate. No phone was measured.
 
 **A decision for the owner.** Mid-tier phones need a change to one of three things: the [decision against generated code](#1-overall-architecture--end-to-end-assessment), the exact timing, or the target. Generated code alone may not be enough. In *The Simpsons*, about `30%` of the emulation thread goes into the scheduler, the DMA channels, `VIF1`, the GIF and the EE bus. That is the price of exact timing.
 

@@ -632,7 +632,13 @@ fn scaled_copies_match_scalar_across_scissor_and_filter_modes() {
     gpu.enable_compute();
     let mut scalar = Reference::new().unwrap();
     let tex = (2 << 14) | (7 << 26) | (6 << 30) | (3 << 34);
-    for (format, linear, blend) in [(0, 0, 0), (1, 32, 0), (0, 32, 64)] {
+    for (format, linear, blend) in [
+        (0, 0, 0),
+        (1, 32, 0),
+        (0, 32, 64),
+        (0, 1 | 64 | 16 << 32, 0),
+        (1, 1 | 32 | 16 << 32, 0),
+    ] {
         for (gs, test) in [(&mut gpu, 3), (&mut scalar, 11)] {
             let src = Surface::texture(tex);
             for y in 0..64 {
@@ -3849,5 +3855,33 @@ fn losing_the_device_among_random_commands_keeps_every_pixel() {
         }
         assert!(gpu.debug_vram() == cpu.debug_vram(), "{i}");
         assert!(!gpu.has_backend());
+    }
+}
+
+#[test]
+fn fixed_lod_selects_the_minification_filter_at_zero_and_magnification_below_it() {
+    let mut gs = Reference::new().unwrap();
+    let tex = 32 | 1 << 14 | 1 << 26 | 1 << 35;
+    let source = Surface::texture(tex);
+    gs.write(source, 0, 0, 0xff);
+    gs.write(source, 1, 0, 0xff0000);
+    gs.reg(6, tex);
+    gs.reg(0, 0x110);
+    gs.display[0] = 1;
+    gs.display[7] = 10 << 9;
+    gs.display[8] = 1 << 32;
+    for (bias, mag, min, linear) in [
+        (0xfff, 0, 1, false),
+        (0x800, 1, 0, true),
+        (0, 1, 0, false),
+        (1, 0, 1, true),
+        (0x7ff, 1, 0, false),
+    ] {
+        gs.reg(0x14, 1 | mag << 5 | min << 6 | bias << 32);
+        gs.reg(3, 16 | 8 << 16);
+        gs.reg(5, 0);
+        let mut out = [0; 2];
+        gs.scanout(&mut out, false);
+        assert_eq!(out[0], if linear { 0xff7f007f } else { 0xff0000ff });
     }
 }

@@ -133,6 +133,7 @@ pub(crate) struct Medium {
     pub serial_letters: [u8; 4],
     pub serial_number: u32,
     pub leadout: u32,
+    pub layer_break: Option<u32>,
     pub tracks: [u32; 99],
     pub track_count: u8,
 }
@@ -142,6 +143,7 @@ impl Medium {
         serial_letters: [0; 4],
         serial_number: 0,
         leadout: 0,
+        layer_break: None,
         tracks: [0; 99],
         track_count: 0,
     };
@@ -161,6 +163,7 @@ impl Medium {
             serial_letters,
             serial_number,
             leadout: toc.leadout(),
+            layer_break: disc.layer_break(),
             tracks,
             track_count: count as u8,
         }

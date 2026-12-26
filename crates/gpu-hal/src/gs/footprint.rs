@@ -369,7 +369,7 @@ impl Raster {
                 clamp: self.regs[8 + ctx],
                 clut: self.regs[0x1c],
                 fixed: prim & 256 != 0,
-                linear: self.regs[0x14 + ctx] & 32 != 0,
+                linear: self.linear_filter(ctx),
                 finite: prim & 256 != 0
                     || vertices.iter().enumerate().all(|(n, v)| {
                         // A sprite ignores the Q of its first vertex.
