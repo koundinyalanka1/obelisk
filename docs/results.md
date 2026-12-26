@@ -122,7 +122,7 @@ needs a separate measurement.
 
 These are 180 consecutive fields each, with software drawing and other
 jobs active. Two scenes started from earlier gameplay snapshots. The
-other two were booted from firmware with their own input scripts before
+other six were booted from firmware with their own input scripts before
 saving and reloading the scene. The same hash comparisons held for 40
 fields. A match means agreement with an earlier recorded replay. It does
 not establish that the guest output is correct on physical hardware.
@@ -133,6 +133,28 @@ not establish that the guest output is correct on physical hardware.
 | Tenchu | Saved | 4.78 | 330.18 | 180 | 172,800 | Differs | Match |
 | Vice City | Cold | 3.17 | 743.02 | 173 | 172,800 | Match | Match |
 | Fullmetal Alchemist 3 | Cold | 4.76 | 444.18 | 180 | 144,144 | Match | Match |
+| Dragon Ball Z BT3 | Cold | 2.23 | 1,400.96 | 130 | 144,144 | Match | Match |
+| San Andreas | Cold | 3.02 | 828.48 | 145 | 172,800 | Differs | Match |
+| Naruto UN5 | Cold | 3.74 | 644.90 | 131 | 172,800 | Differs | Differs |
+| The Simpsons | Cold | 1.55 | 964.68 | 180 | 144,144 | New | New |
+
+The Simpsons reached the garden with 30,838 reads at field 6,700.
+Its 40 and 180 field results agreed with lockstep on the recovered
+gameplay scene. They are new replay checks without a pre-regression
+reference. Naruto reached the village, but both hashes differed from
+the earlier replay at both lengths.
+
+San Andreas reached the bicycle prompt. Of 327,680 pixels at the
+start, 246 differed from a power-on run of `3a468ae`. Both boots had
+31,201 reads. With the earlier state the optimized build reproduced
+both original video and PCM digests at both lengths. With the newer
+state both versions produced the same different video at 40 fields.
+The new version and lockstep agreed on all 40 fields and on the state
+after 39 fields, also confirmed with emulated AArch64. A boot with
+the timer correction applied to `6e5a310` already produced the new
+starting picture and 40-field video hash. That places the change
+before the later EE, VIF and texture-filter work. Preserve the older
+reference for comparison.
 
 The Tenchu 40-field replay gave `e530c0bc892a28f6` for video on both
 x86-64 and emulated AArch64 with the same Linux state. The reference is
@@ -147,6 +169,54 @@ lockstep. Six alternating pairs of short timing runs per change in Robot
 Wars and Tenchu still had more than 3% spread within each build. Do not
 infer a speedup from those timings or use the table to project phone
 performance. The earlier Metal measurements below used different builds.
+
+### VIF1 transfers and VU1 rewinds
+
+A VIF1 upload can invalidate a speculative VU1 run. The board restores
+the starting state, repeats the prefix up to the current guest cycle and
+drops the rest. A write can affect a filled row only after enough data
+arrives to generate it. A skipped row between runs of STCYCL receives no
+write. Both cases now have directed tests, including wraparound at the
+end of VU1 data memory.
+
+When channel 1 is armed, the board also remembers how far VU1 got before
+a conflicting write, indexed by the starting instruction pair. The next
+optional lookahead at that address is limited to the power of two above
+the useful prefix, between 32 and 2,048 cycles. A completed window can
+double that limit. Every memory check stays in force. Neither prediction
+history nor profiling counters are part of the guest state.
+
+The table sums the two cycle counts in `vif_rewinds` over 40 gameplay
+fields. The baseline is `6e88b4b` with the same counters. Each column
+starts from the same saved scene. The last column includes both changes.
+Counts describe redundant guest work, not elapsed time. They exclude
+PATH1 conflicts and explicit synchronization for snapshots.
+
+| Scene | Baseline cycles | Ready rows and gaps | Adaptive limit | Reduction |
+|---|---:|---:|---:|---:|
+| Vice City | 12,364,510 | 11,704,310 | 4,182,536 | 66.2% |
+| The Simpsons | 3,112,960 | 3,112,960 | 843,776 | 72.9% |
+| San Andreas | 3,072,000 | 3,072,000 | 1,003,520 | 67.3% |
+| Tenchu | 1,066,926 | 1,066,926 | 857,649 | 19.6% |
+| Fullmetal Alchemist 3 | 188,578 | 169,637 | 105,460 | 44.1% |
+| Robot Wars | 0 | 0 | 0 | — |
+| Dragon Ball Z BT3 | 0 | 0 | 0 | — |
+| Naruto UN5 | 0 | 0 | 0 | — |
+
+All three runs agreed on the picture and PCM hashes in each scene. In
+separate checks of each change against the baseline and lockstep, all
+eight scenes agreed field by field for 21 fields. The serialized states
+after 20 fields and the final pictures were byte-identical. These are
+short comparisons. The remaining work includes proving whether accesses
+overlap in time. A load in an earlier cycle can still be repeated during
+rollback and must observe the original data.
+
+The Tenchu split-screen replay also ran for 48 fields with neither
+controller active, then with input on each port separately. Each port
+changed the picture by the fifth field. A seeded two-player sequence
+continued for 360 fields. A 450-field Vice City run with two Start
+presses ended back in the street. These checks exercise input and PCM
+production. They do not measure audio delivery at a physical output.
 
 ## GS front end on its own thread
 

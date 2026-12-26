@@ -19,6 +19,11 @@ pub(super) struct Lead {
     event: Result<(), u8>,
     // Halved again and again where the units do share data.
     limit: u32,
+    // VU1 has 2048 instruction pairs. A conflict at the start of a
+    // recurring loop can be thousands of cycles away from the next one.
+    // Keep the history separate from the short-term limit above.
+    upload_limit: [u16; 2048],
+    upload_pc: Option<usize>,
 }
 impl Default for Lead {
     fn default() -> Self {
@@ -27,7 +32,43 @@ impl Default for Lead {
             total: 0,
             event: Ok(()),
             limit: LEAD_LIMIT,
+            upload_limit: [LEAD_LIMIT as u16; 2048],
+            upload_pc: None,
         }
+    }
+}
+
+impl Lead {
+    // This only limits optional speculation. It never shortens a grant
+    // already due and cannot admit a load or store past a failed guard.
+    fn window(&mut self, pc: u16, uploading: bool) -> u32 {
+        let pc = usize::from(pc) % self.upload_limit.len();
+        self.upload_pc = uploading.then_some(pc);
+        if uploading {
+            self.limit.min(u32::from(self.upload_limit[pc]))
+        } else {
+            self.limit
+        }
+    }
+
+    fn upload_conflict(&mut self) {
+        if let Some(pc) = self.upload_pc {
+            // Aim for the next power of two beyond the useful prefix.
+            // A short minimum amortizes the register snapshot.
+            let useful = self.total - self.left;
+            let target = (useful.min(LEAD_LIMIT - 1) + 1).next_power_of_two().max(32);
+            self.upload_limit[pc] = target as u16;
+        }
+    }
+
+    fn retire(&mut self) {
+        if let Some(pc) = self.upload_pc {
+            let cap = &mut self.upload_limit[pc];
+            if u32::from(*cap) <= self.total {
+                *cap = (*cap * 2).min(LEAD_LIMIT as u16);
+            }
+        }
+        self.limit = (2 * self.limit).min(LEAD_LIMIT);
     }
 }
 
@@ -390,8 +431,15 @@ impl Board {
     /// VIF1 is about to write what remains of a packet.
     pub(super) fn claim_vu1(&mut self, bits: usize) {
         if self.lead.left != 0 {
-            let (start, len) = self.vif[1].span(bits);
-            if self.vu1.touched(start, len) {
+            let vif = &self.vif[1];
+            if vif.conflicts(&self.vu1, vif.span(bits)) {
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.metrics.vif_rewinds[0] += 1;
+                    self.metrics.vif_rewinds[1] += u64::from(self.lead.total - self.lead.left);
+                    self.metrics.vif_rewinds[2] += u64::from(self.lead.left);
+                }
+                self.lead.upload_conflict();
                 self.yield_vu1();
             }
         }
@@ -403,8 +451,9 @@ impl Board {
     fn lead_vu1(&mut self, due: u32, shared: bool) {
         // A quiet bus divides its grants by looking ahead from the current
         // instruction.
+        let window = self.lead.window(self.vu1.pc, self.dmac.armed(1));
         let ahead = if self.busy && !self.lockstep() {
-            self.lead.limit.min(self.horizon)
+            window.min(self.horizon)
         } else {
             0
         };
@@ -486,7 +535,7 @@ impl Board {
                     self.lead.left -= n;
                     if self.lead.left == 0 {
                         self.vu1.unmark();
-                        self.lead.limit = (2 * self.lead.limit).min(LEAD_LIMIT);
+                        self.lead.retire();
                         self.finish_vu1_step(self.lead.event.map(|()| None));
                     }
                 } else if !running && !sending {
@@ -592,7 +641,7 @@ impl Board {
             return 0;
         }
         let (start, len) = self.vif[1].span(128 * n as usize);
-        if self.lead.left != 0 && self.vu1.touched(start, len) {
+        if self.lead.left != 0 && self.vif[1].conflicts(&self.vu1, (start, len)) {
             return 0;
         }
         // PATH1 reads the next quadwords, one per cycle.
@@ -763,4 +812,79 @@ fn a_future_upload_does_not_revoke_a_lead_until_the_conflicting_word() {
     assert_eq!(b.lead.left, 0);
     b.run_units(8);
     assert_eq!(b.vu1.vf[2], [5, 6, 7, 8]);
+}
+
+#[test]
+fn fill_rows_conflict_only_when_the_data_rows_complete() {
+    let mut machine = super::Machine::new(None, 0).unwrap();
+    let b = &mut machine.board;
+    let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+    pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+    pairs[6] = 0x000002ff_01e20044u64.to_le_bytes(); // LQ vf2, 68(vi0)
+    b.vu1.start(0);
+    b.vif_word(1, 0x01000502); // two data rows, then three filled rows
+    b.vif_word(1, 0x30100000); // STROW
+    for value in 1..=4 {
+        b.vif_word(1, value);
+    }
+    b.vif_word(1, 0x6c100040);
+    b.horizon = 8;
+    b.busy = true;
+    b.lead_vu1(0, true);
+    for _ in 0..7 {
+        b.vif_word(1, 0);
+        assert_eq!(b.lead.left, 8);
+    }
+    b.run_units(2);
+    b.vif_word(1, 0);
+    assert_eq!(b.lead.left, 0);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.vif_rewinds, [1, 2, 6]);
+    b.run_units(6);
+    assert_eq!(b.vu1.vf[2], [1, 2, 3, 4]);
+}
+
+#[test]
+fn strided_upload_skips_gaps_even_across_the_end_of_vu_memory() {
+    for (address, remaining) in [(1023, 0), (0, 8), (1, 8), (2, 0), (3, 8)] {
+        let mut machine = super::Machine::new(None, 0).unwrap();
+        let b = &mut machine.board;
+        let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+        pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+        pairs[6] = (0x000002ff_01e20000u64 | address).to_le_bytes();
+        b.vu1.start(0);
+        b.vif_word(1, 0x01000103); // one data row, two skipped rows
+        b.vif_word(1, 0x6f1003ff); // two V4-5 rows per word
+        b.horizon = 8;
+        b.busy = true;
+        b.lead_vu1(0, true);
+        b.vif_word(1, u32::MAX);
+        assert_eq!(b.lead.left, remaining, "row {address}");
+        b.run_units(8);
+        let expected = if remaining == 0 {
+            [248, 248, 248, 128]
+        } else {
+            [0; 4]
+        };
+        assert_eq!(b.vu1.vf[2], expected);
+    }
+}
+
+#[test]
+fn a_vif_conflict_shortens_only_the_matching_dma_window() {
+    let mut lead = Lead::default();
+    assert_eq!(lead.window(7, true), LEAD_LIMIT);
+    lead.total = 1024;
+    lead.left = 964;
+    lead.upload_conflict();
+    assert_eq!(lead.window(7, false), LEAD_LIMIT);
+    assert_eq!(lead.window(8, true), LEAD_LIMIT);
+    assert_eq!(lead.window(7 + 2048, true), 64);
+    lead.left = 0;
+    lead.total = 12;
+    lead.retire();
+    assert_eq!(lead.window(7, true), 64);
+    lead.total = 64;
+    lead.retire();
+    assert_eq!(lead.window(7, true), 128);
 }

@@ -34,6 +34,8 @@ pub struct FieldMetrics {
     pub wait_ticks: u64,
     pub wait_vu_cycles: u64,
     pub concurrent_unpack: u64,
+    /// VIF1 conflicts, cycles replayed on rewind and speculative cycles discarded.
+    pub vif_rewinds: [u64; 3],
     pub probes: u64,
     pub hits: u64,
     pub vu: [u64; 2],

@@ -1408,6 +1408,7 @@ data and mix audio. The frontend trace uses 120-field windows and reports
 | `probes`, `hits`, `wait_ticks` | Loop detection attempts, grants with a skip and EE ticks advanced. One proof can serve multiple grants. |
 | `vu`, `stalls` | VU0 and VU1 cycles and time blocked on graphics kicks in guest cycles |
 | `dma`, `grouped` | Service counts by channel and the subset served in groups. Do not add the arrays. |
+| `vif_rewinds` | VIF1 writes that force a VU1 rewind, guest cycles re-executed to recover the current state, then discarded cycles ahead of that state. Includes neither PATH1 nor snapshot synchronization. |
 | `unpack` | Scalar and bulk VIF input words, each 32 bits |
 | `wait_vu_cycles`, `concurrent_unpack` | VU1 cycles issued inside verified EE waits and VIF1 quadwords grouped while VU1 runs |
 | `iop_bursts`, `deferred`, `mix_blocks`, `macroblocks` | IOP dispatches, deferred ticks, SPU2 batches and IPU macroblocks |

@@ -210,24 +210,61 @@ impl Vif {
         })
     }
 
-    /// Bound the VU data writes that this many input bits can cause.
-    /// Every later grant checks the outstanding lead again. A fill can
-    /// generate extra rows without consuming data, so keep its full span.
+    /// Include only rows produced by this grant. A later grant checks
+    /// the outstanding lead again before it writes more data.
     pub fn span(&self, bits: usize) -> (usize, usize) {
-        let mut rows = self.left as usize;
-        if self.code >> 24 & 127 < 0x60 || rows == 0 {
+        if self.code >> 24 & 127 < 0x60 || self.left == 0 {
             return (0, 0);
         }
         let (cl, wl) = cycle_lengths(self.regs[4]);
-        if cl >= wl {
-            rows = rows.min((bits + self.bits) / unpack_shape(self.code).2);
-            if rows == 0 {
-                return (0, 0);
+        let data = (bits + self.bits) / unpack_shape(self.code).2;
+        let rows = if cl < wl {
+            // Finishing the CL-th input row immediately writes WL-CL
+            // extra rows. The decoder normally stops between input rows.
+            // Keep the full bound for a restored state inside a fill.
+            if self.cycle >= cl {
+                return (self.addr, self.left as usize);
             }
+            data + (self.cycle + data) / cl * (wl - cl)
+        } else {
+            data
+        };
+        let rows = rows.min(self.left as usize);
+        if rows == 0 {
+            return (0, 0);
         }
         // No write occupies the gap after the final row.
         let gaps = (self.cycle + rows - 1) / wl;
         (self.addr, rows + gaps * cl.saturating_sub(wl))
+    }
+
+    /// Test the enclosing span first. Only examine individual runs if
+    /// VU1 accessed that span and STCYCL leaves holes between the runs.
+    pub fn conflicts<const C: usize, const D: usize>(
+        &self,
+        vu: &VuCore<C, D>,
+        (mut start, mut len): (usize, usize),
+    ) -> bool {
+        if len == 0 || !vu.touched(start, len) {
+            return false;
+        }
+        let (cl, wl) = cycle_lengths(self.regs[4]);
+        if cl <= wl || self.cycle >= wl || self.cycle + len <= wl {
+            return true;
+        }
+        let mut run = wl - self.cycle;
+        loop {
+            if vu.touched(start, run.min(len)) {
+                return true;
+            }
+            let step = run + (cl - wl);
+            if len <= step {
+                return false;
+            }
+            start += step;
+            len -= step;
+            run = wl;
+        }
     }
 
     // The packet continues after this quadword, so no new command,
@@ -918,7 +955,10 @@ fn unpack_span_covers_only_rows_ready_from_the_input() {
     vif.cycle = 1;
     assert_eq!(vif.span(256), (64, 5));
     vif.regs[4] = 0x0502;
-    assert_eq!(vif.span(32), (64, 16));
+    assert_eq!(vif.span(32), (64, 4));
+    assert_eq!(vif.span(31), (0, 0));
+    assert_eq!(vif.span(288), (64, 9));
+    assert_eq!(vif.span(1024), (64, 16));
 }
 
 #[test]
