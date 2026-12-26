@@ -16,6 +16,7 @@ pub(super) struct Iop {
     pub cdvd: Cdvd,
     pub sio: Sio2,
     pub(super) usb: super::ohci::Ohci,
+    pub(super) expansion: super::expansion::Expansion,
     pub spu: Spu2,
     pub interrupts: crate::devices::irq::IopInterrupts,
     control: u32,
@@ -54,6 +55,7 @@ impl Iop {
             cdvd: Cdvd::new(medium),
             sio: Sio2::new()?,
             usb: Default::default(),
+            expansion: Default::default(),
             spu: Spu2::new()?,
             interrupts: Default::default(),
             control: 0,
@@ -81,6 +83,7 @@ impl Iop {
         self.cdvd.reset();
         self.sio.reset();
         self.usb = Default::default();
+        self.expansion = Default::default();
         self.spu.reset();
         self.interrupts = Default::default();
         self.control = 0;
@@ -507,6 +510,14 @@ impl Iop {
             // Expansion interface ready and IOP revision seen during ROM0 startup.
             0x1a000006 => 1,
             0x1f803204 => 0x20,
+            0x1f801460 | 0x1f801464 | 0x1f80146c => self.expansion.dev9(a - 0x1f801460, write),
+            0x1f808400..=0x1f80847c if a & 3 == 0 => {
+                let (value, edge) = self.expansion.ilink(a - 0x1f808400, write);
+                if edge {
+                    self.interrupts.latch(1 << 24);
+                }
+                value
+            }
             0x1f801600..=0x1f801658 if a & 3 == 0 => {
                 let (value, edge) = self.usb.access(a - 0x1f801600, write);
                 if edge {
@@ -792,6 +803,9 @@ fn word_register(a: u32) -> bool {
             | 0x1f801080..=0x1f8010ff
             | 0x1f801480..=0x1f8014af
             | 0x1f801500..=0x1f80157f
+            | 0x1f801460..=0x1f801467
+            | 0x1f80146c..=0x1f80146f
+            | 0x1f808400..=0x1f80847f
             | 0x1f801600..=0x1f80165b
     )
 }
@@ -1247,7 +1261,7 @@ fn private_audio_flushes_before_sound_dma_and_irq_programming() {
 }
 
 /// Observe a PS2SDK FILEIO write after the last quadword of its RPC
-/// request has arrived in IOP RAM. Only stdout and stderr are of interest.
+/// request has arrived in IOP RAM. Observe stdout only. IOMAN may allocate handle 2 to a file.
 /// This is passive. The ROM still processes and replies to the request.
 #[cfg(feature = "ps2-debug")]
 fn console_write(ram: &[u8], last: usize) -> Option<(u32, u32)> {
@@ -1262,7 +1276,7 @@ fn console_write(ram: &[u8], last: usize) -> Option<(u32, u32)> {
         return None;
     }
     let buf = words(server + 8)? as usize;
-    if !matches!(words(buf)?, 1 | 2) {
+    if words(buf)? != 1 {
         return None;
     }
     Some((words(buf + 4)? & 0x1fffffff, words(buf + 8)?))
@@ -1299,6 +1313,10 @@ fn console_trace_requires_fileio_write_and_a_console_descriptor() {
         ram[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     assert_eq!(console_write(&ram, 48), Some((64, 100)));
+    // With ROM0 FILEIO the first card file can be assigned handle 2.
+    ram[128] = 2;
+    assert_eq!(console_write(&ram, 48), None);
+    ram[128] = 1;
     assert_eq!(console_write(&ram, 47), None);
     for len in 0..140 {
         assert_eq!(console_write(&ram[..len], 48), None);
@@ -1368,4 +1386,52 @@ fn usb_ohci_frame_number_dma_and_irq_bound_iop_run_ahead() {
         iop.advance(768, false);
     }
     assert_eq!(iop.load(base + 0x3c, 4), 2);
+}
+
+#[test]
+fn expansion_dev9_empty_bay_detect_and_power_lanes() {
+    let mut iop = Iop::new(0).unwrap();
+    let base = 0x1f801460;
+    assert_eq!(iop.load(base + 14, 2) & 0xf0, 0x30);
+    assert_eq!(iop.load(base + 2, 2) & 1, 1);
+    iop.store(base + 12, 2, 5);
+    assert_eq!(iop.load(base + 12, 4), 0x00300005);
+    iop.store(base + 14, 1, 0);
+    assert_eq!(iop.load(base + 14, 1), 0x30);
+    iop.store(base, 4, 0xffff0001);
+    assert_eq!(iop.load(base, 4), 0x00010001);
+    iop.reset();
+    assert_eq!(iop.load(base + 12, 2), 0);
+    assert_eq!(iop.load(base + 2, 2), 1);
+}
+
+#[test]
+fn expansion_ilink_phy_status_mask_and_rearm() {
+    let mut iop = Iop::new(0).unwrap();
+    let base = 0x1f808400;
+    let flags = base + 0x20;
+    let irq = 1 << 24;
+    iop.store(base + 0x10, 1, 2);
+    assert_eq!(iop.load(base + 0x10, 4) & 10, 10);
+    iop.store(base + 0x14, 4, 0x410a0000);
+    iop.store(base + 0x14, 4, 0x81000000);
+    assert_eq!(iop.load(base + 0x14, 4) & 0xc00000ff, 10);
+    assert_eq!(iop.load(flags, 4), 1 << 30);
+    assert_eq!(iop.interrupts.status() & irq, 0);
+    iop.store(flags + 7, 1, 0x40);
+    assert_eq!(iop.interrupts.status() & irq, irq);
+    iop.store(0x1f801070, 4, !irq);
+    iop.store(flags, 1, 0xff);
+    assert_eq!(iop.load(flags, 4), 1 << 30);
+    assert_eq!(iop.interrupts.status() & irq, 0);
+    iop.store(flags + 3, 1, 0x40);
+    assert_eq!(iop.load(flags, 4), 0);
+    iop.store(base + 0x14, 4, 0x81000000);
+    assert_eq!(iop.interrupts.status() & irq, irq);
+    iop.store(base + 0x7c, 4, 0x40);
+    assert_eq!(iop.load(flags, 4), 0);
+    assert_eq!(iop.load(base + 0x10, 4), 0);
+    assert_eq!(iop.load(base + 0x7c, 1), 0x40);
+    iop.store(base + 0x7c, 4, 0);
+    assert_eq!(iop.load(base + 0x7c, 1), 0);
 }

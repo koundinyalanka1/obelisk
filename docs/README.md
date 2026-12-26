@@ -1390,7 +1390,10 @@ with the suite's expected text. For a first check use `--filter` with part
 of a test name. The default run shares a boot state at field 635 and ends
 at 690. Set `--start` and `--end` for other firmware. Use `--cold` to boot
 each disc individually. The EE path observes file I/O messages with
-`OBELISK_PS2_TTY`. IOP module output uses a firmware breakpoint and
+`OBELISK_PS2_TTY`. Both console probes restrict output to IOP
+descriptor 1. Descriptor 2 can be a memory-card file. A program can
+also redirect descriptor 1, so keep traces private. IOP module output
+uses a firmware breakpoint and
 single stepping. Exclude these diagnostic runs from speed comparisons.
 
 ### Attribute field costs

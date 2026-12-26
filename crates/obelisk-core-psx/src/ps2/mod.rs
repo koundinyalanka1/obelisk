@@ -16,6 +16,7 @@ mod bus;
 mod cdvd;
 mod dmac;
 mod ee_bus;
+mod expansion;
 pub(crate) mod firmware;
 mod gif;
 mod hle_elf;
@@ -322,8 +323,19 @@ impl State for Machine {
         }
         if s.reading() && s.remaining() == 0 {
             b.iop.sio.taps = Default::default();
-        } else if s.reading() || b.iop.sio.taps.attached(0) || b.iop.sio.taps.attached(1) {
+        } else if s.reading()
+            || b.iop.sio.taps.attached(0)
+            || b.iop.sio.taps.attached(1)
+            || b.iop.expansion != Default::default()
+        {
             b.iop.sio.taps.state(s)?;
+        }
+        // An absent suffix denotes a reset controller, even when loading
+        // an old snapshot over a powered interface.
+        if s.reading() && s.remaining() == 0 {
+            b.iop.expansion = Default::default();
+        } else if s.reading() || b.iop.expansion != Default::default() {
+            b.iop.expansion.state(s)?;
         }
         if b.regs
             .timers

@@ -428,6 +428,101 @@ directories. Run the same cold route on both and compare saved scenes
 in alternating order with queued Metal. Leave the VU1 worker disabled
 to isolate the change. Check both probes against lockstep separately.
 
+### Expansion interfaces
+
+The IOP exposes a DEV9C expansion bay with the active-low adapter
+detect input high. The controller revision, power, inhibit and bay
+control registers cover the empty socket. There is no network
+adapter, disk, PC Card or backing file. Firmware that reads the
+revision now takes a different initialization path. Two writes seen
+on that path, to `1600000Ah` and `1A00000Ah`, are still reported.
+
+The disconnected iLink controller supports power, link control,
+local PHY commands, interrupt flags and masks. The PHY read interrupt
+is latched on IOP line 24 when the masked status rises. Tests cover
+a masked event followed by unmasking, byte acknowledgements, a
+second read, shutdown, reset, state restore and bay detection.
+The register layout and driver protocol follow the public PS2SDK
+DEV9 and iLinkman definitions.
+
+This is a control interface only. PHY access and link power changes
+currently finish on the write. A reset can produce an event but no
+self-ID packets. Cycle timing, DMA, cable events, remote nodes and
+packet exchange are unimplemented. Existing snapshots without the
+new records start these interfaces in reset.
+
+The expanded controller build with long windows reached 30,838
+reads at field 6,700 in The Simpsons. The images at 3,350 and 6,700
+matched the preceding multitap build byte for byte. The processor
+positions differed at both fields. At 6,960 the player, the interaction
+marker and the radar were visible in both. Mean absolute channel
+difference was 3.86 on a 0–255 scale. Video and audio digests then
+differed over both 40 and 180 fields. Replaying the new starting state
+against lockstep matched for 41 fields and the state after 40.
+
+On older shared states, all eight games still matched the previous
+implementation and lockstep over 41 fields including the last image and
+all saved bytes after 40. The same comparison passed with and without
+`ps2-long-windows`. The 40-field AArch64 Linux probe under emulation
+matched the x86-64 results on video and PCM, including counts and peak.
+
+Independent cold boots of The Simpsons with the default and extended
+schedulers agreed on all state bytes and pictures at 3,350, 6,700 and
+6,960. Both reached the garden and gameplay. The new 40- and 180-field
+digests from field 6,960 also agreed between schedulers. These are
+observations from the software renderer. The older references still
+differ, and no console capture has established accuracy.
+
+| Fields | Video | PCM | Stereo frames |
+|---:|---|---|---:|
+| 40 | `81a17d32dec61208` | `e181caadefc8fd8c` | 32,032 |
+| 180 | `8d0c50554c733a68` | `a87b755c574c14a2` | 144,144 |
+
+### Input and output in the eight scenes
+
+Two checks used shared gameplay starts. The first changed only the
+controller input between two 40-field runs. It counted picture and
+PCM hashes that differed between the recorded route and idle pads.
+The second used two pads with seeded buttons and analog input. Each
+compared 241 fields to lockstep, including a byte comparison of the
+state after 240 fields. All eight comparisons matched, spanning 1,928
+fields and 1,735,776 stereo sample frames. The last column counts
+picture changes from one field to the next in this longer test.
+
+| Scene | Picture differs from idle / 40 | Sound differs from idle / 40 | Picture changed / 240 |
+|---|---:|---:|---:|
+| The Simpsons | 39 | 39 | 233 |
+| Robot Wars | 36 | 37 | 230 |
+| Vice City | 38 | 38 | 239 |
+| San Andreas | 32 | 0 | 120 |
+| Dragon Ball Z | 34 | 28 | 120 |
+| Fullmetal Alchemist 3 | 36 | 18 | 115 |
+| Tenchu | 32 | 0 | 240 |
+| Naruto | 31 | 27 | 120 |
+
+Different output establishes that the guest responds to input. A
+repeated picture can be normal at half the field rate. Unchanged
+audio during a button sequence does not imply silence. These
+comparisons do not verify every binding or measure audible gaps.
+
+### Memory-card file round trip
+
+A separate PS2SDK program booted from a generated disc and loaded
+the firmware's SIO2MAN, MCMAN and MCSERV modules. It detected a
+formatted PS2 card, created a file, wrote 2,048 patterned bytes,
+closed and reopened the file and compared every byte successfully.
+The test used the first slot. It does not cover persistence across
+frontend restarts or saving and loading a particular game's progress.
+
+The guest assigned IOP descriptor 2 to the file. Both console probes
+previously treated that number as standard error. The new regression
+test rejected the old filter. Restricting the probes to descriptor 1
+removed exactly 2,048 file bytes from the EE trace while preserving
+the same 199 bytes of console output. Keep debug traces private even
+after this change, because descriptor 1 can also be redirected.
+The public hardware suite using the revised filter matched 75 of 78
+outputs with the same [three differences](#arithmetic-and-control-transfers).
+
 ### Retail replay checks on `6e88b4b`
 
 These are 180 consecutive fields each, with software drawing and other

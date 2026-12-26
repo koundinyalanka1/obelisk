@@ -138,7 +138,7 @@ impl Board {
                     let r = |i| cpu.reg(i);
                     if std::env::var_os("OBELISK_PS2_IOP_TTY").is_some() {
                         let at = (r(5) & 0x1fffff) as usize;
-                        if matches!(r(4), 1 | 2)
+                        if r(4) == 1
                             && let Some(data) = bus.0.ram.as_slice()[at..].get(..r(6) as usize)
                         {
                             super::iop_bus::print_tty(data);

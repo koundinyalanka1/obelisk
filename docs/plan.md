@@ -7,7 +7,8 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **USB** has an [empty host controller](results.md#usb-host-timing). Transfers to attached devices, DEV9 and iLink remain incomplete.
+> - **USB** has an [empty host controller](results.md#usb-host-timing). Attached devices and transfer lists remain open.
+> - **Expansion** now models [an empty DEV9 bay and local iLink accesses](results.md#expansion-interfaces). Verify PHY timing, bus resets and register behavior against a physical console before implementing transfers.
 > - **Multitaps** can route [eight controllers](results.md#multitap-routing). Verify simultaneous play and additional card sockets on hardware.
 > - **Texture sampling** now includes explicit mip chains, part of automatic address generation and variable STQ filtering. [Retail and device dependency checks](results.md#gs-texture-sampling) cover the changes. Measure the cost of the remaining scalar blends before changing the draw record.
 > - **Earlier saved-scene speed on the reference host with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
