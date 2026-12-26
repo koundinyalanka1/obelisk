@@ -496,3 +496,20 @@ fn efu_elementary_functions_select_their_input_lanes() {
         );
     }
 }
+
+#[test]
+fn efu_coefficient_order_and_alignment_match_observed_words() {
+    // Single-precision results observed by ps2autotests vu/lower/efu.
+    // These cases distinguish a collapsed polynomial or prematurely
+    // added offset from a sequence of products and accumulator writes.
+    for (op, input, output) in [
+        (0x74, [0x40800000, 0x40400000, 0, 0], 0x3f24bc7d),
+        (0x75, [0x40800000, 0, 0x40000000, 0], 0x3eed6339),
+        (0x7c, [0x40400000; 4], 0x3e126230),
+        (0x7d, [0x3fc90fdb; 4], 0x3f807f4c),
+        (0x7e, [0x3f800000; 4], 0x3ebc5abf),
+        (0x7e, [0x40400000; 4], 0x3d4bed7f),
+    ] {
+        assert_eq!(super::efu::evaluate(op, input, 0), output, "{op:x}");
+    }
+}

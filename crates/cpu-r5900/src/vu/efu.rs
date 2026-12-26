@@ -1,6 +1,6 @@
-//! VU1 elementary functions. Keep intermediate results in the PS2
-//! exponent range. The polynomials approximate the functions, not the
-//! original coefficient ROM. They are independent of the host math library.
+//! VU1 elementary functions. Use the coefficients and operation order
+//! in the VU User's Manual (EFU instruction tables and operation sequences).
+//! Keep intermediate results in the PS2 exponent range.
 use super::{pack, sqrt, unpack};
 use crate::float::divider;
 
@@ -14,60 +14,78 @@ fn reciprocal(x: f64) -> u32 {
     divider(1.0 / x)
 }
 
-// Sum successive powers after limiting each product and addition. The
-// input words are finite even with an all-ones exponent.
-fn series(mut sum: f64, mut power: f64, step: f64, coefficients: &[u32]) -> f64 {
-    for &coefficient in coefficients {
-        sum = narrow(sum + narrow(power * unpack(coefficient)));
-        power = narrow(power * step);
+// Align two packed operands with one guard bit. Unlike truncating
+// after the sum, this discards low bits *before* cancellation. The
+// widened fractions have 29 more bits than a PS2 fraction.
+fn add(mut a: f64, mut b: f64) -> f64 {
+    let e = |v: f64| ((v.to_bits() >> 52) & 2047) as i32;
+    if e(b) > e(a) {
+        (a, b) = (b, a);
     }
-    sum
+    let k = e(a) - e(b);
+    if k > 24 {
+        a
+    } else if k == 0 {
+        a + b
+    } else {
+        let mask = u64::MAX << (28 + k);
+        a + f64::from_bits(b.to_bits() & mask)
+    }
 }
-
-// Coefficients below are polynomial interpolants at Chebyshev nodes,
-// in ascending powers, rounded once to 24 significant bits.
+// Build powers in order. The constant term is accumulated
+// before the final product, so adding it to the first product would
+// change cancellation at either end of the interval.
+fn series(x: f64, step: f64, offset: f64, terms: &[u32]) -> u32 {
+    let (&last, rest) = terms.split_last().unwrap();
+    let mut power = x;
+    let mut sum = narrow(power * unpack(terms[0]));
+    for &coefficient in &rest[1..] {
+        power = narrow(power * step);
+        sum = narrow(add(sum, narrow(power * unpack(coefficient))));
+    }
+    if offset != 0.0 {
+        sum = narrow(add(sum, offset));
+    }
+    power = narrow(power * step);
+    pack(add(sum, narrow(power * unpack(last))))
+}
 fn sine(x: f64) -> u32 {
-    // (sin(sqrt(z)) - sqrt(z)) / z^(3/2), 0 <= z <= (pi/2)^2.
-    let z = narrow(x * x);
-    pack(series(
+    series(
         x,
-        narrow(x * z),
-        z,
-        &[0xbe2aaaaa, 0x3c088827, 0xb94fdb43, 0x3630d0c5],
-    ))
+        narrow(x * x),
+        0.0,
+        &[0x3f800000, 0xbe2aaaa4, 0x3c08873e, 0xb94fb21f, 0x362e9c14],
+    )
 }
-
 fn angle(y: f64, x: f64) -> u32 {
-    // atan(y/x) = pi/4 + atan((y-x)/(y+x)) for positive ratios.
-    // atan(sqrt(z)) / sqrt(z), 0 <= z <= 1.
-    let a = narrow(y - x);
-    let b = narrow(y + x);
+    let a = narrow(add(y, -x));
+    let b = narrow(add(y, x));
     let t = if b == 0.0 {
         unpack(0x7fffffff | pack(a * b))
     } else {
         unpack(divider(a / b))
     };
-    pack(series(
-        unpack(0x3f490fda),
+    // The unit ratio returns pi/4 chopped to 24 significant bits
+    // on hardware, one bit below the nearest constant in the table.
+    series(
         t,
         narrow(t * t),
+        unpack(0x3f490fda),
         &[
-            0x3f7ffffe, 0xbeaaa8ac, 0x3e4c7631, 0xbe0f64c9, 0x3dca1d47, 0xbd70f778, 0x3cc2cf5d,
-            0xbb956a4f,
+            0x3f7ffff5, 0xbeaaa61c, 0x3e4c40a6, 0xbe0e6c63, 0x3dc577df, 0xbd6501c4, 0x3cb31652,
+            0xbb84d7e7,
         ],
-    ))
+    )
 }
-
 fn exponential(x: f64) -> u32 {
-    // (exp(x/4)-1)/x on [-1,1]. Square twice and invert for exp(-x).
-    let base = series(
+    let base = unpack(series(
+        x,
+        x,
         1.0,
-        x,
-        x,
         &[
-            0x3e800000, 0x3d000000, 0x3b2aaa8d, 0x392aaa9c, 0x3708d6a1, 0x34b65975,
+            0x3e7fffa8, 0x3d0007f4, 0x3b29d3ff, 0x3933e553, 0x36b63510, 0x353961ac,
         ],
-    );
+    ));
     let square = narrow(base * base);
     reciprocal(narrow(square * square))
 }
@@ -77,7 +95,10 @@ pub(super) fn evaluate(op: u32, words: [u32; 4], lane: usize) -> u32 {
     let [x, y, z, w] = v;
     match op {
         0x70..=0x73 => {
-            let sum = narrow(narrow(narrow(x * x) + narrow(y * y)) + narrow(z * z));
+            let sum = narrow(add(
+                narrow(add(narrow(x * x), narrow(y * y))),
+                narrow(z * z),
+            ));
             match op {
                 0x70 => pack(sum),
                 0x71 => reciprocal(sum),
@@ -87,7 +108,7 @@ pub(super) fn evaluate(op: u32, words: [u32; 4], lane: usize) -> u32 {
         }
         0x74 => angle(y, x),
         0x75 => angle(z, x),
-        0x76 => pack(narrow(narrow(x + y) + z) + w),
+        0x76 => pack(add(narrow(add(narrow(add(x, y)), z)), w)),
         0x78 => divider(sqrt(v[lane])),
         0x79 => reciprocal(root(v[lane])),
         0x7a => reciprocal(v[lane]),

@@ -181,19 +181,27 @@ outside the alignment window.
 |---|---|
 | `cpu/ee_fpu/muldiv` | The tested divisions agree. Some products and accumulations differ by a low bit |
 | `cpu/vu0_macro/transfer` | Reads of reserved registers 19 and 24 |
-| `vu/lower/efu` | 54 of 208 result lines differ, down from 113. The earlier run left 80 results at the sentinel value |
+| `vu/lower/efu` | 19 of 208 result lines differ, down from 54 after the first polynomial implementation and 113 before it |
 
 The divider uses a guard bit on narrowing. For the tested reciprocal
 roots the closest model rounds the root and reciprocal separately, then
 multiplies with truncation. This is an inference from the output data.
 The branch rule outside the measured nested sequence and the exact
 rounding at the edge of the VU alignment window need additional hardware
-examples. The VU1 elementary functions now narrow intermediate sums,
-and use independent polynomials for sine, arctangent and exponential.
-Their coefficients and latencies remain unverified. The probe reports
-each approximate EFU operation once.
+examples. The VU1 elementary functions use the coefficient tables and
+operation order in the VU User's Manual. Each addition aligns its
+operands with one guard bit before cancellation. The offset for the
+arctangent and exponential is added before the final product. The
+unit-ratio arctangent uses the observed truncated value of π/4.
 
-With the arithmetic changes, the eight saved scenes each matched lockstep
+A repeat of all 78 programs still matched 75. A separate power-on
+run of the EFU test gave the same 19 discrepancies. The 35 newly
+matching values cost no previous matches. Ten remaining differences
+involve the polynomials and nine involve roots, reciprocals or lengths.
+The polynomial and divider rounding and the latency of P remain
+incomplete. The probe reports each approximate EFU operation once.
+
+With the earlier divider and arithmetic changes, the eight saved scenes each matched lockstep
 for 41 fields of picture and PCM, plus the state saved after 40 fields.
 This compares two execution paths using the same arithmetic. All eight
 40-field picture digests changed relative to the earlier divider. Two

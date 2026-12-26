@@ -551,7 +551,7 @@ The former tasks of this step were measured one by one. A larger translation cac
 
 **Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on the reference host with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
 
-The [hardware comparison](results.md#arithmetic-and-control-transfers) now matches 75 of 78 programs. Resolve the remaining product rounding, reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
+The [hardware comparison](results.md#arithmetic-and-control-transfers) now matches 75 of 78 programs. The elementary function test now matches 189 of 208 result lines. Resolve the remaining product rounding, reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
 
 **Step 5 status (26 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
 
