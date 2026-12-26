@@ -634,3 +634,21 @@ fn controller_hunk_cache_promotes_hits_and_evicts_the_older_root() {
     disc.cached_cd(0, &mut dst).unwrap().unwrap();
     assert_eq!(dst[..2048], [1; 2048]);
 }
+
+#[test]
+fn cooked_chd_uses_disc_layout_for_the_drive_type() {
+    // A DVD-tagged container can hold the 2048-byte payloads of a CD.
+    let (mut image, start) = raw(DVD_UNIT, 2, 40, &[DVD]);
+    assert!(open(image.clone()).unwrap().dvd()); // no ISO volume
+    put(&mut image, start + 16 * 2048, *b"\x01CD001\x01");
+    put(&mut image, start + 17 * 2048, *b"\xffCD001\x01");
+    let mut disc = open(image.clone()).unwrap();
+    assert!(!disc.dvd());
+    assert_eq!(read(&mut disc, 39).unwrap(), [40; 2048]);
+    assert_eq!(disc.toc().leadout(), 40);
+    for marker in [*b"\x00NSR02\x01", *b"\x00NSR03\x01"] {
+        put(&mut image, start + 18 * 2048, *b"\x00BEA01\x01");
+        put(&mut image, start + 19 * 2048, marker);
+        assert!(open(image.clone()).unwrap().dvd());
+    }
+}

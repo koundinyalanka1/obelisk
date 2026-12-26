@@ -137,6 +137,7 @@ fn check_cd_stream(hunk: u32, input: &[u8]) -> MediaResult<()> {
 pub(super) struct ChdDisc<F: ReadAt> {
     image: Chd<Stream<F>>,
     geometry: map::Geometry,
+    dvd: bool,
     layout: optical::DataTrack,
     roots: Vec<u32>,
     decoded: Vec<u8>,
@@ -180,6 +181,7 @@ impl<F: ReadAt> ChdDisc<F> {
         let decoded = vec![0; header.geometry.hunk as usize];
         let mut disc = Self {
             image,
+            dvd: header.geometry.unit == DVD_UNIT,
             geometry: header.geometry,
             layout,
             roots,
@@ -191,6 +193,19 @@ impl<F: ReadAt> ChdDisc<F> {
         };
         if !disc.layout.continuations.is_empty() {
             disc.verify_continuations(policy)?;
+        }
+        // A DVD container records 2048-byte units even for a cooked CD
+        // image. Classify ISO volumes just like the same uncompressed
+        // sectors. Preserve the tag for other media and skip large images.
+        let frames = u64::from(disc.layout.count);
+        if disc.dvd
+            && (17..=crate::tracks::CD_FRAMES).contains(&frames)
+            && crate::tracks::iso_descriptor(disc.frame(16)?)
+        {
+            disc.dvd = crate::tracks::dvd_layout(frames, |lba, id| {
+                id.copy_from_slice(&disc.frame(lba as u32)?[..6]);
+                Ok(())
+            })?;
         }
         Ok(disc)
     }
@@ -263,7 +278,7 @@ impl<F: ReadAt> SectorReader for ChdDisc<F> {
 }
 impl<F: ReadAt> ChdDisc<F> {
     pub(super) fn dvd(&self) -> bool {
-        self.geometry.unit == DVD_UNIT
+        self.dvd
     }
     pub(super) fn toc(&self) -> &crate::DiscToc {
         &self.layout.toc

@@ -147,8 +147,8 @@ impl DiscToc {
 }
 
 impl<F: super::ReadAt> super::Disc<F> {
-    /// Whether the medium is a DVD. Flat images carry no media tag, so a
-    /// cooked image is a DVD when it has a UDF bridge or outgrows a CD.
+    /// Whether the medium is a DVD. Cooked ISO volumes, including those
+    /// in CHDs, are DVDs when they have a UDF bridge or outgrow a CD.
     pub fn dvd(&self) -> bool {
         match &self.0 {
             super::Format::Track(t) => t.dvd,
