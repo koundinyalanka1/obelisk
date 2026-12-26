@@ -22,6 +22,8 @@ diagnostic = ["gpu-hal/diagnostic", "obelisk-abi/vulkan"]
 # PS2 traces, IOP breakpoints and bring-up snapshots, all opt-in through
 # OBELISK_PS2_* variables; see docs/README.md#ps2-debug-build. Off in release cores.
 ps2-debug = ["gpu-hal/ps2-debug", "audio-spu/ps2-debug", "cpu-r5900/ps2-debug"]
+# Measure extended IOP leads and guarded DMA setup writes together.
+ps2-long-windows = []
 ps2-metrics = ["ps2-debug", "gpu-hal/ps2-metrics", "cpu-r5900/ps2-metrics"]
 
 [dependencies]

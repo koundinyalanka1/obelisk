@@ -2370,7 +2370,14 @@ fn idle_dma_setup_retires_in_a_burst_and_str_remains_a_boundary() {
     assert!(b.dmac.armed(1));
     assert!(!b.burst_store(0x10009010, 0, 0));
     assert_eq!(b.dmac.reg(0x9010, None), 0x80001230);
-    assert!(!b.burst_store(0x1000d010, 0x100, 2));
+    let extended = cfg!(feature = "ps2-long-windows");
+    assert_eq!(b.burst_store(0x1000d010, 0x100, 2), extended);
+    let pointer = b.dmac.reg(0xd010, None);
+    for drain in [2, 3] {
+        b.dmac.reg(0xe000, Some(1 | drain << 2));
+        assert!(!b.burst_store(0x1000d010, 0x140, 2));
+        assert_eq!(b.dmac.reg(0xd010, None), pointer);
+    }
     assert!(!b.burst_store(0x1000e010, u32::MAX, 0));
     assert!(!b.burst_store(0x1000a014, 5, 0));
 }
@@ -2392,4 +2399,36 @@ fn grouped_acknowledgement_never_moves_across_a_pending_edge() {
     assert!(!b.burst_store(0x1000f000, 4, 0));
     assert!(!b.burst_store(0x10009010, 1, 0));
     assert_eq!(b.regs.stat, 6);
+}
+
+#[test]
+fn longer_windows_group_only_unobservable_dma_writes() {
+    use cpu_r5900::EeBus;
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    if !cfg!(feature = "ps2-long-windows") {
+        assert!(!b.burst_store(0x1000d080, 0x23fff, 12));
+        assert!(!b.burst_store(0x10009000, 0x45, 1));
+        assert!(!b.burst_store(0x1000e020, 2, 7));
+        return;
+    }
+    assert!(b.burst_store(0x1000d080, 0x23fff, 12));
+    assert_eq!(b.dmac.reg(0xd080, None), 0x3ff0);
+    assert!(b.burst_store(0x10009000, 0x45, 1));
+    assert_eq!(b.dmac.reg(0x9000, None), 0x45);
+    assert!(!b.burst_store(0x10009000, 0x145, 2));
+    assert!(!b.dmac.armed(1));
+    assert!(!b.burst_store(0x1000a080, 1, 2));
+    assert!(!b.burst_store(0x1000d084, 7, 2));
+    assert!(b.burst_store(0x1000e020, 2, 7));
+    assert!(!b.dmac.condition());
+    b.dmac.reg(0xd000, Some(0x100));
+    assert!(!b.burst_store(0x1000d080, 0, 0));
+    assert!(!b.burst_store(0x1000d000, 0, 0));
+    assert_eq!(b.dmac.reg(0xd080, None), 0x3ff0);
+    assert!(b.dmac.armed(8));
+    b.lockstep = true;
+    assert!(!b.burst_store(0x1000e020, 0, 0));
+    assert!(!b.burst_store(0x1000d480, 0, 0));
+    assert!(!b.dmac.condition());
 }

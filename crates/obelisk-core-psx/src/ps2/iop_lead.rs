@@ -4,8 +4,13 @@
 use super::{Board, DiscRequest, iop_bus::IopBus};
 use cpu_r3000a::{Cpu, PlainMemory, Registers};
 
-// A device register is rarely further away.
-const LIMIT: u32 = 128;
+// Bound the undo log and the maximum amount of replay. Storage, IRQ,
+// beam and device deadlines can all end a lead earlier.
+const LIMIT: u32 = if cfg!(feature = "ps2-long-windows") {
+    512
+} else {
+    128
+};
 
 #[derive(Default)]
 pub(super) struct IopLead {
@@ -341,4 +346,38 @@ fn an_iop_lead_passes_interrupt_handlers_and_a_seeking_drive() {
         windows < seek / 30 && inside > seek / 1000,
         "{windows} {inside}"
     );
+}
+
+#[test]
+fn longer_windows_rewind_iop_writes_across_the_lead_limit() {
+    use super::{Machine, scheduler::snapshot};
+    let setup = || {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.rom = Some(super::firmware::Rom::new().unwrap());
+        b.iop_cpu = cpu_r3000a::Cpu::new(0);
+        // Repeated stores to the same address test reverse undo order.
+        for (i, w) in [0x2508_0001u32, 0xac08_1000, 0x0800_0000, 0]
+            .into_iter()
+            .enumerate()
+        {
+            b.iop.ram.as_mut_slice()[4 * i..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        b.iop.advance(1, false);
+        m
+    };
+    for ticks in [1, LIMIT / 4 + 1, LIMIT / 2 + 1, LIMIT - 1, LIMIT] {
+        let mut fast = setup();
+        let mut slow = setup();
+        slow.board.lockstep = true;
+        assert_eq!(fast.board.iop_window(0, 8192), 8 * (LIMIT + 1));
+        for _ in 0..ticks {
+            assert!(fast.board.clock_iop(1, false, &[]).is_none());
+            assert!(slow.board.clock_iop(1, false, &[]).is_none());
+        }
+        assert!(
+            snapshot(&mut fast) == snapshot(&mut slow),
+            "rewind after {ticks}"
+        );
+    }
 }

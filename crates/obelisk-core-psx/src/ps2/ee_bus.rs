@@ -559,6 +559,13 @@ impl EeBus for Board {
         }
         match a {
             0x10008000..=0x1000d430 => self.dmac.setup_word(a & 65535, value),
+            // D_PCR selects the D_STAT bits tested by BC0. No running
+            // device consults it and the EE sees the new mask immediately.
+            #[cfg(feature = "ps2-long-windows")]
+            0x1000e020 => {
+                self.dmac.reg(0xe020, Some(value));
+                true
+            }
             // Only acknowledge masked sources at the start of a grant.
             // Even a masked edge could have arrived in elapsed cycles.
             0x1000f000 if elapsed == 0 && value & self.regs.mask == 0 => {

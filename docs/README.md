@@ -229,7 +229,7 @@ extending a grant. The IOP retires the remainder of a partial period
 normally. Its shorter jump-to-self loop retains a dedicated path.
 
 The IOP also [runs ahead](../crates/obelisk-core-psx/src/ps2/iop_lead.rs)
-of the EE, up to its next device access or 128 ticks, with an undo log of
+of the EE, up to its next device access or 128 ticks (512 with `ps2-long-windows`), with an undo log of
 the RAM words it stores. The EE window can then span those ticks. No device
 changes the interrupt input during such a lead, so it can include a whole
 handler. Every DMA channel that writes to IOP RAM has to wait meanwhile, for

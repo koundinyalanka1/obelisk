@@ -354,6 +354,80 @@ An Android ARM64 library linked and an iOS ARM64 Rust check passed
 with the multitap code. Native iOS linking, GPU execution on a phone,
 thermal behavior, controller latency and audible continuity are untested.
 
+### Longer IOP windows
+
+The IOP ran to its 128-tick limit with time left before the next
+known event in 66–85% of leads in eight short probes. The optional
+`ps2-long-windows` build raises the cap to 512 ticks. The default
+remains 128. The scheduler still stops at a device access, a DMA
+dependency, the next beam event or a device deadline. A test rewinds
+repeated stores to the same word on both sides of the old cap and
+compares the whole machine with single stepping.
+
+With the feature enabled, the EE can write idle channel control without STR, program a
+scratchpad address, update SPR_FROM.MADR outside MFIFO mode and
+write D_PCR without ending a burst. D_PCR selects the completion
+bits used by BC0. The EE observes the new selection immediately.
+Starting or stopping a channel, writing live channels or changing a
+ring producer pointer still ends the burst. D_STAT and INTC edge
+checks are unchanged.
+
+Each row covers the same 12 gameplay fields before and after.
+The last two columns count writes through the scalar MMIO handler
+in the DMAC and INTC ranges. Each scene retained its video and
+audio hashes, sample count, peak and nonzero count.
+
+| Scene | IOP leads before | After | Scalar writes before | After |
+|---|---:|---:|---:|---:|
+| The Simpsons | 68,114 | 25,991 | 35,365 | 22,158 |
+| Robot Wars | 79,276 | 28,090 | 1,753 | 1,706 |
+| Vice City | 81,931 | 36,155 | 19,260 | 12,792 |
+| San Andreas | 77,664 | 31,259 | 8,991 | 3,063 |
+| Tenchu | 75,178 | 28,509 | 1,274 | 1,082 |
+| Naruto | 80,984 | 35,924 | 266 | 170 |
+| Fullmetal Alchemist 3 | 64,260 | 21,120 | 668 | 626 |
+| Dragon Ball Z | 67,928 | 30,506 | 260 | 152 |
+
+The counts come from separate instrumented builds. A longer lead can
+increase the work discarded at a rewind. Fewer entries into the
+interpreter do not establish a reduction in host time.
+
+#### IOP and DMA timing comparison
+
+Both builds used the software renderer without VU1 prediction.
+Six alternating pairs per scene started from the same gameplay state
+and ran 40 fields per pass. The longer window build includes the DMA
+changes above. All pairs agreed on video, PCM and sample counts.
+Separate checks matched the previous build and lockstep for 41 fields
+of picture and sound, the final picture and all state bytes after 40.
+
+Values are default / extended. Rates and P95 times are medians of six
+runs. Late fields are totals over 240 fields for each mode.
+
+| Scene | Fields/s | P95 ms | Late fields |
+|---|---:|---:|---:|
+| The Simpsons | 5.17 / 4.99 | 293.06 / 276.62 | 240 / 240 |
+| Robot Wars | 4.89 / 4.71 | 267.40 / 303.63 | 240 / 240 |
+| Vice City | 7.63 / 7.22 | 213.76 / 211.26 | 240 / 240 |
+| San Andreas | 8.72 / 9.21 | 267.35 / 250.08 | 136 / 131 |
+| Dragon Ball Z | 9.19 / 9.04 | 249.11 / 253.24 | 121 / 120 |
+| Fullmetal Alchemist 3 | 12.18 / 12.79 | 176.78 / 165.42 | 148 / 148 |
+| Tenchu | 10.19 / 8.74 | 149.10 / 170.03 | 240 / 240 |
+| Naruto | 15.58 / 15.70 | 137.64 / 155.71 | 120 / 120 |
+
+Misses fell from 1,485 to 1,479 out of 1,920 in each mode. Median
+throughput rose in three scenes and fell in five. Even after pausing
+the other game runs, the range of rates was 26–104% of the minimum
+across the sixteen sets. No scene passed the 3% repeatability check.
+The measurements do not establish a speedup or a slowdown. Keep the
+feature off by default and repeat with GPU rendering.
+
+Build the probe twice with `--features reference,ps2-debug` and
+`--features reference,ps2-debug,ps2-long-windows` in separate target
+directories. Run the same cold route on both and compare saved scenes
+in alternating order with queued Metal. Leave the VU1 worker disabled
+to isolate the change. Check both probes against lockstep separately.
+
 ### Retail replay checks on `6e88b4b`
 
 These are 180 consecutive fields each, with software drawing and other
