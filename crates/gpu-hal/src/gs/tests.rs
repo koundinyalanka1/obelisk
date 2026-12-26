@@ -1516,7 +1516,8 @@ impl RandomDraw {
             (0x4a + context, pick(4) / 3),
             (6 + context, tex),
             (8 + context, clamp),
-            (0x14 + context, pick(2) << 5),
+            // One uniform filter so that the oracle can derive a single footprint.
+            (0x14 + context, 1 | 1 << 43 | pick(2) << 5),
             (0x1c, (1 + pick(4)) | (pick(16) << 6) | pick(64) << 12),
             (0x22, [0, 0, 0, 0, 0, 0, 2, 3][pick(8) as usize]),
             (0x3b, pick(256) | pick(2) << 15 | pick(256) << 32),
@@ -2105,7 +2106,8 @@ fn gradient_scene(gs: &mut Reference, frame: u64, depth: u64, format: u64, windo
     gs.reg(0x44, 0x2143756121437654);
     gs.reg(0x46, u64::from(window));
     gs.reg(0x42, 0x44);
-    gs.reg(0x14, 32);
+    // Both sides of Q=1 use the bilinear filter.
+    gs.reg(0x14, 32 | 1 << 6);
     gs.reg(0x3b, 0xe0_00008032);
     gs.reg(0x3d, 0x123456);
     let tex = 258
@@ -3883,5 +3885,195 @@ fn fixed_lod_selects_the_minification_filter_at_zero_and_magnification_below_it(
         let mut out = [0; 2];
         gs.scanout(&mut out, false);
         assert_eq!(out[0], if linear { 0xff7f007f } else { 0xff0000ff });
+    }
+}
+
+#[test]
+fn explicit_mip_levels_follow_both_tables_and_blend_before_texture_modulation() {
+    let mut gs = Reference::new().unwrap();
+    let base = 32u64 | 1 << 14 | 6 << 26 | 6 << 30 | 3 << 34;
+    gs.reg(0, 0x110);
+    gs.reg(6, base);
+    gs.reg(0x4c, 1 << 16);
+    let desc = |n: u64| (32 * (n + 1)) | (1 << 14);
+    gs.reg(0x34, desc(1) | desc(2) << 20 | desc(3) << 40);
+    gs.reg(0x36, desc(4) | desc(5) << 20 | desc(6) << 40);
+    let dst = Surface::frame(1 << 16);
+    for n in 0..=6 {
+        gs.write(Surface::texture(desc(n)), 0, 0, (n as u32 + 1) * 32);
+    }
+    // LCM=1, MXL=6. Level 7 clamps to the last addressable level.
+    for (filter, k, expect) in [
+        (2, 0, 32),
+        (2, 7, 32),
+        (2, 9, 64),
+        (2, 48, 128),
+        (2, 64, 160),
+        (2, 112, 224),
+        (3, 24, 80),
+    ] {
+        gs.reg(0x14, 1 | 6 << 2 | filter << 6 | k << 32);
+        gs.reg(3, 0);
+        gs.reg(5, 0);
+        assert_eq!(gs.read(dst, 0, 0), expect, "MMIN={filter} K={k}");
+    }
+    // Interpolate 64 and 192 before MODULATE, not their saturated outputs.
+    gs.write(Surface::texture(desc(0)), 0, 0, 64);
+    gs.write(Surface::texture(desc(1)), 0, 0, 192);
+    gs.reg(6, base & !(3 << 34));
+    gs.reg(1, 0xff);
+    gs.reg(0x14, 1 | 6 << 2 | 3 << 6 | 8 << 32);
+    gs.reg(5, 0);
+    assert_eq!(gs.read(dst, 0, 0), 255);
+}
+
+#[test]
+fn variable_mip_level_uses_absolute_q_scale_and_signed_bias() {
+    let mut gs = Reference::new().unwrap();
+    gs.reg(0, 0x10);
+    gs.reg(6, 32 | 1 << 14 | 3 << 26 | 3 << 30 | 3 << 34);
+    gs.reg(0x34, (64 | 1 << 14) | ((96 | 1 << 14) << 20));
+    gs.reg(0x4c, 1 << 16);
+    for n in 0..=2 {
+        gs.write(
+            Surface::texture((32 * (n + 1)) | 1 << 14),
+            0,
+            0,
+            n as u32 + 1,
+        );
+    }
+    for (q, shift, k, expected) in [
+        (1.0f32, 0, 0, 1),
+        (0.5, 0, 0, 2),
+        (-0.5, 0, 0, 2),
+        (0.5, 1, 0, 3),
+        (0.5, 1, 0xff0, 2),
+        (2.0, 1, 0, 1),
+    ] {
+        gs.reg(0x14, 2 << 2 | 2 << 6 | shift << 19 | k << 32);
+        gs.reg(1, (q.to_bits() as u64) << 32);
+        gs.reg(2, 0);
+        gs.reg(5, 0);
+        assert_eq!(
+            gs.read(Surface::frame(1 << 16), 0, 0),
+            expected,
+            "Q={q} L={shift} K={k}"
+        );
+    }
+}
+
+#[test]
+fn mip_levels_track_device_writes_and_restore_guest_texture_state() {
+    let backend = SoftGpu::new();
+    let mut gpu = Reference::new().unwrap();
+    gpu.attach_backend(Box::new(std::sync::Arc::clone(&backend)));
+    check_mip_levels(gpu, || assert!(backend.lock().unwrap().batches.is_empty()));
+    for (device, make) in devices() {
+        eprintln!("Checking mip levels on {device}");
+        let mut gpu = Reference::new().unwrap();
+        gpu.attach_backend(Box::new(make()));
+        check_mip_levels(gpu, || {});
+    }
+}
+
+fn check_mip_levels(mut gpu: Reference, before_resolve: impl FnOnce()) {
+    let mut cpu = Reference::new().unwrap();
+    for gs in [&mut gpu, &mut cpu] {
+        gs.reg(0x40, 63 << 16 | 31 << 48);
+        gs.reg(0, 0);
+        for (page, color) in [(1, 0x40), (2, 0xc0)] {
+            gs.reg(0x4c, page | 1 << 16);
+            gs.reg(1, color);
+            gs.reg(5, 0);
+        }
+        gs.reg(0x4c, 1 << 16);
+        gs.reg(0, 0x110);
+        let base = 32 | 1 << 14 | 6 << 26 | 6 << 30 | 3 << 34;
+        let lod = 1 | 1 << 2 | 2 << 6 | 16 << 32;
+        gs.reg(6, base);
+        gs.reg(8, 5);
+        gs.reg(0x34, 64 | 1 << 14);
+        gs.reg(0x14, lod);
+        gs.reg(3, 0);
+        gs.reg(5, 0);
+        let r = gs.raster.as_ref().unwrap();
+        assert_eq!((r.regs[6], r.regs[8], r.regs[0x14]), (base, 5, lod));
+    }
+    before_resolve();
+    let batch = &gpu.raster.as_ref().unwrap().batch;
+    assert_eq!(batch.records().len(), 3);
+    assert_eq!(batch.records()[2][30] & 0x3fff, 64);
+    assert!(batch.passes().len() >= 2);
+    // A scalar blend needs both of the levels that the device just wrote.
+    for gs in [&mut gpu, &mut cpu] {
+        gs.reg(0x14, 1 | 1 << 2 | 3 << 6 | 8 << 32);
+        gs.reg(5, 16);
+    }
+    assert!(gpu.debug_vram() == cpu.debug_vram());
+    assert!(gpu.has_backend());
+    let dst = Surface::frame(1 << 16);
+    assert_eq!(cpu.read(dst, 0, 0), 0xc0);
+    assert_eq!(cpu.read(dst, 1, 0), 0x80);
+}
+
+#[test]
+fn perspective_filter_crosses_magnification_threshold_without_changing_strip_state() {
+    let mut gs = Reference::new().unwrap();
+    let tex = 32 | 1 << 14 | 1 << 26 | 3 << 34;
+    let source = Surface::texture(tex);
+    gs.write(source, 0, 0, 0xff);
+    gs.write(source, 1, 0, 0xff0000);
+    gs.reg(6, tex);
+    gs.reg(0, 16 | 2);
+    gs.reg(0x4c, 1 << 16);
+    gs.reg(0x40, 63 << 16 | 31 << 48);
+    gs.reg(0x14, 1 << 6);
+    for (x, q) in [(0, 2.0_f32), (4, 0.5), (5, 0.5)] {
+        let half = u64::from((q * 0.5).to_bits());
+        gs.reg(1, u64::from(q.to_bits()) << 32);
+        gs.reg(2, half | half << 32);
+        gs.reg(5, x * 16);
+    }
+    let dst = Surface::frame(1 << 16);
+    for (x, expected) in [0xff0000, 0xff0000, 0xff0000, 0x7f007f, 0x7f007f]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(gs.read(dst, x, 0), expected, "x={x}");
+    }
+}
+
+#[test]
+fn automatic_mip_levels_use_storage_blocks_and_respect_later_writes() {
+    let mut gs = Reference::new().unwrap();
+    // A square 256x256 occupies 256 blocks at 8 bits, 512 at
+    // 16 bits, and 1024 in a word surface, including high fields.
+    let base = 0x3fe0;
+    for (psm, blocks) in [
+        (0, 1024),
+        (1, 1024),
+        (2, 512),
+        (19, 256),
+        (20, 128),
+        (27, 1024),
+    ] {
+        let tex = base | 4 << 14 | psm << 20 | 8 << 26 | 8 << 30;
+        gs.reg(0x15, 512 | 6 << 2 | 2 << 6);
+        gs.reg(0x34, 91);
+        gs.reg(0x37, 92);
+        gs.reg(7, tex);
+        let pair = |b: u64, w: u64| ((base + b) & 0x3fff) | w << 14;
+        let expected = pair(blocks, 2)
+            | pair(blocks + blocks / 4, 1) << 20
+            | pair(blocks + blocks / 4 + blocks / 16, 1) << 40;
+        let raster = gs.raster.as_ref().unwrap();
+        assert_eq!(raster.regs[0x35], expected, "PSM={psm}");
+        assert_eq!((raster.regs[0x34], raster.regs[0x37]), (91, 92));
+        // MIPTBP1 remains a normal writable register, even with MTBA set.
+        gs.reg(0x35, 77);
+        assert_eq!(gs.raster.as_ref().unwrap().level(1, 1).0 & 16383, 77);
+        gs.reg(0x15, 0);
+        gs.reg(7, tex);
+        assert_eq!(gs.raster.as_ref().unwrap().regs[0x35], 77);
     }
 }

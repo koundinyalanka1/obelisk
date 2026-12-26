@@ -1025,7 +1025,8 @@ impl Raster {
         let test = self.regs[0x47 + ctx];
         let tex = self.regs[6 + ctx];
         let src = Surface::texture(tex);
-        if prim & (7 | 16 | 32 | 128 | 256) != 6 | 16 | 256
+        if self.uses_lod(ctx)
+            || prim & (7 | 16 | 32 | 128 | 256) != 6 | 16 | 256
             || (a.x | a.y | b.x | b.y) & 15 != 0
             || !matches!(Surface::frame(frame).format, 0 | 1 | 2 | 10)
             || src.format != 0
@@ -1133,6 +1134,9 @@ impl Raster {
             1 | 2 | 6 => 1,
             _ => 2,
         };
+        if prim & 16 != 0 && self.uses_lod(ctx) {
+            reject!(self, CPU_ONLY);
+        }
         let verts = &v[..=last];
         // Other draws are resolved in guest order through the scalar pixel
         // pipeline. Never read a stale CPU page.
@@ -1510,7 +1514,9 @@ impl Raster {
         let pair = |i: usize| u64::from(r[i]) | u64::from(r[i + 1]) << 32;
         self.regs[6 + ctx] = pair(30);
         self.regs[8 + ctx] = pair(32);
-        self.regs[0x14 + ctx] = (flags as u64 >> 13) & 32;
+        // The record already resolved the filter. A fixed negative
+        // bias uses this bit even when the original Q was small.
+        self.regs[0x14 + ctx] = 1 | 1 << 43 | ((flags as u64 >> 13) & 32);
         self.regs[0x1c] = u64::from(r[36]);
         self.regs[0x3b] = pair(34);
         self.regs[0x3d] = u64::from(r[38] & 0x00ff_ffff);

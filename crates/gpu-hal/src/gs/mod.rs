@@ -3,6 +3,7 @@
 mod batch;
 mod draw;
 mod footprint;
+mod lod;
 mod packet;
 pub use batch::{Batch, GS_BUFFER_SIZE, GS_DRAW_LANES};
 #[cfg(any(
@@ -711,10 +712,10 @@ impl Raster {
         match id {
             0x14 | 0x15 => {
                 let mmin = (v >> 6 & 7) as u32;
-                if mmin > 1 || v & 1 == 0 && u64::from(mmin) != v >> 5 & 1 {
+                if mmin > 5 {
                     emu_common::probe::gap("GS-TEX1-MMIN", mmin);
                 }
-                if v & 0x1c != 0 {
+                if v & 0x1c == 0x1c {
                     emu_common::probe::gap("GS-TEX1-MXL", (v >> 2 & 7) as u32);
                 }
             }
@@ -779,6 +780,7 @@ impl Raster {
         }
         match id {
             0 => self.count = 0,
+            6 | 7 => self.auto_levels(id & 1, v),
             4 | 5 | 12 | 13 => {
                 let offset = self.regs[0x18 + ((self.prim() >> 9) as usize & 1)];
                 let uv = self.regs[3];

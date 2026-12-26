@@ -183,11 +183,51 @@ needs a separate measurement.
   cycle cannot clear an edge from a later cycle. Separate replays of
   Robot Wars and Tenchu matched the prior path and lockstep in 21 field
   digests, the last picture and a state saved after 20 fields.
-* TEX1 with a fixed level of detail uses the signed bias to choose the
-  within-level filter. Texture bounds, scalar sampling and compute draw
-  records share the decision. Tests exercise both sides of zero and
-  compare scaled copies. Variable level of detail, mip selection,
-  between-level filtering and EXTBUF write-back remain open.
+
+### GS texture sampling
+
+The [TEX1 register description](https://psi-rockin.github.io/ps2tek/)
+distinguishes magnification from minification at LOD zero. STQ uses
+the absolute value of interpolated Q and the programmed scale and
+signed bias. Fixed LOD uses only the bias. The sampler handles all
+six minification modes and up to six additional levels. It scales
+the coordinates and region limits for each level and mixes neighboring
+levels before applying the texture function.
+
+A draw that can use one level and filter keeps the existing device
+record when its coordinates can be represented exactly. The record
+names the selected surface, so a preceding write to that level ends
+the pass. Variable filters and blends across levels use the CPU and
+include every candidate surface in their page dependencies. This can
+increase synchronization on a GPU. Tests cover both address tables,
+an interpolated Q crossing the filter boundary, an indexed texture's
+block pitch, address wrap, device writes to two levels, and the order
+of filtering and color modulation.
+
+The device dependency test also ran under Vulkan validation with a
+software implementation, at 256 lanes and at 64 lanes. Two queued
+writes fed a draw from level one followed by a scalar blend of both
+levels. The device stayed attached and all of VRAM matched the CPU.
+This checks synchronization and shader output, without measuring
+mobile GPU speed.
+
+TEX0 can generate the first three addresses in MIPTBP1 for square
+color textures of side 32 through 1,024. This layout is inferred from
+the register description, storage blocks and transfers. Later explicit
+writes still take effect. The probe reports unsupported layouts, including
+a 16 by 16 indexed setup seen in Robot Wars. Exact LOD rounding, automatic
+layouts outside this subset, AA1 coverage and EXTBUF write-back still
+need hardware comparisons.
+
+With the same starting states and inputs as the arithmetic check, 40
+fields in each of eight scenes kept all eight PCM digests and sample
+counts. Robot Wars and Naruto changed video. The arena and the village
+jump remained visible. At the additional check field the mean absolute
+RGB channel changes were 0.78 and 1.16 respectively on a 0–255 scale.
+For all eight, the software renderer and lockstep agreed on 41 fields
+of picture and sound and all bytes of the state saved after 40 fields.
+These are consistency checks. A console capture is still needed to
+judge the sampling differences.
 
 ### Retail replay checks on `6e88b4b`
 

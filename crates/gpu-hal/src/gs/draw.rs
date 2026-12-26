@@ -292,6 +292,27 @@ impl Raster {
             }
             _ => self.count = 0,
         }
+        let ctx = ((self.prim() >> 9) & 1) as usize;
+        let mut vertices = [a, b, c];
+        if kick
+            && self.prim() & 16 != 0
+            && self.uses_lod(ctx)
+            && let Some(filter) = self.uniform_lod(ctx, kind, &mut vertices[..want])
+        {
+            // Neither the strip/fan vertices nor guest register state
+            // change when a draw is lowered to a single texture level.
+            let [tex, clamp, lod] = [6, 8, 0x14].map(|id| id + ctx);
+            let saved = (self.regs[tex], self.regs[clamp], self.regs[lod]);
+            (self.regs[tex], self.regs[clamp]) = self.level(ctx, filter.level);
+            self.regs[lod] = 1 | 1 << 43 | u64::from(filter.linear) << 5;
+            self.submit_draw(kind, want, vertices, kick);
+            (self.regs[tex], self.regs[clamp], self.regs[lod]) = saved;
+        } else {
+            self.submit_draw(kind, want, vertices, kick);
+        }
+    }
+
+    fn submit_draw(&mut self, kind: u64, want: usize, [a, b, c]: [Vertex; 3], kick: bool) {
         #[cfg(feature = "ps2-metrics")]
         if kick {
             self.activity.draws += 1;
@@ -426,6 +447,10 @@ impl Raster {
         let pages = draw.footprint(area, false).pages();
         let (mut read, mut write) = (pages.texture, pages.color);
         read.insert(pages.high);
+        let ctx = (self.prim() >> 9 & 1) as usize;
+        if draw.texture.is_some() && self.uses_lod(ctx) {
+            read.insert(self.lod_pages(ctx));
+        }
         if draw.z_write {
             write.insert(pages.depth);
         } else {
@@ -937,6 +962,9 @@ impl Raster {
     ) -> bool {
         let prim = self.prim();
         let ctx = (prim >> 9) as usize & 1;
+        if self.uses_lod(ctx) {
+            return false;
+        }
         let test = self.regs[0x47 + ctx];
         let zbuf = self.regs[0x4e + ctx];
         if self.regs[0x22] & 2 != 0
@@ -1017,6 +1045,28 @@ impl Raster {
     }
 
     fn texture(&self, ctx: usize, p: Vertex) -> u32 {
+        if self.uses_lod(ctx) {
+            let choice = self.choose(ctx, p.stq[2]);
+            let at = |level| {
+                let (tex, clamp) = self.level(ctx, level);
+                let axis = |i: usize| {
+                    let fixed = if self.prim() & 256 != 0 {
+                        i32::from(p.uv[i]) >> level
+                    } else {
+                        project(tex, i, p.stq[i], p.stq[2]) as i32
+                    };
+                    Axis::new(tex, clamp, choice.linear, i, fixed)
+                };
+                self.filtered_texels(tex, axis(0), axis(1))
+            };
+            let first = at(choice.level);
+            let color = if choice.fraction == 0 {
+                first
+            } else {
+                bilinear([first, at(choice.level + 1), 0, 0], choice.fraction, 0)
+            };
+            return Self::combine(self.regs[6 + ctx], p.rgba, color);
+        }
         let tex = self.regs[6 + ctx];
         let clamp = self.regs[8 + ctx];
         let linear = self.linear_filter(ctx);
@@ -1107,8 +1157,12 @@ impl Raster {
     }
 
     fn sample(&self, tex: u64, rgba: u32, horizontal: Axis, vertical: Axis) -> u32 {
+        Self::combine(tex, rgba, self.filtered_texels(tex, horizontal, vertical))
+    }
+
+    fn filtered_texels(&self, tex: u64, horizontal: Axis, vertical: Axis) -> u32 {
         let surface = Surface::texture(tex);
-        let color = if tex >> 51 & 31 == 0 && matches!(surface.format, 19 | 20 | 27 | 36 | 44) {
+        if tex >> 51 & 31 == 0 && matches!(surface.format, 19 | 20 | 27 | 36 | 44) {
             match surface.format {
                 19 => self.indexed_taps::<19>(tex, horizontal, vertical),
                 20 => self.indexed_taps::<20>(tex, horizontal, vertical),
@@ -1134,7 +1188,10 @@ impl Raster {
                 0x32 => self.direct_taps::<0x32>(surface, horizontal, vertical),
                 _ => filtered(horizontal, vertical, |x, y| self.texel(tex, surface, x, y)),
             }
-        };
+        }
+    }
+
+    fn combine(tex: u64, rgba: u32, color: u32) -> u32 {
         match tex >> 34 & 7 {
             3 => return color,
             2 => return color & 0xffffff | rgba & 0xff000000,
