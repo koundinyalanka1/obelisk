@@ -15,6 +15,7 @@ pub(super) struct Iop {
     pub sif: Sif,
     pub cdvd: Cdvd,
     pub sio: Sio2,
+    pub(super) usb: super::ohci::Ohci,
     pub spu: Spu2,
     pub interrupts: crate::devices::irq::IopInterrupts,
     control: u32,
@@ -52,6 +53,7 @@ impl Iop {
             sif: Default::default(),
             cdvd: Cdvd::new(medium),
             sio: Sio2::new()?,
+            usb: Default::default(),
             spu: Spu2::new()?,
             interrupts: Default::default(),
             control: 0,
@@ -78,6 +80,7 @@ impl Iop {
         self.sif = Default::default();
         self.cdvd.reset();
         self.sio.reset();
+        self.usb = Default::default();
         self.spu.reset();
         self.interrupts = Default::default();
         self.control = 0;
@@ -156,7 +159,7 @@ impl Iop {
             let ticks = (increments << shift).saturating_sub(u64::from(phase));
             limit = u64::from(limit).min(ticks) as u32;
         }
-        limit
+        limit.min(self.usb.deadline())
     }
     fn private_audio(&self) -> bool {
         (self.dma[4][2] | self.dma[7][2]) & 0x1000000 == 0 && !self.spu.irq_watch()
@@ -186,6 +189,9 @@ impl Iop {
         }
     }
     fn clock(&mut self, ticks: u32, hblank: bool) {
+        if self.usb.advance(ticks, self.ram.as_mut_slice()) {
+            self.interrupts.latch(1 << 22);
+        }
         self.interrupts
             .latch(self.timers.advance(ticks, ticks) as u32);
         if hblank {
@@ -501,6 +507,13 @@ impl Iop {
             // Expansion interface ready and IOP revision seen during ROM0 startup.
             0x1a000006 => 1,
             0x1f803204 => 0x20,
+            0x1f801600..=0x1f801658 if a & 3 == 0 => {
+                let (value, edge) = self.usb.access(a - 0x1f801600, write);
+                if edge {
+                    self.interrupts.latch(1 << 22);
+                }
+                value
+            }
             0x1f801070 => {
                 if w {
                     // Zero acknowledges a line. Undriven lanes keep theirs.
@@ -779,6 +792,7 @@ fn word_register(a: u32) -> bool {
             | 0x1f801080..=0x1f8010ff
             | 0x1f801480..=0x1f8014af
             | 0x1f801500..=0x1f80157f
+            | 0x1f801600..=0x1f80165b
     )
 }
 fn width(w: Width) -> usize {
@@ -1294,4 +1308,64 @@ fn console_trace_requires_fileio_write_and_a_console_descriptor() {
         assert_eq!(console_write(&ram, 48), None);
         ram[offset] ^= 0x80;
     }
+}
+
+#[test]
+fn usb_ohci_register_lanes_reset_and_empty_root_hub() {
+    let mut iop = Iop::new(0).unwrap();
+    let base = 0x1f801600;
+    assert_eq!(iop.load(base, 4) & 255, 0x10);
+    assert_eq!(iop.load(base + 0x48, 1), 2);
+    for port in [0x54, 0x58] {
+        assert_eq!(iop.load(base + port, 4) & 1, 0);
+        iop.store(base + port, 4, 1 << 8);
+        assert_eq!(iop.load(base + port, 4) & 0x101, 0x100);
+    }
+    iop.store(base + 0x18, 4, 0x1234);
+    iop.store(base + 0x1a, 1, 0x1e);
+    assert_eq!(iop.load(base + 0x18, 4), 0x1e1200);
+    iop.store(base + 0x13, 1, 0x80);
+    iop.store(base + 0x10, 1, 0x24);
+    iop.store(base + 0x14, 1, 4);
+    assert_eq!(iop.load(base + 0x10, 4), 0x80000020);
+    iop.store(base + 8, 4, 1);
+    assert_eq!(iop.load(base + 8, 4) & 1, 0);
+    assert_eq!(iop.load(base + 0x10, 4), 0);
+    assert_eq!(iop.load(base + 0x18, 4), 0);
+}
+
+#[test]
+fn usb_ohci_frame_number_dma_and_irq_bound_iop_run_ahead() {
+    let mut iop = Iop::new(0).unwrap();
+    let base = 0x1f801600;
+    let frame =
+        |iop: &Iop| u16::from_le_bytes(iop.ram.as_slice()[0x180..0x182].try_into().unwrap());
+    iop.store(base + 0x18, 4, 0x100);
+    iop.store(base + 0x34, 4, 11999);
+    iop.store(base + 0x10, 4, 0x80000004);
+    iop.store(base + 4, 4, 2 << 6);
+    for _ in 0..48 {
+        iop.advance(768, false);
+    }
+    assert_eq!(iop.load(base + 0x3c, 4), 1);
+    assert_eq!(frame(&iop), 1);
+    assert_eq!(iop.interrupts.status() & (1 << 22), 1 << 22);
+    iop.store(base + 0x0c, 4, 4);
+    iop.store(0x1f801070, 4, !(1 << 22));
+    for _ in 0..47 {
+        iop.advance(768, false);
+    }
+    iop.advance(767, false);
+    assert_eq!(iop.quiet_ticks(), 0);
+    assert_eq!(iop.interrupts.status() & (1 << 22), 0);
+    assert_eq!(frame(&iop), 1);
+    iop.advance(1, false);
+    assert_eq!(frame(&iop), 2);
+    assert_eq!(iop.interrupts.status() & (1 << 22), 1 << 22);
+    // Suspend leaves the USB frame counter alone.
+    iop.store(base + 4, 4, 3 << 6);
+    for _ in 0..48 {
+        iop.advance(768, false);
+    }
+    assert_eq!(iop.load(base + 0x3c, 4), 2);
 }

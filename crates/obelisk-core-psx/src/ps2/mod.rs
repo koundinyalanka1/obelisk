@@ -22,6 +22,7 @@ mod hle_elf;
 mod iop_bus;
 mod iop_lead;
 mod ipu;
+mod ohci;
 #[cfg(feature = "ps2-debug")]
 mod profile;
 #[cfg(feature = "ps2-metrics")]
@@ -313,6 +314,12 @@ impl State for Machine {
         // Keep these extensions at the end for older debug snapshots.
         b.regs.irq_wait.state(s)?;
         b.gif.fifo.state(s)?;
+        if s.reading() && s.remaining() == 0 {
+            // Snapshots from before the USB host extension.
+            b.iop.usb = ohci::Ohci::default();
+        } else {
+            b.iop.usb.state(s)?;
+        }
         if b.regs
             .timers
             .iter()

@@ -52,6 +52,46 @@ worker. From 6,960 the 40- and 180-field gameplay replays also agreed
 on video and PCM. The longer replay produced 144,144 stereo sample frames.
 These comparisons predate the arithmetic changes below.
 
+#### Alternating worker measurements
+
+This run included the arithmetic, texture and USB changes below. It
+used the software GS with the same eight saved scenes. Each pair ran
+40 fields without the worker, then 40 with it, on the same debug-enabled
+release binary. Every scene reached six pairs because the range of
+rates exceeded 3% of the minimum. Within each scene the timed replays
+agreed on video, PCM and sample count.
+
+Every cell lists **worker off / on**. Rates and per-run P95 field
+times are medians of six runs. Late fields are totals out of 240 per
+mode. Spread is the difference between fastest and slowest rates as
+a percentage of the slowest rate.
+
+| Scene | Fields/s | P95 ms | Late | Spread % |
+|---|---:|---:|---:|---:|
+| The Simpsons | 5.79 / 5.58 | 229.68 / 208.88 | 240 / 240 | 19.4 / 9.3 |
+| Robot Wars | 6.50 / 6.13 | 207.91 / 204.82 | 240 / 240 | 34.8 / 21.1 |
+| Vice City | 9.28 / 9.01 | 157.32 / 151.88 | 240 / 240 | 13.7 / 10.8 |
+| San Andreas | 11.34 / 10.55 | 217.39 / 219.82 | 125 / 124 | 26.5 / 13.2 |
+| Dragon Ball Z | 10.96 / 9.54 | 204.08 / 221.11 | 120 / 120 | 11.4 / 17.4 |
+| Fullmetal Alchemist 3 | 13.88 / 12.64 | 152.25 / 156.28 | 135 / 132 | 24.5 / 9.5 |
+| Tenchu | 11.72 / 10.63 | 109.54 / 115.89 | 240 / 240 | 38.5 / 33.3 |
+| Naruto | 16.88 / 15.38 | 145.47 / 143.12 | 120 / 120 | 17.0 / 10.7 |
+
+No run met the zero-miss requirement. Rates with the worker were
+lower in all eight medians, but the variation prevents a reliable
+speed estimate. Accepted VU1 cycles still cost a snapshot, scheduling
+and validation. Late predictions duplicate work and a software GS
+already competes for execution time. Keep the worker opt-in until a
+GPU-backed comparison measures a benefit.
+
+Separate checks compared the normal path, the VU1 worker and lockstep
+for 41 fields per scene. All matched on each field of video and PCM,
+the final picture and the bytes saved after 40 fields. An additional
+two-player run in Tenchu used seeded button and analog inputs for 240
+fields. The worker and lockstep matched through the next field and
+the state at field 4,440. These checks cannot establish audio delivery
+or controller response on a physical device.
+
 ### Disc identification and controls
 
 A cooked CHD can contain a CD volume even when its container carries the DVD
@@ -228,6 +268,35 @@ For all eight, the software renderer and lockstep agreed on 41 fields
 of picture and sound and all bytes of the state saved after 40 fields.
 These are consistency checks. A console capture is still needed to
 judge the sampling differences.
+
+### USB host timing
+
+The IOP now exposes an OpenHCI 1.0a host with two empty ports. Software
+reset, frame timing, the HCCA frame number, event bits and interrupt
+enables run on the IOP clock. A frame boundary can change RAM and
+raise interrupt 22, so the scheduler limits run-ahead to that boundary.
+Tests check the fractional phase after a state reload, the two frame
+high-bit transitions, masked writes, suspend and interrupt rearming.
+Older state files start the new block in reset. Use a cold boot to check
+driver initialization.
+
+No USB endpoint is connected. Transfer lists, hotplug, external
+devices and controller-specific extensions remain open. The probe
+reports list requests and unhandled registers. The public test
+comparison with these changes remained at 75 of 78. The three newly
+matching arithmetic programs also passed individually from power-on.
+
+A cold run with the new USB controller, updated arithmetic and explicit
+mip levels, before the automatic mip layout support, reached the garden
+in The Simpsons and the arena in Robot Wars. At fields 6,700 and 9,600
+the drive had read 30,838 and 55,201 sectors respectively. Starting at
+fields 6,960 and 9,600, each run agreed with lockstep for 41 fields of
+picture and sound and all state bytes after 40 fields. Both routes
+produced nonzero PCM in the 180-field test window, with 144,144
+and 172,800 stereo sample frames in total. Both video and PCM hashes
+differed from the older references at 40 and 180 fields. Multiple
+hardware changes separate those boots. Keep these results separate
+from the shared-state comparisons.
 
 ### Retail replay checks on `6e88b4b`
 
