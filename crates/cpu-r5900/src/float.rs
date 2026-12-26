@@ -1,5 +1,5 @@
 //! Widen the significand before arithmetic, including biased exponent 255.
-//! Converting back discards excess bits instead of rounding to nearest.
+//! Most operations truncate. The EE divider has a separate rounding path.
 // Move the exponent and fraction together. The two formats differ by
 // 29 fraction bits and an exponent bias of 896. Preserve the sign when
 // flushing a denormal, and treat PS2 exponent 255 as an ordinary exponent.
@@ -23,6 +23,22 @@ pub fn pack(v: f64) -> u32 {
         raw.min(0x7fffffff) as u32
     }
 }
+// DIV.S and SQRT.S retain the guard bit when narrowing to 24 bits.
+// Keep the extended exponent range and signed flush-to-zero of pack().
+// No halfway cases arise for a quotient or root of 24-bit operands.
+#[inline]
+pub(crate) fn divider(v: f64) -> u32 {
+    let raw = v.to_bits();
+    let guard = u32::from(raw & (1 << 28) != 0);
+    let bits = pack(v);
+    let mag = bits & 0x7fffffff;
+    if mag == 0 || mag == 0x7fffffff {
+        bits
+    } else {
+        bits + guard
+    }
+}
+
 // Keep the portable path on targets without a baseline double-precision
 // square root. Preserve the widened input, including PS2 exponent 255.
 #[inline]
@@ -123,16 +139,31 @@ impl crate::Cpu {
             1 | 25 => a - b,
             2 | 26 => a * b,
             3 | 22 => {
-                let div = if op == 22 { sqrt(b) } else { b };
+                let div = if op == 22 {
+                    unpack(divider(sqrt(b)))
+                } else {
+                    b
+                };
                 if op == 22 && b < 0. {
                     self.fcsr |= 0x20040
                 }
                 if div == 0. {
                     self.fcsr |= if a == 0. { 0x20040 } else { 0x10020 };
-                    self.fpr[d] = 0x7fffffff | ((self.fpr[s] ^ self.fpr[t]) & 0x80000000);
+                    let sign = if op == 22 {
+                        self.fpr[s]
+                    } else {
+                        self.fpr[s] ^ self.fpr[t]
+                    };
+                    self.fpr[d] = 0x7fffffff | sign;
                     return Ok(());
                 }
-                a / div
+                if op == 22 {
+                    // RSQRT.S matches separately rounded root and reciprocal
+                    // stages followed by a normal truncated multiply.
+                    a * unpack(divider(1. / div))
+                } else {
+                    a / div
+                }
             }
             4 => {
                 if b < 0. {
@@ -158,7 +189,11 @@ impl crate::Cpu {
             }
             _ => return Err(10),
         };
-        let bits = pack(result);
+        let bits = if matches!(op, 3 | 4) {
+            divider(result)
+        } else {
+            pack(result)
+        };
         self.fcsr &= !0xc000;
         if result.abs() > unpack(0x7fffffff) {
             self.fcsr |= 0x8010

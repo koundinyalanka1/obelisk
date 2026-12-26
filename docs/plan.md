@@ -489,7 +489,7 @@ Open after this step:
 | 3. Skip empty cycles | Done. Stalls and `NOP` pairs only add to the cycle count |
 | 4. Keep the loop for single pairs | Done. It runs where the budget ends inside a line, so a lead can still stop at any cycle |
 | 5. Save each quadword once per mark ([`vu.rs`](../crates/cpu-r5900/src/vu.rs)) | Done |
-| 6. Decode EFU operations | Left out. They are almost all of the scalar fallback, but matter only in *Robot Wars* and *Naruto* |
+| 6. Decode EFU operations | The [elementary functions](../crates/cpu-r5900/src/vu/efu.rs) execute in the scalar path, including approximate sine, arctangent and exponential. Cached issue, exact rounding and the P pipeline remain open |
 
 **Step 3 Exit Gate:** no scene slower in paired runs; random programs, rewinds and save states match `step_scalar`; all 8 retail games match `OBELISK_PS2_LOCKSTEP=1` over 180 fields. This replaces the former gate, which asked for a `SLOW` rate of zero.
 
@@ -545,6 +545,8 @@ The former tasks of this step were measured one by one. A larger translation cac
    - **Wider `IOP` `quiet_ticks` Horizon ([`iop_lead.rs`](../crates/obelisk-core-psx/src/ps2/iop_lead.rs)) & Vectorized `SPU2` Interpolation ([`spu2.rs`](../crates/audio-spu/src/spu2.rs)):** Raise `quiet_ticks` cap from `128` to `256–512` IOP ticks when timer, `CDVD`, `SIO2`, and `SPU2` AutoDMA deadlines allow, and vectorize 4-tap Gaussian voice interpolation + stereo reverb FIR taps on `aarch64`.
 
 **Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on the reference host with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
+
+The [hardware comparison](results.md#arithmetic-and-control-transfers) now matches 75 of 78 programs. Resolve the remaining product rounding, reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
 
 **Step 5 status (26 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
 

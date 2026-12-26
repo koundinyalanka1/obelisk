@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use emu_common::state::{InvalidState, Result as StateResult, State, Stream};
 use issue::{PairCache, sets_mac, upper_op};
 
+mod efu;
 mod issue;
 mod lanes;
 mod preview;
@@ -165,6 +166,9 @@ pub struct VuCore<const C: usize, const D: usize> {
     epoch: u64,
     // Only shadow cores hold a revision borrowed from a different core.
     source: Option<u64>,
+    // Host-only. Operations already reported on the board, or encountered
+    // in the current prediction on a private copy.
+    efu_seen: u16,
     undo: Undo,
     // What the first store since the mark replaced, for each quadword.
     old: [u8; D],
@@ -248,6 +252,7 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             pending: [0; 3],
             epoch: u64::from(CORES.fetch_add(1, Ordering::Relaxed)) << 40,
             source: None,
+            efu_seen: 0,
             undo: Undo::default(),
             old: [0; D],
             spare: [0; 16],
@@ -445,8 +450,8 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 if a < y { s[lane] } else { rhs }
             } else {
                 let v = match f {
-                    0..=3 | 0x20 | 0x22 | 0x28 => a + y,
-                    4..=7 | 0x24 | 0x26 | 0x2c => a - y,
+                    0..=3 | 0x20 | 0x22 | 0x28 => lanes::add(a, y),
+                    4..=7 | 0x24 | 0x26 | 0x2c => lanes::add(a, -y),
                     8..=11 | 0x21 | 0x23 | 0x29 => old + a * y,
                     12..=15 | 0x25 | 0x27 | 0x2d => old - a * y,
                     0x18..=0x1c | 0x1e | 0x2a => a * y,
@@ -565,6 +570,16 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         let addr = n as usize * 16 % D;
         u128::from_le_bytes(self.data[addr..addr + 16].try_into().unwrap())
     }
+    fn note_efu(&mut self, ops: u16) {
+        let mut first = ops & !self.efu_seen;
+        self.efu_seen |= ops;
+        if self.source.is_none() {
+            while first != 0 {
+                emu_common::probe::gap("VU-EFU-approximate", 0x70 + first.trailing_zeros());
+                first &= first - 1;
+            }
+        }
+    }
     fn lower(&mut self, w: u32, visible: Flags) -> Result<Option<u16>, u8> {
         let op = w >> 25;
         let s = (w >> 11 & 31) as usize;
@@ -670,21 +685,12 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
                 0x68 => self.vi[t & 15] = self.top,
                 0x69 => self.vi[t & 15] = self.itop,
                 0x6c => return Ok(Some(a)),
-                0x70..=0x73 | 0x76 | 0x78..=0x7b => {
-                    let v = self.vf[s].map(unpack);
-                    let sum = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-                    self.p = pack(match sub {
-                        0x70 => sum,
-                        0x71 => 1. / sum,
-                        0x72 => sqrt(sum),
-                        0x73 => 1. / sqrt(sum),
-                        0x76 => v.iter().sum(),
-                        0x78 => sqrt(v[fs]),
-                        0x79 => 1. / sqrt(v[fs]),
-                        0x7a => 1. / v[fs],
-                        _ => unpack(self.p),
-                    })
+                0x70..=0x76 | 0x78..=0x7a | 0x7c..=0x7e => {
+                    self.note_efu(1 << (sub & 15));
+                    self.p = efu::evaluate(sub, self.vf[s], fs);
                 }
+                // WAITP. Results are still made available immediately.
+                0x7b => (),
                 _ => return Err(10),
             }
         } else {
@@ -964,7 +970,9 @@ fn vector_accesses(hi: u32, lo: u32) -> (u128, (u32, u32), (u32, u32)) {
                 0x35 | 0x37 => read |= fields(s, mask),
                 0x38 | 0x3a => read |= fields(s, fs) | fields(t, ft),
                 0x39 => read |= fields(t, ft),
-                0x3c | 0x42 | 0x43 | 0x78..=0x7a => read |= fields(s, fs),
+                0x3c | 0x42 | 0x43 | 0x78..=0x7a | 0x7c..=0x7e => read |= fields(s, fs),
+                0x74 => read |= fields(s, 12),
+                0x75 => read |= fields(s, 10),
                 0x70..=0x73 => read |= fields(s, 14),
                 0x76 => read |= fields(s, 15),
                 _ => (),

@@ -32,6 +32,23 @@ pub const WEIGHTS: [[u32; 4]; 16] = {
     table
 };
 
+// VU addition aligns the operands before summing. Once all 24
+// significand bits have shifted beyond the guard position, even
+// subtraction cannot borrow from the retained significand. Widening
+// first would preserve that tiny term and truncate one bit too low.
+#[inline]
+pub(super) fn add(a: f64, b: f64) -> f64 {
+    let ex = (a.to_bits() >> 52) & 2047;
+    let ey = (b.to_bits() >> 52) & 2047;
+    if ex + 24 < ey {
+        b
+    } else if ey + 24 < ex {
+        a
+    } else {
+        a + b
+    }
+}
+
 /// Results before the write mask and their MAC flags. Exponent 255 and
 /// overflow have no counterpart in the host format.
 #[cold]
@@ -40,8 +57,8 @@ pub fn exact<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], mask: u8) -> 
     let values = core::array::from_fn(|l| {
         let (x, y, a) = (unpack(x[l]), unpack(y[l]), unpack(acc[l]));
         match F {
-            ADD => x + y,
-            SUB => x - y,
+            ADD => add(x, y),
+            SUB => add(x, -y),
             MUL => x * y,
             MADD => a + x * y,
             _ => a - x * y,
@@ -186,6 +203,20 @@ mod host {
         weights: Quad,
     ) -> Option<(Quad, u16)> {
         unsafe {
+            // As in add(), discard only the smaller operand when the
+            // gap exceeds 24 bits. The larger operand is then nonzero.
+            let (x, y) = if matches!(F, ADD | SUB) {
+                let exponent = vdupq_n_u32(0x7f800000);
+                let gap = vdupq_n_u32(24 << 23);
+                let ex = vandq_u32(x, exponent);
+                let ey = vandq_u32(y, exponent);
+                (
+                    vbicq_u32(x, vcgtq_u32(ey, vaddq_u32(ex, gap))),
+                    vbicq_u32(y, vcgtq_u32(ex, vaddq_u32(ey, gap))),
+                )
+            } else {
+                (x, y)
+            };
             let (x, y) = (widen(x), widen(y));
             // The product of two words is exact, so fusing rounds alike.
             let [lo, hi] = [0, 1].map(|n| match F {
@@ -482,5 +513,25 @@ fn portable_lanes_match_neon() {
         let _ = portable::load(&x);
         portable::store(x, &mut [0; 4]);
         assert!(portable::arithmetic::<ADD>(x, y, x, m).is_none());
+    }
+}
+
+#[test]
+fn vector_add_and_subtract_ignore_an_operand_beyond_alignment() {
+    // Includes the cancelling pair in ps2autotests vu/games/triace.
+    let a = [0xb3e2a618, 0x3f800000, 0x3f800000, 0xbf800000];
+    let b = [0x42546666, 0xb3000000, 0xb3800000, 0x33000000];
+    let expected = [0x42546666, 0x3f800000, 0x3f7fffff, 0xbf800000];
+    let acc = [0; 4];
+    assert_eq!(exact::<ADD>(a, b, acc, 15), (expected, 0x10));
+    assert_eq!(exact::<ADD>(b, a, acc, 15), (expected, 0x10));
+    let negated = b.map(|x| x ^ 0x80000000);
+    assert_eq!(exact::<SUB>(a, negated, acc, 15), (expected, 0x10));
+    if let Some((bits, flags)) =
+        arithmetic::<ADD>(load(&a), load(&b), load(&acc), load(&WEIGHTS[15]))
+    {
+        let mut result = [0; 4];
+        store(bits, &mut result);
+        assert_eq!((result, flags), (expected, 0x10));
     }
 }

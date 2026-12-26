@@ -17,6 +17,7 @@ struct Run {
     after: Registers,
     cycles: u32,
     complete: bool,
+    efu: u16,
     used: [[u64; 16]; 2],
 }
 
@@ -66,6 +67,7 @@ impl Preview {
         let Some(epoch) = shadow.source else {
             return Ok(0);
         };
+        shadow.efu_seen = 0;
         shadow.mark();
         let (cycles, event) = shadow.run_to_kick(cache, limit);
         let before = shadow.undo.saved.take().unwrap();
@@ -103,6 +105,7 @@ impl Preview {
             after: shadow.registers(),
             cycles,
             complete: cycles < limit,
+            efu: shadow.efu_seen,
             used,
         });
         Ok(cycles)
@@ -137,6 +140,9 @@ impl Preview {
                 old[at] = access.before;
                 data[at] = access.after;
             }
+        }
+        if run.efu != 0 {
+            live.note_efu(run.efu);
         }
         live.undo.used = run.used;
         live.restore(run.after);
@@ -196,6 +202,27 @@ mod tests {
         assert_eq!(live.data[48], 41);
         assert_eq!(live.data[80], 9);
         assert_eq!(live.pc, 0);
+    }
+
+    #[test]
+    fn a_private_efu_operation_is_reported_only_after_validation() {
+        let mut live = program();
+        let mut shadow = Box::<Vu1>::default();
+        let mut cache = Box::<Vu1Cache>::default();
+        let mut result = Preview::default();
+        // ERCPR P,VF01x. Arithmetic and its diagnostic both stay private.
+        live.code_mut()[..4].copy_from_slice(&0x80000fbeu32.to_le_bytes());
+        live.vf[1][0] = 0x40000000;
+        shadow.snapshot_from(&live);
+        assert_eq!(result.predict(&mut shadow, &mut cache, 32), Ok(5));
+        assert_eq!(shadow.efu_seen, 1 << 10);
+        live.mark();
+        assert_eq!(result.apply(&mut live, 1), None);
+        assert_eq!(live.efu_seen, 0);
+        assert_eq!(live.p, 0);
+        assert_eq!(result.apply(&mut live, 32), Some(5));
+        assert_eq!(live.efu_seen, 1 << 10);
+        assert_eq!(live.p, 0x3f000000);
     }
 
     #[test]

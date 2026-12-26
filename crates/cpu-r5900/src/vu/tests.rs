@@ -453,3 +453,46 @@ fn flag_readers_in_the_next_line_observe_the_previous_tail() {
         assert_eq!(vu.vi[2], 14, "reader in slot {slot}");
     }
 }
+
+#[test]
+fn efu_packs_intermediate_sums_and_preserves_p_on_wait() {
+    let mut vu = Vu1::default();
+    for (op, x, expected) in [
+        (0x73c, 0x3fc90fdb, 0x40ecded9), // ESADD
+        (0x73d, 0x3f800000, 0x3eaaaaab), // ERSADD
+        (0x73e, 0x7fffffff, 0x5fb504f3), // ELENG
+        (0x73f, 0x7fffffff, 0x1f3504f3), // ERLENG
+        (0x77e, 0x3fffffff, 0x40fffffe), // ESUM
+        (0x7bc, 0xffffffff, 0x5fb504f3), // ESQRT
+        (0x7bd, 0x7f800001, 0x1f800000), // ERSQRT
+        (0x7be, 0x80000000, 0xffffffff), // ERCPR
+    ] {
+        vu.vf[1] = [x; 4];
+        vu.lower(0x80000800 | op, vu.flags).unwrap();
+        assert_eq!(vu.p, expected, "{op:x}");
+    }
+    vu.p = 0x80000001;
+    vu.lower(0x800007bf, vu.flags).unwrap();
+    assert_eq!(vu.p, 0x80000001);
+}
+
+#[test]
+fn efu_elementary_functions_select_their_input_lanes() {
+    let mut vu = Vu1::default();
+    vu.vf[1] = [0x3f800000, 0x40000000, 0x40400000, 0x3fc90fdb];
+    for (op, expected) in [
+        (0x77c, 0x3f8db70b),           // atan(y/x)
+        (0x77d, 0x3f9fe0ba),           // atan(z/x)
+        (0x7fc | 3 << 21, 0x3f800000), // sin(w)
+        (0x7fd, 0x3f490fda),           // atan(x)
+        (0x7fe, 0x3ebc5abf),           // exp(-x)
+    ] {
+        vu.p = 0xcccccccc;
+        vu.lower(0x80000800 | op, vu.flags).unwrap();
+        assert!(
+            (unpack(vu.p) - unpack(expected)).abs() < 0.000003,
+            "{op:x}: {:08x}",
+            vu.p
+        );
+    }
+}

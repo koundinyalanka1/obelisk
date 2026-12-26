@@ -195,7 +195,18 @@ impl Cpu {
                 2 => self.write(rt, sx(self.read_fcr(rd))),
                 4 => self.fpr[rd] = y,
                 6 => self.write_fcr(rd, y),
-                8 => self.branch((self.fcsr >> 23 & 1) as usize == rt & 1, rt & 2 != 0, w, pc),
+                8 => {
+                    let taken = (self.fcsr >> 23 & 1) as usize == rt & 1;
+                    let likely = rt & 2 != 0;
+                    // The EE branchdelay comparison distinguishes ordinary
+                    // BC1 from BC1L. Model a taken ordinary BC1 as replacing
+                    // a pending redirect, leaving its own sequential slot.
+                    // In straight-line code the PC already points there.
+                    if taken && !likely {
+                        self.pc = pc.wrapping_add(4);
+                    }
+                    self.branch(taken, likely, w, pc);
+                }
                 16 | 20 if !BURST => self.floating(w)?,
                 _ => return Err(10),
             },

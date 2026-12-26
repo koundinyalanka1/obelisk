@@ -45,6 +45,13 @@ order depends on scheduling. These ratios do not measure a speedup.
 The worker stays off by default. See the [probe instructions](README.md#ps2-debug-build)
 for the switches and counters.
 
+A cold boot of The Simpsons on `f476732` with the worker enabled reached
+30,838 reads at field 6,700. Both the state and the picture at that field
+and at 6,960 were byte-identical to the earlier cold run without the
+worker. From 6,960 the 40- and 180-field gameplay replays also agreed
+on video and PCM. The longer replay produced 144,144 stereo sample frames.
+These comparisons predate the arithmetic changes below.
+
 ### Disc identification and controls
 
 A cooked CHD can contain a CD volume even when its container carries the DVD
@@ -116,12 +123,42 @@ and VIF unpacking. After correcting the performance register selectors
 and allowing forward DMA to fill a VIF input FIFO during an interrupt
 stall, a fresh run on `6e88b4b` matched **72 of 78** (49 of 55 EE and
 23 of 23 IOP). It used the shared firmware startup state described in
-the runner instructions. Six programs still differ.
+the runner instructions. At that point the mismatches were the EE
+floating-point branch delay, multiply/divide and square-root programs,
+VU0 control transfers, the VU addition program and the EFU program.
 
-| Component | Tests that differ |
+### Arithmetic and control transfers
+
+A fresh comparison with the same firmware and startup method matched
+**75 of 78** programs (52 of 55 EE and 23 of 23 IOP). Three formerly
+failing outputs now match. The EE square-root comparison includes
+reciprocal roots of signed zero and extended exponents. The nested
+branch comparison distinguishes ordinary and likely COP1 branches.
+The VU addition example no longer loses a bit when subtracting a term
+outside the alignment window.
+
+| Still different | Evidence |
 |---|---|
-| EE floating point | `cpu/ee_fpu/branchdelay`, `muldiv`, `sqrt` |
-| VU | `cpu/vu0_macro/transfer`, `vu/games/triace`, `vu/lower/efu` |
+| `cpu/ee_fpu/muldiv` | The tested divisions agree. Some products and accumulations differ by a low bit |
+| `cpu/vu0_macro/transfer` | Reads of reserved registers 19 and 24 |
+| `vu/lower/efu` | 54 of 208 result lines differ, down from 113. The earlier run left 80 results at the sentinel value |
+
+The divider uses a guard bit on narrowing. For the tested reciprocal
+roots the closest model rounds the root and reciprocal separately, then
+multiplies with truncation. This is an inference from the output data.
+The branch rule outside the measured nested sequence and the exact
+rounding at the edge of the VU alignment window need additional hardware
+examples. The VU1 elementary functions now narrow intermediate sums,
+and use independent polynomials for sine, arctangent and exponential.
+Their coefficients and latencies remain unverified. The probe reports
+each approximate EFU operation once.
+
+With the arithmetic changes, the eight saved scenes each matched lockstep
+for 41 fields of picture and PCM, plus the state saved after 40 fields.
+This compares two execution paths using the same arithmetic. All eight
+40-field picture digests changed relative to the earlier divider. Two
+PCM digests changed, in The Simpsons and Vice City. The sample counts
+were unchanged. The historical reference hashes are a separate comparison.
 
 A comparison checks the emitted text. It does not prove interrupt timing or
 coverage of untested hardware. For the VIF1 range change, paired short

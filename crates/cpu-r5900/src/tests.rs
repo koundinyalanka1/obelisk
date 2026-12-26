@@ -1337,3 +1337,79 @@ fn macro_control_writes_preserve_current_flags_and_read_the_rng_mantissa() {
     assert_eq!(cpu.gpr[2], 0x7fffff);
     assert_eq!(vu.control(20), 0x3fffffff);
 }
+
+#[test]
+fn ee_divider_rounds_roots_and_quotients_without_changing_multiply() {
+    // Bit patterns from the public EE FPU hardware comparisons.
+    let mut cpu = Cpu::new(0);
+    for (op, x, y, expected) in [
+        (3, 0x3f800000, 0x3fffffff, 0x3f000001),
+        (4, 0, 0x3fffffff, 0x3fb504f3),
+        (4, 0, 0xffffffff, 0x5fb504f3),
+        (4, 0, 0xdeadbeef, 0x4f152108),
+        (22, 0x3f800000, 0x41c80000, 0x3e4ccccd),
+        (22, 0x3f800000, 0x7f800001, 0x1f800000),
+        (22, 0x7fffffff, 0x7fffffff, 0x5fb504f2),
+        (22, 0x40400000, 0x40400000, 0x3fddb3d7),
+        (2, 0x3f800001, 0x3f7ffffe, 0x3f7fffff),
+    ] {
+        cpu.fpr[1] = x;
+        cpu.fpr[2] = y;
+        cpu.floating(0x460208c0 | op).unwrap();
+        assert_eq!(cpu.fpr[3], expected, "op={op}, x={x:x}, y={y:x}");
+    }
+}
+
+#[test]
+fn ee_reciprocal_root_saturates_with_the_dividend_sign() {
+    for x in [0, 0x80000000, 0xbf800000, 0x3f800000u32] {
+        for y in [0, 0x80000000, 0x80000001u32] {
+            for op in [3, 22] {
+                let mut cpu = Cpu::new(0);
+                cpu.fpr[1] = x;
+                cpu.fpr[2] = y;
+                cpu.floating(0x460208c0 | op).unwrap();
+                let sign = if op == 3 { x ^ y } else { x };
+                assert_eq!(cpu.fpr[3], sign | 0x7fffffff);
+                let flags = if x << 1 == 0 { 0x20040 } else { 0x10020 };
+                assert_eq!(cpu.fcsr & 0x30060, flags);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_cop1_branches_replace_an_earlier_redirect_in_a_delay_slot() {
+    // Three distinct displacements. A taken ordinary COP1 branch uses
+    // its sequential instruction for the delay slot. Branch-likely
+    // instead keeps the first target as the second branch's slot.
+    for condition in [0, 1u32] {
+        for likely in [0, 2u32] {
+            let op = 0x45000000 | (condition | likely) << 16;
+            let mut bus = program(&[
+                op | 4,
+                op | 5,
+                op | 6,
+                0x2402000b,
+                0,
+                0x2402000c,
+                0,
+                0x2403000d,
+                0,
+                0x2403000e,
+            ]);
+            let mut cpu = Cpu::new(0);
+            cpu.fcsr = condition << 23;
+            for _ in 0..if likely == 0 { 5 } else { 4 } {
+                cpu.step(&mut bus);
+            }
+            if likely == 0 {
+                assert_eq!(cpu.gpr[2..4], [11, 14]);
+                assert_eq!(cpu.pc, 40);
+            } else {
+                assert_eq!(cpu.gpr[2..4], [12, 13]);
+                assert_eq!(cpu.pc, 32);
+            }
+        }
+    }
+}
