@@ -6,10 +6,13 @@ fn run(tool: &str, args: &[&str]) {
 }
 
 fn main() {
-    let ios = env::var("CARGO_CFG_TARGET_OS").unwrap() == "ios";
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let ios = target_os == "ios";
+    let macos_metal = target_os == "macos" && env::var_os("CARGO_FEATURE_REFERENCE").is_some();
+    let metal = ios || macos_metal;
     let vulkan = env::var_os("CARGO_FEATURE_VULKAN").is_some();
     println!("cargo:rerun-if-changed=shaders");
-    if ios || vulkan {
+    if metal || vulkan {
         for name in [
             "PYTHON",
             "VULKAN_SDK",
@@ -26,8 +29,11 @@ fn main() {
         shaders
             .arg("shaders/compile.py")
             .arg(env::var_os("OUT_DIR").unwrap());
-        if ios {
+        if metal {
             shaders.arg("--metal");
+            if macos_metal {
+                shaders.arg("--macos");
+            }
         }
         if vulkan {
             shaders.arg("--vulkan");
@@ -41,28 +47,34 @@ fn main() {
         assert!(status.success(), "shader compilation failed");
     }
     println!("cargo:rerun-if-changed=src/metal/scanout.m");
-    if !ios {
+    if !metal {
         return;
     }
-    // Linux CI type-checks the iOS Rust targets without an Apple SDK. The
+    // Linux CI type-checks the Apple Rust targets without an Apple SDK. The
     // native object is required at link time, which the Apple builds perform.
     if !env::var("HOST").unwrap().contains("apple-darwin") {
         return;
     }
     let target = env::var("TARGET").unwrap();
-    let sim = target.ends_with("-sim") || target.starts_with("x86_64");
     let arch = if target.starts_with("aarch64") {
         "arm64"
     } else {
         "x86_64"
     };
-    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
-    let minimum = env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "10.0".into());
-    let triple = format!(
-        "{arch}-apple-ios{minimum}{}",
-        if sim { "-simulator" } else { "" }
-    );
-    let sdk = if sim { "iphonesimulator" } else { "iphoneos" };
+    let (triple, sdk) = if ios {
+        let sim = target.ends_with("-sim") || target.starts_with("x86_64");
+        println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+        let minimum = env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| "10.0".into());
+        (
+            format!(
+                "{arch}-apple-ios{minimum}{}",
+                if sim { "-simulator" } else { "" }
+            ),
+            if sim { "iphonesimulator" } else { "iphoneos" },
+        )
+    } else {
+        (format!("{arch}-apple-macosx11.0"), "macosx")
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let obj = out.join("scanout.o");
     let lib = out.join("libobelisk_metal.a");

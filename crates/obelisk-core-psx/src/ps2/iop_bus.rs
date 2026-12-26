@@ -33,6 +33,9 @@ pub(super) struct Iop {
     dicr: [u32; 2],
     left: [u32; 13],
     sif_tag: [u32; 2],
+    // RAM words, with their previous contents, that the processor has
+    // changed ahead of the board.
+    pub(super) undo: Vec<(u32, u32)>,
 }
 state_fields!(
     Iop, ram, scratch, sif, cdvd, sio, spu, interrupts, control, timers, wide, dma, dpcr, dicr,
@@ -61,6 +64,7 @@ impl Iop {
             dicr: [0; 2],
             left: [0; 13],
             sif_tag: [0; 2],
+            undo: Vec::new(),
         })
     }
     pub fn reset(&mut self) {
@@ -98,17 +102,25 @@ impl Iop {
         }
         result
     }
-    /// The scheduler also checks the CPU and keeps SIF and MMIO stable.
-    pub(super) fn can_defer(&self, ticks: u32) -> bool {
-        ticks < self.clock_limit && self.dma_waiting() && !self.irq()
+    /// Cycles before a device can interrupt the processor or change its
+    /// RAM, provided that the EE does not write to either.
+    pub(super) fn quiet_ticks(&self) -> u32 {
+        if !self.dma_waiting() {
+            return 0;
+        }
+        let n = self.clock_limit.saturating_sub(1);
+        self.cdvd.ticks_to_read().map_or(n, |t| n.min(t))
     }
     // Only valid strictly inside clock_limit. In that interval channels
     // 4 and 7 are idle or writing to full AutoDMA buffers on either SPU2
     // core. SIF1 can wait for its next tag or payload, but an END tag
-    // with no remaining words can still signal completion.
-    fn dma_waiting(&self) -> bool {
-        (self.dma[3][2] | self.dma[9][2] | self.dma[11][2] | self.dma[12][2]) & 0x1000000 == 0
-            && (self.dma[10][2] & 0x1000000 == 0
+    // with no remaining words can still signal completion. The drive takes
+    // most of the time between two sectors to find the next one.
+    pub(super) fn dma_waiting(&self) -> bool {
+        let started = |ch: usize| self.dma[ch][2] & 0x1000000 != 0;
+        !(started(9) || started(11) || started(12))
+            && (!started(3) || self.left[3] != 0 && self.cdvd.empty())
+            && (!started(10)
                 || self.sif.to_iop.empty() && (self.left[10] != 0 || self.sif_tag[1] >> 31 == 0))
     }
     fn clock_deadline(&self) -> u32 {
@@ -630,8 +642,17 @@ impl Iop {
         }
     }
 }
-pub(super) struct IopBus<'a>(pub &'a mut Iop, pub &'a Rom);
-impl IopBus<'_> {
+/// With UNDO, every RAM word is logged before the processor may change it.
+pub(super) struct IopBus<'a, const UNDO: bool = false>(pub &'a mut Iop, pub &'a Rom);
+impl<const UNDO: bool> IopBus<'_, UNDO> {
+    fn log(&mut self, a: u32) {
+        if UNDO && a & 0x1fffffff < 0x800000 {
+            let at = a & 0x1ffffc;
+            let old = &self.0.ram.as_slice()[at as usize..][..4];
+            let old = u32::from_le_bytes(old.try_into().unwrap());
+            self.0.undo.push((at, old));
+        }
+    }
     fn bytes(&self, a: u32) -> Option<&[u8]> {
         let a = a & 0x1fffffff;
         match a {
@@ -642,7 +663,7 @@ impl IopBus<'_> {
         }
     }
 }
-impl PlainMemory for IopBus<'_> {
+impl<const UNDO: bool> PlainMemory for IopBus<'_, UNDO> {
     fn instruction(&self, pc: u32) -> Option<u32> {
         Some(u32::from_le_bytes(
             self.bytes(pc)?.get(..4)?.try_into().ok()?,
@@ -655,12 +676,13 @@ impl PlainMemory for IopBus<'_> {
         if !self.is_ram(a) {
             return None;
         }
+        self.log(a);
         (&mut self.0.ram.as_mut_slice()[a as usize & 0x1ffffc..][..4])
             .try_into()
             .ok()
     }
 }
-impl Bus for IopBus<'_> {
+impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
     fn fetch32(&mut self, a: u32) -> Result<u32, BusFault> {
         self.instruction(a).ok_or(BusFault::Unmapped)
     }
@@ -691,6 +713,7 @@ impl Bus for IopBus<'_> {
             });
             return Ok(());
         }
+        self.log(a);
         let dst = match a {
             0..=0x7fffff => &mut self.0.ram.as_mut_slice()[a as usize & 0x1fffff..],
             0x1f800000..=0x1f8003ff => &mut self.0.scratch[a as usize & 1023..],
@@ -776,9 +799,9 @@ fn bidirectional_sif_dma_and_master_interrupt_gate() {
     b.iop.io(0x1f801538, Some(0x41000300));
     b.iop.advance(16, false);
     assert_ne!(b.iop.dma[10][2] & 0x1000000, 0);
-    assert!(b.iop.can_defer(2));
+    assert!(b.iop.quiet_ticks() >= 2);
     b.service_dma(16);
-    assert!(!b.iop.can_defer(2));
+    assert!(b.iop.quiet_ticks() < 2);
     b.iop.advance(16, false);
     assert_eq!(&b.iop.ram.as_slice()[768..784], &payload.to_le_bytes());
     assert_eq!(b.iop.dma[10][2] & 0x1000000, 0);
@@ -966,7 +989,7 @@ fn drive_interrupts_latch_once_per_newly_raised_reason() {
         ..Medium::EMPTY
     })
     .unwrap();
-    let mut bus = IopBus(&mut iop, &rom);
+    let mut bus = IopBus::<false>(&mut iop, &rom);
     // NOP completes at once.
     bus.write(0x1f402004, Width::Byte, 0).unwrap();
     assert_ne!(bus.0.interrupts.status() & 4, 0);
@@ -999,7 +1022,7 @@ fn iop_bus_serves_word_key_reads_and_completes_1024_byte_toc_dma() {
     })
     .unwrap();
     {
-        let mut bus = IopBus(&mut iop, &rom);
+        let mut bus = IopBus::<false>(&mut iop, &rom);
         for p in [0, 0, 0, 75, 0, 0, 0] {
             bus.write(0x1f402005, Width::Byte, p).unwrap();
         }
@@ -1094,17 +1117,17 @@ fn both_auto_dma_writers_can_wait_only_until_the_sample_edge() {
         iop.store(base + 4, 4, 48 << 16 | 16);
         iop.store(base + 8, 4, 0x0100_0201);
         iop.advance(511, false);
-        assert!(!iop.can_defer(1));
+        assert!(iop.quiet_ticks() < 1);
         iop.advance(1, false);
         iop.advance(255 * 768 - 512, false);
-        assert!(iop.can_defer(767));
-        assert!(!iop.can_defer(768));
+        assert!(iop.quiet_ticks() >= 767);
+        assert!(iop.quiet_ticks() < 768);
         iop.advance(767, false);
         assert_eq!(iop.left[ch], 256);
-        assert!(!iop.can_defer(1));
+        assert!(iop.quiet_ticks() < 1);
         iop.advance(1, false);
         assert_eq!(iop.left[ch], 255);
-        assert!(!iop.can_defer(1));
+        assert!(iop.quiet_ticks() < 1);
     }
 }
 
@@ -1116,10 +1139,11 @@ fn a_forced_dma_interrupt_relatches_after_acknowledge() {
     iop.store(0x1f8010f4, 4, 0x8000);
     iop.advance(1, false);
     assert!(iop.irq());
-    assert!(!iop.can_defer(1));
+    // The line stays high until the processor acknowledges it.
+    assert!(iop.quiet_ticks() > 1);
     iop.store(0x1f801070, 4, !8);
     assert!(!iop.irq());
-    assert!(!iop.can_defer(1));
+    assert!(iop.quiet_ticks() < 1);
     iop.advance(1, false);
     assert!(iop.irq());
 }
@@ -1172,7 +1196,7 @@ fn private_audio_flushes_before_sound_dma_and_irq_programming() {
     assert_eq!(iop.audio_ticks, 0);
     assert_eq!(iop.spu.ticks_to_sample(), 765);
     iop.advance(1, false);
-    assert!(!iop.can_defer(764));
+    assert!(iop.quiet_ticks() < 764);
     iop.store(0x1f90019a, 2, 0);
     iop.advance(768, true);
     iop.store(0x1f8010c8, 4, 0x0100_0201);

@@ -1,32 +1,25 @@
-//! Ordered GIF work. Only the worker or the caller owns the rasterizer at
-//! any instant. GPU handles and frontend callbacks stay on the caller.
-use super::{Raster, Reference};
+//! GIF packets in order, for the rasterizer on a thread of its own. Only
+//! that thread or the caller owns the rasterizer at any instant.
+use super::{Quad, Raster, Reference};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
 
-pub(super) const IMAGE: u8 = 128;
-const WORDS: usize = 2048;
+/// Quadwords in a buffer.
+const QUADS: usize = 2048;
 // Texture uploads and a preceding draw can occupy many buffers at
-// once. Keep these bursts off the producer's critical path. Commands
-// are passed by value, so no reference to an unaligned field escapes.
+// once. Keep these bursts off the producer's critical path.
 const BUFFERS: usize = 64;
-#[derive(Clone, Copy)]
-#[repr(C, packed)]
-struct Command {
-    id: u8,
-    value: u64,
-}
-type Commands = Vec<Command>;
+type Quads = Vec<Quad>;
 
 // One buffer is always held by the producer. Every other buffer is
 // either free, waiting for the worker, or being executed outside the lock.
 #[derive(Default)]
 struct Queue {
-    free: Vec<Commands>,
-    draws: VecDeque<Commands>,
+    free: Vec<Quads>,
+    work: VecDeque<Quads>,
     raster: Option<Box<Raster>>,
     stopped: bool,
 }
@@ -43,24 +36,24 @@ impl Shared {
         loop {
             q = self
                 .work
-                .wait_while(q, |q| q.draws.is_empty() && !q.stopped)
+                .wait_while(q, |q| q.work.is_empty() && !q.stopped)
                 .unwrap();
             if q.stopped {
                 return;
             }
-            let mut commands = q.draws.pop_front().unwrap();
+            let mut quads = q.work.pop_front().unwrap();
             let mut raster = q.raster.take().unwrap();
             drop(q);
             #[cfg(feature = "ps2-metrics")]
             let start = std::time::Instant::now();
-            raster.execute(&mut commands);
+            raster.execute(&mut quads);
             #[cfg(feature = "ps2-metrics")]
             {
                 raster.activity.worker_ns += start.elapsed().as_nanos() as u64;
             }
             q = self.queue.lock().unwrap();
             q.raster = Some(raster);
-            q.free.push(commands);
+            q.free.push(quads);
             self.recycled.notify_one();
         }
     }
@@ -87,27 +80,13 @@ impl Shared {
 pub(super) struct Worker {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    pending: Commands,
+    pending: Quads,
 }
 
 impl Raster {
-    #[inline]
-    fn command(&mut self, id: u8, v: u64) {
-        if id == IMAGE {
-            #[cfg(feature = "ps2-metrics")]
-            {
-                self.activity.upload_words += 1;
-            }
-            self.upload(v);
-        } else {
-            self.reg(usize::from(id), v);
-        }
-    }
-    fn execute(&mut self, commands: &mut Commands) {
-        for &Command { id, value } in commands.iter() {
-            self.command(id, value);
-        }
-        commands.clear();
+    fn execute(&mut self, quads: &mut Quads) {
+        self.unpack(quads);
+        quads.clear();
     }
 }
 
@@ -115,11 +94,11 @@ impl Worker {
     fn new() -> Option<Self> {
         let mut queue = Queue::default();
         queue.free.try_reserve_exact(BUFFERS).ok()?;
-        queue.draws.try_reserve_exact(BUFFERS - 1).ok()?;
+        queue.work.try_reserve_exact(BUFFERS - 1).ok()?;
         for _ in 0..BUFFERS {
-            let mut commands = Commands::new();
-            commands.try_reserve_exact(WORDS).ok()?;
-            queue.free.push(commands);
+            let mut quads = Quads::new();
+            quads.try_reserve_exact(QUADS).ok()?;
+            queue.free.push(quads);
         }
         let pending = queue.free.pop()?;
         let shared = Arc::new(Shared {
@@ -165,33 +144,50 @@ impl Reference {
     }
 
     #[inline]
-    pub(super) fn submit(&mut self, id: u8, value: u64) {
-        if let Some(worker) = &mut self.worker {
-            worker.pending.push(Command { id, value });
-            if worker.pending.len() == WORDS {
-                // Wait for a recycled buffer only when the worker falls behind.
-                #[cfg(feature = "ps2-metrics")]
-                let start = std::time::Instant::now();
-                let mut q = worker.shared.wait_for_buffers(1);
-                #[cfg(feature = "ps2-metrics")]
-                {
-                    self.wait_ns[0] += start.elapsed().as_nanos() as u64;
-                }
-                if self.raster.is_some() {
-                    debug_assert!(q.raster.is_none());
-                    q.raster = self.raster.take();
-                }
-                let next = q.free.pop().unwrap();
-                q.draws
-                    .push_back(std::mem::replace(&mut worker.pending, next));
-                worker.shared.work.notify_one();
+    pub(super) fn submit(&mut self, mut quads: &[Quad]) {
+        loop {
+            let pending = &mut self.worker.as_mut().unwrap().pending;
+            let room = QUADS - pending.len();
+            let (part, rest) = quads.split_at(room.min(quads.len()));
+            // Many come alone, and need no call to copy them.
+            if let [quad] = part {
+                pending.push(*quad);
+            } else {
+                pending.extend_from_slice(part);
             }
-        } else {
-            self.raster.as_mut().unwrap().command(id, value);
+            if part.len() < room {
+                return;
+            }
+            self.hand_over();
+            quads = rest;
         }
     }
 
-    pub(super) fn finish(&mut self) {
+    /// Queue the full buffer. Wait for another one only when the worker has
+    /// fallen behind.
+    #[cold]
+    #[inline(never)]
+    fn hand_over(&mut self) {
+        let worker = self.worker.as_mut().unwrap();
+        #[cfg(feature = "ps2-metrics")]
+        let start = std::time::Instant::now();
+        let mut q = worker.shared.wait_for_buffers(1);
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.wait_ns[0] += start.elapsed().as_nanos() as u64;
+        }
+        if self.raster.is_some() {
+            debug_assert!(q.raster.is_none());
+            q.raster = self.raster.take();
+        }
+        let next = q.free.pop().unwrap();
+        q.work
+            .push_back(std::mem::replace(&mut worker.pending, next));
+        worker.shared.work.notify_one();
+    }
+
+    /// Take the rasterizer back once it has caught up.
+    pub fn finish(&mut self) {
         if let Some(worker) = &mut self.worker {
             if self.raster.is_none() {
                 #[cfg(feature = "ps2-metrics")]
@@ -212,5 +208,20 @@ impl Reference {
                 self.raster.as_mut().unwrap().activity.tail_ns += start.elapsed().as_nanos() as u64;
             }
         }
+    }
+
+    pub(super) fn settled(&mut self) -> &mut Raster {
+        self.finish();
+        self.finished()
+    }
+
+    /// The rasterizer after [`Self::finish`]. Whoever has locked the device
+    /// cannot wait here, because the worker may be waiting for the device.
+    pub(super) fn finished(&mut self) -> &mut Raster {
+        let idle = self.worker.as_ref().is_none_or(|w| w.pending.is_empty());
+        self.raster
+            .as_mut()
+            .filter(|_| idle)
+            .expect("finish the GS before you lock its device")
     }
 }

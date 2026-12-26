@@ -1,4 +1,4 @@
-use super::{Board, DiscRequest, DmaStream, EE_HZ, Halt, Machine, iop_bus::IopBus};
+use super::{Board, DiscRequest, EE_HZ, Halt, Machine};
 use cpu_r5900::Step;
 
 /// EE cycles before a newly raised INTC or DMAC request reaches the core.
@@ -58,7 +58,7 @@ impl Machine {
         let mut wait = cpu_r5900::WaitLoop::default();
         b.dma_writes = 0;
         // Plain EE execution cannot observe a timer between edges.
-        // Accumulate short DMA grants until the first observable tick.
+        // Accumulate the grants until the first observable tick.
         let mut timer_ticks = 0;
         let mut timer_limit = b.timer_deadline();
         // The line deadline is invariant across short grants. Keep the
@@ -67,11 +67,12 @@ impl Machine {
         let mut beam_rate = rate(b.regs.pal);
         let mut hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
         while *left > 0 {
+            b.horizon = (*left).min(u64::from(u32::MAX)) as u32;
+            let until = (*left).min(hblank_in).min(u64::from(u32::MAX >> 4)) as u32;
             let mut budget = b.grant_deadline(
-                ((*left).min(hblank_in).min(1024) as u32).min(timer_limit),
+                until.min(1024).min(timer_limit),
                 self.credit,
-                bps.is_empty().then_some(&self.iop_cpu),
-                wait.active(),
+                if bps.is_empty() { until } else { 0 },
             );
             #[cfg(feature = "ps2-debug")]
             let watch_pc = self.cpu.pc;
@@ -81,29 +82,27 @@ impl Machine {
             }
             // Lines fall at once but rise IRQ_LATENCY cycles after the
             // request, so an acknowledged request never reaches the core.
-            let request = u32::from(b.regs.stat & b.regs.mask != 0) | u32::from(b.dmac.irq()) << 1;
-            let seen = self.cpu.cop0.regs[13] >> 10 & 3;
-            let line = if request & !seen == 0 || b.regs.irq_wait >= IRQ_LATENCY {
-                b.regs.irq_wait = 0;
-                request
-            } else {
-                budget = budget.min(IRQ_LATENCY - b.regs.irq_wait);
-                request & seen
-            };
-            self.cpu.irq(line & 1 != 0, line & 2 != 0);
-            #[cfg(feature = "ps2-metrics")]
-            {
-                b.metrics.grants[match budget {
-                    0..=2 => 0,
-                    3..=8 => 1,
-                    9..=32 => 2,
-                    _ => 3,
-                }] += 1;
+            let request = b.requests();
+            let mut late = request & !(self.cpu.cop0.regs[13] >> 10);
+            for (n, wait) in b.regs.irq_wait.iter_mut().enumerate() {
+                if late >> n & 1 == 0 {
+                    *wait = 0;
+                } else if u32::from(*wait) >= IRQ_LATENCY {
+                    *wait = 0;
+                    late ^= 1 << n;
+                } else {
+                    budget = budget.min(IRQ_LATENCY - u32::from(*wait));
+                }
             }
-            let mut spent = budget;
+            let line = request & !late;
+            self.cpu.irq(line & 1 != 0, line & 2 != 0);
+            // A line without a request may start its delay in this grant.
+            b.lines = !request & 3;
+            let mut spent;
             if b.dmac.spr_burst() {
                 // Fetches use the bus in this cacheless interpreter.
-                self.cpu.cop0.tick(budget);
+                spent = b.hold(budget);
+                self.cpu.cop0.tick(spent);
             } else if self.halt.is_none() && !b.regs.exit {
                 if b.rom.is_none() && b.dispatch(&mut self.cpu, &mut self.interrupted) {
                     spent = 1;
@@ -114,8 +113,8 @@ impl Machine {
                         wait.sync(&mut self.cpu);
                         wait.invalidate_pages(std::mem::take(&mut b.dma_writes));
                     }
-                    spent = if b.rom.is_some() {
-                        let n = wait.advance(&mut self.cpu, b, budget);
+                    spent = if b.rom.is_some() && !b.lockstep() {
+                        let n = wait.advance(&mut self.cpu, b, budget, true);
                         #[cfg(feature = "ps2-debug")]
                         if !watches.is_empty() || trace_iop_irq || self.profile.is_some() {
                             wait.sync(&mut self.cpu);
@@ -132,16 +131,12 @@ impl Machine {
                     }
                     if spent == 0 {
                         // A changed poll or CP0 interrupt invalidates the wait.
-                        // Do not extend ordinary execution using its horizon.
-                        if b.wait_bus != 0 {
-                            budget = budget.min(b.wait_bus);
-                        } else if b.local_vu > 128 {
-                            budget = budget.min(16);
-                        }
+                        budget = b.burst_window(budget, b.lines & self.cpu.cop0.enabled_lines());
                         #[cfg(feature = "ps2-debug")]
                         {
                             spent = if let Some(p) = &mut self.profile {
-                                self.cpu.run_observed(b, budget, |a, w| p.visit(a, w))
+                                let visit = |a, w| p.visit(a, w);
+                                self.cpu.run_observed(b, budget, visit)
                             } else {
                                 self.cpu.run_plain_until_scalar(b, budget)
                             };
@@ -149,6 +144,10 @@ impl Machine {
                         #[cfg(not(feature = "ps2-debug"))]
                         {
                             spent = self.cpu.run_plain_until_scalar(b, budget);
+                        }
+                        b.used_window(budget, spent);
+                        if b.polled.take() {
+                            wait.expect(self.cpu.pc);
                         }
                     }
                     self.skipped = self.skipped.wrapping_add(spent as u64);
@@ -168,9 +167,13 @@ impl Machine {
                         timer_limit = 1;
                         let pc = self.cpu.pc;
                         let regs_before = [3usize, 4, 5, 6].map(|r| self.cpu.gpr[r] as u32);
-                        if !Board::return_from_handler(&mut self.cpu, &mut self.interrupted)
-                            && let Step::Exception(code) = self.cpu.step(b)
-                        {
+                        let step =
+                            if Board::return_from_handler(&mut self.cpu, &mut self.interrupted) {
+                                Step::Retired
+                            } else {
+                                self.cpu.step(b)
+                            };
+                        if let Step::Exception(code) = step {
                             #[cfg(feature = "ps2-metrics")]
                             {
                                 b.metrics.exceptions += 1;
@@ -202,18 +205,28 @@ impl Machine {
                                 self.halt = Some(Halt::Exception { pc, code });
                             }
                         }
-                        spent += 1;
+                        spent = 1;
                     }
+                } else {
+                    spent = b.hold(budget);
                 }
+            } else {
+                spent = b.hold(budget);
             }
-            if line != request {
-                b.regs.irq_wait += spent;
+            #[cfg(feature = "ps2-metrics")]
+            {
+                b.metrics.grants[match budget.min(spent.max(1)) {
+                    0..=2 => 0,
+                    3..=8 => 1,
+                    9..=32 => 2,
+                    _ => 3,
+                }] += 1;
             }
             *left -= spent as u64;
             #[cfg(feature = "ps2-debug")]
             if let Some(p) = &mut self.profile {
                 p.record(b, budget, spent);
-                if b.vu1.running {
+                if b.vu1_running() {
                     p.sample_vu(b);
                 }
             }
@@ -229,6 +242,16 @@ impl Machine {
                 beam_rate = rate(b.regs.pal);
                 hblank_in = (EE_HZ * 1001 - self.beam).div_ceil(beam_rate);
             }
+            // A device request can predate the end of the grant, unlike the
+            // timer events which define it.
+            b.advance_devices(spent, hblank, self.credit & 1);
+            for (n, wait) in b.regs.irq_wait.iter_mut().enumerate() {
+                if late >> n & 1 != 0 {
+                    *wait += spent as u16;
+                } else if let Some(at) = b.raised[n] {
+                    *wait = (spent - at).min(IRQ_LATENCY) as u16;
+                }
+            }
             timer_ticks += spent;
             timer_limit -= spent;
             if timer_limit == 0 || hblank {
@@ -236,7 +259,6 @@ impl Machine {
                 timer_ticks = 0;
                 timer_limit = b.timer_deadline();
             }
-            b.advance_devices(spent, hblank, self.credit & 1);
             #[cfg(feature = "ps2-debug")]
             for (a, previous) in &mut watches {
                 let data = &b.ram.as_slice()[*a..*a + 16];
@@ -253,111 +275,22 @@ impl Machine {
             self.credit += spent;
             let ticks = self.credit / 8;
             self.credit %= 8;
-            if b.iop.sif.reset {
-                b.iop.sif.reset = false;
-                self.iop_cpu = cpu_r3000a::Cpu::power_on_iop();
+            #[cfg(feature = "ps2-debug")]
+            let previous = b.iop.interrupts.status();
+            #[cfg(feature = "ps2-metrics")]
+            if !hblank && ticks < b.iop.clock_limit {
+                b.metrics.deferred += u64::from(ticks);
             }
-            if ticks != 0 || hblank {
-                #[cfg(feature = "ps2-debug")]
-                let previous = b.iop.interrupts.status();
-                if let Some(rom) = &b.rom {
-                    let mut bus = IopBus(&mut b.iop, rom);
-                    let mut left = ticks;
-                    while left != 0 {
-                        self.iop_cpu.set_external_irq(bus.0.irq());
-                        if !bps.is_empty() {
-                            let pc = self.iop_cpu.pc();
-                            if bps.contains(&pc) {
-                                let r = |i| self.iop_cpu.reg(i);
-                                eprintln!(
-                                    "IOPBP {pc:#x} v0={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} ra={:#x} s0={:#x} s1={:#x}",
-                                    r(2),
-                                    r(4),
-                                    r(5),
-                                    r(6),
-                                    r(7),
-                                    r(31),
-                                    r(16),
-                                    r(17)
-                                );
-                            }
-                            self.iop_cpu.step(&mut bus);
-                            left -= 1;
-                            continue;
-                        }
-                        #[cfg(feature = "ps2-metrics")]
-                        {
-                            b.metrics.iop_bursts += 1;
-                        }
-                        left -= self.iop_cpu.run_iop(&mut bus, left);
-                        if left > 0 {
-                            if cfg!(feature = "ps2-debug") {
-                                super::iop_bus::DEBUG_IOP_PC
-                                    .store(self.iop_cpu.pc(), std::sync::atomic::Ordering::Relaxed);
-                            }
-                            self.iop_cpu.step(&mut bus);
-                            // ps2-debug: the IOP caller of each traced CDVD command.
-                            if cfg!(feature = "ps2-debug")
-                                && super::iop_bus::DEBUG_NCMD
-                                    .swap(false, std::sync::atomic::Ordering::Relaxed)
-                            {
-                                let r = |i| self.iop_cpu.reg(i);
-                                eprintln!(
-                                    "NCMD at IOP pc={:#x} ra={:#x} sp={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x} v0={:#x} v1={:#x} s0={:#x} s1={:#x} s2={:#x} s3={:#x} s4={:#x} s5={:#x} s6={:#x} s7={:#x} t0={:#x} t1={:#x}",
-                                    super::iop_bus::DEBUG_IOP_PC
-                                        .load(std::sync::atomic::Ordering::Relaxed),
-                                    r(31),
-                                    r(29),
-                                    r(4),
-                                    r(5),
-                                    r(6),
-                                    r(7),
-                                    r(2),
-                                    r(3),
-                                    r(16),
-                                    r(17),
-                                    r(18),
-                                    r(19),
-                                    r(20),
-                                    r(21),
-                                    r(22),
-                                    r(23),
-                                    r(8),
-                                    r(9)
-                                );
-                                let sp = r(29) as usize & 0x1fffff;
-                                let ram = bus.0.ram.as_slice();
-                                let words: Vec<String> = (0..160)
-                                    .map(|i| {
-                                        let a = (sp + 4 * i) & 0x1ffffc;
-                                        format!(
-                                            "{:x}:{:x}",
-                                            a,
-                                            u32::from_le_bytes(ram[a..a + 4].try_into().unwrap())
-                                        )
-                                    })
-                                    .collect();
-                                eprintln!("NCMD stack {}", words.join(" "));
-                            }
-                            left -= 1
-                        }
-                    }
-                }
-                #[cfg(feature = "ps2-metrics")]
-                if !hblank && ticks < b.iop.clock_limit {
-                    b.metrics.deferred += u64::from(ticks);
-                }
-                b.iop.advance(ticks, hblank);
-                #[cfg(feature = "ps2-debug")]
-                if trace_iop_irq && previous != b.iop.interrupts.status() {
-                    eprintln!(
-                        "IOP IRQ t={} pc={:#010x} status={previous:#010x}->{:#010x} grant={ticks} ee={:#010x}",
-                        self.ticks / 8,
-                        self.iop_cpu.pc(),
-                        b.iop.interrupts.status(),
-                        self.cpu.pc,
-                    );
-                }
+            let request = b.clock_iop(ticks, hblank, &bps);
+            #[cfg(feature = "ps2-debug")]
+            if trace_iop_irq && previous != b.iop.interrupts.status() {
+                eprintln!(
+                    "IOP IRQ t={} pc={:#010x} status={previous:#010x}->{:#010x} grant={ticks} ee={:#010x}",
+                    self.ticks / 8,
+                    b.iop_cpu.pc(),
+                    b.iop.interrupts.status(),
+                    self.cpu.pc,
+                );
             }
             if b.regs.blank_ticks != 0 {
                 b.regs.blank_ticks -= spent;
@@ -365,13 +298,12 @@ impl Machine {
                     b.end_blank();
                 }
             }
-            if ticks != 0
-                && let Some(request) = b.iop.drive(|cd| cd.advance(ticks))
-            {
+            if let Some(request) = request {
                 if timer_ticks != 0 {
                     b.advance_timers(timer_ticks, false);
                 }
                 wait.sync(&mut self.cpu);
+                b.sync_iop();
                 b.iop.sync_clocks();
                 return Some(request);
             }
@@ -380,6 +312,7 @@ impl Machine {
             b.advance_timers(timer_ticks, false);
         }
         wait.sync(&mut self.cpu);
+        b.sync_iop();
         b.iop.sync_clocks();
         b.gs.csr ^= 1 << 13;
         b.gs.csr |= 8;
@@ -390,235 +323,12 @@ impl Machine {
     }
 }
 impl Board {
-    pub(super) fn gs_irq(&self) -> bool {
-        self.gs.csr & !(self.gs.imr >> 8) & 31 != 0
-    }
-    // INT_GS latches the falling edge of the active-low output. The EE
-    // may acknowledge INTC_STAT while FINISH is still set in the GS.
-    pub(super) fn sample_gs_irq(&mut self) {
-        let asserted = self.gs_irq();
-        if asserted && !self.regs.gs_asserted {
-            self.regs.stat |= 1;
-        }
-        self.regs.gs_asserted = asserted;
-    }
     fn end_blank(&mut self) {
         self.iop.sync_clocks();
         self.iop
             .interrupts
             .latch(1 << 11 | self.iop.timers.vblank(false) as u32);
         self.regs.stat |= 1 << 3;
-    }
-    // Only a verified read-only period can cross an IOP tick.
-    // A scalar operation, timer/SIF edge or reset cancels the extension.
-    fn local_window(&mut self, limit: u32, credit: u32, iop: Option<&cpu_r3000a::Cpu>) -> u32 {
-        let narrow = 8 - credit;
-        let wide = limit.min(
-            self.iop
-                .clock_limit
-                .saturating_mul(8)
-                .saturating_sub(credit + 1),
-        );
-        if wide > narrow
-            && !self.iop.sif.reset
-            && self.iop.can_defer((wide + credit) / 8)
-            && let (Some(cpu), Some(rom)) = (iop, &self.rom)
-            && {
-                let bus = IopBus(&mut self.iop, rom);
-                cpu.idle_jump(&bus) || cpu.iop_wait_period(&bus).is_some()
-            }
-        {
-            wide
-        } else {
-            narrow.min(limit)
-        }
-    }
-
-    // During a PATH3 transfer, the FIFO can keep its occupancy
-    // through consecutive bus grants. A pending XGKICK cannot take
-    // PATH1 here. Stop before a running VU can end or issue another kick.
-    fn path3_grant(
-        &mut self,
-        bus: u32,
-        mut limit: u32,
-        credit: u32,
-        iop: Option<&cpu_r3000a::Cpu>,
-    ) -> u32 {
-        if limit <= bus
-            || self.gif.path3_words(4) != 4
-            || self.vu0.running
-            || self.ipu.irq
-            || self.iop.sif.reset
-        {
-            return bus;
-        }
-        let Some((src, count)) = self.dmac.path3_source(&self.iop.sif, self.vif_blocked(1)) else {
-            return bus;
-        };
-        if !self.vu1.running && self.kick.is_none() {
-            let words = self.gif.path3_words(count.min(256));
-            limit = self.local_window(limit.min(2 * words - (credit & 1)), credit, iop);
-        } else {
-            limit = limit.min(8 - credit);
-        }
-        if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
-            limit = self.vu1.local_cycles(&self.vu1_cache, limit);
-        }
-        if limit > bus {
-            self.stream = Some(DmaStream::Path3(src));
-            self.stream_bytes = 16 * ((limit + (credit & 1)) / 2).max(4);
-        }
-        bus.max(limit)
-    }
-
-    #[cfg(test)]
-    fn device_deadline(&mut self, limit: u32, credit: u32, cpu: Option<&cpu_r3000a::Cpu>) -> u32 {
-        self.grant_deadline(limit, credit, cpu, false)
-    }
-
-    /// Upper bound on the next observable event in EE ticks. The IOP
-    /// fractional clock also contains the half-rate DMA bus phase.
-    fn grant_deadline(
-        &mut self,
-        mut limit: u32,
-        credit: u32,
-        iop_cpu: Option<&cpu_r3000a::Cpu>,
-        ee_wait: bool,
-    ) -> u32 {
-        self.stream = None;
-        self.local_vu = 0;
-        self.wait_bus = 0;
-        self.issued_vu = 0;
-        // A left/right transfer used to end the current grant. Preserve
-        // the IOP CPU/DMA ordering when grouping it with local EE work.
-        self.iop_window = 8 - credit;
-        if self.regs.blank_ticks != 0 {
-            limit = limit.min(self.regs.blank_ticks);
-        }
-        let bus = 2 - (credit & 1);
-        if self.gif.can_drain() {
-            limit = limit.min(self.path3_grant(bus, limit, credit, iop_cpu));
-        } else if self.dmac.spr_burst()
-            && !self.vu0.running
-            && !self.vu1.running
-            && self.kick.is_none()
-            && !self.ipu.irq
-        {
-            // No EE instruction can observe an intermediate write. Preserve
-            // the DMA bus phase, including after a one-tick timer cut.
-            let words = self.dmac.spr_words();
-            let span = if words > 1 {
-                self.local_window(limit.min(2 * words - (credit & 1)), credit, iop_cpu)
-            } else {
-                bus
-            };
-            limit = limit.min(span.max(bus));
-        } else if self.dmac.active(&self.iop.sif, &self.ipu) {
-            // Combine VIF1 grants only while no other device can
-            // release a wait or observe intermediate results.
-            let until_iop = (8 - credit).min(limit);
-            let vif_alone = limit > bus
-                && !self.vu0.running
-                && !self.ipu.irq
-                && !self.iop.sif.reset
-                && self.dmac.only_vif1(&self.iop.sif, &self.gif);
-            // A packet with stable ownership can keep VIF1 blocked.
-            // A running VU must also stay local for the whole grant.
-            let streaming = vif_alone
-                && self.kick.is_some()
-                && until_iop > bus
-                && self.gif.path1_local(until_iop);
-            let grant = if streaming && self.vif_blocked(1) {
-                if self.vu1.running {
-                    self.vu1.local_cycles(&self.vu1_cache, until_iop)
-                } else {
-                    until_iop
-                }
-            } else if vif_alone
-                && self.kick.is_none()
-                && self.vu1.running
-                && self.vif[1].waiting(true, &self.gif)
-            {
-                // Bound lookahead by the actual IOP and timer horizon.
-                let ceiling = if ee_wait { limit } else { limit.min(128) };
-                let window = self.local_window(ceiling, credit, iop_cpu);
-                if ee_wait {
-                    self.wait_bus = bus;
-                    window.max(until_iop)
-                } else {
-                    self.local_vu = self
-                        .vu1
-                        .local_cycles(&self.vu1_cache, window.max(until_iop));
-                    self.local_vu
-                }
-            } else if vif_alone
-                && (self.kick.is_none() || streaming)
-                && (!self.vu1.running || self.kick.is_none())
-                && until_iop > bus
-                && let Some((src, count)) = self.dmac.vif_source(limit.div_ceil(2).clamp(4, 256))
-            {
-                // Stay inside one packet. PATH1 overlap requires the original
-                // interleaving, even when the IOP is idle.
-                let grants = self.vif_grants(src, count);
-                if grants >= 2 {
-                    let span = limit.min(grants * 2 - (credit & 1));
-                    let window = if self.kick.is_none() {
-                        self.local_window(span, credit, iop_cpu)
-                    } else {
-                        until_iop.min(span)
-                    };
-                    let window = if self.vu1.running {
-                        let words = (window + (credit & 1)) / 2;
-                        self.vif[1].unpack_range(words).map_or(0, |(start, len)| {
-                            self.vu1.unpack_cycles(&self.vu1_cache, window, start, len)
-                        })
-                    } else {
-                        window
-                    };
-                    if window > bus {
-                        self.stream = Some(DmaStream::Vif1(src));
-                        self.stream_bytes = 16 * ((window + (credit & 1)) / 2).max(4);
-                    }
-                    window
-                } else {
-                    bus
-                }
-            } else {
-                bus
-            };
-            limit = limit.min(bus.max(grant));
-        } else if ee_wait
-            && self.vu1.running
-            && !self.vu0.running
-            && self.kick.is_none()
-            && !self.ipu.irq
-            && limit > 16
-        {
-            let horizon = self.local_window(limit, credit, iop_cpu);
-            if horizon > 16 {
-                self.local_vu = self.vu1.local_cycles(&self.vu1_cache, horizon);
-            }
-        }
-        if self.vu0.running || self.vu1.running || self.kick.is_some() {
-            // Only a verified local wait can exceed the normal VU slice.
-            if self.wait_bus == 0 {
-                limit = limit.min(self.local_vu.max(16));
-            }
-        }
-        if let Some(n) = self.iop.cdvd.ticks_to_read() {
-            limit = limit.min(n.saturating_mul(8).saturating_sub(credit).max(1));
-        }
-        // Group only consecutive local operations before the next IOP
-        // tick. Extending arbitrary code across that edge can shift the
-        // IOP interrupt phase even if a J/NOP loop was idle at entry.
-        self.group_local = limit > self.iop_window
-            && self.stream.is_none()
-            && !self.vu0.running
-            && !self.vu1.running
-            && self.kick.is_none()
-            && !self.iop.sif.reset
-            && !self.dmac.spr_burst();
-        limit
     }
 
     fn timer_deadline(&self) -> u32 {
@@ -643,9 +353,11 @@ impl Board {
         limit
     }
     // Direct board tests step all devices together.
+    // The EE window of a grant, with no interrupt input enabled.
     #[cfg(test)]
     fn deadline(&mut self, limit: u32, credit: u32) -> u32 {
-        self.device_deadline(limit.min(self.timer_deadline()), credit, None)
+        let limit = self.grant_deadline(limit.min(self.timer_deadline()), credit, 0);
+        self.burst_window(limit, 0)
     }
     #[cfg(test)]
     fn advance(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
@@ -683,166 +395,6 @@ impl Board {
                 t[1] |= 2048
             }
             t[0] = value & 65535;
-        }
-    }
-    #[inline]
-    fn advance_path1(&mut self) {
-        if let Some(pos) = self.kick
-            && self.gif.ready(1)
-        {
-            self.kick = if self.gif.push(&mut self.gs, 1, self.vu1.quad(pos)) {
-                None
-            } else {
-                Some(pos.wrapping_add(1))
-            }
-        }
-    }
-    fn advance_devices(&mut self, ticks: u32, hblank: bool, dma_phase: u32) {
-        if hblank {
-            self.gs.csr |= 4
-        }
-        if self.issued_vu != 0 {
-            // wait_grant issued exactly this prefix. Every DMA channel
-            // remained blocked and PATH1 was idle for its duration.
-            debug_assert_eq!(ticks, self.issued_vu);
-            self.issued_vu = 0;
-            #[cfg(feature = "ps2-metrics")]
-            {
-                self.metrics.wait_vu_cycles += u64::from(ticks);
-                self.metrics.vu[1] += u64::from(ticks);
-            }
-            self.sample_gs_irq();
-            return;
-        }
-        // A single scalar instruction can reprogram VIF, DMA or VU memory.
-        // Only a multi-cycle plain burst preserves the verified grant.
-        if ticks > 1 && self.kick.is_some() && matches!(self.stream, Some(DmaStream::Vif1(_))) {
-            self.stream = None;
-            // VIF writes can overlap the following GIF source. Consume
-            // one PATH1 quadword each EE cycle, then the half-rate DMA.
-            for i in 0..ticks {
-                self.advance_path1();
-                if (i + dma_phase) & 1 != 0 {
-                    self.stream_vif(1);
-                }
-            }
-            self.sample_gs_irq();
-            return;
-        }
-        let mut left = ticks;
-        while left != 0 {
-            if !self.vu0.running && !self.vu1.running && self.kick.is_none() {
-                break;
-            }
-            if left > 1 && self.vu0.running && !self.vu1.running && self.kick.is_none() {
-                let (used, event) = self.vu0.run_cached(&mut self.vu0_cache, left);
-                #[cfg(feature = "ps2-metrics")]
-                {
-                    self.metrics.vu[0] += u64::from(used);
-                }
-                if event.is_err() {
-                    self.vu0.running = false;
-                    self.regs.stat |= 1 << 6;
-                }
-                left -= used;
-                continue;
-            }
-            #[cfg(feature = "ps2-metrics")]
-            {
-                self.metrics.vu[0] += u64::from(self.vu0.running);
-                self.metrics.stalls +=
-                    u64::from(self.vu1.running && self.kick.is_some() && self.vu1.next_is_kick());
-            }
-            if self.vu0.running && self.vu0.step_cached(&mut self.vu0_cache).is_err() {
-                self.vu0.running = false;
-                self.regs.stat |= 1 << 6
-            }
-            self.advance_path1();
-            if self.vu1.running && (self.kick.is_none() || !self.vu1.next_is_kick()) {
-                // PATH1 has consumed this cycle's word. Once idle, it
-                // cannot observe another vector write until the next kick.
-                if left > 1 && self.kick.is_none() && !self.vu0.running {
-                    let (used, event) = self.vu1.run_cached(&mut self.vu1_cache, left);
-                    #[cfg(feature = "ps2-metrics")]
-                    {
-                        self.metrics.vu[1] += u64::from(used);
-                    }
-                    self.finish_vu1_step(event);
-                    if used == left
-                        && ticks <= self.local_vu
-                        && self.vu1.running
-                        && event == Ok(None)
-                    {
-                        self.sample_gs_irq();
-                        return;
-                    }
-                    left -= used;
-                    continue;
-                }
-                #[cfg(feature = "ps2-metrics")]
-                {
-                    self.metrics.vu[1] += 1;
-                }
-                let event = self.vu1.step_cached(&mut self.vu1_cache);
-                self.finish_vu1_step(event);
-            }
-            left -= 1;
-        }
-        let dma_ticks = (ticks + dma_phase) & !1;
-        match self.stream.take() {
-            Some(DmaStream::Path3(_)) if dma_ticks >= 4 => self.stream_path3(dma_ticks / 2),
-            Some(DmaStream::Vif1(_)) if dma_ticks >= 4 => {
-                #[cfg(feature = "ps2-metrics")]
-                if self.vu1.running {
-                    self.metrics.concurrent_unpack += u64::from(dma_ticks / 2);
-                }
-                self.stream_vif(dma_ticks / 2);
-            }
-            _ if dma_ticks != 0 => {
-                self.gif.drain_one(&mut self.gs);
-                self.service_dma(dma_ticks);
-            }
-            _ => (),
-        }
-        self.sample_gs_irq();
-        if std::mem::take(&mut self.ipu.irq) {
-            self.regs.stat |= 1 << 8;
-        }
-    }
-    fn finish_vu1_step(&mut self, result: Result<Option<u16>, u8>) {
-        match result {
-            Ok(Some(addr)) => {
-                #[cfg(feature = "ps2-debug")]
-                if super::debug_env("OBELISK_PS2_XGKICK") {
-                    let v = &self.vu1;
-                    let tag = v.quad(addr);
-                    let regs = ((tag >> 60 & 15) as u16).wrapping_sub(1) % 16 + 1;
-                    let loops = tag as u16 & 32767;
-                    let words = match tag >> 58 & 3 {
-                        0 => loops.saturating_mul(regs),
-                        1 => loops.saturating_mul(regs).div_ceil(2),
-                        _ => loops,
-                    };
-                    eprintln!(
-                        "XGKICK next={:03x} addr={addr:04x} tag={tag:032x} vi={:04x?}",
-                        v.pc, v.vi
-                    );
-                    for i in 1..=words.min(1023) {
-                        eprintln!("PATH1 {i:03x} {:032x}", v.quad(addr.wrapping_add(i)));
-                    }
-                }
-                self.kick = Some(addr);
-            }
-            Ok(None) => (),
-            Err(_) => {
-                if super::debug_env("OBELISK_PS2_VU") {
-                    let pc = self.vu1.pc.wrapping_sub(1) as usize & 2047;
-                    let pair = &self.vu1.code[pc * 8..pc * 8 + 8];
-                    eprintln!("VU1 error at {pc:#x} pair={pair:02x?}");
-                }
-                self.vu1.running = false;
-                self.regs.stat |= 1 << 7
-            }
         }
     }
 }
@@ -889,7 +441,7 @@ fn masked_vu_max_copies_packed_gif_registers_through_path1() {
         0x8000033c,
         0x2ff,
     ];
-    for (dst, word) in b.vu1.code.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+    for (dst, word) in b.vu1.code_mut().as_chunks_mut::<4>().0.iter_mut().zip(code) {
         dst.copy_from_slice(&word.to_le_bytes());
     }
     b.vu1.start(0);
@@ -919,7 +471,7 @@ fn vu1_runs_during_path1_but_cannot_replace_a_pending_packet() {
         0x800016fc,
         0x2ff, // XGKICK vi2
     ];
-    for (dst, word) in b.vu1.code.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+    for (dst, word) in b.vu1.code_mut().as_chunks_mut::<4>().0.iter_mut().zip(code) {
         dst.copy_from_slice(&word.to_le_bytes());
     }
     b.vu1.vi[2] = 12;
@@ -1037,7 +589,623 @@ fn raised_interrupts_reach_the_core_after_a_polling_loop_reads_them() {
         assert_eq!(m.cpu.gpr[2], 0x200, "compare {compare} prescale {prescale}");
         assert!(matches!(m.cpu.pc, 16 | 20));
         assert_eq!(m.board.regs.stat & 0x200, 0);
-        assert_eq!(m.board.regs.irq_wait, 0);
+        assert_eq!(m.board.regs.irq_wait, [0; 2]);
+    }
+}
+
+#[test]
+fn a_polling_loop_sees_dma_data_on_its_actual_bus_cycle() {
+    // LW/BEQZ/NOP polls a word that scratchpad DMA replaces, and then
+    // counts in r3 until the time is up.
+    let code = [0x8c220000u32, 0x1040fffe, 0, 0x24630001, 0x1000fffe, 0];
+    for (channel, index) in [(0xd000, 0), (0xd000, 30), (0xd400, 7), (0xd400, 63)] {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            let b = &mut m.board;
+            b.lockstep = lockstep;
+            let words = b.ram.as_mut_slice().as_chunks_mut::<4>().0;
+            for (dst, w) in words.iter_mut().zip(code) {
+                *dst = w.to_le_bytes();
+            }
+            let target = if channel == 0xd000 {
+                b.scratch.as_mut_slice()[..1024].fill(1);
+                0x1000
+            } else {
+                b.ram.as_mut_slice()[0x1000..0x1400].fill(1);
+                0x70000000
+            };
+            b.dmac.reg(0xe000, Some(3)); // The EE can use the bus.
+            b.dmac.reg(channel + 0x10, Some(0x1000));
+            b.dmac.reg(channel + 0x20, Some(64));
+            b.dmac.reg(channel, Some(0x100));
+            m.cpu = cpu_r5900::Cpu::new(0);
+            m.cpu.write(1, target + 16 * index);
+            m.run_budget(&mut 400);
+            assert_eq!(m.cpu.gpr[2], 0x01010101);
+            (m.cpu.gpr[3], m.cpu.pc)
+        };
+        assert_eq!(run(false), run(true), "{channel:x}, quadword {index}");
+    }
+}
+
+#[cfg(test)]
+impl Board {
+    fn write_words(&mut self, at: u32, words: &[u32]) {
+        let to = self.ram.as_mut_slice()[at as usize..]
+            .as_chunks_mut::<4>()
+            .0;
+        for (dst, w) in to.iter_mut().zip(words) {
+            *dst = w.to_le_bytes();
+        }
+    }
+}
+
+/// Let the EE run a program and take interrupts. The handler adds up when it
+/// ran and asks for the next interrupt from Compare. It then acknowledges,
+/// resumes both VIFs, and lets SPR_FROM replace data just ahead of VIF1.
+/// Registers 26 to 28 hold the time to the next interrupt, the quadwords to
+/// replace, and their distance. 17, 22 and 23 point to the devices.
+#[cfg(test)]
+fn interruptible(m: &mut Machine, program: &[u32], registers: &[(usize, u64)]) {
+    let handler = [
+        0x26940001u32, // ADDIU r20, r20, 1
+        0x40154800,    // MFC0 r21, Count
+        0x02759821,    // ADDU r19, r19, r21
+        0x02baa821,    // ADDU r21, r21, r26
+        0x40955800,    // MTC0 r21, Compare
+        0x8ef5e010,    // LW r21, D_STAT
+        0x32b5ffff,    // ANDI r21, r21, 0xffff
+        0xaef5e010,    // SW r21, D_STAT
+        0x8ef5f000,    // LW r21, INTC_STAT
+        0xaef5f000,    // SW r21, INTC_STAT
+        0x8ef59010,    // LW r21, D1_MADR
+        0x02bca821,    // ADDU r21, r21, r28
+        0xaef5d010,    // SW r21, D8_MADR
+        0xaefbd020,    // SW r27, D8_QWC
+        0xaef8d000,    // SW r24, D8_CHCR
+        0xaed93810,    // SW r25, VIF0_FBRST
+        0xaed93c10,    // SW r25, VIF1_FBRST
+        0x8e351000,    // LW r21, GS_CSR
+        0x32b5001f,    // ANDI r21, r21, 31
+        0xae351000,    // SW r21, GS_CSR
+        0x42000018,    // ERET
+    ];
+    let trap = [
+        0x40156800u32, // MFC0 r21, Cause
+        0x02759821,    // ADDU r19, r19, r21
+        0x40157000,    // MFC0 r21, EPC
+        0x26b50004,    // ADDIU r21, r21, 4
+        0x40957000,    // MTC0 r21, EPC
+        0x42000018,    // ERET
+    ];
+    let b = &mut m.board;
+    b.rom = Some(super::firmware::Rom::new().unwrap());
+    b.iop_cpu = cpu_r3000a::Cpu::new(0);
+    b.write_words(0x180, &trap);
+    b.write_words(0x200, &handler);
+    b.write_words(0x1000, program);
+    m.cpu = cpu_r5900::Cpu::new(0x80001000);
+    m.cpu.cop0.regs[12] = 0x70018c01;
+    m.cpu.cop0.regs[11] = 50;
+    let fixed = [
+        (17, 0x12000000),
+        (22, 0x10000000),
+        (23, 0x10010000),
+        (24, 0x100),
+        (25, 8),
+    ];
+    for &(r, v) in fixed.iter().chain(registers) {
+        m.cpu.write(r, v);
+    }
+}
+#[cfg(test)]
+const COUNT: [u32; 4] = [
+    0x25080001, // ADDIU r8, r8, 1
+    0x01685821, // ADDU r11, r11, r8
+    0x1000fffd, // B to the ADDIU
+    0,
+];
+
+#[test]
+fn interrupts_reach_the_ee_on_their_actual_cycle() {
+    use super::vif::{Random, packets};
+    // Look at the commands and replace some.
+    let walk = [
+        0x25080001u32, // ADDIU r8, r8, 1
+        0x8d2a0000,    // LW r10, 0(r9)
+        0x016a5826,    // XOR r11, r11, r10
+        0xad2c0008,    // SW r12, 8(r9)
+        0x25290490,    // ADDIU r9, r9, 0x490
+        0x312d7ff0,    // ANDI r13, r9, 0x7ff0
+        0x1000fff9,    // B to the ADDIU
+        0x01ae4825,    // OR r9, r13, r14
+    ];
+    const CHAIN: u32 = 0x10000;
+    let mut random = Random(0xfbd64a0f);
+    let mut taken = 0;
+    for round in 0..48 {
+        let seed = random.next();
+        let run = |lockstep| {
+            let mut random = Random(seed);
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            m.credit = random.below(8) as u32;
+            // QMFC2.I, CFC2.I, QMTC2.I, CTC2.I and VADD wait for VU0.
+            let waits = [
+                0x482a0801u32,
+                0x484a8001,
+                0x48aa0801,
+                0x48ca0801,
+                0x4be20868,
+            ];
+            let start = 0x4a000038 | (random.below(512) as u32) << 6;
+            let mut wait = || waits[random.below(5)];
+            let launch = [
+                start,      // VCALLMS
+                0x25080001, // ADDIU r8, r8, 1
+                wait(),
+                0x400a4800, // MFC0 r10, Count
+                0x016a5826, // XOR r11, r11, r10
+                wait(),
+                0x400a4800, // MFC0 r10, Count
+                0x1000fff8, // B to the VCALLMS
+                0x016a5821, // ADDU r11, r11, r10
+            ];
+            // What a kernel does, in any order.
+            let parts = [
+                start,
+                wait(),
+                0x0000000c, // SYSCALL
+                0x42000039, // DI
+                0x42000038, // EI
+                0x42000038,
+                0x408f6000, // MTC0 r15, Status
+                0x40906000, // MTC0 r16, Status
+                0x400a6800, // MFC0 r10, Cause
+                0x400a6800,
+                0x400a4800, // MFC0 r10, Count
+                0x016a5826, // XOR r11, r11, r10
+                0x016a5821, // ADDU r11, r11, r10
+                0x41000002, // BC0F and BC0T
+                0x41010002,
+                0,
+            ];
+            let mut system = [0; 100];
+            system[..98].fill_with(|| parts[random.below(16)]);
+            system[98] = 0x1000ff9d; // B to the start
+            // Wait until a register or a word of DMA data changes, and add
+            // up the values and the times.
+            let mut load = |r: u32| {
+                let device = [
+                    (22, 0x3800), // VIF0_STAT
+                    (22, 0x3c00), // VIF1_STAT
+                    (22, 0x3020), // GIF_STAT
+                    (17, 0x1000), // GS_CSR
+                    (23, 0xe010), // D_STAT
+                    (23, 0xf000), // INTC_STAT
+                    (23, 0xf230), // SB_SMFLG
+                    (23, 0xd000), // D8
+                    (23, 0x9000), // D1
+                    (23, 0x8000), // D0
+                    (14, random.below(0x800) << 4),
+                ];
+                let (base, mut at) = device[random.below(11)];
+                if matches!(at, 0xd000 | 0x9000 | 0x8000) {
+                    at += random.below(4) << 4; // CHCR, MADR, QWC and TADR
+                }
+                0x8c000000 | base << 21 | r << 16 | at as u32
+            };
+            let first = load(10);
+            let second = [load(12), 0, 0x00006021][random.below(3)]; // or ADDU r12, r0, r0
+            let polls = [
+                first,
+                second,
+                0x316b7fff | [0, 1 << 15][random.below(2)], // ANDI r11, r11, mask
+                0x114dfffc,                                 // BEQ r10, r13 to the first load
+                [0, 0x018a6026, second][random.below(3)],   // XOR r12, r12, r10
+                0x000b6140,                                 // SLL r12, r11, 5
+                0x016c5821,                                 // ADDU r11, r11, r12
+                0x016a5826,                                 // XOR r11, r11, r10
+                0x400c4800,                                 // MFC0 r12, Count
+                0x016c5826,                                 // XOR r11, r11, r12
+                0x01406821,                                 // ADDU r13, r10, r0
+                [0, 0, 0xaeeaf000, 0xaeeae010][random.below(4)], // SW r10 to INTC_STAT or D_STAT
+                0x1000fff3,                                 // B to the start
+                0,
+            ];
+            let programs = [
+                &walk[..],
+                &launch,
+                &COUNT,
+                &[0x1000ffff, 0],
+                &system,
+                &polls,
+            ];
+            let replaced = [1, 1, 8, 60][random.below(4)];
+            interruptible(
+                &mut m,
+                programs[round % 6],
+                &[
+                    (15, 0x70018c01),
+                    (16, [0x70010401, 0x70010801, 0x70008c01][random.below(3)]),
+                    (9, 0x80000000 + u64::from(CHAIN)),
+                    (12, u64::from(random.command())),
+                    (14, 0x80000000 + u64::from(CHAIN)),
+                    (26, [97, 300, 5000][random.below(3)]),
+                    (27, replaced),
+                    (28, 16 << random.below(5)),
+                ],
+            );
+            let b = &mut m.board;
+            // VIF1 follows a chain, with commands in its tags or without.
+            let inside = random.below(2) == 0;
+            let mut stream = packets(&mut random, 1, 12000, |_| ()).0.into_iter();
+            let (mut at, mut far) = (CHAIN, 0x40000);
+            while at < CHAIN + 0x7f00 {
+                let size = random.below(12);
+                let mut pair = [0x87000000, 0x80000000];
+                if inside {
+                    pair.fill_with(|| stream.next().unwrap_or(0));
+                }
+                let data: Vec<u32> = stream.by_ref().take(4 * size).collect();
+                let bytes = 16 * size as u32;
+                let refers = random.below(3) == 0;
+                let id = if refers { 3 << 28 } else { 1 << 28 };
+                b.write_words(at, &[id | size as u32, far, pair[0], pair[1]]);
+                b.write_words(if refers { far } else { at + 16 }, &data);
+                at += 16;
+                *(if refers { &mut far } else { &mut at }) += bytes;
+            }
+            b.write_words(at, &[7 << 28, 0, 0, 0]);
+            // VIF0 has a plain transfer.
+            b.write_words(0x20000, &packets(&mut random, 0, 6000, |_| ()).0);
+            for quad in b.scratch.as_mut_slice().as_chunks_mut::<16>().0 {
+                // Also the tag of three more quadwords.
+                let code = [0x10000003, 0, random.command(), random.command()];
+                for (dst, w) in quad.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+                    *dst = w.to_le_bytes();
+                }
+            }
+            // NOPs, and here and there the end of a program or an M bit.
+            // VU1 also kicks packets that signal, and stores into them.
+            let kicks = [0, 0, 1, 8][random.below(4)];
+            let mut pairs = |code: &mut [u8], kicks| {
+                for pair in code.as_chunks_mut::<8>().0 {
+                    let end = [2, 2, 1, 1, 1, 0][random.below(200).min(5)] << 61;
+                    let lower = match random.below(128) {
+                        n if n < kicks => 0x80000efc,     // XGKICK vi01
+                        n if n < 2 * kicks => 0x10010808, // IADDIU vi01, vi01, 8
+                        // SQ vf01, 0 to 7(vi01)
+                        n if n < 3 * kicks => 0x03e10800 + random.below(8) as u64,
+                        _ => 0x8000033cu64,
+                    };
+                    *pair = (0x000002ff_00000000 | lower | end).to_le_bytes();
+                }
+            };
+            pairs(b.vu0.code_mut(), 0);
+            pairs(b.vu1.code_mut(), kicks);
+            b.vu1.vf[1] = [random.next(), random.next(), 0x62, 0];
+            for packet in b.vu1.data.as_chunks_mut::<128>().0 {
+                let (words, last) = (random.below(8), random.below(8) != 0);
+                let tag = 14u128 << 64 | 1 << 60 | u128::from(last) << 15 | words as u128;
+                packet[..16].copy_from_slice(&tag.to_le_bytes());
+                for quad in packet[16..].as_chunks_mut::<16>().0 {
+                    // SIGNAL, FINISH and LABEL
+                    let register = [0x60, 0x61, 0x62, 0x0f][random.below(4)];
+                    *quad = (register << 64 | u128::from(random.next())).to_le_bytes();
+                }
+            }
+            b.gs.imr = [0x7f00, 0x7f00, 0x7c00, 0x7d00, 0x7e00][random.below(5)];
+            // An error of VU0 shows late in a loop that polls INTC_STAT.
+            let faults = if round % 6 == 5 {
+                0
+            } else {
+                random.below(3) * 20
+            };
+            for _ in 0..faults {
+                // VU0 stops at a reserved instruction and can interrupt.
+                let at = 8 * random.below(512);
+                b.vu0.code_mut()[at..at + 4].copy_from_slice(&0x7e000000u32.to_le_bytes());
+            }
+            for vif in &mut b.vif {
+                // Commands do not interrupt.
+                vif.regs[2] = u32::from(random.below(8) == 0);
+            }
+            b.regs.mask = [0, 0x10, 0x20, 0x20, 0x30, 0x31, 0x60, 0x40, 1, 0x21][random.below(10)];
+            let ends = if replaced == 60 { 1 << 24 } else { 2 << 16 };
+            b.dmac.reg(0xe000, Some(3)); // The EE can use the bus.
+            b.dmac.reg(0xe010, Some([0, ends][random.below(2)]));
+            b.dmac.reg(0xe020, Some([1, 2, 0x100][random.below(3)]));
+            // SPR_FROM follows this even while VIF1 is not used.
+            b.dmac.reg(0x9010, Some(CHAIN));
+            b.dmac.reg(0x9030, Some(CHAIN));
+            if b.regs.mask & 0x20 != 0 {
+                b.dmac.reg(0x9000, Some(0x105 | u32::from(inside) << 6));
+            }
+            if b.regs.mask & 0x10 != 0 {
+                b.dmac.reg(0x8010, Some(0x20000));
+                b.dmac.reg(0x8020, Some(1500));
+                b.dmac.reg(0x8000, Some(0x101));
+            }
+            m.run_budget(&mut 15000);
+            // The next grant shows a line that nobody has watched.
+            for (n, wait) in m.board.regs.irq_wait.iter_mut().enumerate() {
+                if u32::from(*wait) >= IRQ_LATENCY {
+                    *wait = 0;
+                    m.cpu.cop0.regs[13] |= 0x400 << n;
+                }
+            }
+            (snapshot(&mut m), m.cpu.gpr[20])
+        };
+        let (grouped, count) = run(false);
+        let (single, _) = run(true);
+        assert!(grouped == single, "round {round}");
+        taken += count;
+    }
+    assert!(taken > 5000, "{taken}");
+}
+
+#[test]
+fn a_wait_for_vu0_ends_on_its_actual_cycle() {
+    // QMFC2.I, CFC2.I, QMTC2.I, CTC2.I and VADD.
+    for wait in [0x482a0801, 0x484a8001, 0x48aa0801, 0x48ca0801, 0x4be20868] {
+        for compare in 8..=48 {
+            let run = |lockstep| {
+                let mut m = Machine::new(None, 0).unwrap();
+                m.board.lockstep = lockstep;
+                // VCALLMS, the wait, MFC0 r10, Count, B and ADDU r11, r11, r10
+                let program = [0x4a000038, wait, 0x400a4800, 0x1000fffc, 0x016a5821];
+                interruptible(&mut m, &program, &[(26, 5000)]);
+                m.cpu.cop0.regs[11] = compare;
+                let pairs = m.board.vu0.code_mut().as_chunks_mut::<8>().0;
+                for (i, pair) in pairs.iter_mut().enumerate() {
+                    let flag = match i {
+                        20 => 1 << 61, // M
+                        30 => 1 << 62, // E
+                        _ => 0,
+                    };
+                    *pair = (0x000002ff_8000033cu64 | flag).to_le_bytes();
+                }
+                m.run_budget(&mut 120);
+                assert_eq!(m.cpu.gpr[20], 1);
+                (m.cpu.pc, m.cpu.gpr, m.board.vu0.pc)
+            };
+            assert_eq!(run(false), run(true), "{wait:x} with Compare {compare}");
+        }
+    }
+}
+
+#[test]
+fn a_loop_sees_what_vu0_stores_on_its_actual_cycle() {
+    for length in 1..=40 {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            let program = [
+                0x4a000038, // VCALLMS
+                0x8d2a0000, // LW r10, 0(r9)
+                0x1140fffe, // BEQZ r10, back to it
+                0, 0x400a4800, // MFC0 r10, Count
+                0x1000ffff, // B to itself
+            ];
+            interruptible(&mut m, &program, &[(9, 0x11004000)]);
+            m.cpu.cop0.regs[11] = 5000;
+            m.board.vu0.vi[1] = 5;
+            let pairs = m.board.vu0.code_mut().as_chunks_mut::<8>().0;
+            pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+            // ISW.xyzw vi1, 0(vi0)
+            pairs[length] = 0x000002ff_0be10000u64.to_le_bytes();
+            m.run_budget(&mut 200);
+            assert!(m.cpu.pc == 0x80001014 || m.cpu.pc == 0x80001018);
+            m.cpu.gpr
+        };
+        assert_eq!(run(false), run(true), "after {length}");
+    }
+}
+
+#[test]
+fn a_wait_ends_when_dma_replaces_the_instruction() {
+    let run = |lockstep| {
+        let mut m = Machine::new(None, 0).unwrap();
+        m.board.lockstep = lockstep;
+        // SPR_FROM gets to the QMFC2.I at 0x1100 long after the EE.
+        let mut program = [0; 65];
+        program[64] = 0x482a0801;
+        interruptible(&mut m, &program, &[]);
+        m.cpu.cop0.regs[11] = 5000;
+        m.cpu.pc = 0x800010f0;
+        m.cpu.next_pc = 0x800010f4;
+        let b = &mut m.board;
+        b.vu0.start(0); // This program has no end.
+        b.dmac.reg(0xe000, Some(3)); // The EE can use the bus.
+        b.dmac.reg(0xd010, Some(0x1000));
+        b.dmac.reg(0xd020, Some(32));
+        b.dmac.reg(0xd000, Some(0x100));
+        m.run_budget(&mut 200);
+        assert!(m.board.vu0.running);
+        (m.cpu.pc, snapshot(&mut m))
+    };
+    let (grouped, single) = (run(false), run(true));
+    assert_eq!(grouped.0, single.0);
+    assert!(grouped.0 > 0x80001100 && grouped.1 == single.1);
+}
+
+#[test]
+fn a_held_launch_interrupts_without_any_dma() {
+    for (unit, length) in [(0, 3), (0, 40), (0, 300), (1, 3), (1, 40), (1, 300)] {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            interruptible(&mut m, &COUNT, &[(26, 5000)]);
+            m.cpu.cop0.regs[11] = 5000;
+            let b = &mut m.board;
+            let end = |code: &mut [u8]| {
+                for (i, pair) in code.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let end = u64::from(i == length) << 62;
+                    *pair = (0x000002ff_8000033c | end).to_le_bytes();
+                }
+            };
+            end(b.vu0.code_mut());
+            end(b.vu1.code_mut());
+            if unit == 0 {
+                b.vu0.start(0);
+            } else {
+                b.vu1.start(0);
+            }
+            b.regs.mask = 0x10 << unit;
+            b.vif_word(unit, 0x94000000); // MSCAL
+            assert!(b.vif[unit].launching());
+            m.run_budget(&mut 1000);
+            assert_eq!(m.cpu.gpr[20], 1);
+            snapshot(&mut m)
+        };
+        assert!(run(false) == run(true), "VIF{unit}, {length} pairs");
+    }
+}
+
+#[test]
+fn each_interrupt_line_has_its_own_delay() {
+    // SPR_FROM and a command for VIF1 interrupt within a few cycles. The
+    // INTC_MASK load leaves the burst between them.
+    let program = [0x25080001, 0x01685821, 0x8eeaf010, 0x1000fffc, 0];
+    for enabled in [0x70010c01, 0x70010401, 0x70010801] {
+        for (quads, credit) in (1..=12).flat_map(|n| [(n, 0), (n, 1)]) {
+            let run = |lockstep| {
+                let mut m = Machine::new(None, 0).unwrap();
+                m.board.lockstep = lockstep;
+                m.credit = credit;
+                interruptible(&mut m, &program, &[]);
+                m.cpu.cop0.regs[11] = 5000;
+                m.cpu.cop0.regs[12] = enabled;
+                let b = &mut m.board;
+                b.write_words(0x2000 + 16 * quads - 4, &[0x80000000]);
+                b.regs.mask = 0x20;
+                b.dmac.reg(0xe000, Some(3)); // The EE can use the bus.
+                b.dmac.reg(0xe010, Some(1 << 24));
+                b.dmac.reg(0x9010, Some(0x2000));
+                b.dmac.reg(0x9020, Some(quads));
+                b.dmac.reg(0x9000, Some(0x101));
+                b.dmac.reg(0xd010, Some(0x4000));
+                b.dmac.reg(0xd020, Some(6));
+                b.dmac.reg(0xd000, Some(0x100));
+                m.run_budget(&mut 80);
+                assert_ne!(m.cpu.gpr[20], 0);
+                (m.cpu.gpr, snapshot(&mut m))
+            };
+            let (grouped, single) = (run(false), run(true));
+            assert_eq!(grouped.0, single.0, "{enabled:x}, {quads}, {credit}");
+            assert!(grouped.1 == single.1, "{enabled:x}, {quads}, {credit}");
+        }
+    }
+}
+
+#[test]
+fn cause_shows_a_request_on_its_actual_cycle() {
+    for (at, credit) in (0..24).flat_map(|n| [(n, 0), (n, 1)]) {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            m.credit = credit;
+            // MFC0 r10, Cause and ADDU r11, r11, r10 behind a store that
+            // starts VIF1. Interrupts stay disabled.
+            let mut program = [0x400a6800, 0x016a5821].repeat(40);
+            program.splice(..0, std::iter::repeat_n(0, at));
+            program[at / 2] = 0xaee89000; // SW r8, D1_CHCR
+            interruptible(&mut m, &program, &[(8, 0x101)]);
+            m.cpu.cop0.regs[11] = 5000;
+            m.cpu.cop0.regs[12] = 0x70010c00;
+            let b = &mut m.board;
+            b.write_words(0x200c, &[0x80000000]);
+            b.regs.mask = 0x20;
+            b.dmac.reg(0xe000, Some(1));
+            b.dmac.reg(0xe010, Some(2 << 16));
+            b.dmac.reg(0x9010, Some(0x2000));
+            b.dmac.reg(0x9020, Some(3));
+            m.run_budget(&mut 60);
+            assert_ne!(m.cpu.gpr[11] as u32, 0);
+            (m.cpu.pc, m.cpu.gpr)
+        };
+        assert_eq!(run(false), run(true), "{at}, {credit}");
+    }
+}
+
+#[test]
+fn an_acknowledged_request_does_not_shorten_the_next_delay() {
+    use cpu_r5900::EeBus;
+    // VIF1 interrupts in the first bus grant and timer 0 after 16 cycles.
+    // The EE acknowledges the former before it reaches the core.
+    let run = |mask, at: usize| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let mut program = [0; 40];
+        program[at] = 0xaee8f000; // SW r8, INTC_STAT
+        program[38] = 0x1000ffff; // B to itself
+        interruptible(&mut m, &program, &[(8, 0x20)]);
+        m.cpu.cop0.regs[11] = 5000;
+        let b = &mut m.board;
+        b.write_words(0x200c, &[0x80000000]);
+        b.regs.mask = mask;
+        assert!(b.store(0x10000020, 4, 8));
+        assert!(b.store(0x10000010, 4, 0x180));
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x2000));
+        b.dmac.reg(0x9020, Some(1));
+        b.dmac.reg(0x9000, Some(0x101));
+        m.run_budget(&mut 60);
+        assert_eq!(m.cpu.gpr[20], 1);
+        m.cpu.gpr[19]
+    };
+    for at in 3..9 {
+        assert_eq!(run(0x220, at), run(0x200, at), "{at}");
+    }
+}
+
+#[test]
+fn an_error_of_vu0_interrupts_on_its_actual_cycle() {
+    for (length, credit) in (0..20).flat_map(|n| [(n, 0), (n, 1)]) {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            m.credit = credit;
+            // VCALLMS, and a counter with a QMFC2 that needs VU0's clock
+            let program = [
+                0x4a000038, 0x25080001, 0x482a0800, 0x01685821, 0x1000fffc, 0,
+            ];
+            interruptible(&mut m, &program, &[]);
+            m.cpu.cop0.regs[11] = 5000;
+            m.board.regs.mask = 0x40;
+            let pairs = m.board.vu0.code_mut().as_chunks_mut::<8>().0;
+            pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+            pairs[length][..4].copy_from_slice(&0x7e000000u32.to_le_bytes());
+            m.run_budget(&mut 60);
+            assert_eq!(m.cpu.gpr[20], 1);
+            m.cpu.gpr
+        };
+        assert_eq!(run(false), run(true), "after {length}, {credit}");
+    }
+}
+
+#[test]
+fn bc0_sees_a_finished_channel_on_its_actual_cycle() {
+    for (quads, credit) in (1..=12).flat_map(|n| [(n, 0), (n, 1)]) {
+        let run = |lockstep| {
+            let mut m = Machine::new(None, 0).unwrap();
+            m.board.lockstep = lockstep;
+            m.credit = credit;
+            // BC0TL and ADDIU r8, r8, 1, which waits for the condition
+            let program = [0x41030001, 0x25080001].repeat(30);
+            interruptible(&mut m, &program, &[]);
+            m.cpu.cop0.regs[11] = 5000;
+            let b = &mut m.board;
+            b.dmac.reg(0xe000, Some(3)); // The EE can use the bus.
+            b.dmac.reg(0xe020, Some(0x100));
+            b.dmac.reg(0xd010, Some(0x4000));
+            b.dmac.reg(0xd020, Some(quads));
+            b.dmac.reg(0xd000, Some(0x100));
+            m.run_budget(&mut 40);
+            assert!((1..30).contains(&(m.cpu.gpr[8] as u32)));
+            (m.cpu.pc, m.cpu.gpr)
+        };
+        assert_eq!(run(false), run(true), "{quads}, {credit}");
     }
 }
 
@@ -1147,191 +1315,6 @@ fn timer_dividers_preserve_phase_after_short_bus_grants() {
 }
 
 #[test]
-fn vif_wait_stops_at_iop_dma_and_microprogram_events() {
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0x14000000);
-    // The zero pairs access only VU-local data. The VIF channel cannot
-    // finish the pending transfer until its microprogram stops.
-    for credit in 0..8 {
-        assert_eq!(b.deadline(1024, credit), 8 - credit);
-    }
-    b.dmac.reg(0xc000, Some(0x104));
-    assert_eq!(b.deadline(1024, 0), 8);
-    assert!(b.iop.sif.to_ee.push(0));
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.iop.sif.to_ee.pop();
-    b.dmac.reg(0xc000, Some(256)); // immediate completion
-    assert_eq!(b.deadline(1024, 1), 1);
-    b.dmac.reg(0xc000, Some(0));
-    b.dmac.reg(0xa000, Some(257));
-    b.gif.mask = true;
-    assert_eq!(b.deadline(1024, 0), 2);
-    for _ in 0..16 {
-        assert!(b.gif.enqueue(0));
-    }
-    assert_eq!(b.deadline(1024, 0), 8);
-    b.gif.mask = false;
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.dmac.reg(0xa000, Some(0));
-    b.gif = Default::default();
-    b.kick = Some(10);
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.kick = None;
-    b.vu1.code[4 * 8 + 7] = 0x40; // E
-    assert_eq!(b.deadline(1024, 0), 4);
-    b.advance(4, false, 0);
-    assert_eq!(b.dmac.reg(0x9000, None), 257);
-    assert_eq!(b.deadline(1024, 4), 2);
-    b.advance(2, false, 0);
-    assert!(!b.vu1.running);
-    assert_eq!(b.dmac.reg(0x9000, None), 1);
-}
-
-#[test]
-fn vif_wait_crosses_only_verified_idle_iop_ticks() {
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.rom = Some(super::firmware::Rom::new().unwrap());
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0x14000000);
-    let cpu = cpu_r3000a::Cpu::new(0);
-    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
-    // Keep the next sample observable even when both DMA channels sleep.
-    b.iop.store(0x1f90019a, 2, 64);
-    // The first grant must establish the timer and sound deadlines.
-    assert_eq!(b.device_deadline(16, 0, Some(&cpu)), 8);
-    b.iop.advance(1, false);
-    for credit in 0..8 {
-        assert_eq!(b.device_deadline(64, credit, None), 8 - credit);
-        assert_eq!(b.device_deadline(64, credit, Some(&cpu)), 64);
-        assert_eq!(b.iop_window, 8 - credit);
-    }
-    assert_eq!(b.device_deadline(12, 3, Some(&cpu)), 12);
-    b.iop.ram.as_mut_slice()[4] = 1;
-    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 5);
-    b.iop.ram.as_mut_slice()[4] = 0;
-    b.vu1.code[10 * 8 + 7] = 0x40;
-    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 10);
-    b.iop.advance(765, false);
-    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 10);
-    b.iop.advance(1, false);
-    assert_eq!(b.device_deadline(16, 3, Some(&cpu)), 5);
-}
-
-#[test]
-fn a_vif_wait_observes_blank_edges_and_scalar_changes_to_the_vector_unit() {
-    use cpu_r5900::EeBus;
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0x14000000);
-    assert!(b.store(0x12001010, 8, 0xfb00)); // unmask HSINT
-    assert_eq!(b.deadline(1024, 0), 8);
-    assert_eq!(b.local_vu, 8);
-    // A plain burst can stop early. Run only the issued cycles and
-    // still deliver horizontal blank to the GS interrupt controller.
-    b.advance(5, true, 0);
-    assert_eq!(b.vu1.pc, 5);
-    assert_ne!(b.regs.stat & 1, 0);
-    assert_eq!(b.dmac.reg(0x9000, None), 257);
-    assert_eq!(b.deadline(1024, 5), 3);
-    // A scalar instruction can release the wait after the deadline
-    // calculation. The very next half-rate grant must complete the DMA.
-    b.vu1.running = false;
-    b.advance(1, false, 1);
-    assert_eq!(b.vu1.pc, 5);
-    assert_eq!(b.dmac.reg(0x9000, None), 1);
-}
-
-#[test]
-fn path3_image_stream_preserves_fifo_order_and_ee_observation_points() {
-    use cpu_r5900::EeBus;
-
-    // Both FIFO extremes occur during an upload. The word at the
-    // front must reach the GS before DMA reuses its storage.
-    for depth in [1, 16] {
-        let mut m = Machine::new(None, 0).unwrap();
-        let b = &mut m.board;
-        b.gs.reg(0x50, 2 << 48);
-        b.gs.reg(0x52, 80 | 1 << 32);
-        b.gs.reg(0x53, 0);
-        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8020));
-        let word = |n: u128| (2 * n) | ((2 * n + 1) << 64);
-        for i in 0..depth {
-            assert!(b.gif.enqueue(word(i)));
-        }
-        for i in 0..4 {
-            assert!(b.store(0x80 + 16 * i, 16, word(depth + u128::from(i))));
-        }
-        b.dmac.reg(0xe000, Some(1));
-        b.dmac.reg(0xa010, Some(0x80));
-        b.dmac.reg(0xa020, Some(8));
-        b.dmac.reg(0xa000, Some(257));
-        let status = b.gif.status();
-        assert_eq!(b.deadline(1024, 0), 8);
-        assert!(b.local_ram(0x70, 16));
-        assert!(!b.local_ram(0x80, 16));
-        assert!(!b.local_ram(0xbf, 1));
-        assert!(b.local_ram(0xc0, 16));
-        assert_eq!(b.burst_word(0x1000a010), None);
-        assert_eq!(b.poll_word(0x1000a020), None);
-        b.advance(8, false, 0);
-        assert!(b.local_ram(0x80, 16));
-        assert_eq!(b.burst_word(0x1000a010), Some(0xc0));
-        assert_eq!(b.poll_word(0x1000a020), Some(4));
-        assert_eq!(b.gif.status(), status);
-        assert_eq!(b.deadline(1024, 0), 2); // stay before completion
-        for _ in 0..depth {
-            b.gif.drain_one(&mut b.gs);
-        }
-        b.gs.reg(0x50, 2 << 16);
-        b.gs.reg(0x53, 1);
-        for i in 0..2 * (depth as u64 + 4) {
-            assert_eq!(b.gs.download(), i);
-        }
-    }
-}
-
-#[test]
-fn path3_image_grants_stop_for_other_channels_and_packet_boundaries() {
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0xa020, Some(8));
-    b.dmac.reg(0xa000, Some(0x105));
-    for (tag, limit) in [
-        (0xe << 64 | 1 << 60 | 8, 2), // packed A+D
-        (2 << 58 | 4, 2),             // last four image words
-        (2 << 58 | 5, 8),
-    ] {
-        b.gif = Default::default();
-        b.gif.push(&mut b.gs, 3, tag);
-        b.gif.enqueue(0);
-        assert_eq!(b.deadline(1024, 0), limit);
-    }
-    b.dmac.reg(0xe000, Some(13)); // MFIFO
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0xa000, Some(0x109)); // interleave
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.dmac.reg(0xa000, Some(0x101));
-    b.dmac.reg(0x9000, Some(0x101));
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.vif_word(1, 0x14000000);
-    b.dmac.reg(0xc000, Some(0x104));
-    assert_eq!(b.deadline(1024, 3), 5);
-    b.vu1.code[3 * 8 + 7] = 0x40; // E
-    assert_eq!(b.deadline(1024, 0), 3);
-    assert!(b.iop.sif.to_ee.push(0));
-    assert_eq!(b.deadline(1024, 0), 2);
-}
-
-#[test]
 fn a_vif_download_invalidates_a_repeating_ee_load_in_the_same_budget() {
     use cpu_r5900::{Cpu, EeBus};
     let mut m = Machine::new(None, 0).unwrap();
@@ -1354,7 +1337,7 @@ fn a_vif_download_invalidates_a_repeating_ee_load_in_the_same_budget() {
     assert!(b.store(64, 4, 1));
     // Hold a reverse DMA while local VU1 pairs run. This gives the EE
     // enough short grants to recognize the loop before RAM changes.
-    b.vu1.code[768 * 8 + 7] = 0x40;
+    b.vu1.code_mut()[768 * 8 + 7] = 0x40;
     b.vif_word(1, 0x14000000);
     b.dmac.reg(0xe000, Some(1));
     b.dmac.reg(0x9010, Some(64));
@@ -1364,32 +1347,6 @@ fn a_vif_download_invalidates_a_repeating_ee_load_in_the_same_budget() {
     assert!(m.run_budget(&mut left).is_none());
     assert_eq!(m.board.load(64, 4), Some(0));
     assert_eq!(m.cpu.gpr[2], 1);
-}
-
-#[test]
-fn local_merge_transfers_preserve_iop_grants_across_clock_phases() {
-    use cpu_r5900::{Cpu, EeBus};
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    for credit in 0..8 {
-        let until_tick = 8 - credit;
-        for (prefix, budget, expected) in [
-            (0, until_tick, until_tick),
-            (0, 128, 1),
-            (until_tick - 1, 128, until_tick),
-            (until_tick, 128, until_tick),
-            (184, 296, 184), // 23 IOP clocks before the transfer
-        ] {
-            let mut cpu = Cpu::new(0);
-            cpu.gpr[1] = 1024;
-            b.ram.as_mut_slice()[..1024].fill(0);
-            assert!(b.store(1024, 4, 0x12345678));
-            assert!(b.store(prefix * 4, 4, 0x88220003)); // LWL
-            let limit = b.device_deadline(budget, credit, None);
-            assert_eq!(cpu.run_plain_until_scalar(b, limit), expected);
-            assert_eq!(cpu.gpr[2], if expected > prefix { 0x12345678 } else { 0 });
-        }
-    }
 }
 
 #[test]
@@ -1418,161 +1375,6 @@ fn dma_pointer_loads_retire_in_bursts_but_never_pop_a_fifo() {
     assert_eq!(cpu.gpr[4] as u64, 0xffff_ffff_8000_1230);
     assert_eq!(cpu.gpr[5] as u64, 0xffff_ffff_8000_2220);
     assert_eq!(b.dmac.reg(0x9030, None), 0x80001230);
-}
-
-#[test]
-fn vif_payload_grants_stop_before_ee_observations_and_completion() {
-    use cpu_r5900::EeBus;
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9010, Some(0x80));
-    b.dmac.reg(0x9020, Some(8));
-    b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0xec050000); // V4-32 with interrupt
-    for i in 0..5 {
-        assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1)));
-    }
-    for phase in 0..8 {
-        assert_eq!(b.deadline(1024, phase), 8 - phase);
-    }
-    b.vif[1].regs[4] = 0x0201; // STCYCL fill can consume fewer words
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.vif[1].regs[4] = 0;
-    b.vu1.running = true;
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.vu1.running = false;
-    for ctrl in [0x100, 0x109] {
-        // reverse and interleave DMA
-        b.dmac.reg(0x9000, Some(ctrl));
-        assert_eq!(b.deadline(1024, 0), 2);
-    }
-    b.dmac.reg(0x9000, Some(257));
-    b.kick = Some(0);
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.kick = None;
-    b.dmac.reg(0xc000, Some(256));
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.dmac.reg(0xc000, Some(0));
-    assert_eq!(b.deadline(1024, 1), 7);
-    assert!(b.local_ram(0x70, 16));
-    assert!(!b.local_ram(0x80, 16));
-    assert!(!b.local_ram(0xbf, 1));
-    assert!(b.local_ram(0xc0, 16));
-    assert_eq!(b.burst_word(0x10009010), None);
-    assert_eq!(b.poll_word(0x10009020), None);
-    assert_eq!(b.poll_word(0x10009030), Some(0));
-    assert_eq!(b.plain(0x11008000), None);
-    assert_eq!(b.plain(0x1100c000), None);
-    b.advance(3, false, 1); // EE stopped early, after two grants
-    assert_eq!(b.poll_word(0x10009010), Some(0xa0));
-    assert_eq!(b.poll_word(0x10009020), Some(6));
-    assert_eq!(b.plain(0x1100c000), Some(1));
-    assert_eq!(b.deadline(1024, 4), 4);
-    b.advance(4, false, 0);
-    assert_eq!(b.vu1.quad(3), 4);
-    assert!(!b.vif[1].irq);
-    assert_eq!(b.deadline(1024, 0), 2);
-    b.advance(2, false, 0);
-    assert_eq!(b.vu1.quad(4), 5);
-    assert!(b.vif[1].irq);
-    assert_ne!(b.regs.stat & 32, 0);
-}
-
-#[test]
-fn vif_mfifo_grants_preserve_the_producer_and_tag_address() {
-    use cpu_r5900::EeBus;
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(9));
-    b.dmac.reg(0xe040, Some(0xf0));
-    b.dmac.reg(0xe050, Some(0x100));
-    b.dmac.reg(0x9010, Some(0x180));
-    b.dmac.reg(0x9020, Some(16));
-    b.dmac.reg(0x9030, Some(0x140));
-    b.dmac.reg(0x9000, Some(0x10000105)); // CNT
-    b.vif_word(1, 0x6c100000);
-    b.dmac.reg(0xd010, Some(0x1b0));
-    assert_eq!(b.deadline(1024, 0), 6);
-    assert_eq!(b.poll_word(0x10009030), None);
-    b.advance(6, false, 0);
-    assert_eq!(b.poll_word(0x10009030), Some(0x1b0));
-    assert_eq!(b.deadline(1024, 0), 2); // empty
-    b.dmac.reg(0xd010, Some(0x130));
-    b.dmac.reg(0x9010, Some(0x1d0));
-    assert_eq!(b.deadline(1024, 0), 4); // stop before wrap
-    b.dmac.reg(0x9000, Some(0x30000105)); // REF
-    assert_eq!(b.deadline(1024, 0), 8);
-    assert_eq!(b.poll_word(0x10009030), Some(0x140));
-    b.dmac.reg(0xd010, Some(0x140));
-    assert_eq!(b.deadline(1024, 0), 2); // next tag at producer
-}
-
-#[test]
-fn path1_reads_see_vif_uploads_on_their_actual_bus_cycle() {
-    use cpu_r5900::EeBus;
-    use emu_common::state::{State, Stream};
-    let run = |phase: u32, dest: u32, single: bool| {
-        let mut m = Machine::new(None, 0).unwrap();
-        let b = &mut m.board;
-        // Packed ST records leave the last Q in the GIF state. An upload to
-        // the same VU quadword can reach it before or after the last read.
-        assert!(!b.gif.push(&mut b.gs, 1, 2u128 << 64 | 1 << 60 | 0x8010));
-        b.kick = Some(0);
-        for i in 0..4 {
-            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1) << 64));
-        }
-        b.vif_word(1, 0x6c100000 | dest);
-        b.dmac.reg(0xe000, Some(1));
-        b.dmac.reg(0x9010, Some(0x80));
-        b.dmac.reg(0x9020, Some(8));
-        b.dmac.reg(0x9000, Some(257));
-        let n = 8 - phase;
-        if single {
-            for tick in 0..n {
-                b.advance(1, false, (tick + phase) & 1);
-            }
-        } else {
-            assert_eq!(b.deadline(1024, phase), n);
-            b.advance(n, false, phase);
-        }
-        assert_eq!(b.kick, Some(n as u16));
-        assert_eq!(b.dmac.reg(0x9020, None), 4);
-        assert_eq!(b.vu1.quad(dest as u16 + 3), 4 << 64);
-        let mut state = [0; 128];
-        b.gif.state(&mut Stream::Write(&mut state)).unwrap();
-        state
-    };
-    for phase in [0, 1] {
-        let last = 7 - phase;
-        let early = run(phase, last, true);
-        let late = run(phase, last - 3, true);
-        assert_ne!(early, late);
-        assert_eq!(run(phase, last, false), early);
-        assert_eq!(run(phase, last - 3, false), late);
-    }
-}
-
-#[test]
-fn path1_grants_end_before_address_data_registers_and_eop() {
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9000, Some(257));
-    b.kick = Some(0);
-    b.vif_word(1, 0x11000000); // FLUSH
-    for (mode, reg, count, ticks) in [
-        (0, 2, 9, 8),
-        (0, 2, 8, 2),
-        (0, 14, 9, 2),
-        (1, 1, 17, 8),
-        (1, 1, 16, 2),
-    ] {
-        b.gif = Default::default();
-        let tag = (reg as u128) << 64 | 1 << 60 | (mode as u128) << 58 | 0x8000 | count as u128;
-        assert!(!b.gif.push(&mut b.gs, 1, tag));
-        assert_eq!(b.deadline(1024, 0), ticks);
-    }
 }
 
 #[test]
@@ -1605,13 +1407,12 @@ fn direct_images_preserve_partial_words_and_the_dma_phase() {
                         b.advance(1, false, (i + phase) & 1);
                     }
                 } else {
-                    assert_eq!(b.deadline(1024, phase), ticks);
-                    assert!(!b.local_ram(0xb0, 16));
-                    assert_eq!(b.burst_word(0x10009010), None);
+                    assert!(b.deadline(1024, phase) >= ticks);
+                    assert!(!b.local_store(0xb0, 16));
+                    assert_eq!(b.burst_word(0x10009010, 2), None);
                     b.advance(ticks, false, phase);
                 }
                 assert_eq!(b.dmac.reg(0x9020, None), 4);
-                assert_eq!(b.deadline(1024, 0), 2); // next word is EOP
                 b.gs.reg(0x50, 1 << 16);
                 b.gs.reg(0x53, 1);
                 for i in 0..8u64 {
@@ -1621,7 +1422,7 @@ fn direct_images_preserve_partial_words_and_the_dma_phase() {
                 let mut state = [0; 512];
                 let mut out = Stream::Write(&mut state);
                 b.vif[1].state(&mut out).unwrap();
-                b.gif.state(&mut out).unwrap();
+                b.gif.state(&mut b.gs, &mut out).unwrap();
                 state
             };
             assert_eq!(run(false), run(true));
@@ -1657,11 +1458,11 @@ fn packed_direct_stops_before_signal_finish_and_label() {
             b.dmac.reg(0x9020, Some(8));
             b.dmac.reg(0x9000, Some(257));
             let csr = b.gs.csr;
-            assert_eq!(b.deadline(1024, 0), 4);
+            assert!(b.deadline(1024, 0) >= 4);
             b.advance(4, false, 0);
             assert_eq!(b.gs.csr, csr);
             assert_eq!(b.gs.siglbl, 0);
-            assert_eq!(b.deadline(1024, 4), 2);
+            b.deadline(1024, 4);
             b.advance(2, false, 0);
             match id {
                 0x60 => assert_eq!(b.gs.siglbl, 0xabcd),
@@ -1672,134 +1473,707 @@ fn packed_direct_stops_before_signal_finish_and_label() {
     }
 }
 
+// Serialize a whole machine for exact comparisons.
+#[cfg(test)]
+pub(super) fn snapshot(m: &mut Machine) -> Vec<u8> {
+    use emu_common::state::{State, Stream};
+    let mut buf = vec![0u8; 64 << 20];
+    let total = buf.len();
+    let mut s = Stream::Write(&mut buf);
+    m.state(&mut s).unwrap();
+    let used = total - s.remaining();
+    buf.truncate(used);
+    buf
+}
+
+/// Clock the devices for `ticks` cycles in EE windows, then again one bus
+/// grant at a time. Both must leave the same machine. Return the number
+/// of windows the grouped run used.
+#[cfg(test)]
+fn windows_match_lockstep(setup: impl Fn(&mut Machine), ticks: u32, credit: u32) -> u32 {
+    let run = |lockstep: bool| {
+        let mut m = Machine::new(None, 0).unwrap();
+        m.board.lockstep = lockstep;
+        setup(&mut m);
+        let (mut left, mut credit, mut windows) = (ticks, credit, 0);
+        while left > 0 {
+            let n = m.board.deadline(left, credit);
+            m.board.advance(n, false, credit & 1);
+            left -= n;
+            credit = (credit + n) % 8;
+            windows += 1;
+        }
+        (snapshot(&mut m), windows)
+    };
+    let (grouped, windows) = run(false);
+    let (single, _) = run(true);
+    assert!(grouped == single, "grouped windows changed the result");
+    windows
+}
+
 #[test]
-fn path3_grants_inspect_live_packed_addresses_before_refilling_the_fifo() {
+fn vif_waits_match_single_grants_through_dma_and_microprogram_events() {
+    let wait = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9000, Some(257));
+        b.vu1.start(0);
+        b.vif_word(1, 0x10000000); // FLUSHE
+    };
+    // The zero pairs access only VU-local data. The VIF channel cannot
+    // finish the pending transfer until its microprogram stops.
+    let mut m = Machine::new(None, 0).unwrap();
+    wait(&mut m);
+    for credit in 0..8 {
+        assert!(m.board.deadline(1024, credit) > 8);
+    }
+    assert!(windows_match_lockstep(wait, 64, 0) < 8);
+    // A SIF0 tag arrives with its data, so the window ends at that grant.
+    let sif0 = |m: &mut Machine| {
+        wait(m);
+        m.board.dmac.reg(0xc000, Some(0x104));
+        assert!(m.board.iop.sif.to_ee.push(0));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    sif0(&mut m);
+    assert_eq!(m.board.deadline(1024, 0), 2);
+    windows_match_lockstep(sif0, 64, 0);
+    // Immediate completion, PATH3 under MSKPATH3 with room or a full
+    // FIFO, a pending XGKICK, and a microprogram that ends.
+    let cases: [&dyn Fn(&mut Machine); 5] = [
+        &|m| {
+            m.board.dmac.reg(0xc000, Some(256));
+        },
+        &|m| {
+            m.board.dmac.reg(0xa000, Some(257));
+            m.board.gif.mask = true;
+        },
+        &|m| {
+            m.board.dmac.reg(0xa000, Some(257));
+            m.board.gif.mask = true;
+            for _ in 0..16 {
+                assert!(m.board.gif.enqueue(0));
+            }
+        },
+        &|m| m.board.kick = Some(10),
+        &|m| m.board.vu1.code_mut()[4 * 8 + 7] = 0x40, // E
+    ];
+    for (i, case) in cases.iter().enumerate() {
+        for credit in [0, 1, 5] {
+            windows_match_lockstep(
+                |m| {
+                    wait(m);
+                    case(m);
+                },
+                64,
+                credit,
+            );
+        }
+        if i == 4 {
+            let mut m = Machine::new(None, 0).unwrap();
+            wait(&mut m);
+            case(&mut m);
+            let b = &mut m.board;
+            let mut credit = 0;
+            for _ in 0..4 {
+                let n = b.deadline(16 - credit.min(16), credit % 8);
+                b.advance(n, false, credit & 1);
+                credit += n;
+            }
+            assert!(!b.vu1.running);
+            assert_eq!(b.dmac.reg(0x9000, None), 1);
+        }
+    }
+}
+
+#[test]
+fn a_vif_wait_delivers_blank_edges_within_a_window() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9000, Some(257));
+        b.vu1.start(0);
+        b.vif_word(1, 0x10000000); // FLUSHE
+        assert!(b.store(0x12001010, 8, 0xfb00)); // unmask HSINT
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    assert!(b.deadline(1024, 0) > 5);
+    // A plain burst can stop early. Run only the issued cycles and
+    // still deliver horizontal blank to the GS interrupt controller.
+    b.advance(5, true, 0);
+    assert_ne!(b.regs.stat & 1, 0);
+    assert!(b.vu1.running);
+    assert_eq!(b.dmac.reg(0x9000, None), 257);
+    let mut single = Machine::new(None, 0).unwrap();
+    single.board.lockstep = true;
+    setup(&mut single);
+    let mut credit = 0;
+    while credit < 5 {
+        let n = single.board.deadline(5 - credit, credit);
+        single.board.advance(n, credit + n == 5, credit & 1);
+        credit += n;
+    }
+    assert!(snapshot(&mut m) == snapshot(&mut single));
+}
+
+#[test]
+fn path3_image_stream_preserves_fifo_order_and_ee_observation_points() {
+    use cpu_r5900::EeBus;
+
+    // Both FIFO extremes occur during an upload. The word at the
+    // front must reach the GS before DMA reuses its storage.
+    for depth in [1, 16] {
+        let setup = |m: &mut Machine| {
+            let b = &mut m.board;
+            b.gs.reg(0x50, 2 << 48);
+            b.gs.reg(0x52, 80 | 1 << 32);
+            b.gs.reg(0x53, 0);
+            assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8020));
+            let word = |n: u128| (2 * n) | ((2 * n + 1) << 64);
+            for i in 0..depth {
+                assert!(b.gif.enqueue(word(i)));
+            }
+            for i in 0..4 {
+                assert!(b.store(0x80 + 16 * i, 16, word(depth + u128::from(i))));
+            }
+            b.dmac.reg(0xe000, Some(1));
+            b.dmac.reg(0xa010, Some(0x80));
+            b.dmac.reg(0xa020, Some(8));
+            b.dmac.reg(0xa000, Some(257));
+        };
+        let mut m = Machine::new(None, 0).unwrap();
+        setup(&mut m);
+        let b = &mut m.board;
+        let status = b.gif.status();
+        let n = b.deadline(1024, 0);
+        assert!(n >= 8);
+        // The EE must not change a quadword before DMA reads it, nor read
+        // a DMA register after the first grant of its window.
+        assert!(b.local_ram(0x70, 16));
+        assert!(!b.local_store(0x80, 16));
+        assert!(!b.local_store(0xbc, 4));
+        assert!(b.local_ram(0x80, 16));
+        assert_eq!(b.burst_word(0x1000a010, 0), Some(0x80));
+        assert_eq!(b.burst_word(0x1000a010, 2), None);
+        assert_eq!(b.poll_word(0x1000a020), None);
+        b.advance(8, false, 0);
+        assert_eq!(b.dmac.reg(0xa010, None), 0xc0);
+        assert_eq!(b.dmac.reg(0xa020, None), 4);
+        assert_eq!(b.gif.status(), status);
+        for _ in 0..depth {
+            b.gif.drain_one(&mut b.gs);
+        }
+        b.gs.reg(0x50, 2 << 16);
+        b.gs.reg(0x53, 1);
+        for i in 0..2 * (depth as u64 + 4) {
+            assert_eq!(b.gs.download(), i);
+        }
+        windows_match_lockstep(setup, 32, 0);
+    }
+}
+
+#[test]
+fn long_image_streams_match_single_grants_across_memory_wraps() {
+    // Image data, a tag that moves the rectangle, and more image data.
+    let quads = |loops: u32| {
+        let pixels =
+            |i: u32| u128::from(i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        let mut quads: Vec<u128> = (0..loops).map(pixels).collect();
+        quads.extend([14 << 64 | 1 << 60 | 2, 5 << 32 | 0x51 << 64, 0x53 << 64]);
+        quads.push(2 << 58 | 0x8000 | 50);
+        quads.extend((loops..loops + 50).map(pixels));
+        quads
+    };
+    for path in [2, 3] {
+        // Both sources wrap 20 quadwords after their start.
+        for start in [0x1fffec0u32, 0x80003ec0] {
+            for (depth, loops, imr) in [(1, 90, 0), (5, 24, 0x7f00), (16, 37, 0), (11, 9, 0x7f00)] {
+                let windows = windows_match_lockstep(
+                    |m| {
+                        let b = &mut m.board;
+                        b.gs.imr = imr;
+                        b.gs.reg(0x50, (2 << 16 | 1 << 24) << 32);
+                        b.gs.reg(0x52, 117 | 64 << 32);
+                        b.gs.reg(0x53, 0);
+                        b.gif.push(&mut b.gs, path, 2 << 58 | u128::from(loops));
+                        let quads = quads(loops);
+                        let (queued, rest) = quads.split_at(if path == 3 { depth } else { 0 });
+                        for &quad in queued {
+                            assert!(b.gif.enqueue(quad));
+                        }
+                        for (i, quad) in rest.iter().enumerate() {
+                            let at = start as usize + 16 * i;
+                            let memory = if start >> 31 != 0 {
+                                &mut b.scratch.as_mut_slice()[at & 0x3ff0..]
+                            } else {
+                                &mut b.ram.as_mut_slice()[at & 0x1fffff0..]
+                            };
+                            memory[..16].copy_from_slice(&quad.to_le_bytes());
+                        }
+                        let count = rest.len() as u32;
+                        b.dmac.reg(0xe000, Some(1));
+                        let channel = if path == 3 {
+                            0xa000
+                        } else {
+                            b.vif_word(1, 0x50000000 | count);
+                            0x9000
+                        };
+                        b.dmac.reg(channel + 0x10, Some(start));
+                        b.dmac.reg(channel + 0x20, Some(count));
+                        b.dmac.reg(channel, Some(257));
+                    },
+                    400,
+                    depth as u32 % 8,
+                );
+                assert!(windows < 40, "path {path} took {windows} windows");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_waiting_direct_packet_enters_where_an_image_packet_ends() {
+    // PATH3 sends an image and then writes the register that PATH2 waits to
+    // write, so its final value shows which packet came first.
+    let write = |value: u128| [14 << 64 | 1 << 60 | 0x8000 | 1, 0x4a << 64 | value];
+    for depth in [1usize, 7, 16] {
+        windows_match_lockstep(
+            |m| {
+                let b = &mut m.board;
+                b.dmac.reg(0xe000, Some(1));
+                b.gs.reg(0x50, (2 << 16 | 1 << 24) << 32);
+                b.gs.reg(0x52, 64 | 64 << 32);
+                b.gs.reg(0x53, 0);
+                b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8000 | 60);
+                let mut quads: Vec<u128> = (1..=60).collect();
+                quads.extend(write(1));
+                let (queued, rest) = quads.split_at(depth);
+                for &quad in queued {
+                    assert!(b.gif.enqueue(quad));
+                }
+                for (at, quads) in [(0x4000, rest), (0x8000, &write(0)[..])] {
+                    let memory = b.ram.as_mut_slice()[at..].as_chunks_mut::<16>().0;
+                    for (to, quad) in memory.iter_mut().zip(quads) {
+                        *to = quad.to_le_bytes();
+                    }
+                }
+                b.vif_word(1, 0x50000002);
+                for (channel, at, count) in [(0xa000, 0x4000, rest.len()), (0x9000, 0x8000, 2)] {
+                    b.dmac.reg(channel + 0x10, Some(at));
+                    b.dmac.reg(channel + 0x20, Some(count as u32));
+                    b.dmac.reg(channel, Some(257));
+                }
+            },
+            200,
+            depth as u32 % 8,
+        );
+    }
+}
+
+#[test]
+fn path3_image_grants_match_single_grants_beside_other_channels() {
+    let base = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0xa020, Some(8));
+        b.dmac.reg(0xa000, Some(0x105));
+    };
+    for tag in [
+        0xe << 64 | 1 << 60 | 8, // packed A+D
+        2 << 58 | 4,             // last four image words
+        2 << 58 | 5,
+    ] {
+        windows_match_lockstep(
+            |m| {
+                base(m);
+                let b = &mut m.board;
+                b.gif.push(&mut b.gs, 3, tag);
+                b.gif.enqueue(0);
+            },
+            48,
+            0,
+        );
+    }
+    let cases: [&dyn Fn(&mut Machine); 4] = [
+        &|m| {
+            m.board.dmac.reg(0xe000, Some(13));
+        }, // MFIFO
+        &|m| {
+            m.board.dmac.reg(0xa000, Some(0x109));
+        }, // interleave
+        &|m| {
+            m.board.dmac.reg(0xa000, Some(0x101));
+            m.board.dmac.reg(0x9000, Some(0x101));
+            m.board.vif_word(1, 0x14000000);
+            m.board.dmac.reg(0xc000, Some(0x104));
+            m.board.vu1.code_mut()[3 * 8 + 7] = 0x40; // E
+        },
+        &|m| {
+            m.board.dmac.reg(0xc000, Some(0x104));
+            assert!(m.board.iop.sif.to_ee.push(0));
+        },
+    ];
+    for case in cases {
+        for credit in [0, 3] {
+            windows_match_lockstep(
+                |m| {
+                    base(m);
+                    case(m);
+                },
+                48,
+                credit,
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_transfers_retire_in_quiet_bursts_at_any_clock_phase() {
+    use cpu_r5900::{Cpu, EeBus};
     let mut m = Machine::new(None, 0).unwrap();
     let b = &mut m.board;
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0xa020, Some(8));
-    b.dmac.reg(0xa000, Some(0x101));
-    let packed = 14u128 << 64 | 1 << 60 | 0x8009;
-    for (tag, addresses, limit) in [
-        (packed, [1u8, 2, 3, 4], 8),
-        (packed, [1, 2, 3, 0x61], 2),
-        (1 << 58 | 1 << 60 | 8, [0; 4], 2), // final REGLIST word
-        (1 << 58 | 1 << 60 | 9, [0; 4], 8),
-    ] {
-        b.gif = Default::default();
-        assert!(!b.gif.push(&mut b.gs, 3, tag));
-        for id in addresses {
-            assert!(b.gif.enqueue(u128::from(id) << 64));
+    for credit in 0..8 {
+        for prefix in [0, 6, 7, 184] {
+            let mut cpu = Cpu::new(0);
+            cpu.gpr[1] = 1024;
+            b.ram.as_mut_slice()[..1024].fill(0);
+            assert!(b.store(1024, 4, 0x12345678));
+            assert!(b.store(prefix * 4, 4, 0x88220003)); // LWL
+            let limit = b.deadline(296, credit);
+            assert_eq!(limit, 296);
+            assert_eq!(cpu.run_plain_until_scalar(b, limit), 296);
+            assert_eq!(cpu.gpr[2], 0x12345678);
         }
-        assert_eq!(b.deadline(1024, 0), limit);
+    }
+}
+
+#[test]
+fn vif_payload_grants_guard_ee_observations_and_reach_completion() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x80));
+        b.dmac.reg(0x9020, Some(8));
+        b.dmac.reg(0x9000, Some(257));
+        b.vif_word(1, 0xec050000); // V4-32 with interrupt
+        for i in 0..5 {
+            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1)));
+        }
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    assert!(b.deadline(1024, 1) >= 7);
+    assert!(b.local_store(0x70, 16));
+    assert!(!b.local_store(0x80, 16));
+    assert!(!b.local_store(0xbc, 4));
+    assert_eq!(b.burst_word(0x10009010, 1), None);
+    assert_eq!(b.poll_word(0x10009020), None);
+    assert_eq!(b.plain(0x11008000), None);
+    assert_eq!(b.plain(0x1100c000), None);
+    b.advance(3, false, 1); // EE stopped early, after two grants
+    assert_eq!(b.dmac.reg(0x9010, None), 0xa0);
+    assert_eq!(b.dmac.reg(0x9020, None), 6);
+    assert_eq!(b.vu1.quad(0), 1);
+    assert_eq!(b.vu1.quad(1), 2);
+    let mut credit = 4;
+    for _ in 0..4 {
+        let n = b.deadline(1024, credit);
+        b.advance(n.min(16), false, credit & 1);
+        credit = (credit + n.min(16)) % 8;
+    }
+    assert_eq!(b.vu1.quad(4), 5);
+    assert!(b.vif[1].irq);
+    assert_ne!(b.regs.stat & 32, 0);
+    // Variations that end or stall the transfer early.
+    let cases: [&dyn Fn(&mut Machine); 5] = [
+        &|_| (),
+        &|m| m.board.vif[1].regs[4] = 0x0201, // STCYCL fill
+        &|m| m.board.kick = Some(0),
+        &|m| {
+            m.board.dmac.reg(0xc000, Some(256));
+        },
+        &|m| {
+            m.board.dmac.reg(0x9000, Some(0x109));
+        }, // interleave
+    ];
+    for case in cases {
+        for credit in [0, 1, 6] {
+            windows_match_lockstep(
+                |m| {
+                    setup(m);
+                    case(m);
+                },
+                24,
+                credit,
+            );
+        }
+    }
+}
+
+#[test]
+fn vif_mfifo_grants_preserve_the_producer_and_tag_address() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(9));
+        b.dmac.reg(0xe040, Some(0xf0));
+        b.dmac.reg(0xe050, Some(0x100));
+        b.dmac.reg(0x9010, Some(0x180));
+        b.dmac.reg(0x9020, Some(16));
+        b.dmac.reg(0x9030, Some(0x140));
+        b.dmac.reg(0x9000, Some(0x10000105)); // CNT
+        b.vif_word(1, 0x6c100000);
+        b.dmac.reg(0xd010, Some(0x1b0));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    b.deadline(1024, 0);
+    assert_eq!(b.poll_word(0x10009030), None);
+    b.advance(6, false, 0);
+    b.deadline(1024, 0);
+    assert_eq!(b.burst_word(0x10009030, 0), Some(0x1b0));
+    windows_match_lockstep(setup, 32, 0);
+    // Stop before the wrap, a reference tag, and a tag at the producer.
+    let cases: [&dyn Fn(&mut Machine); 3] = [
+        &|m| {
+            m.board.dmac.reg(0xd010, Some(0x130));
+            m.board.dmac.reg(0x9010, Some(0x1d0));
+        },
+        &|m| {
+            m.board.dmac.reg(0x9000, Some(0x30000105));
+        },
+        &|m| {
+            m.board.dmac.reg(0x9000, Some(0x30000105));
+            m.board.dmac.reg(0xd010, Some(0x140));
+        },
+    ];
+    for case in cases {
+        windows_match_lockstep(
+            |m| {
+                setup(m);
+                case(m);
+            },
+            32,
+            0,
+        );
+    }
+}
+
+#[test]
+fn path1_reads_see_vif_uploads_on_their_actual_bus_cycle() {
+    use cpu_r5900::EeBus;
+    use emu_common::state::Stream;
+    let run = |phase: u32, dest: u32, single: bool| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.lockstep = single;
+        // Packed ST records leave the last Q in the GIF state. An upload to
+        // the same VU quadword can reach it before or after the last read.
+        assert!(!b.gif.push(&mut b.gs, 1, 2u128 << 64 | 1 << 60 | 0x8010));
+        b.kick = Some(0);
+        for i in 0..4 {
+            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1) << 64));
+        }
+        b.vif_word(1, 0x6c100000 | dest);
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x80));
+        b.dmac.reg(0x9020, Some(8));
+        b.dmac.reg(0x9000, Some(257));
+        let n = 8 - phase;
+        let mut done = 0;
+        while done < n {
+            let w = b.deadline(n - done, phase + done);
+            b.advance(w, false, (phase + done) & 1);
+            done += w;
+        }
+        assert_eq!(b.kick, Some(n as u16));
+        assert_eq!(b.dmac.reg(0x9020, None), 4);
+        assert_eq!(b.vu1.quad(dest as u16 + 3), 4 << 64);
+        let mut state = [0; 128];
+        let mut out = Stream::Write(&mut state);
+        b.gif.state(&mut b.gs, &mut out).unwrap();
+        state
+    };
+    for phase in [0, 1] {
+        let last = 7 - phase;
+        let early = run(phase, last, true);
+        let late = run(phase, last - 3, true);
+        assert_ne!(early, late);
+        assert_eq!(run(phase, last, false), early);
+        assert_eq!(run(phase, last - 3, false), late);
+    }
+}
+
+#[test]
+fn path1_packets_match_single_grants_through_registers_and_eop() {
+    for (mode, reg, count) in [(0, 2, 9), (0, 2, 8), (0, 14, 9), (1, 1, 17), (1, 1, 16)] {
+        windows_match_lockstep(
+            |m| {
+                let b = &mut m.board;
+                b.dmac.reg(0xe000, Some(1));
+                b.dmac.reg(0x9000, Some(257));
+                b.kick = Some(0);
+                b.vif_word(1, 0x11000000); // FLUSH
+                let tag =
+                    (reg as u128) << 64 | 1 << 60 | (mode as u128) << 58 | 0x8000 | count as u128;
+                assert!(!b.gif.push(&mut b.gs, 1, tag));
+            },
+            40,
+            0,
+        );
+    }
+}
+
+/// VU1 goes on after an XGKICK and can replace the packet under PATH1, which
+/// takes one quadword per cycle, before VU1 writes in that cycle.
+#[test]
+fn path1_sends_each_quadword_as_it_is_on_its_cycle() {
+    // Quadword `i` of the packet sets four bits of LABEL.
+    let label = |i: u32, value: u32| {
+        let lanes = [value << (4 * i), 0xf << (4 * i), 0x62, 0];
+        lanes.map(u32::to_le_bytes)
+    };
+    let sent = |delay: usize, replaced: u32, lockstep: bool| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.lockstep = lockstep;
+        let quads = b.vu1.data.as_chunks_mut::<16>().0;
+        quads[0] = (14u128 << 64 | 1 << 60 | 0x8008).to_le_bytes();
+        for (i, quad) in (0..8).zip(&mut quads[1..]) {
+            quad.copy_from_slice(label(i, 1).as_flattened());
+        }
+        b.vu1.vf[1] = label(replaced, 2).map(u32::from_le_bytes);
+        let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+        pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+        pairs[0] = 0x000002ff_800006fcu64.to_le_bytes(); // XGKICK vi0
+        let store = 0x000002ff_03e00801u64 + u64::from(replaced); // SQ vf1, 1 + replaced(vi0)
+        pairs[delay] = store.to_le_bytes();
+        pairs[30] = 0x400002ff_8000033cu64.to_le_bytes(); // E
+        b.vu1.start(0);
+        let mut left = 40;
+        while left > 0 {
+            let n = b.deadline(left, 0);
+            b.advance(n, false, 0);
+            left -= n;
+        }
+        assert!(b.kick.is_none() && !b.vu1_running());
+        (b.gs.siglbl >> 32) as u32
+    };
+    for delay in 1..=12 {
+        for replaced in 0..8 {
+            // The packet leaves on cycles 1 to 9, with its tag first.
+            let value = if delay < replaced as usize + 2 { 2 } else { 1 };
+            let expected = 0x1111_1111 + ((value - 1) << (4 * replaced));
+            for lockstep in [true, false] {
+                let label = sent(delay, replaced, lockstep);
+                assert_eq!(label, expected, "{replaced} after {delay}, {lockstep}");
+            }
+        }
+    }
+}
+
+#[test]
+fn path3_grants_with_live_packed_addresses_match_single_grants() {
+    let packed = 14u128 << 64 | 1 << 60 | 0x8009;
+    for (tag, addresses) in [
+        (packed, [1u8, 2, 3, 4]),
+        (packed, [1, 2, 3, 0x61]),
+        (1 << 58 | 1 << 60 | 8, [0; 4]), // final REGLIST word
+        (1 << 58 | 1 << 60 | 9, [0; 4]),
+    ] {
+        windows_match_lockstep(
+            |m| {
+                let b = &mut m.board;
+                b.dmac.reg(0xe000, Some(1));
+                b.dmac.reg(0xa020, Some(8));
+                b.dmac.reg(0xa000, Some(0x101));
+                assert!(!b.gif.push(&mut b.gs, 3, tag));
+                for id in addresses {
+                    assert!(b.gif.enqueue(u128::from(id) << 64));
+                }
+            },
+            40,
+            0,
+        );
     }
 }
 
 #[test]
 fn long_dma_windows_protect_source_and_stop_at_the_last_word() {
     use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x400));
+        b.dmac.reg(0x9020, Some(65));
+        b.dmac.reg(0x9000, Some(257));
+        b.vif_word(1, 0xec410000);
+    };
     let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
     let b = &mut m.board;
-    b.rom = Some(super::firmware::Rom::new().unwrap());
-    let cpu = cpu_r3000a::Cpu::new(0);
-    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
-    b.iop.advance(1, false);
-    b.dmac.reg(0xe000, Some(1));
-    b.dmac.reg(0x9010, Some(0x400));
-    b.dmac.reg(0x9020, Some(65));
-    b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0xec410000);
-    assert_eq!(b.device_deadline(512, 0, Some(&cpu)), 128);
-    assert!(!b.local_ram(0x7f0, 16));
-    assert!(b.local_ram(0x800, 16));
+    assert!(b.deadline(512, 0) >= 128);
+    assert!(b.local_store(0x3f0, 16));
+    assert!(!b.local_store(0x400, 16));
+    assert!(!b.local_store(0x7f0, 16));
+    assert!(b.local_ram(0x7f0, 16));
     b.advance(128, false, 0);
     assert!(!b.vif[1].irq);
     assert_eq!(b.dmac.reg(0x9020, None), 1);
-    assert_eq!(b.device_deadline(512, 0, Some(&cpu)), 2);
+    b.deadline(512, 0);
     b.advance(2, false, 0);
     assert!(b.vif[1].irq);
-}
-
-#[test]
-fn adjacent_merge_operations_stop_at_the_original_iop_edge() {
-    use cpu_r5900::{Cpu, EeBus};
-    let mut m = Machine::new(None, 0).unwrap();
-    let b = &mut m.board;
-    for n in 0..6 {
-        assert!(b.store(n * 4, 4, 0x88220003));
-    }
-    for phase in 0..8 {
-        let mut cpu = Cpu::new(0);
-        cpu.gpr[1] = 1024;
-        let limit = b.device_deadline(512, phase, None);
-        assert_eq!(cpu.run_plain_until_scalar(b, limit), 6.min(8 - phase));
-    }
+    windows_match_lockstep(setup, 160, 0);
 }
 
 #[test]
 fn concurrent_unpack_respects_wrapped_vu_reads_and_the_bus_phase() {
-    let setup = |addr: u32| {
-        let mut m = Machine::new(None, 0).unwrap();
-        let b = &mut m.board;
-        b.dmac.reg(0xe000, Some(1));
-        b.dmac.reg(0x9010, Some(0x400));
-        b.dmac.reg(0x9020, Some(12));
-        b.dmac.reg(0x9000, Some(257));
-        b.vif_word(1, 0x6c0c0000 | addr);
-        b.ram.as_mut_slice()[0x400..0x500].fill(0x5a);
-        b.vu1.start(0);
-        m
-    };
     // Zero pairs conservatively access QW0. A wrapped upload includes it.
-    for phase in 0..=1 {
-        for addr in [0, 1022] {
-            assert_eq!(setup(addr).board.deadline(16, phase), 2 - phase);
-        }
-        let mut fast = setup(512);
-        let mut slow = setup(512);
-        let ticks = 8 - phase;
-        assert_eq!(fast.board.deadline(16, phase), ticks);
-        fast.board.advance(ticks, false, phase);
-        for i in 0..4 {
-            let credit = if i == 0 { phase } else { 0 };
-            slow.board.advance(2 - credit, false, credit);
-        }
-        let b = &mut fast.board;
-        assert_eq!(b.vu1.data, slow.board.vu1.data);
-        assert_eq!(b.vu1.pc, slow.board.vu1.pc);
-        assert_eq!(b.vif[1].regs, slow.board.vif[1].regs);
-        for addr in [0x9010, 0x9020] {
-            assert_eq!(b.dmac.reg(addr, None), slow.board.dmac.reg(addr, None));
+    for addr in [0, 1022, 512] {
+        for credit in [0, 1] {
+            windows_match_lockstep(
+                |m| {
+                    let b = &mut m.board;
+                    b.dmac.reg(0xe000, Some(1));
+                    b.dmac.reg(0x9010, Some(0x400));
+                    b.dmac.reg(0x9020, Some(12));
+                    b.dmac.reg(0x9000, Some(257));
+                    b.vif_word(1, 0x6c0c0000 | addr);
+                    b.ram.as_mut_slice()[0x400..0x500].fill(0x5a);
+                    b.vu1.start(0);
+                },
+                32,
+                credit,
+            );
         }
     }
 }
 
 #[test]
-fn validated_wait_follows_live_branches_and_stops_before_an_event() {
-    use cpu_r5900::EeBus;
+fn validated_wait_follows_live_branches_and_stops_at_the_event() {
     let mut m = Machine::new(None, 0).unwrap();
     let b = &mut m.board;
-    b.rom = Some(super::firmware::Rom::new().unwrap());
-    b.iop.ram.as_mut_slice()[..4].copy_from_slice(&0x08000000u32.to_le_bytes());
-    b.iop.advance(1, false);
-    let cpu = cpu_r3000a::Cpu::new(0);
     b.dmac.reg(0xe000, Some(1));
     b.dmac.reg(0x9000, Some(257));
-    b.vif_word(1, 0x14000000);
+    b.vu1.start(0);
+    b.vif_word(1, 0x10000000); // FLUSHE
     // Branch over the first E (at 2), executing a delay slot at 1.
-    b.vu1.code[..4].copy_from_slice(&0x40000003u32.to_le_bytes());
-    b.vu1.code[2 * 8 + 7] = 0x40;
-    b.vu1.code[202 * 8 + 7] = 0x40;
-    let limit = b.grant_deadline(512, 0, Some(&cpu), true);
-    assert!(limit > 200);
-    assert_eq!(b.wait_grant(limit), 200);
-    assert_eq!(b.vu1.pc, 202);
-    b.advance(200, false, 0);
-    assert_eq!(b.vu1.pc, 202);
-    assert!(b.vu1.running);
-    assert_eq!(b.dmac.reg(0x9000, None), 257);
-    b.grant_deadline(512, 0, Some(&cpu), true);
-    assert_eq!(b.wait_grant(16), 2);
-    b.advance(2, false, 0);
+    b.vu1.code_mut()[..4].copy_from_slice(&0x40000003u32.to_le_bytes());
+    b.vu1.code_mut()[2 * 8 + 7] = 0x40;
+    b.vu1.code_mut()[202 * 8 + 7] = 0x40;
+    // The EE polls D1_CHCR. The wait ends on the grant that clears STR.
+    let limit = b.grant_deadline(512, 0, 0);
+    assert_eq!(limit, 512);
+    let n = b.wait_devices(limit, 0, &[(0x10009000, 257)]);
+    assert!((200..=210).contains(&n), "{n}");
+    assert!(!b.vu1.running);
+    assert_eq!(b.dmac.reg(0x9000, None), 1);
+    b.advance(n, false, 0);
     assert!(!b.vu1.running);
 }

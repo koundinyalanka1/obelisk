@@ -147,18 +147,33 @@ impl Batch {
     // Pack CPU edits into the unused tail of the selected native slot.
     // The slot must have retired, and no live row, material or anchor can
     // overlap this range. Neither the Batch layout nor its bindings change.
-    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference"),
+        test
+    ))]
     fn upload_offset(&self) -> usize {
         // Each logical edit covers an aligned 16-pixel block. Use only
         // the unused suffix after the last live row, material or anchor.
         self.byte_len().next_multiple_of(32)
     }
-    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference"),
+        test
+    ))]
     pub(crate) const MAX_UPLOAD_RUNS: usize = 256;
 
     /// Bound both the bytes and the region descriptors for a queued copy.
     /// Count full rows separately here. Draining can coalesce them further.
-    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference"),
+        test
+    ))]
     pub(crate) fn queued_upload_runs(&self) -> Option<usize> {
         if !self.has_upload() {
             return None;
@@ -178,7 +193,12 @@ impl Batch {
 
     /// Emit (slot offset, VRAM offset, byte count) for each updated range.
     /// Only the packed source is contiguous. Gaps may contain GPU-only data.
-    #[cfg(any(feature = "vulkan", target_os = "ios", test))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference"),
+        test
+    ))]
     pub(crate) fn packed_uploads(&mut self, mut copy: impl FnMut(usize, usize, usize)) -> usize {
         debug_assert!(self.queued_upload_runs().is_some());
         let mut offset = self.upload_offset();
@@ -344,7 +364,11 @@ impl Batch {
         Some(start.min(end)..end)
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn timing_groups(&self) -> Option<[u32; 4]> {
         #[cfg(feature = "gpu-timing")]
         if self.kind == ordered::PARALLEL_ORDERED {
@@ -420,7 +444,11 @@ impl Batch {
         parts
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn result_len(&self) -> usize {
         #[cfg(feature = "gpu-timing")]
         if self.kind == ordered::PARALLEL_ORDERED
@@ -431,7 +459,11 @@ impl Batch {
         core::mem::offset_of!(Self, rows) + self.count as usize * size_of::<Span>()
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn receipt_range(&self) -> [usize; 2] {
         #[cfg(feature = "gpu-timing")]
         if self.kind == ordered::PARALLEL_ORDERED {
@@ -442,7 +474,12 @@ impl Batch {
 
     /// Return one group per independent destination row. The serial shader
     /// preserves guest order for overlapping copies and unpacked edges.
-    #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        test,
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn parallel_transfer_rows(&self) -> u32 {
         if self.count == 0 || self.count > 512 {
             return 0;
@@ -470,7 +507,12 @@ impl Batch {
         self.count
     }
 
-    #[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        test,
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     fn parallel_copy_rows(&self) -> u32 {
         const VRAM_MASK: u32 = 1024 * 512 - 1;
         let first = &self.rows[0];
@@ -508,13 +550,29 @@ mod draw_list;
 mod ordered;
 #[cfg(feature = "gpu-timing")]
 pub use ordered::OrderedDraws;
-#[cfg(all(feature = "gpu-timing", any(feature = "vulkan", target_os = "ios")))]
+#[cfg(all(
+    feature = "gpu-timing",
+    any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    )
+))]
 pub(crate) use ordered::SCRATCH_BYTES;
-#[cfg(any(test, feature = "vulkan", target_os = "ios"))]
+#[cfg(any(
+    test,
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference")
+))]
 mod readback;
 #[cfg(feature = "vulkan")]
 pub(crate) use readback::Readback;
-#[cfg(any(feature = "vulkan", target_os = "ios"))]
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference")
+))]
 pub(crate) use readback::copy_vram;
 #[cfg(any(test, feature = "reference"))]
 mod reference;
@@ -532,7 +590,11 @@ emu_common::state_fields!(Batch, tags, texels, palette, prefix, tail ; |b|
         .all(|&tag| tag == u32::MAX || tag < u32::from(u16::MAX))
     && b.texels.iter().chain(&b.palette).all(|&word| u16::try_from(word).is_ok()));
 
-#[cfg(any(feature = "vulkan", target_os = "ios"))]
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference")
+))]
 #[derive(Clone, Copy)]
 pub(crate) enum DrawWait {
     Current,
@@ -584,7 +646,11 @@ pub struct DrawStats {
     pub timing_unfinished: [u64; 2],
     pub timing_wait_ns: [u64; 2],
     pub timing_poll_unknown: u64,
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) timing_field_end: Option<bool>,
     pub vram_copy_host_ns: u64,
     pub enclosing_bytes: u64,
@@ -598,7 +664,11 @@ pub struct DrawStats {
 }
 
 impl DrawStats {
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn begin_enqueue(&self) -> (u64, std::time::Instant) {
         (
             self.wait_host_ns + self.scanout_wait_host_ns,
@@ -606,13 +676,21 @@ impl DrawStats {
         )
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn end_enqueue(&mut self, (prior, start): (u64, std::time::Instant)) {
         self.enqueue_host_ns += start.elapsed().as_nanos() as u64;
         self.enqueue_wait_ns += self.wait_host_ns + self.scanout_wait_host_ns - prior;
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn record_wait(
         &mut self,
         ns: u64,
@@ -638,7 +716,11 @@ impl DrawStats {
         }
     }
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     pub(crate) fn submitted(&mut self, batch: &Batch, upload: usize, parts: [[usize; 2]; 3]) {
         match batch.kind {
             FILL => self.fills += 1,
@@ -654,7 +736,11 @@ impl DrawStats {
         #[cfg(feature = "gpu-timing")]
         if batch.kind == ordered::PARALLEL_ORDERED {
             self.timing_lists += 1;
-            #[cfg(any(feature = "vulkan", target_os = "ios"))]
+            #[cfg(any(
+                feature = "vulkan",
+                target_os = "ios",
+                all(target_os = "macos", feature = "reference")
+            ))]
             if batch.timing_groups().is_some_and(|groups| groups[0] == 0) {
                 self.shade_only_lists += 1;
             }
@@ -674,6 +760,14 @@ pub const RESIDENT_VRAM: bool = cfg!(all(
     feature = "resident-vram",
     any(not(feature = "gpu-timing"), feature = "geometry-timing")
 ));
+#[cfg_attr(
+    not(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    )),
+    allow(dead_code)
+)]
 pub(crate) const DRAW_SLOTS: usize = if cfg!(feature = "geometry-timing") {
     8
 } else {
@@ -851,7 +945,11 @@ impl<T: Rasterizer> Rasterizer for std::sync::Arc<std::sync::Mutex<T>> {
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "vulkan", target_os = "ios"))]
+    #[cfg(any(
+        feature = "vulkan",
+        target_os = "ios",
+        all(target_os = "macos", feature = "reference")
+    ))]
     #[test]
     fn enqueue_excludes_only_the_waits_inside_its_interval() {
         let mut stats = DrawStats::default();

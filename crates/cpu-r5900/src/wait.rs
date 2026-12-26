@@ -64,7 +64,10 @@ impl WaitLoop {
     /// re-probe. Neither an instruction nor a naturally aligned load
     /// may straddle a page boundary.
     pub fn page_bit(p: u32) -> u64 {
-        1u64 << (((p >> 12) ^ (p >> 18) ^ (p >> 24)) & 63)
+        1 << Self::page_number(p)
+    }
+    pub(crate) fn page_number(p: u32) -> u32 {
+        ((p >> 12) ^ (p >> 18) ^ (p >> 24)) & 63
     }
     pub fn invalidate_pages(&mut self, pages: u64) {
         if self.watched & pages != 0 {
@@ -83,10 +86,19 @@ impl WaitLoop {
         self.attempts = 0;
     }
 
+    /// A burst has just ended on a poll at `pc`. If that repeats, then most
+    /// likely in a loop.
+    pub fn expect(&mut self, pc: u32) {
+        self.candidates[Self::slot(pc)] = Some(pc);
+    }
+    fn slot(pc: u32) -> usize {
+        (pc >> 2 ^ pc >> 8) as usize & 15
+    }
+
     /// Return zero when normal execution is required. Success spends
     /// exactly the grant, shortened only by an enabled Count interrupt.
     pub fn run(&mut self, cpu: &mut Cpu, bus: &mut impl EeBus, budget: u32) -> u32 {
-        let spent = self.advance(cpu, bus, budget);
+        let spent = self.advance(cpu, bus, budget, false);
         self.sync(cpu);
         spent
     }
@@ -94,13 +106,20 @@ impl WaitLoop {
     /// Only CP0 is observable between these grants. The board must call
     /// sync before observing PC or registers, invalidation or leaving the
     /// scheduler. A failed proof synchronizes before normal execution.
-    pub fn advance(&mut self, cpu: &mut Cpu, bus: &mut impl EeBus, budget: u32) -> u32 {
+    /// A divisible grant may end anywhere without moving another device.
+    pub fn advance(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut impl EeBus,
+        budget: u32,
+        divisible: bool,
+    ) -> u32 {
         if self.period == 0 {
             // Probing on every short grant would punish straight-line code.
             self.attempts = self.attempts.wrapping_add(1);
-            let slot = (cpu.pc >> 2 ^ cpu.pc >> 8) as usize & 15;
+            let slot = Self::slot(cpu.pc);
             let known = self.candidates[slot] == Some(cpu.pc);
-            if !known && (self.attempts & 63 != 0 || budget > 128) {
+            if !known && (self.attempts & 63 != 0 || !divisible && budget > 128) {
                 return 0;
             }
             if self.detect(cpu, bus).is_none() {
@@ -120,17 +139,20 @@ impl WaitLoop {
             self.clear();
             return 0;
         }
-        let ticks = cpu.cop0.plain_budget(budget);
-        let elapsed = self.pending_ticks + u64::from(ticks);
+        let mut ticks = cpu.cop0.plain_budget(budget);
         // Counted loops cannot cross the comparison that ends the wait.
-        if self.limit != 0 && elapsed >= self.limit {
-            self.sync(cpu);
-            self.clear();
-            return 0;
+        if self.limit != 0 {
+            let room = self.limit - 1 - self.pending_ticks;
+            if room == 0 || !divisible && u64::from(ticks) > room {
+                self.sync(cpu);
+                self.clear();
+                return 0;
+            }
+            ticks = u64::from(ticks).min(room) as u32;
         }
-        // Only now is it safe to issue VU work. The wait samples,
+        // Only now is it safe to run the devices first. The wait samples,
         // timeout and interrupt boundary have all been checked.
-        let spent = bus.wait_grant(ticks);
+        let spent = bus.wait_grant(ticks, self.watched, &self.samples[..self.reads]);
         debug_assert!(spent <= ticks);
         self.pending_ticks += u64::from(spent);
         cpu.cop0.tick(spent);
@@ -336,7 +358,7 @@ mod tests {
         fn plain(&self, a: u32) -> Option<u32> {
             self.code.get(a as usize / 4).copied()
         }
-        fn burst_word(&self, a: u32) -> Option<u32> {
+        fn burst_word(&self, a: u32, _: u32) -> Option<u32> {
             (a == 64).then_some(self.device)
         }
         fn load(&mut self, a: u32, n: usize) -> Option<u128> {
@@ -419,7 +441,7 @@ mod tests {
             let mut wait = WaitLoop::default();
             wait.detect(&mut fast, &mut bus).unwrap();
             for _ in 0..n {
-                assert_eq!(wait.advance(&mut fast, &mut bus, 3), 3);
+                assert_eq!(wait.advance(&mut fast, &mut bus, 3, false), 3);
                 for _ in 0..3 {
                     assert_eq!(scalar.step(&mut bus), Step::Retired);
                 }
@@ -429,7 +451,7 @@ mod tests {
                 wait.sync(&mut fast);
             } else {
                 bus.device = 7;
-                assert_eq!(wait.advance(&mut fast, &mut bus, 2), 0);
+                assert_eq!(wait.advance(&mut fast, &mut bus, 2, false), 0);
             }
             assert!(fast == scalar);
         }
@@ -491,7 +513,7 @@ mod tests {
                     lazy.detect(&mut deferred, &mut bus).unwrap();
                     for turn in 0..512 {
                         let spent = wait.run(&mut fast, &mut bus, grant);
-                        assert_eq!(lazy.advance(&mut deferred, &mut bus, grant), spent);
+                        assert_eq!(lazy.advance(&mut deferred, &mut bus, grant, false), spent);
                         if turn % 13 == 0 {
                             lazy.sync(&mut deferred);
                             assert!(fast == deferred);

@@ -1,5 +1,4 @@
 // Shared by draw and scanout. Base counts pages and width counts 64 pixels.
-const uint CRTC=1048576u;
 
 uint gsAddress(uint base, uint width, uint fmt, uint x, uint y) {
     bool halfWord=fmt==2u || fmt==10u;

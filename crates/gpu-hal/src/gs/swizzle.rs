@@ -49,6 +49,51 @@ impl Surface {
             _ => 32,
         }
     }
+    /// Pixels across and down an 8 KiB page.
+    pub(super) const fn page(self) -> (usize, usize) {
+        match self.format {
+            19 => (128, 64),
+            20 => (128, 128),
+            _ if self.bits() == 16 => (64, 64),
+            _ => (64, 32),
+        }
+    }
+    /// Pixels across and down a 256-byte block.
+    pub(super) const fn block(self) -> (usize, usize) {
+        match self.format {
+            19 => (16, 16),
+            20 => (32, 16),
+            _ if self.bits() == 16 => (16, 8),
+            _ => (8, 8),
+        }
+    }
+    /// Pages from one row of pages to the next, as `address` steps them.
+    pub(super) fn pitch(self) -> usize {
+        (self.width * 64 / self.page().0).max(1)
+    }
+    /// The formats that FRAME accepts. The depth formats among them use the
+    /// block order of ZBUF.
+    pub(super) const fn is_target(self) -> bool {
+        matches!(self.format, 0 | 1 | 2 | 10 | 0x30 | 0x31 | 0x32 | 0x3a)
+    }
+    /// Both surfaces have pixels of 16 bits or more, or the high bits of
+    /// such pixels, and equal coordinates select the same word in each.
+    pub(super) fn same_words(self, other: Self) -> bool {
+        let layout = |format| match format {
+            0 | 1 | 27 | 36 | 44 => 0,
+            0x30 | 0x31 => 0x30,
+            _ => format,
+        };
+        !matches!(self.format, 19 | 20)
+            && (self.base, self.pitch()) == (other.base, other.pitch())
+            && layout(self.format) == layout(other.format)
+    }
+    /// Pixels of a rectangle have different addresses. Its last page is
+    /// `across` columns and `down` rows of pages from its first.
+    pub(super) fn distinct(self, across: usize, down: usize) -> bool {
+        let pitch = self.pitch();
+        (down == 0 || across < pitch) && down * pitch + across < 512
+    }
     // Each 8 KiB page fits exactly in a 16-bit bit offset. Generate offsets
     // from the reference mapping so texture taps need no variable divisions.
     const fn offsets<const N: usize>(format: u8, width: usize) -> [u16; N] {

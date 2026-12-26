@@ -30,9 +30,35 @@ uvec2 plusBits(uvec2 a, uvec2 b) {
 uvec2 minusBits(uvec2 a, uvec2 b) {
     return uvec2(a.x-b.x,a.y-b.y-uint(a.x<b.x));
 }
+bool lessBits(uvec2 a, uvec2 b) {
+    return a.y<b.y || (a.y==b.y && a.x<b.x);
+}
+ivec2 mul64(int a, int b) {
+    int hi, lo;
+    imulExtended(a, b, hi, lo);
+    return ivec2(lo, hi);
+}
+ivec2 sub64(ivec2 a, ivec2 b) {
+    uint ua=uint(a.x), ub=uint(b.x);
+    return ivec2(int(ua-ub), a.y-b.y-int(ua<ub));
+}
+int sign64(ivec2 v) {
+    return v.y<0 ? -1 : ((v.y>0 || v.x!=0) ? 1 : 0);
+}
+uvec2 abs64(ivec2 v) {
+    if(v.y>=0) return uvec2(uint(v.x),uint(v.y));
+    uint lo=uint(v.x);
+    return uvec2(0u-lo,uint(-v.y)-uint(lo!=0u));
+}
 Wide whole(uint x) {
+    if(x==0u) return Wide(uvec2(0u),0,false);
     int e=findMSB(x);
     return Wide(leftBits(uvec2(x,0),52-e),e,false);
+}
+Wide whole64(uvec2 x) {
+    if(x.y==0u) return whole(x.x);
+    int e=findMSB(x.y)+32;
+    return Wide(leftBits(x,52-e),e,false);
 }
 Wide singleValue(uint bits) {
     uint expBits=(bits>>23)&255u;
@@ -103,14 +129,151 @@ Wide ratio(uint n,uint d) {
     m.x|=rem*2u>d ? 5u : (rem*2u==d ? 4u : 0u);
     return rounded(m,e,false);
 }
-struct Weights { Wide b; Wide c; };
+Wide ratio64(uvec2 n, uvec2 d) {
+    if((n.x|n.y)==0u) return whole(0u);
+    if((n.y|d.y)==0u && max(n.x,d.x)<(1u<<29)) return ratio(n.x,d.x);
+    Wide nw=whole64(n), dw=whole64(d);
+    int e=nw.e-dw.e;
+    uvec2 nm=nw.m, dm=dw.m;
+    if(lessBits(nm,dm)) { nm=leftBits(nm,1); e--; }
+    uvec2 rem=minusBits(nm,dm), m=uvec2(1u,0u);
+    for(int i=0;i<55;i++) {
+        rem=leftBits(rem,1);
+        m=leftBits(m,1);
+        if(!lessBits(rem,dm)) { rem=minusBits(rem,dm); m.x|=1u; }
+    }
+    if((rem.x|rem.y)!=0u) m.x|=1u;
+    return rounded(m,e,false);
+}
+// Barycentric weights eb/den and ec/den with their exact numerators. The
+// rounded 53-bit weights are built only when a value needs the slow path.
+struct Weights { Wide b; Wide c; uvec2 eb; uvec2 ec; uvec2 den; vec3 f; bool ready; };
+float wideFloat(uvec2 v) { return float(v.y)*4294967296.0+float(v.x); }
+Weights weightsOf(uvec2 eb, uvec2 ec, uvec2 den) {
+    float scale=1.0/wideFloat(den);
+    return Weights(whole(0u),whole(0u),eb,ec,den,vec3(wideFloat(eb)*scale,wideFloat(ec)*scale,scale),false);
+}
+Weights noWeights() {
+    return Weights(whole(0u),whole(0u),uvec2(0u),uvec2(0u),uvec2(1u,0u),vec3(0.0),true);
+}
+void ready(inout Weights w) {
+    if(w.ready) return;
+    w.b=ratio64(w.eb,w.den);
+    w.c=ratio64(w.ec,w.den);
+    w.ready=true;
+}
+uvec2 timesWord(uvec2 x, uint y) {
+    uvec2 p=productBits(x.x,y);
+    return uvec2(p.x,p.y+x.y*y);
+}
+// e*(b-a) modulo 2^64.
+uvec2 weighted(uvec2 e, uint a, uint b) {
+    uvec2 t=timesWord(e,b>=a?b-a:a-b);
+    return b>=a?t:minusBits(uvec2(0u),t);
+}
+// floor((carry*2^16 + eb*b + ec*c)/den) for weights in the triangle, a carry
+// and den below 2^30 and den, and b and c within 16 bits and a sign. The
+// remainder replaces the carry. The estimate is less than one off, so 32 bits
+// hold the remainder before its correction.
+int digit16(Weights w, int b, int c, inout uint carry) {
+    int den=int(w.den.x);
+    int q=int(floor(float(carry)*w.f.z*65536.0+w.f.x*float(b)+w.f.y*float(c)));
+    int r=int((carry<<16)+w.eb.x*uint(b)+w.ec.x*uint(c)-w.den.x*uint(q));
+    if(r<0) { r+=den; q--; }
+    else if(r>=den) { r-=den; q++; }
+    carry=uint(r);
+    return q;
+}
+float signedFloat(uvec2 v) { return float(int(v.y))*4294967296.0+float(v.x); }
+int wideBits(uvec2 v) { return v.y!=0u ? findMSB(v.y)+33 : findMSB(v.x)+1; }
+// floor(V) and V*den - floor(V)*den for V = a + (eb*(b-a) + ec*(c-a)) / den,
+// a convex combination of a, b and c within [lo, hi]. Both are computed
+// modulo 2^64 from float estimates. When (hi-lo)*den < 2^63, a remainder
+// in [0, den) with a floor in [lo, hi] can only be the exact pair.
+bool floorOf(Weights w, uint a, uint b, uint c, uint lo, uint hi, out uint k, out uvec2 r) {
+    if(w.den.y==0u && w.den.x<1073741824u) {
+        // Divide the high and the low halves of the differences in turn.
+        uint carry=0u;
+        k=a;
+        if(hi>65535u) k+=uint(digit16(w,int(b>>16)-int(a>>16),int(c>>16)-int(a>>16),carry))<<16;
+        k+=uint(digit16(w,int(b&65535u)-int(a&65535u),int(c&65535u)-int(a&65535u),carry));
+        r=uvec2(carry,0u);
+        return true;
+    }
+    uvec2 x=plusBits(plusBits(timesWord(w.den,a),weighted(w.eb,a,b)),weighted(w.ec,a,c));
+    float fa=float(a);
+    float guess=fa+w.f.x*(float(b)-fa)+w.f.y*(float(c)-fa);
+    k=clamp(uint(clamp(guess,0.0,4294967040.0)),lo,hi);
+    r=minusBits(x,timesWord(w.den,k));
+    int step=int(clamp(floor(signedFloat(r)*w.f.z),-1048576.0,1048576.0));
+    uvec2 moved=timesWord(w.den,uint(abs(step)));
+    r=step<0?plusBits(r,moved):minusBits(r,moved);
+    k+=uint(step);
+    if(int(r.y)<0) { r=plusBits(r,w.den); k--; }
+    else if(!lessBits(r,w.den)) { r=minusBits(r,w.den); k++; }
+    return findMSB(hi-lo)+1+wideBits(w.den)<=63 && int(r.y)>=0 && lessBits(r,w.den)
+        && k>=lo && k<=hi;
+}
+// The reference's five f64 roundings move V by less than 8*m*2^-53 =
+// m*2^-50 for values no larger than m < 2^bits. Truncating V gives the
+// same integer unless V lies within that margin of one.
+bool exactInteger(Weights w, uint a, uint b, uint c, out uint value) {
+    value=a;
+    // A zero weight or difference makes that product exactly zero.
+    bool flatB=a==b || (w.eb.x|w.eb.y)==0u, flatC=a==c || (w.ec.x|w.ec.y)==0u;
+    if(flatB && flatC) return true;
+    uint lo=min(a,min(b,c)), hi=max(a,max(b,c)), k;
+    uvec2 r;
+    if(!floorOf(w,a,b,c,lo,hi,k,r)) return false;
+    uvec2 margin=plusBits(rightBits(w.den,50-(findMSB(hi)+1)),uvec2(1u,0u));
+    value=k;
+    return !lessBits(r,margin) && !lessBits(minusBits(w.den,r),margin);
+}
+// Binary32 STQ values of one sign, normal and within eight binades, are
+// integers below 2^31 in units of the smallest exponent's last place. V is
+// then at least 2^23 units, so binary32 rounds it at bit p = len(V) - 24.
+// The reference rounds each f64 step, so a V within the error margin of a
+// rounding midpoint, or exactly on one, takes the slow path.
+bool exactSingle(Weights w, uint a, uint b, uint c, out uint value) {
+    value=a;
+    uvec3 e=(uvec3(a,b,c)>>23)&255u;
+    uint lowE=min(e.x,min(e.y,e.z)), highE=max(e.x,max(e.y,e.z));
+    if(lowE==0u || highE==255u || highE-lowE>7u || ((a^b)|(a^c))>>31!=0u) return false;
+    uvec3 m=((uvec3(a,b,c)&8388607u)|8388608u)<<(e-lowE);
+    bool flatB=m.x==m.y || (w.eb.x|w.eb.y)==0u, flatC=m.x==m.z || (w.ec.x|w.ec.y)==0u;
+    if(flatB && flatC) return true;
+    uint lo=min(m.x,min(m.y,m.z)), hi=max(m.x,max(m.y,m.z)), k;
+    uvec2 r;
+    if(!floorOf(w,m.x,m.y,m.z,lo,hi,k,r)) return false;
+    uvec2 margin=plusBits(rightBits(w.den,49-(findMSB(hi)+1)),uvec2(1u,0u));
+    uint p=uint(findMSB(k)-23);
+    bool up;
+    if(p==0u) {
+        uvec2 twice=leftBits(r,1);
+        up=!lessBits(twice,w.den);
+        if(lessBits(up?minusBits(twice,w.den):minusBits(w.den,twice),leftBits(margin,1))) return false;
+    } else {
+        uint low=k&((1u<<p)-1u), mid=1u<<(p-1u);
+        if(low==mid && lessBits(r,margin)) return false;
+        if(low==mid-1u && lessBits(minusBits(w.den,r),margin)) return false;
+        up=low>=mid;
+    }
+    uint mant=(k>>p)+uint(up), exponent=lowE+p;
+    if(mant==16777216u) { mant=8388608u; exponent++; }
+    if(exponent>=255u) return false;
+    value=(a&0x80000000u)|(exponent<<23)|(mant&8388607u);
+    return true;
+}
 Wide interpolateWide(Weights w,Wide a,Wide b,Wide c) {
     Wide minusA=Wide(a.m,a.e,!a.neg);
     return sumWide(sumWide(a,productWide(w.b,sumWide(b,minusA))),
                    productWide(w.c,sumWide(c,minusA)));
 }
-uint integerAt(Weights w,uint a,uint b,uint c) {
+uint integerAt(inout Weights w,uint a,uint b,uint c) {
     if(a==b && a==c) return a;
+    uint fast;
+    if(exactInteger(w,a,b,c,fast)) return fast;
+    ready(w);
     Wide v=interpolateWide(w,whole(a),whole(b),whole(c));
     if(v.neg || v.e<0) return 0u;
     return v.e>=32 ? 0xffffffffu : rightBits(v.m,52-v.e).x;

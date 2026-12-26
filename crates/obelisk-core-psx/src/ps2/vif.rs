@@ -20,59 +20,150 @@ pub(super) struct Vif {
 emu_common::state_fields!(Vif,regs,code,left,addr,cycle,packed,bits,irq;
  |v|v.bits<=96&&v.left<=262144&&v.addr<=1<<22&&v.cycle<=256);
 
+/// The lengths of a write cycle, CL and WL.
+fn cycle_lengths(cycle: u32) -> (usize, usize) {
+    let length = |v: usize| (v.wrapping_sub(1) & 255) + 1;
+    (length(cycle as usize), length(cycle as usize >> 8))
+}
+/// The elements of an UNPACK, their size, and the bits for a row.
+fn unpack_shape(code: u32) -> (usize, usize, usize) {
+    let op = code >> 24;
+    let n = ((op >> 2 & 3) + 1) as usize;
+    let size = 32 >> (op & 3);
+    let bits = if size == 4 { 16 } else { n * size };
+    (n, size, bits)
+}
+/// The rows of an UNPACK, or the instructions of an MPG.
+fn number(code: u32) -> u32 {
+    ((code >> 16 & 255).wrapping_sub(1) & 255) + 1
+}
+/// The words behind any other command.
+fn words(code: u32) -> u32 {
+    match code >> 24 & 127 {
+        0x20 => 1,
+        0x30 | 0x31 => 4,
+        0x4a => 2 * number(code),
+        0x50 | 0x51 if code & 65535 == 0 => 262144,
+        0x50 | 0x51 => (code & 65535) * 4,
+        _ => 0,
+    }
+}
+
+/// Follows the packets in a stream ahead of the VIF, to the next word that
+/// can raise its interrupt.
+pub(super) struct Scan {
+    cycle: u32,
+    /// Words up to the end of the packet, which then interrupts.
+    left: usize,
+    raises: bool,
+}
+impl Scan {
+    /// The rest of an UNPACK from a row of the write cycle on, with some
+    /// bits already here. Filled rows take no data.
+    fn unpack(cycle: u32, code: u32, from: usize, rows: usize, bits: usize) -> usize {
+        let (cl, wl) = cycle_lengths(cycle);
+        let read = |n: usize| {
+            if wl > cl {
+                n / wl * cl + (n % wl).min(cl)
+            } else {
+                n
+            }
+        };
+        let need = (read(from + rows) - read(from)) * unpack_shape(code).2;
+        need.saturating_sub(bits).div_ceil(32)
+    }
+
+    /// Go through more of the stream. Return where such a word is.
+    pub fn find(&mut self, data: &[u8]) -> Option<usize> {
+        let stream = data.as_chunks::<4>().0;
+        let mut at = 0;
+        loop {
+            let more = stream.len() - at;
+            if self.left > more || self.left == more && !self.raises {
+                self.left -= more;
+                return None;
+            }
+            at += self.left;
+            if self.raises {
+                return Some(at.saturating_sub(1));
+            }
+            let code = u32::from_le_bytes(stream[at]);
+            at += 1;
+            self.raises = code >> 31 != 0;
+            self.left = match code >> 24 & 127 {
+                1 => {
+                    self.cycle = code;
+                    0
+                }
+                0x60.. => Self::unpack(self.cycle, code, 0, number(code) as usize, 0),
+                _ => words(code) as usize,
+            };
+        }
+    }
+}
+
 impl Vif {
-    fn cycle_lengths(&self) -> (usize, usize) {
-        let cycle = self.regs[4] as usize;
-        let length = |v: usize| (v.wrapping_sub(1) & 255) + 1;
-        (length(cycle), length(cycle >> 8))
-    }
-
-    fn unpack_shape(&self) -> (usize, usize, usize) {
-        let op = self.code >> 24;
-        let n = ((op >> 2 & 3) + 1) as usize;
-        let size = 32 >> (op & 3);
-        let bits = if size == 4 { 16 } else { n * size };
-        (n, size, bits)
-    }
-
     fn micro_word<const C: usize>(&mut self, code: &mut [u8; C], word: u32) {
         let at = (self.addr % C) & !3;
         code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         self.addr += 4;
     }
 
-    // Whole quadwords strictly inside an MPG or UNPACK packet. In fill
-    // mode a row can be produced without consuming any source bits.
+    // Whole quadwords strictly inside an MPG, DIRECT or UNPACK packet. In
+    // fill mode a row can be produced without consuming any source bits.
     pub fn payload_grants(&self) -> u32 {
         let op = self.code >> 24 & 127;
         if self.left == 0 || self.regs[0] & (1 << 10) != 0 {
             return 0;
         }
-        if op == 0x4a {
+        if matches!(op, 0x4a | 0x50 | 0x51) {
             return (self.left - 1) / 4;
         }
         if op < 0x60 {
             return 0;
         }
-        let (cl, wl) = self.cycle_lengths();
+        let (cl, wl) = cycle_lengths(self.regs[4]);
         if wl > cl {
             return 0;
         }
-        let (_, _, need) = self.unpack_shape();
+        let (_, _, need) = unpack_shape(self.code);
         // Leave at least one bit for the word that can raise VIS.
         (self.left * need as u32).saturating_sub(self.bits as u32 + 1) / 128
     }
 
-    // Conservative footprint including the gaps of a skipping cycle.
-    // payload_grants excludes fill mode and the packet boundary.
-    pub fn unpack_range(&self, grants: u32) -> Option<(usize, usize)> {
-        if self.code >> 24 & 127 < 0x60 || grants == 0 || grants > self.payload_grants() {
-            return None;
+    /// An interrupt command waits for the EE to cancel the stall.
+    pub fn stalled(&self) -> bool {
+        self.regs[0] & (1 << 10) != 0
+    }
+
+    /// The launch that holds up the stream interrupts as well.
+    pub fn signals_launch(&self) -> bool {
+        self.launching() && self.code >> 31 != 0 && self.regs[2] & 1 == 0
+    }
+
+    /// None if commands do not interrupt.
+    pub fn scan(&self) -> Option<Scan> {
+        let (cycle, rows) = (self.regs[4], self.left as usize);
+        (self.regs[2] & 1 == 0).then(|| Scan {
+            cycle,
+            left: match self.code >> 24 & 127 {
+                _ if self.launching() => 0,
+                0x60.. => Scan::unpack(cycle, self.code, self.cycle, rows, self.bits),
+                _ => rows,
+            },
+            raises: rows != 0 && self.code >> 31 != 0,
+        })
+    }
+
+    /// Data quadwords that the rest of an UNPACK can write.
+    pub fn span(&self) -> (usize, usize) {
+        let rows = self.left as usize;
+        if self.code >> 24 & 127 < 0x60 || rows == 0 {
+            return (0, 0);
         }
-        let (cl, wl) = self.cycle_lengths();
-        let rows = (self.bits + 128 * grants as usize) / self.unpack_shape().2;
-        let gaps = (self.cycle + rows.saturating_sub(1)) / wl;
-        Some((self.addr, rows + gaps * (cl - wl)))
+        let (cl, wl) = cycle_lengths(self.regs[4]);
+        let gaps = (self.cycle + rows) / wl;
+        (self.addr, rows + gaps * cl.saturating_sub(wl))
     }
 
     // The packet continues after this quadword, so no new command,
@@ -90,7 +181,7 @@ impl Vif {
             self.left -= 4;
         } else if self.code >> 24 & 127 == 0x4a {
             for i in 0..4 {
-                self.micro_word(&mut v.code, (data >> (i * 32)) as u32);
+                self.micro_word(v.code_mut(), (data >> (i * 32)) as u32);
             }
             self.left -= 4;
         } else if !self.unpack_packet(v, data) {
@@ -99,6 +190,25 @@ impl Vif {
             }
         }
         self.regs[6] = self.left & 255;
+    }
+
+    /// As `payload` for each quadword of `data`.
+    pub fn stream<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        gif: &mut Gif,
+        gs: &mut Reference,
+        data: &[u8],
+    ) {
+        if self.direct() && self.bits == 0 {
+            gif.stream(gs, 2, data);
+            self.left -= data.len() as u32 / 4;
+            self.regs[6] = self.left & 255;
+            return;
+        }
+        for &quad in data.as_chunks().0 {
+            self.payload(v, gif, gs, u128::from_le_bytes(quad));
+        }
     }
 
     // Consume a complete interior quadword, retaining the exact bit
@@ -113,8 +223,8 @@ impl Vif {
         if op & 16 != 0 || self.regs[5] & 3 != 0 {
             return false;
         }
-        let (cl, wl) = self.cycle_lengths();
-        let (_, _, need) = self.unpack_shape();
+        let (cl, wl) = cycle_lengths(self.regs[4]);
+        let (_, _, need) = unpack_shape(self.code);
         if self.bits >= need || !matches!(op & 15, 4 | 5 | 8 | 12..=15) {
             return false;
         }
@@ -195,53 +305,100 @@ impl Vif {
         }
     }
 
-    // A DIRECT packet can straddle DMA quadwords. Inspect packed
-    // addresses in the same order as the word decoder below.
-    pub fn direct_grants(&self, gif: &Gif, limit: u32, read: impl Fn(u32) -> u128) -> u32 {
-        if self.regs[0] & (1 << 10) != 0 || self.bits & 31 != 0 {
-            return 0;
-        }
-        gif.local_words(2, limit.min(self.left.saturating_sub(1) / 4), |i| {
-            let prior = if i == 0 {
-                self.packed
-            } else if self.bits == 0 {
-                0
-            } else {
-                read(i - 1) >> (128 - self.bits)
-            };
-            let word = prior | read(i) << self.bits;
-            Some((word >> 64) as u8 & 127)
-        })
-    }
     pub fn direct(&self) -> bool {
         self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
+    }
+    /// A launch command waits for the previous microprogram, and then lets
+    /// the stream continue beside the new one.
+    pub fn launching(&self) -> bool {
+        self.left != 0 && matches!(self.code >> 24 & 127, 0x14 | 0x15 | 0x17)
+    }
+    /// The next step of the stream needs the VU to have stopped. A flush
+    /// holds up the command after it, an upload its own data.
+    pub fn awaits_vu(&self) -> bool {
+        match self.code >> 24 & 127 {
+            0x10 | 0x11 | 0x13 => self.left == 0,
+            0x14 | 0x15 | 0x17 | 0x4a => self.left != 0,
+            _ => false,
+        }
+    }
+    // MSCALF also waits for the packets that the last program kicked.
+    fn awaits_gif(&self, gif: &Gif) -> bool {
+        match self.code >> 24 & 127 {
+            0x11 => self.left == 0 && gif.flush_pending(false),
+            0x13 => self.left == 0 && gif.flush_pending(true),
+            0x15 => self.left != 0 && gif.flush_pending(false),
+            _ => false,
+        }
     }
     pub fn waiting(&self, running: bool, gif: &Gif) -> bool {
         // VIS stalls the stream at the next word, including in the
         // middle of a DMA quadword, until the EE writes FBRST.STC.
-        if self.regs[0] & (1 << 10) != 0 {
-            return true;
-        }
-        self.left == 0
-            && match self.code >> 24 & 127 {
-                0x10 | 0x14 | 0x15 | 0x17 => running,
-                0x11 => running || gif.flush_pending(false),
-                0x13 => running || gif.flush_pending(true),
-                _ => false,
+        self.stalled() || running && self.awaits_vu() || self.awaits_gif(gif)
+    }
+    /// VIFn_STAT. The command is still being decoded (VPS) while it waits
+    /// for the microprogram (VEW) or the GIF (VGW).
+    pub fn status(&self, running: bool, gif: &Gif) -> u32 {
+        self.regs[0]
+            | if running && self.awaits_vu() {
+                2 | 1 << 2
+            } else if self.awaits_gif(gif) {
+                2 | 1 << 3
+            } else if self.launching() {
+                2
+            } else {
+                0
             }
     }
+    pub fn launch<const C: usize, const D: usize>(&mut self, v: &mut VuCore<C, D>) {
+        if super::debug_env("OBELISK_PS2_VU") {
+            let top = self.regs[14] as u16;
+            eprintln!(
+                "VIF launch {:#010x} pc={:#x} running={} top={top:#x} data={:032x} vi={:04x?}",
+                self.code,
+                v.pc,
+                v.running,
+                v.quad(top),
+                v.vi
+            );
+        }
+        v.itop = self.regs[9] as u16;
+        v.top = self.regs[14] as u16;
+        self.regs[15] = v.top as u32;
+        self.regs[10] = v.itop as u32;
+        self.regs[0] ^= 128;
+        self.regs[14] = (self.regs[13] & 1023)
+            + if self.regs[0] & 128 != 0 {
+                self.regs[12] & 1023
+            } else {
+                0
+            };
+        v.start(if self.code >> 24 & 127 == 0x17 {
+            v.pc
+        } else {
+            self.code as u16
+        });
+        self.left = 0;
+        self.complete();
+    }
+    /// Decode one word. `running` is the state of the VU on the board, which
+    /// can be ahead of its clock.
     pub fn word<const C: usize, const D: usize>(
         &mut self,
         v: &mut VuCore<C, D>,
+        running: bool,
         gif: &mut Gif,
         gs: &mut Reference,
         w: u32,
     ) {
+        // Only the EE can write past a command that holds up the stream.
+        if self.launching() {
+            self.launch(v);
+        }
         if self.left == 0 {
             self.code = w;
             self.regs[8] = w;
             let imm = w & 65535;
-            let n = ((w >> 16 & 255).wrapping_sub(1) & 255) + 1;
             self.addr = 0;
             self.bits = 0;
             self.packed = 0;
@@ -259,40 +416,16 @@ impl Vif {
                 6 => gif.mask = imm & 0x8000 != 0,
                 7 => self.regs[3] = imm,
                 0x14 | 0x15 | 0x17 => {
-                    if super::debug_env("OBELISK_PS2_VU") {
-                        let top = self.regs[14] as u16;
-                        eprintln!(
-                            "VIF launch {w:#010x} pc={:#x} running={} top={top:#x} data={:032x} vi={:04x?}",
-                            v.pc,
-                            v.running,
-                            v.quad(top),
-                            v.vi
-                        );
+                    self.left = 1;
+                    if !self.waiting(running, gif) {
+                        self.launch(v);
                     }
-                    v.itop = self.regs[9] as u16;
-                    v.top = self.regs[14] as u16;
-                    self.regs[15] = v.top as u32;
-                    self.regs[10] = v.itop as u32;
-                    self.regs[0] ^= 128;
-                    self.regs[14] = (self.regs[13] & 1023)
-                        + if self.regs[0] & 128 != 0 {
-                            self.regs[12] & 1023
-                        } else {
-                            0
-                        };
-                    v.start(if w >> 24 & 127 == 0x17 {
-                        v.pc
-                    } else {
-                        imm as u16
-                    })
+                    return;
                 }
-                0x20 => self.left = 1,
-                0x30 | 0x31 => self.left = 4,
                 0x4a => {
                     self.addr = imm as usize * 8;
-                    self.left = 2 * n
+                    self.left = words(w)
                 }
-                0x50 | 0x51 => self.left = if imm == 0 { 262144 } else { imm * 4 },
                 0x60..=0x7f => {
                     self.addr = (imm & 1023) as usize
                         + if imm & 0x8000 != 0 {
@@ -300,9 +433,9 @@ impl Vif {
                         } else {
                             0
                         };
-                    self.left = n
+                    self.left = number(w)
                 }
-                _ => (),
+                _ => self.left = words(w),
             }
         } else {
             let op = self.code >> 24 & 127;
@@ -312,12 +445,12 @@ impl Vif {
                     self.regs[16 + (op as usize & 1) * 4 + (4 - self.left.min(4)) as usize] = w
                 }
                 0x4a => {
-                    self.micro_word(&mut v.code, w);
+                    self.micro_word(v.code_mut(), w);
                     #[cfg(feature = "ps2-debug")]
                     if self.left == 1 && super::debug_env("OBELISK_PS2_MPG") {
                         let first = (self.code as usize & 65535) % (C / 8);
                         let count = ((self.code as usize >> 16).wrapping_sub(1) & 255) + 1;
-                        let pairs = v.code.as_chunks::<8>().0;
+                        let pairs = v.code().as_chunks::<8>().0;
                         eprintln!("MPG bytes={C} first={first:#x} count={count}");
                         for i in 0..count {
                             let pc = (first + i) % pairs.len();
@@ -363,8 +496,8 @@ impl Vif {
             self.unpack_counts[0] += 1;
         }
         let op = self.code >> 24;
-        let (n, size, need) = self.unpack_shape();
-        let (cl, wl) = self.cycle_lengths();
+        let (n, size, need) = unpack_shape(self.code);
+        let (cl, wl) = cycle_lengths(self.regs[4]);
         self.packed |= (word as u128) << self.bits;
         self.bits += 32;
         while self.left != 0 {
@@ -432,7 +565,7 @@ fn unpack_handles_widths_masks_stride_and_fill() {
     let mut gif = Gif::default();
     let mut gs = Reference::new().unwrap();
     for form in 0..16 {
-        let mut send = |w| vif.word(&mut vu, &mut gif, &mut gs, w);
+        let mut send = |w| vif.word(&mut vu, false, &mut gif, &mut gs, w);
         send(0x60014000 | form << 24);
         let count = (form >> 2) + 1;
         let width = 32u32 >> (form & 3);
@@ -460,7 +593,7 @@ fn unpack_handles_widths_masks_stride_and_fill() {
     }
     vu.data.fill(0);
     for w in [0x01000102, 0x62020000, 0x80ff] {
-        vif.word(&mut vu, &mut gif, &mut gs, w)
+        vif.word(&mut vu, false, &mut gif, &mut gs, w)
     }
     assert_eq!(vu.quad(0), u128::MAX);
     assert_eq!(vu.quad(1), 0);
@@ -468,7 +601,7 @@ fn unpack_handles_widths_masks_stride_and_fill() {
     for w in [
         0x01000201, 0x30000000, 1, 2, 3, 4, 0x20000000, 0x000000c4, 0x70020000, 9,
     ] {
-        vif.word(&mut vu, &mut gif, &mut gs, w)
+        vif.word(&mut vu, false, &mut gif, &mut gs, w)
     }
     assert_eq!(vu.quad(0), 0xffffffff_00000009_00000002_00000009);
     assert_eq!(vu.quad(1), 0x00000004_00000003_00000002_00000001);
@@ -492,9 +625,9 @@ fn payload_grants_match_single_words_through_partial_packets() {
                     v.regs[4] = 0x0203;
                     v.regs[5] = mode;
                     v.regs[7] = 0xe41b00e4;
-                    v.word(vu, &mut gif, &mut gs, op << 24 | 0x808007ff | flag);
+                    v.word(vu, false, &mut gif, &mut gs, op << 24 | 0x808007ff | flag);
                     for i in 0..prefix {
-                        v.word(vu, &mut gif, &mut gs, 0xabcdef00 + i);
+                        v.word(vu, false, &mut gif, &mut gs, 0xabcdef00 + i);
                     }
                 }
                 let n = a.payload_grants();
@@ -503,7 +636,7 @@ fn payload_grants_match_single_words_through_partial_packets() {
                     let word = 0x7f33cc55_39ca80f5_11223344_d098bcefu128 + u128::from(i);
                     a.payload(&mut va, &mut gif, &mut gs, word);
                     for j in 0..4 {
-                        b.word(&mut vb, &mut gif, &mut gs, (word >> (j * 32)) as u32);
+                        b.word(&mut vb, false, &mut gif, &mut gs, (word >> (j * 32)) as u32);
                     }
                     assert_eq!(a.payload_grants(), n - i - 1);
                     assert!(!b.irq);
@@ -514,16 +647,118 @@ fn payload_grants_match_single_words_through_partial_packets() {
                     bytes
                 };
                 assert_eq!(snapshot(&mut a), snapshot(&mut b));
-                assert!(va.data == vb.data && va.code == vb.code);
+                assert!(va.data == vb.data && va.code() == vb.code());
                 // The last partial or full quadword must retire normally.
                 for _ in 0..4 {
                     if a.irq {
                         break;
                     }
-                    a.word(&mut va, &mut gif, &mut gs, 0);
+                    a.word(&mut va, false, &mut gif, &mut gs, 0);
                 }
                 assert!(a.irq);
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) struct Random(pub u32);
+#[cfg(test)]
+impl Random {
+    pub fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        ((u64::from(self.next()) * n as u64) >> 32) as usize
+    }
+    /// A command that may stand anywhere. Some of them interrupt, and some
+    /// take the following words.
+    pub fn command(&mut self) -> u32 {
+        const CODES: [u32; 11] = [
+            0, 0x80000000, 0x87000000, 0x8000033c, 0x01000102, 0x04000001, 0x10000000, 0x17000000,
+            0x20000000, 0x30000000, 0x6c020010,
+        ];
+        CODES[self.below(11)]
+    }
+}
+
+/// Random commands, each with its data, and the words that interrupt. The
+/// data looks like commands as well. `visit` sees the VIF before each word.
+#[cfg(test)]
+pub(super) fn packets(
+    random: &mut Random,
+    unit: usize,
+    len: usize,
+    mut visit: impl FnMut(&Vif),
+) -> (Vec<u32>, Vec<usize>) {
+    let (mut vif, mut gif) = (Vif::default(), Gif::default());
+    let mut vu = Box::<cpu_r5900::Vu1>::default();
+    let mut gs = Reference::new().unwrap();
+    let (mut stream, mut raises) = (vec![], vec![]);
+    for at in 0..len {
+        visit(&vif);
+        let left = vif.left;
+        let w = match vif.code >> 24 & 127 {
+            _ if left == 0 => {
+                // VIF0 has neither a GIF path nor a double buffer.
+                let codes = [
+                    0, 1, 1, 4, 5, 7, 0x10, 0x14, 0x17, 0x20, 0x30, 0x31, 0x4a, 0x60, 0x60, 0x60,
+                    2, 3, 0x11, 0x13, 0x15, 0x50,
+                ];
+                let op = codes[random.below(if unit == 0 { 16 } else { 22 })];
+                let few = 1 + random.below(9) as u32;
+                let any = random.next();
+                let command = match op {
+                    // A length of zero stands for 256.
+                    1 => op << 24 | ((any >> 8 & 0xffff) % 6) << 8 | ((any & 255) % 6),
+                    0x4a => op << 24 | few << 16 | any & 511,
+                    0x50 => (op | any & 1) << 24 | few,
+                    0x60 => {
+                        let rows = if any >> 27 == 0 { 0 } else { few };
+                        (op | any >> 20 & 31) << 24 | rows << 16 | any & 0xc3ff
+                    }
+                    _ => op << 24 | any & 511,
+                };
+                command | u32::from(random.below(8) == 0) << 31
+            }
+            // Pairs of NOPs that end a program, and empty GIF packets.
+            0x4a => [0x400002ff, 0x8000033c][usize::from(left % 2 == 0)],
+            0x50 | 0x51 => u32::from(left % 4 == 0) << 15,
+            _ => random.command(),
+        };
+        stream.push(w);
+        vif.word(&mut vu, false, &mut gif, &mut gs, w);
+        if std::mem::take(&mut vif.irq) {
+            raises.push(at);
+            vif.regs[0] &= !(3 << 10);
+        }
+    }
+    (stream, raises)
+}
+
+#[test]
+fn a_scan_finds_the_next_word_that_interrupts() {
+    let mut random = Random(1);
+    let mut found = 0;
+    for _ in 0..60 {
+        let mut scans = vec![];
+        let (stream, raises) = packets(&mut random, 1, 500, |vif| scans.push(vif.scan().unwrap()));
+        let bytes: Vec<_> = stream.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for (from, mut scan) in scans.into_iter().enumerate() {
+            let expected = raises.iter().copied().find(|&at| at >= from);
+            let mut at = from;
+            let mut word = None;
+            while at < stream.len() && word.is_none() {
+                let end = (at + 1 + random.below(30)).min(stream.len());
+                word = scan.find(&bytes[4 * at..4 * end]).map(|n| at + n);
+                at = end;
+            }
+            assert_eq!(word, expected, "from {from}");
+            found += u32::from(word.is_some());
+        }
+    }
+    assert!(found > 20000, "{found}");
 }

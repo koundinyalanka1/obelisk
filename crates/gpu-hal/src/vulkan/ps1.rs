@@ -1,6 +1,7 @@
 //! PS1 drawing and scanout on a frontend-owned Vulkan queue.
 use super::image::OwnedImage;
 use super::pipeline::{one_pipeline, stage, with_shader};
+use crate::gs::REGIONS;
 use crate::raster::{Batch, DrawStats, DrawWait, Rasterizer, Readback, copy_vram};
 use crate::vulkan::{borrow_dispatch, slot_index};
 use ash::{Device, prelude::VkResult, vk};
@@ -41,6 +42,16 @@ fn mapped_memory_type(types: &[vk::MemoryType], allowed: u32, prefer_local: bool
         .map(|(index, _)| index)
 }
 
+/// Width and height of the GS draw kernel's workgroup, its specialization
+/// constants 0 and 1. Vulkan guarantees only 128 invocations.
+fn gs_draw_group(lanes: u32) -> [u32; 2] {
+    if lanes >= crate::gs::GS_DRAW_LANES {
+        [16; 2]
+    } else {
+        [8; 2]
+    }
+}
+
 #[cfg(feature = "gpu-timing")]
 fn device_local_memory_type(types: &[vk::MemoryType], allowed: u32) -> Option<usize> {
     use vk::MemoryPropertyFlags as F;
@@ -63,9 +74,35 @@ fn device_local_memory_type(types: &[vk::MemoryType], allowed: u32) -> Option<us
         .map(|(index, _)| index)
 }
 
+fn cached_readback_memory_type(types: &[vk::MemoryType], allowed: u32) -> Option<(usize, bool)> {
+    use vk::MemoryPropertyFlags as Flags;
+    types
+        .iter()
+        .enumerate()
+        .filter(|(i, ty)| {
+            (allowed & (1 << i)) != 0
+                && ty
+                    .property_flags
+                    .contains(Flags::HOST_VISIBLE | Flags::HOST_CACHED)
+                && !ty.property_flags.intersects(
+                    Flags::PROTECTED | Flags::DEVICE_COHERENT_AMD | Flags::LAZILY_ALLOCATED,
+                )
+        })
+        .min_by_key(|(_, ty)| {
+            let flags = ty.property_flags;
+            (
+                !flags.contains(Flags::HOST_COHERENT),
+                flags.contains(Flags::DEVICE_LOCAL),
+            )
+        })
+        .map(|(i, ty)| (i, ty.property_flags.contains(Flags::HOST_COHERENT)))
+}
+
 #[derive(Clone, Copy)]
 enum BufferKind {
     Vram,
+    GsVram,
+    GsReadback,
     Work,
     #[cfg(feature = "gpu-timing")]
     Scratch,
@@ -80,13 +117,22 @@ impl Buffer {
         memory: &[vk::MemoryType],
         size: usize,
         kind: BufferKind,
-    ) -> VkResult<()> {
+    ) -> VkResult<vk::MemoryPropertyFlags> {
         unsafe {
-            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let mut usage = match kind {
+                BufferKind::GsVram => {
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                }
+                BufferKind::GsReadback => vk::BufferUsageFlags::TRANSFER_DST,
+                _ => vk::BufferUsageFlags::STORAGE_BUFFER,
+            };
             if cfg!(feature = "geometry-timing") {
                 match kind {
                     BufferKind::Vram => usage |= vk::BufferUsageFlags::TRANSFER_DST,
                     BufferKind::Work => usage |= vk::BufferUsageFlags::TRANSFER_SRC,
+                    BufferKind::GsVram | BufferKind::GsReadback => {}
                     #[cfg(feature = "gpu-timing")]
                     BufferKind::Scratch => {}
                     #[cfg(feature = "geometry-timing")]
@@ -107,9 +153,14 @@ impl Buffer {
                     device_local_memory_type(memory, req.memory_type_bits),
                     false,
                 ),
+                BufferKind::GsReadback => (
+                    cached_readback_memory_type(memory, req.memory_type_bits).map(|(i, _)| i),
+                    true,
+                ),
                 _ => (mapped_memory_type(memory, req.memory_type_bits, true), true),
             };
             let ty = ty.ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+            let flags = memory[ty].property_flags;
             self.allocation = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -122,8 +173,8 @@ impl Buffer {
                     .map_memory(self.allocation, 0, size as u64, vk::MemoryMapFlags::empty())?
                     .cast();
             }
+            Ok(flags)
         }
-        Ok(())
     }
     unsafe fn destroy(self, device: &Device) {
         unsafe {
@@ -170,6 +221,13 @@ struct Commands {
     fence: vk::Fence,
     set: vk::DescriptorSet,
     queries: vk::QueryPool,
+}
+
+/// The commands that read one region of the GS buffer.
+#[derive(Clone, Copy, Default)]
+struct GsSlot {
+    commands: Commands,
+    pending: bool,
 }
 
 #[derive(Default)]
@@ -234,6 +292,9 @@ unsafe fn shuffle_prefix_supported(instance: &ash::Instance, api: &VulkanInterfa
 pub struct Renderer {
     gs: bool,
     gs_submission: crate::gs::Submission,
+    gs_work: [GsSlot; REGIONS],
+    /// DISPFB1, DISPFB2 and BGCOLOR of the staged field.
+    crtc: [u64; 3],
     api: VulkanInterface,
     device: Device,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -241,6 +302,10 @@ pub struct Renderer {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     vram: Buffer,
+    vram_cached: bool,
+    gs_controlled: bool,
+    gs_readback: Buffer,
+    gs_readback_coherent: bool,
     parked: [DrawSlot; DRAW_SLOTS - 1],
     cursor: usize,
     work: Buffer,
@@ -293,6 +358,20 @@ impl Renderer {
     /// # Safety
     /// Same frontend device lifetime and queue requirements as [Self::new].
     pub unsafe fn for_console(api: VulkanInterface, profile: bool, gs: bool) -> VkResult<Self> {
+        unsafe { Self::with_lanes(api, profile, gs, crate::gs::GS_DRAW_LANES) }
+    }
+
+    /// `max_lanes` below [`crate::gs::GS_DRAW_LANES`] runs the GS draw kernel
+    /// with 64 lanes even where the device can run all of them.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::for_console`].
+    pub(crate) unsafe fn with_lanes(
+        api: VulkanInterface,
+        profile: bool,
+        gs: bool,
+        max_lanes: u32,
+    ) -> VkResult<Self> {
         let (instance, device, _) = unsafe { borrow_dispatch(&api)? };
         let properties = unsafe { instance.get_physical_device_properties(api.gpu) };
         let version = properties.api_version;
@@ -310,6 +389,8 @@ impl Renderer {
         let mut renderer = Self {
             gs,
             gs_submission: Default::default(),
+            gs_work: Default::default(),
+            crtc: [0; 3],
             cache_live: false,
             api,
             device,
@@ -318,6 +399,10 @@ impl Renderer {
             cmd: Default::default(),
             fence: Default::default(),
             vram: Default::default(),
+            vram_cached: false,
+            gs_controlled: false,
+            gs_readback: Default::default(),
+            gs_readback_coherent: true,
             parked: Default::default(),
             cursor: 0,
             work: Default::default(),
@@ -351,14 +436,20 @@ impl Renderer {
             timestamp_bits: queues[api.queue_index as usize].timestamp_valid_bits,
             timestamp_period: properties.limits.timestamp_period,
         };
-        if let Err(error) = unsafe { renderer.initialize(&instance) } {
+        let lanes = max_lanes.min(properties.limits.max_compute_work_group_invocations);
+        if let Err(error) = unsafe { renderer.initialize(&instance, gs_draw_group(lanes)) } {
             unsafe { renderer.destroy() };
             return Err(error);
         }
         Ok(renderer)
     }
 
-    unsafe fn initialize(&mut self, _instance: &ash::Instance) -> VkResult<()> {
+    #[cfg_attr(not(feature = "geometry-timing"), allow(unused_variables))]
+    unsafe fn initialize(
+        &mut self,
+        instance: &ash::Instance,
+        draw_group: [u32; 2],
+    ) -> VkResult<()> {
         let d = &self.device;
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
         let compute = vk::ShaderStageFlags::COMPUTE;
@@ -374,13 +465,23 @@ impl Renderer {
                     )
                     .unwrap_or_default();
             }
-            let bytes = if self.gs {
-                crate::gs::GS_BUFFER_SIZE
+            let (bytes, vram_kind) = if self.gs {
+                (crate::gs::GS_BUFFER_SIZE, BufferKind::GsVram)
             } else {
-                VRAM_BYTES
+                (VRAM_BYTES, BufferKind::Vram)
             };
-            self.vram.allocate(d, types, bytes, BufferKind::Vram)?;
-            if !self.gs {
+            let vram_flags = self.vram.allocate(d, types, bytes, vram_kind)?;
+            self.vram_cached = vram_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
+            if self.gs {
+                if !self.vram_cached
+                    && let Ok(flags) =
+                        self.gs_readback
+                            .allocate(d, types, 4 << 20, BufferKind::GsReadback)
+                {
+                    self.gs_readback_coherent =
+                        flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+                }
+            } else {
                 self.work
                     .allocate(d, types, size_of::<Batch>(), BufferKind::Work)?;
                 #[cfg(feature = "gpu-timing")]
@@ -457,7 +558,7 @@ impl Renderer {
             let constants = [vk::PushConstantRange {
                 stage_flags: compute,
                 offset: 0,
-                size: 16,
+                size: 48,
             }];
             self.layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -465,12 +566,37 @@ impl Renderer {
                     .push_constant_ranges(&constants),
                 None,
             )?;
-            if !self.gs {
-                self.set = d.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.descriptors)
-                        .set_layouts(&sets),
-                )?[0];
+            self.set = d.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.descriptors)
+                    .set_layouts(&sets),
+            )?[0];
+            if self.gs {
+                let vram = [vk::DescriptorBufferInfo::default()
+                    .buffer(self.vram.buffer)
+                    .range(vk::WHOLE_SIZE)];
+                d.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&vram)],
+                    &[],
+                );
+                for slot in &mut self.gs_work {
+                    slot.commands = Commands {
+                        cmd: d.allocate_command_buffers(
+                            &vk::CommandBufferAllocateInfo::default()
+                                .command_pool(self.commands)
+                                .level(vk::CommandBufferLevel::PRIMARY)
+                                .command_buffer_count(1),
+                        )?[0],
+                        fence: d.create_fence(&vk::FenceCreateInfo::default(), None)?,
+                        set: self.set,
+                        queries: vk::QueryPool::null(),
+                    };
+                }
+            } else {
                 const _: () = assert!(Batch::MATERIAL_OFFSET == 55360 * 4);
                 let bind = |set, work| {
                     for (binding, buffer, offset, range) in [
@@ -561,10 +687,22 @@ impl Renderer {
                     &[],
                 );
             }
-            let pipeline = |bytes| {
+            let specialized = |bytes, constants: &[u32]| {
+                let entries: Vec<_> = (0..constants.len() as u32)
+                    .map(|id| {
+                        vk::SpecializationMapEntry::default()
+                            .constant_id(id)
+                            .offset(4 * id)
+                            .size(4)
+                    })
+                    .collect();
+                let data: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
+                let values = vk::SpecializationInfo::default()
+                    .map_entries(&entries)
+                    .data(&data);
                 with_shader(d, bytes, |module| {
                     let info = vk::ComputePipelineCreateInfo::default()
-                        .stage(stage(module, compute))
+                        .stage(stage(module, compute).specialization_info(&values))
                         .layout(self.layout);
                     one_pipeline(
                         d,
@@ -572,15 +710,20 @@ impl Renderer {
                     )
                 })
             };
+            let pipeline = |bytes| specialized(bytes, &[]);
             if self.gs {
                 self.fill = pipeline(include_bytes!(concat!(
                     env!("OUT_DIR"),
                     "/ps2_gs_bin.comp.spv"
                 )))?;
-                self.draw = pipeline(include_bytes!(concat!(
+                self.copy = pipeline(include_bytes!(concat!(
                     env!("OUT_DIR"),
-                    "/ps2_gs_draw.comp.spv"
+                    "/ps2_gs_upload.comp.spv"
                 )))?;
+                self.draw = specialized(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/ps2_gs_draw.comp.spv")),
+                    &draw_group,
+                )?;
                 self.scanout = pipeline(include_bytes!(concat!(
                     env!("OUT_DIR"),
                     "/ps2_gs_scanout.comp.spv"
@@ -605,7 +748,7 @@ impl Renderer {
             // Select once at context creation. Keep the workgroup kernel
             // available if a driver rejects the optional SIMD pipeline.
             #[cfg(feature = "geometry-timing")]
-            if shuffle_prefix_supported(_instance, &self.api) {
+            if shuffle_prefix_supported(instance, &self.api) {
                 let bytes = include_bytes!(concat!(
                     env!("OUT_DIR"),
                     "/ps1_geometry_prefix_shuffle.comp.spv"
@@ -907,19 +1050,8 @@ impl Renderer {
         let compute = Stage::COMPUTE_SHADER;
         let transfer = Stage::TRANSFER;
         let shaders = Access::SHADER_READ | Access::SHADER_WRITE;
-        let barrier = |from, to, src, dst| unsafe {
-            self.device.cmd_pipeline_barrier(
-                self.draw_commands().cmd,
-                from,
-                to,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(src)
-                    .dst_access_mask(dst)],
-                &[],
-                &[],
-            );
-        };
+        let cmd = self.draw_commands().cmd;
+        let barrier = |from, to, src, dst| self.barrier(cmd, from, to, src, dst);
         // Include earlier scanouts and consecutive uploads as well as draws.
         barrier(
             compute | transfer,
@@ -965,22 +1097,300 @@ impl Renderer {
         bytes
     }
 
-    pub fn stage_gs(&mut self, gs: &mut crate::gs::Reference) -> VkResult<()> {
+    fn barrier(
+        &self,
+        cmd: vk::CommandBuffer,
+        from: vk::PipelineStageFlags,
+        to: vk::PipelineStageFlags,
+        src: vk::AccessFlags,
+        dst: vk::AccessFlags,
+    ) {
+        let access = vk::MemoryBarrier::default()
+            .src_access_mask(src)
+            .dst_access_mask(dst);
+        let none = vk::DependencyFlags::empty();
+        unsafe {
+            self.device
+                .cmd_pipeline_barrier(cmd, from, to, none, &[access], &[], &[]);
+        }
+    }
+
+    /// Whether the frontend announces each context destroy, so that results
+    /// may stay on the device.
+    pub fn set_gs_controlled(&mut self, controlled: bool) {
+        self.gs_controlled = controlled;
+    }
+
+    /// Wait until the device has finished with a region.
+    fn wait_gs_region(&mut self, region: usize) -> VkResult<()> {
+        let slot = &mut self.gs_work[region];
+        if slot.pending {
+            unsafe {
+                self.device
+                    .wait_for_fences(&[slot.commands.fence], true, u64::MAX)?;
+            }
+            slot.pending = false;
+        }
+        Ok(())
+    }
+
+    /// Wait for all GS passes on the device.
+    fn wait_gs(&mut self) -> VkResult<()> {
+        (0..REGIONS).try_for_each(|region| self.wait_gs_region(region))
+    }
+
+    /// Read local memory as on a device whose memory the host reads slowly.
+    #[cfg(all(test, unix))]
+    pub(crate) fn use_gs_readback(&mut self) -> VkResult<()> {
+        let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
+        let kind = BufferKind::GsReadback;
+        if self.vram_cached {
+            let flags = unsafe {
+                self.gs_readback
+                    .allocate(&self.device, types, 4 << 20, kind)?
+            };
+            self.gs_readback_coherent = flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+            self.vram_cached = false;
+        }
+        Ok(())
+    }
+
+    /// The device's copy of local memory once it is idle.
+    #[cfg(all(test, unix))]
+    pub(crate) fn gs_vram(&mut self) -> &[u8] {
+        self.wait_gs().unwrap();
+        unsafe { core::slice::from_raw_parts(self.vram.mapped, 4 << 20) }
+    }
+
+    fn record_gs(&self, cmd: vk::CommandBuffer) {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let d = &self.device;
+        let (compute, transfer) = (Stage::COMPUTE_SHADER, Stage::TRANSFER);
+        let shaders = Access::SHADER_READ | Access::SHADER_WRITE;
+        let writes = Access::SHADER_WRITE | Access::TRANSFER_WRITE;
+        let (copies, passes) = self.gs_submission.work();
+        // Earlier passes and scanouts still use local memory.
+        self.barrier(
+            cmd,
+            compute | transfer,
+            compute | transfer,
+            writes,
+            shaders | writes,
+        );
+        if !copies.is_empty() {
+            let mut regions = [vk::BufferCopy::default(); 256];
+            for (region, copy) in regions.iter_mut().zip(copies) {
+                let [src_offset, dst_offset, size] = copy.map(u64::from);
+                *region = vk::BufferCopy {
+                    src_offset,
+                    dst_offset,
+                    size,
+                };
+            }
+            let (buffer, regions) = (self.vram.buffer, &regions[..copies.len()]);
+            unsafe { d.cmd_copy_buffer(cmd, buffer, buffer, regions) };
+            self.barrier(cmd, transfer, compute, Access::TRANSFER_WRITE, shaders);
+        }
+        for info in passes {
+            let raw_x = info[3] & 65535;
+            let upload_pass = (raw_x & 32768) != 0;
+            let x = raw_x & if upload_pass { 32767 } else { 16383 };
+            let y = info[3] >> 16;
+            if x == 0 || y == 0 {
+                continue;
+            }
+            unsafe {
+                d.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    core::slice::from_raw_parts(info.as_ptr().cast(), 16),
+                );
+            }
+            let stages = if upload_pass {
+                &[self.copy][..]
+            } else {
+                &[self.fill, self.draw][..]
+            };
+            for &pipeline in stages {
+                unsafe {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    d.cmd_dispatch(cmd, x, y, 1);
+                }
+                self.barrier(cmd, compute, compute, Access::SHADER_WRITE, shaders);
+            }
+        }
+        // For scanouts and copies on this queue, and for the host.
+        self.barrier(
+            cmd,
+            compute | transfer,
+            compute | transfer | Stage::HOST,
+            writes,
+            Access::SHADER_READ | Access::TRANSFER_READ | Access::HOST_READ,
+        );
+    }
+
+    /// Start whatever the device does not have yet, without waiting for it.
+    /// The batch stays, so that the CPU can still replay it.
+    fn submit_gs(
+        &mut self,
+        vram: &[u8],
+        dirty: &mut [u64; 8],
+        batch: &mut crate::gs::Batch,
+    ) -> VkResult<()> {
         if !self.gs {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
         }
-        for index in 0..self.scans.len() {
-            self.finish_scanout(index)?
+        if let Some(error) = self.submit_error {
+            return Err(error);
         }
+        let full = self.needs_vram;
+        if !self.gs_submission.is_due(dirty, batch, full) {
+            return Ok(());
+        }
+        let region = self.gs_submission.region();
+        self.wait_gs_region(region)?;
+        let mapped = self.vram.mapped;
         self.gs_submission
-            .stage(gs, self.needs_vram, |offset, src| {
-                // The GS mapping is host-coherent and every prior reader retired.
+            .stage_parts(vram, dirty, batch, full, |offset, src| {
                 assert!(offset + src.len() <= crate::gs::GS_BUFFER_SIZE);
-                unsafe {
-                    ptr::copy_nonoverlapping(src.as_ptr(), self.vram.mapped.add(offset), src.len())
-                }
+                // SAFETY: A coherent mapping. The device has finished with
+                // this region, and never writes to one.
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), mapped.add(offset), src.len()) }
             });
+        let work = self.gs_work[region].commands;
+        let started = self.record(work, self.fill).and_then(|()| {
+            self.record_gs(work.cmd);
+            self.submit(work)
+        });
+        if let Err(error) = started {
+            // The staged pages exist nowhere else.
+            self.submit_error = Some(error);
+            return Err(error);
+        }
+        self.gs_work[region].pending = true;
+        self.gs_submission.commit();
         self.needs_vram = false;
+        Ok(())
+    }
+
+    /// Wait for the device and copy the needed pages that only it has.
+    fn sync_gs_pages(
+        &mut self,
+        vram: &mut [u8],
+        gpu_unmirrored: &mut [u64; 8],
+        need_pages: [u64; 8],
+    ) -> VkResult<()> {
+        let mut copies = [vk::BufferCopy::default(); 256];
+        let mut count = 0;
+        let mut start = None;
+        for page in 0..=512 {
+            let hit = page < 512 && {
+                let w = page / 64;
+                let b = 1u64 << (page % 64);
+                (gpu_unmirrored[w] & need_pages[w] & b) != 0
+            };
+            if hit {
+                start.get_or_insert((page * 8192) as u64);
+            } else if let Some(offset) = start.take() {
+                let size = (page * 8192) as u64 - offset;
+                copies[count] = vk::BufferCopy {
+                    src_offset: offset,
+                    dst_offset: offset,
+                    size,
+                };
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let source = if self.vram_cached || self.gs_readback.mapped.is_null() {
+            self.wait_gs()?;
+            self.vram.mapped
+        } else {
+            // Uncached memory is slow to read. This follows the passes on the
+            // queue, so its fence also waits for them.
+            let work = Commands {
+                cmd: self.cmd,
+                fence: self.fence,
+                set: self.set,
+                queries: vk::QueryPool::null(),
+            };
+            unsafe {
+                let d = &self.device;
+                d.reset_command_buffer(work.cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(
+                    work.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                d.cmd_copy_buffer(
+                    work.cmd,
+                    self.vram.buffer,
+                    self.gs_readback.buffer,
+                    &copies[..count],
+                );
+            }
+            self.barrier(
+                work.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::HOST_READ,
+            );
+            self.submit(work)?;
+            unsafe {
+                self.device.wait_for_fences(&[work.fence], true, u64::MAX)?;
+                if !self.gs_readback_coherent {
+                    self.device.invalidate_mapped_memory_ranges(&[
+                        vk::MappedMemoryRange::default()
+                            .memory(self.gs_readback.allocation)
+                            .size(vk::WHOLE_SIZE),
+                    ])?;
+                }
+            }
+            self.gs_readback.mapped
+        };
+        // SAFETY: The device has finished writing the needed pages.
+        let source = unsafe { core::slice::from_raw_parts(source, 4 << 20) };
+        crate::gs::copy_dirty_pages(source, vram, gpu_unmirrored, need_pages);
+        Ok(())
+    }
+
+    pub fn resolve_gs(
+        &mut self,
+        vram: &mut [u8],
+        dirty: &mut [u64; 8],
+        gpu_unmirrored: &mut [u64; 8],
+        batch: &mut crate::gs::Batch,
+        need_pages: [u64; 8],
+    ) -> VkResult<()> {
+        self.submit_gs(vram, dirty, batch)?;
+        batch.mark(gpu_unmirrored);
+        // Without an announced destroy no result may stay on the device alone.
+        let pages = if self.gs_controlled {
+            need_pages
+        } else {
+            [u64::MAX; 8]
+        };
+        self.sync_gs_pages(vram, gpu_unmirrored, pages)?;
+        batch.clear();
+        Ok(())
+    }
+
+    /// Start the work of a field, which [`Self::frame`] then shows. Without an
+    /// announced destroy the batch stays until the next resolve.
+    pub fn stage_gs(&mut self, gs: &mut crate::gs::Reference) -> VkResult<()> {
+        let resident = self.gs_controlled && gs.has_backend();
+        let (vram, dirty, gpu_unmirrored, batch, crtc) = gs.vram_and_state_mut();
+        self.submit_gs(vram, dirty, batch)?;
+        if resident {
+            batch.mark(gpu_unmirrored);
+            batch.clear();
+        }
+        self.crtc = crtc;
         self.field += 1;
         Ok(())
     }
@@ -1099,38 +1509,6 @@ impl Renderer {
                 &[],
             );
             self.record(work, self.scanout)?;
-            if self.gs && self.gs_submission.grid[0] != 0 {
-                // Reuse bins only after all tile readers retire. The draw
-                // barrier also publishes writes to the next texture pass.
-                for info in &self.gs_submission.passes[..self.gs_submission.count] {
-                    let (x, y) = (info[3] & 65535, info[3] >> 16);
-                    d.cmd_push_constants(
-                        work.cmd,
-                        self.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        core::slice::from_raw_parts(info.as_ptr().cast(), 16),
-                    );
-                    for pipeline in [self.fill, self.draw] {
-                        d.cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                        d.cmd_dispatch(work.cmd, x, y, 1);
-                        d.cmd_pipeline_barrier(
-                            work.cmd,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[vk::MemoryBarrier::default()
-                                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                                .dst_access_mask(
-                                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                                )],
-                            &[],
-                            &[],
-                        );
-                    }
-                }
-                d.cmd_bind_pipeline(work.cmd, vk::PipelineBindPoint::COMPUTE, self.scanout);
-            }
             let barrier = vk::ImageMemoryBarrier::default()
                 .image(view.image)
                 .subresource_range(view.subresource_range)
@@ -1148,12 +1526,13 @@ impl Renderer {
                     .new_layout(vk::ImageLayout::GENERAL)
                     .dst_access_mask(vk::AccessFlags::SHADER_WRITE)],
             );
+            let constants = crate::gs::scanout_constants(display, self.crtc);
             d.cmd_push_constants(
                 work.cmd,
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                core::slice::from_raw_parts(display.as_ptr().cast(), 16),
+                core::slice::from_raw_parts(constants.as_ptr().cast(), 48),
             );
             let groups_x = scanout_groups_x(width, display[0], display[2] != 0);
             d.cmd_dispatch(work.cmd, groups_x, height.div_ceil(8), 1);
@@ -1172,9 +1551,6 @@ impl Renderer {
             );
             self.end_pass(work);
             self.submit(work)?;
-            if self.gs {
-                self.gs_submission.commit();
-            }
             let scan = &mut self.scans[scan_index];
             scan.pending = true;
             scan.completion = work.fence;
@@ -1206,6 +1582,9 @@ impl Renderer {
             d.destroy_command_pool(self.commands, None);
             d.destroy_query_pool(self.queries, None);
             d.destroy_fence(self.fence, None);
+            for slot in self.gs_work {
+                d.destroy_fence(slot.commands.fence, None);
+            }
             d.destroy_descriptor_pool(self.descriptors, None);
             d.destroy_pipeline(self.scanout, None);
             d.destroy_pipeline(self.draw, None);
@@ -1235,6 +1614,7 @@ impl Renderer {
                 d.destroy_query_pool(slot.queries, None);
                 slot.work.destroy(d);
             }
+            self.gs_readback.destroy(d);
             self.work.destroy(d);
             self.vram.destroy(d);
         }
@@ -1660,6 +2040,38 @@ mod tests {
             assert!(current.is_none());
             assert_eq!(slots.map(|s| s.pending), [None, Some(submitted), None]);
         }
+    }
+
+    #[test]
+    fn gs_draw_kernel_fits_the_device_workgroup_limit() {
+        for (limit, expected) in [
+            (128, [8, 8]),
+            (255, [8, 8]),
+            (256, [16, 16]),
+            (1024, [16, 16]),
+        ] {
+            let group = gs_draw_group(limit);
+            assert_eq!(group, expected, "limit {limit}");
+            assert!(group.iter().product::<u32>() <= limit);
+        }
+        // OpDecorate is opcode 71, and SpecId is decoration 1. Without both
+        // constants the driver would keep the shader's default of 64 lanes.
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/ps2_gs_draw.comp.spv"));
+        let words: Vec<_> = shader
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let (mut at, mut ids) = (5, Vec::new());
+        while at < words.len() {
+            if words[at] & 0xffff == 71 && words[at + 2] == 1 {
+                ids.push(words[at + 3]);
+            }
+            at += (words[at] >> 16) as usize;
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 1]);
     }
 
     #[test]

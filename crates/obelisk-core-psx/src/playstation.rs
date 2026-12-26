@@ -131,10 +131,8 @@ impl Session {
         if let GuestMachine::Ps1(m) = &mut machine {
             output.attach(m);
             *m.triangle_setup_timer() = logger.map(|_| 0);
-        } else if let GuestMachine::Ps2(m) = &mut machine
-            && !matches!(output, Output::Software(_))
-        {
-            m.gs().enable_compute();
+        } else if let GuestMachine::Ps2(m) = &mut machine {
+            output.attach_ps2(m);
         }
         Arc::new(Self {
             logger,

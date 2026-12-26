@@ -1,3 +1,4 @@
+use crate::steps::merged;
 use crate::{Cpu, EeBus, sx};
 
 impl Cpu {
@@ -193,8 +194,11 @@ impl Cpu {
             },
             47 | 51 => (), // CACHE, PREF
             _ if BURST => return Err(10),
-            18 => self.cop2(bus.vu0().ok_or(11)?, w)?,
-            28 => self.mmi(w, rs, rt, rd)?,
+            18 => {
+                let busy = bus.vu1_busy();
+                self.cop2(bus.vu0().ok_or(11)?, busy, w)?
+            }
+            28 => self.mmi(w)?,
             26 | 27 | 34 | 38 | 42 | 44..=46 => self.merge::<false>(bus, op, rt, addr)?,
             30..=33 | 35..=37 | 39..=41 | 43 | 49 | 54 | 55 | 57 | 62 | 63 => {
                 self.transfer::<false>(bus, op, rt, addr)?
@@ -204,15 +208,19 @@ impl Cpu {
         Ok(())
     }
 
-    pub(crate) fn cop2(&mut self, vu: &mut crate::Vu0, w: u32) -> Result<(), u8> {
+    // `busy` tells whether VU1 runs. Only a scalar step can know it.
+    pub(crate) fn cop2(&mut self, vu: &mut crate::Vu0, busy: bool, w: u32) -> Result<(), u8> {
         let rt = (w >> 16 & 31) as usize;
         let rd = (w >> 11 & 31) as usize;
         match w >> 21 & 31 {
             1 => self.gpr[rt] = vu.vector(rd),
-            2 => self.write(rt, sx(vu.control(rd))),
+            2 => {
+                let other = if rd == 29 { u32::from(busy) << 8 } else { 0 };
+                self.write(rt, sx(vu.control(rd) | other))
+            }
             5 => vu.set_vector(rd, self.gpr[rt]),
             6 => vu.set_control(rd, self.gpr[rt] as u32),
-            8 => self.branch(vu.running == (rt & 1 != 0), rt & 2 != 0, w),
+            8 => self.branch(busy == (rt & 1 != 0), rt & 2 != 0, w),
             16..=31 => vu.macro_op(w)?,
             _ => return Err(10),
         }
@@ -233,38 +241,26 @@ impl Cpu {
         } else {
             4
         };
-        let offset = addr & (n - 1);
-        let left = matches!(op, 26 | 34 | 42 | 44);
-        let k = 8 * if left { n - 1 - offset } else { offset };
         let aligned = addr & !(n - 1);
         let p = if BURST {
             let p = self.translate_aligned(aligned, op >= 40, n)?;
-            if !bus.local_ram(p, n as usize) {
+            if !(if op >= 40 {
+                bus.local_store(p, n as usize)
+            } else {
+                bus.local_ram(p, n as usize)
+            }) {
                 return Err(7);
             }
             p
         } else {
             self.address(aligned, op >= 40, n)?
         };
-        let b = self.gpr[rt] as u64;
-        let m = bus.load(p, n as usize).ok_or(7)? as u64;
-        let mask = if n == 8 { u64::MAX } else { 0xffffffff };
+        let memory = bus.load(p, n as usize).ok_or(7)? as u64;
+        let value = merged(op, addr, self.gpr[rt] as u64, memory);
         if op < 40 {
-            let val = if left {
-                m << k | b & !(mask << k)
-            } else {
-                m >> k | b & !(mask >> k)
-            };
-            self.write(rt, if n == 4 { sx(val as u32) } else { val });
-        } else {
-            let val = if left {
-                m & !(mask >> k) | (b & mask) >> k
-            } else {
-                m & !(mask << k) | b << k
-            };
-            if !bus.store(p, n as usize, val as u128) {
-                return Err(7);
-            }
+            self.write(rt, value);
+        } else if !bus.store(p, n as usize, u128::from(value)) {
+            return Err(7);
         }
         Ok(())
     }
@@ -294,13 +290,11 @@ impl Cpu {
         };
         let p = if BURST {
             let p = self.translate_aligned(addr, store, n)?;
-            if !bus.local_ram(p, n as usize) {
-                if op == 35
-                    && let Some(value) = bus.burst_word(p)
-                {
-                    self.write(rt, sx(value));
-                    return Ok(());
-                }
+            if !(if store {
+                bus.local_store(p, n as usize)
+            } else {
+                bus.local_ram(p, n as usize)
+            }) {
                 return Err(7);
             }
             p
@@ -368,7 +362,7 @@ impl Cpu {
     }
 }
 
-fn trap(op: u32, a: u64, b: u64) -> Result<(), u8> {
+pub(crate) fn trap(op: u32, a: u64, b: u64) -> Result<(), u8> {
     if match op {
         0 => (a as i64) >= (b as i64),
         1 => a >= b,

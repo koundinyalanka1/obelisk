@@ -1,5 +1,1313 @@
 # PS2 optimization results
 
+The first eight sections describe steps on the way from
+[d8458ea](https://github.com/koundinyalanka1/obelisk/commit/d8458ea) to one
+commit, newest first. Each was measured before that commit.
+
+## GS front end on its own thread
+
+Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+part of Step 5 of the
+[plan](plan.md#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd).
+The [technical reference](README.md#ps2-packets-worker-and-gpu-work) describes
+the design.
+
+**All eight scenes run 9–30% faster than with the EE chains alone. Seven of
+them exceed full speed on average on this machine, and The Simpsons reaches
+48%.** Pictures, audio and GS memory stayed identical.
+
+The 95th percentile lies between 14.4 and 35.4 ms. Only Tenchu keeps it within
+its field budget.
+
+### What changed
+
+* **Packets as they are.** With a GPU backend, the emulation thread used to
+  decode every GIF packet, carry out its register writes and build the
+  batches. Now it only finds where tags and packets end, and passes the
+  quadwords on. The `obelisk-gs` thread does the rest, and submits a full
+  batch itself. The software GS already used this thread, for single register
+  writes. It now gets packets as well.
+* **No wait for San Andreas' blur.** One draw per field needs pages back from
+  the device. The emulation thread used to wait for them. Now the worker does.
+* **PATH1 in runs.** VU1 packets go to the GIF as slices of VU1 memory, not
+  as single quadwords.
+* **A second pixel at an address** now ends a pass. This fixes the race below.
+
+The change revises a
+[decision of the plan](plan.md#2-locked-architectural-decisions-cross-platform--device-general),
+which had stopped the thread as soon as a GPU backend attached.
+
+### A race in the passes
+
+The tiles of a pass run in any order, so no two pixels of a pass may share an
+address. The batch checked that within each draw. Between draws, it relied on
+the same FRAME and ZBUF: equal pixels then have equal addresses, and different
+pixels different ones. The second half is wrong past the width of the buffer.
+A column there wraps into the next row of pages, where another draw of the
+pass can have its own pixels. Two tiles then wrote one address, and the result
+changed from run to run.
+
+None of the eight scenes shows the error. A new test with random GIF packets
+found it, on the build without the thread as well. The new rule costs the
+games nothing: over 180 fields of each scene, it never ended a pass that would
+have gone on.
+
+### Timing
+
+Three pairs of 60-field runs in A/B/B/A order, with Metal and queued
+presentation. "Before" is the build with the EE chains. Rates are medians in
+fields/s, and repeats of a build agree within 3%.
+
+| Game | Before | After | Change | Full speed | p95 before, ms | p95 after, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 26.58 | 29.01 | +9.1% | 48% | 39.31 | 35.40 |
+| Robot Wars | 47.17 | 51.41 | +9.0% | 103% | 23.72 | 21.10 |
+| GTA: Vice City | 62.45 | 68.04 | +9.0% | 136% | 29.52 | 26.83 |
+| GTA: San Andreas | 58.95 | 76.42 | +29.6% | 153% | 32.79 | 24.68 |
+| Dragon Ball Z | 81.78 | 96.20 | +17.6% | 160% | 23.59 | 19.86 |
+| Fullmetal Alchemist 3 | 72.73 | 82.19 | +13.0% | 137% | 22.81 | 19.40 |
+| Tenchu | 56.98 | 71.71 | +25.9% | 143% | 18.40 | 14.43 |
+| Naruto | 81.77 | 90.74 | +11.0% | 181% | 24.62 | 21.69 |
+
+The next table runs the software GS and Metal on the same new build.
+
+| Game | Software | Metal | Metal / software | Software p95, ms | Metal p95, ms |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 17.00 | 29.42 | 1.73 | 68.96 | 34.99 |
+| Robot Wars | 19.73 | 51.55 | 2.61 | 52.37 | 21.20 |
+| GTA: Vice City | 26.02 | 68.42 | 2.63 | 72.45 | 26.70 |
+| GTA: San Andreas | 29.48 | 78.12 | 2.65 | 76.13 | 23.78 |
+| Dragon Ball Z | 30.88 | 97.09 | 3.14 | 63.79 | 19.68 |
+| Fullmetal Alchemist 3 | 41.83 | 82.65 | 1.98 | 44.65 | 19.32 |
+| Tenchu | 33.90 | 72.29 | 2.13 | 30.27 | 14.30 |
+| Naruto | 48.61 | 90.45 | 1.86 | 47.65 | 21.85 |
+
+### Where the main thread spends its time
+
+A sampling profile of each scene with Metal and queued presentation, in
+percent of main-thread samples:
+
+| Game | EE | VU | VIF, DMA, GIF | GS | Scheduler and EE bus | IOP, SPU2 | Waits and system | Probe and other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 27.7 | 35.5 | 16.4 | 0.3 | 13.6 | 0.4 | 3.8 | 2.1 |
+| Robot Wars | 49.1 | 30.3 | 6.5 | 0.3 | 5.8 | 0.5 | 4.9 | 2.6 |
+| GTA: Vice City | 41.6 | 33.2 | 6.9 | 0.5 | 9.1 | 1.0 | 4.0 | 3.5 |
+| GTA: San Andreas | 31.4 | 43.0 | 7.1 | 0.2 | 7.8 | 0.7 | 5.9 | 4.0 |
+| Dragon Ball Z | 37.7 | 31.3 | 9.1 | 0.7 | 10.3 | 1.6 | 6.0 | 3.1 |
+| Fullmetal Alchemist 3 | 24.2 | 36.1 | 15.7 | 0.5 | 13.2 | 0.8 | 5.1 | 4.5 |
+| Tenchu | 16.8 | 28.6 | 29.3 | 0.7 | 14.4 | 0.9 | 6.5 | 2.9 |
+| Naruto | 38.7 | 27.7 | 10.2 | 0.7 | 10.4 | 2.2 | 6.3 | 4.0 |
+
+The GS took 7–18% before, and takes less than 1% now. The worker is idle for
+86–93% of the time.
+
+### Checks
+
+* `scripts/build.sh check` passes with 2,841 tests, and `scripts/build.sh
+  cross` for all 16 targets.
+* `OBELISK_PS2_VERIFY_GPU=1` found no differing pixel in any of the eight
+  scenes over 40 and 180 fields, with 256 or 64 lanes.
+* All eight scenes match `OBELISK_PS2_LOCKSTEP=1` over 180 fields.
+* 710 streams of random GIF packets left the same GS memory on the software GS
+  and on Metal, with both workgroup sizes, with and without the thread. They
+  ran before a small change to how the worker submits its batches.
+* The device tests pass on MoltenVK, KosmicKrisp and lavapipe, with Khronos
+  validation enabled and without a message. They send random packets through
+  the thread to each driver. The Tenchu and Dragon Ball Z captures match too.
+* 600 random machine programs, with overflow checks, left the same state with
+  grouped and single grants.
+* Of 69 deliberate errors in the new code, 67 make a test fail. The other two
+  only cost speed. Three errors slipped through at first, and new or longer
+  tests now catch them.
+
+### What is still missing for full speed
+
+The [exit gate of Step 5](plan.md#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd)
+asks for a 95th percentile below 5.5 ms on this machine, as a measure for
+phones. That takes another factor of 2.6–6.4, and the work that is left does
+not add up to it:
+
+* **VU1 on a thread of its own** is the largest item, with 8–42% (next
+  section).
+* **Leads that are taken back** waste up to 9% of a field. When VIF1 or PATH1
+  needs memory that VU1 has used ahead of time, VU1 returns to the board's
+  clock. The board compares addresses but not times, so there is often no real
+  conflict. An experiment that also compares the cycles saves 2–7% of the host
+  cycles in both GTA games and Naruto. It costs up to 3% in Fullmetal
+  Alchemist 3, so it is not in the tree.
+* **The other open items** of the plan are worth a few percent each.
+
+Phones are slower than this machine. If a core does 0.35–0.42 times the work
+of an M4 Pro core, an average field takes 82–98 ms in The Simpsons, 46–56 ms in
+Robot Wars and 25–42 ms in the other scenes. The field budget is 16.7 or 20 ms.
+This is an estimate. No phone was measured.
+
+### A thread for VU1, simulated
+
+A probe logged when each VU1 run began and ended over 60 fields, and when its
+data became available. A simulation then moved these runs to a second thread.
+It assumes that this thread needs 1.1 times as long for them, and that the
+emulation thread takes over a result in 60 ns plus 1.6 ns for each quadword
+that the program loaded or stored.
+
+The gain depends on when the thread learns of a program. At the launch it is
+too late, because the board needs the result right away. The DMA that carries
+the data starts long before that in most scenes.
+
+| Game | Starts at the launch | Starts with the DMA |
+|---|---:|---:|
+| The Simpsons: Hit & Run | +5.6% | +39.7% |
+| Robot Wars | +0.5% | +42.2% |
+| GTA: Vice City | -1.1% | +8.5% |
+| GTA: San Andreas | -1.5% | +11.6% |
+| Dragon Ball Z | -6.6% | +31.5% |
+| Fullmetal Alchemist 3 | -14.0% | +14.3% |
+| Tenchu | -3.3% | +35.4% |
+| Naruto | -1.9% | +35.8% |
+
+The thread would have to follow the DMA chain, decode VIF1 and run VU1 on its
+own copy of the memory. The emulation thread would accept a result only if
+everything that the program loaded still has the same value.
+
+### Benchmark series
+
+* `gs_thread`: the build with the EE chains, then this one, both with Metal
+  and queued presentation.
+* `gs_thread_vs_software`: this build with the software GS, then with Metal.
+
+## EE chains and longer windows
+
+Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+Step 4 of the [plan](plan.md#step-4--ee-instruction-chains-and-direct-data-pages)
+and the scheduler part of Step 5. The
+[technical reference](README.md#ee-iop-and-vector-execution) describes the
+design.
+
+**All eight scenes run 31–81% faster than with the VU1 lines alone. On this
+machine six of them now exceed full speed on average. Robot Wars reaches 99%
+and The Simpsons 47%.** Pictures, audio and GS memory stayed identical.
+
+An average hides the slow fields. The 95th percentile lies between 17.7 and
+36.2 ms, and only Tenchu keeps it within its field budget. A game that draws
+every other field spends most of its time in one of the two.
+
+### What changed
+
+* **EE chains.** The burst loop used to check the budget, the page, the word,
+  the opcode class and possible wait loops at every instruction. Now each
+  operation has its own function. It reads the next word from RAM and calls
+  the function for it, which compiles to a jump. No decoded instruction is
+  kept, so the decode cache is gone.
+* **Data pages.** Loads and stores find their page in a small table. One
+  comparison covers the page, the address space and the alignment. Another
+  one catches memory that DMA still has to read or write.
+* **COP0, traps and interrupts** stay inside a burst when a guest kernel runs.
+  VU0 programs also start, run and end there. Each of these used to end the
+  burst.
+* **VU chains.** The operations of a VU line call each other in the same way.
+  STATUS is worked out only when a program reads it.
+* **IOP lead.** The IOP runs ahead until it touches a device. It used to stop
+  at every interrupt, and while the drive was looking for a sector.
+* **Longer windows.** A window is the time that the board lets pass before it
+  steps every device. It now lasts up to 1,024 ticks instead of 256 while the
+  EE uses all of it. If VIF1 can interrupt, the window follows the DMA chain
+  and the packet lengths to the next command that does. It used to stop eight
+  ticks after the first bus grant.
+
+### Work per field
+
+Host instructions and cycles of the whole process per field, in millions, with
+Metal and queued presentation. "Before" is the build with the VU1 lines.
+
+| Game | Instructions before | After | Change | Cycles before | After | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 1,250 | 837 | -33.1% | 226 | 153 | -32.3% |
+| Robot Wars | 896 | 471 | -47.5% | 158 | 86 | -45.7% |
+| GTA: Vice City | 648 | 363 | -44.0% | 113 | 66 | -42.2% |
+| GTA: San Andreas | 543 | 357 | -34.3% | 94 | 64 | -32.5% |
+| Dragon Ball Z | 397 | 277 | -30.1% | 72 | 50 | -29.6% |
+| Fullmetal Alchemist 3 | 445 | 334 | -25.0% | 76 | 57 | -25.1% |
+| Tenchu | 560 | 432 | -22.9% | 96 | 72 | -24.3% |
+| Naruto | 418 | 273 | -34.7% | 77 | 49 | -35.5% |
+
+The scheduler has a fixed cost of about 650 host cycles for each turn. Turns
+per field, in thousands, before and after VU0, COP0 and the longer windows:
+
+| | Simpsons | Robot Wars | Vice City | San Andreas | Dragon Ball Z | FMA 3 | Tenchu | Naruto |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Before | 59.8 | 40.9 | 39.9 | 14.7 | 15.3 | 6.3 | 18.8 | 22.5 |
+| After | 26.3 | 9.1 | 17.9 | 9.7 | 8.0 | 5.8 | 8.9 | 9.7 |
+
+### Timing
+
+Three pairs of 60-field runs in A/B/B/A order, with Metal and queued
+presentation. Rates are medians in fields/s. Repeats of a build agree within
+3%.
+
+| Game | Before | After | Change | Full speed | p95 before, ms | p95 after, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 19.43 | 28.31 | +45.7% | 47% | 53.10 | 36.02 |
+| Robot Wars | 27.29 | 49.50 | +81.4% | 99% | 41.55 | 22.30 |
+| GTA: Vice City | 37.88 | 63.98 | +68.9% | 128% | 49.87 | 28.24 |
+| GTA: San Andreas | 39.89 | 57.47 | +44.1% | 115% | 48.79 | 36.18 |
+| Dragon Ball Z | 58.45 | 82.29 | +40.8% | 137% | 33.30 | 23.28 |
+| Fullmetal Alchemist 3 | 55.50 | 72.95 | +31.4% | 122% | 23.56 | 22.45 |
+| Tenchu | 44.06 | 57.67 | +30.9% | 115% | 30.63 | 17.70 |
+| Naruto | 54.53 | 82.73 | +51.7% | 165% | 36.83 | 24.15 |
+
+The next table runs the software GS and Metal on the same new build. Metal
+now wins in every scene.
+
+| Game | Software | Metal | Metal / software | Software p95, ms | Metal p95, ms |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 16.91 | 27.29 | 1.61 | 69.62 | 37.41 |
+| Robot Wars | 19.47 | 47.59 | 2.44 | 52.81 | 22.81 |
+| GTA: Vice City | 27.11 | 62.60 | 2.31 | 70.12 | 28.92 |
+| GTA: San Andreas | 29.53 | 57.23 | 1.94 | 76.06 | 35.71 |
+| Dragon Ball Z | 30.92 | 82.43 | 2.67 | 63.60 | 23.34 |
+| Fullmetal Alchemist 3 | 40.77 | 72.17 | 1.77 | 44.98 | 22.75 |
+| Tenchu | 33.80 | 57.13 | 1.69 | 30.46 | 17.88 |
+| Naruto | 49.14 | 81.88 | 1.67 | 46.04 | 24.44 |
+
+### Timing errors found and fixed
+
+Random machine programs and directed tests found these. None had changed a
+picture or a sound in the eight scenes.
+
+* The delay of eight ticks before an interrupt reaches the EE counted from the
+  end of the current grant, not from the request. It therefore depended on how
+  the board cut the time.
+* The INTC and the DMAC shared one delay counter. A request that the game
+  acknowledged in time still shortened the delay of the next one.
+* A wait for VU0 could run up to seven ticks past a timer interrupt of COP0.
+* A polling loop could read a word before DMA had written it.
+* A loop that polls VIF0_STAT could see the end of a VU0 program one tick
+  late.
+
+### Checks
+
+* `scripts/build.sh check` passes with 2,789 tests, and `scripts/build.sh
+  cross` for all 16 targets.
+* `OBELISK_PS2_VERIFY_GPU=1` found no differing pixel in any of the eight
+  scenes over 40 and 180 fields, with 256 or 64 lanes.
+* All eight scenes match `OBELISK_PS2_LOCKSTEP=1` over 180 fields. That mode
+  no longer uses wait loops either, so it now also checks those.
+* Random EE programs with random budgets leave the same state as `Cpu::step`.
+  They include code that changes itself, TLB writes, guarded memory, traps
+  and VU0 programs.
+* Random machine programs with a small kernel leave the same state with
+  grouped and single grants. They start DMA, VU1 and VU0, raise interrupts
+  from every source, and poll device registers.
+* Deliberate errors show what the tests can find. On the final code, the tests
+  catch 76 of 77 errors in the VU code. The list for the EE, the IOP and the
+  scheduler has 147. Directed tests caught 72 of them, on earlier states of
+  the code. The other 75 had slipped through before, or only random programs
+  catch them. They ran again on the final code, and seven were not caught.
+  Four of the seven only cost speed.
+* **Four checks are covered by chance only.** They are the check for late
+  readers of VU flags, the end of straight EE code at a page boundary, and the
+  two checks for another DMA channel that replaces a tag or data which the
+  window has read ahead. Earlier versions of the random programs did catch
+  these errors. Each check still needs a test of its own.
+
+### Where the main thread spends its time
+
+A sampling profile of each scene with Metal and queued presentation, in
+percent of main-thread samples:
+
+| Game | EE | VU | VIF, DMA, GIF | GS | Scheduler and EE bus | IOP, SPU2 | Waits and system | Probe and other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 26.1 | 32.2 | 15.9 | 8.2 | 12.5 | 0.4 | 2.8 | 1.9 |
+| Robot Wars | 43.7 | 26.8 | 7.0 | 11.1 | 5.9 | 0.5 | 3.0 | 2.2 |
+| GTA: Vice City | 38.9 | 30.1 | 7.0 | 7.4 | 9.1 | 1.0 | 3.2 | 3.2 |
+| GTA: San Andreas | 25.7 | 33.5 | 6.3 | 10.0 | 6.2 | 0.5 | 14.5 | 3.2 |
+| Dragon Ball Z | 31.1 | 26.7 | 9.3 | 15.2 | 8.6 | 1.4 | 5.1 | 2.6 |
+| Fullmetal Alchemist 3 | 22.1 | 31.6 | 15.4 | 10.7 | 11.6 | 0.7 | 3.7 | 4.0 |
+| Tenchu | 13.6 | 23.3 | 24.9 | 18.4 | 12.3 | 0.7 | 4.4 | 2.4 |
+| Naruto | 34.3 | 25.0 | 11.0 | 8.5 | 9.8 | 2.3 | 5.6 | 3.5 |
+
+"Waits and system" is time outside the program. In San Andreas it is mostly
+the wait for the pages of the blur.
+
+### Open points
+
+* Every write to a DMAC or INTC register still ends a burst, up to 5,400 times
+  per field in The Simpsons.
+* A program that polls INTC_STAT sees an error of VU0 late if it has masked
+  that interrupt.
+* The D and T bits of VU programs have no effect.
+* On 32-bit Arm the functions of a chain nest, up to 256 deep. No device with
+  such a processor has run them.
+* No phone has run this code.
+
+### Benchmark series
+
+* `ee_chains`: the build with the VU1 lines, then this one, both with Metal.
+* `ee_chains_vs_software`: this build with the software GS, then with Metal.
+
+## VU1 lines
+
+Measured the working tree on the Apple M4 Pro on 26 December 2026. This is
+Step 3 of the [plan](plan.md#step-3--vu1-lines-and-undo-deduplication). The
+[technical reference](README.md#ee-iop-and-vector-execution) describes the
+design.
+
+**The scenes run 10–26% faster. The whole process needs 13–25% fewer host
+instructions per field.** Pictures, audio and GS memory stayed identical.
+
+### What changed
+
+* **Lines.** The issue loop asked the same questions at every pair of VU1
+  instructions: whether the code had changed, whether the pair stalls, which
+  flags it sees and whether the divider is done. It now decodes up to 16
+  pairs at a time into a line, which holds the answers. A line runs as a flat
+  list of operations.
+* **Empty cycles.** Stalls and pairs without an operation make up 23% of the
+  VU1 cycles in The Simpsons. They only add to the cycle count now.
+* **Undo log.** While VU1 runs ahead of the board, it saves the old contents
+  of a quadword once. It used to save them at every store.
+* **Micro memory** can only be written through one function, which counts.
+  Lines are compared with the memory again only after such a write.
+
+EFU operations still take the scalar path. They need at most 1.5% of the VU1
+cycles, in Robot Wars and Naruto.
+
+### Work per field
+
+Host instructions and cycles of the whole process per field, in millions, with
+Metal and queued presentation. "Before" is the build with all of Step 2.
+
+| Game | Instructions before | After | Change | Cycles before | After | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 1,585 | 1,250 | -21.1% | 292 | 227 | -22.4% |
+| Robot Wars | 1,058 | 897 | -15.2% | 186 | 172 | -7.4% |
+| GTA: Vice City | 745 | 648 | -12.9% | 139 | 126 | -9.3% |
+| GTA: San Andreas | 648 | 544 | -16.1% | 118 | 104 | -11.8% |
+| Dragon Ball Z | 479 | 397 | -17.1% | 83 | 75 | -9.7% |
+| Fullmetal Alchemist 3 | 590 | 445 | -24.5% | 96 | 79 | -18.0% |
+| Tenchu | 645 | 560 | -13.1% | 111 | 104 | -6.6% |
+| Naruto | 505 | 418 | -17.3% | 94 | 84 | -10.8% |
+
+### Timing
+
+Three pairs of 60-field runs in A/B/B/A order, with Metal and queued
+presentation. "Before" is the build with all of Step 2. Rates are medians in
+fields/s.
+
+| Game | Before | After | Change | p95 before, ms | p95 after, ms |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 15.12 | 18.50 | +22.4% | 73.32 | 55.78 |
+| Robot Wars | 23.02 | 26.49 | +15.1% | 47.84 | 42.71 |
+| GTA: Vice City | 33.43 | 37.25 | +11.4% | 56.39 | 51.38 |
+| GTA: San Andreas | 35.92 | 40.01 | +11.4% | 53.32 | 49.14 |
+| Dragon Ball Z | 49.56 | 58.16 | +17.4% | 39.33 | 33.22 |
+| Fullmetal Alchemist 3 | 43.73 | 55.04 | +25.9% | 33.77 | 24.43 |
+| Tenchu | 40.00 | 44.21 | +10.5% | 32.75 | 30.46 |
+| Naruto | 45.51 | 51.16 | +12.4% | 44.67 | 40.41 |
+
+### Checks
+
+* All eight scenes match `OBELISK_PS2_LOCKSTEP=1` over 180 fields. That mode
+  retires every bus grant alone and never lets VU1 run ahead.
+* `OBELISK_PS2_VERIFY_GPU=1` found no differing pixel over 40 fields, with 256
+  or 64 lanes.
+* Random programs with random budgets leave the same saved state as the scalar
+  interpreter. That includes runs that are taken back, code that changes
+  between two runs, and one cache that serves several cores.
+* All 65 deliberate errors in the new code made a test fail. Before that, some
+  had survived. The random programs did not have flags from before a loop, a
+  changed pair in the longest line, or a line that starts with an E bit.
+* `scripts/build.sh check` passes with 2,719 tests, and `scripts/build.sh
+  cross` for all 16 targets.
+
+### Benchmark series
+
+* `vu_lines`: the build with all of Step 2, then this one, both with Metal and
+  queued presentation.
+
+## Raw uploads, GPU fallbacks, two staging regions and larger passes
+
+Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+changes build on the
+[exact fast path and one-pixel lanes](#exact-interpolation-fast-path-one-pixel-lanes-and-grouped-gpu-uploads)
+below. They complete Step 2 of the
+[plan](plan.md#step-2--residual-gs-fallback-elimination-async-mid-field-kicks--tile-bandwidth-tuning).
+The [technical reference](README.md#ps2-drawing-on-the-gpu) describes the
+design.
+
+**The GPU now draws every primitive inside the scissor, except for one blur
+per field in San Andreas. GS work on the device fits the field budget in all
+eight scenes. The scenes run 4–36% faster than before if the core waits for
+each picture, and 20–67% faster with queued presentation.** Pictures, audio
+and GS memory stayed identical.
+
+No phone has run the new kernels. Three desktop Vulkan drivers have, without
+a validation message.
+
+### What changed
+
+* **Raw uploads.** The CPU used to queue an address, data and a mask for
+  each IMAGE word. It now stages the words as the guest sent them, with one
+  descriptor per transfer. A new kernel computes the addresses. The GIF, the
+  VIF and the DMA controller pass image data on in bulk.
+* **Fewer draws on the CPU.** The GPU now draws into the depth formats, copies
+  from tiles that start outside the target, and handles most draws that read
+  their own target. It cuts such a draw into at most 16 bands of rows if two
+  of its pixels depend on each other.
+* **Two staging regions.** Each submission has its own region for everything
+  that the host sends, and waits only for the previous one in that region.
+  Before, the host could not prepare a submission while the device ran one.
+* **Larger passes.** An upload into a texture of the open pass used to end the
+  pass. Now the device first saves the old page, and the draws before the
+  upload sample the saved copy. The same works for pages that the CPU
+  replaces and for textures in the high bits of a depth buffer.
+* **Cheaper kernels.** Every lane of the draw kernel stepped through every
+  primitive in its tile. Each lane now looks for its own next primitive.
+  Triangles with 16-bit coordinates use 32-bit edge products, and the bin
+  kernel skips tiles that a triangle misses.
+* **Metal V1.** With a V1 frontend, the core drew in software, except for the
+  last batch of a field, which it drew on both sides. It now keeps GS memory on
+  the device, as with V2.
+* **Queued presentation in the probe.** `OBELISK_PS2_QUEUED=1` submits a
+  picture and goes on, as a V2 frontend does. The probe used to wait for each
+  picture.
+
+### Why three scenes exceeded the device budget
+
+Captures of four fields per scene showed two causes.
+
+* **Small passes.** Games replace a texture between two draws that use it, or
+  upload one for the next draw. Each upload ended the pass. The Simpsons ran
+  187 draw passes and 196 upload passes per field and needed six submissions,
+  because a batch holds at most 64 passes.
+* **Tiles full of primitives that miss.** Robot Wars draws its shadows as
+  about 4,100 long, thin, blended triangles in one pass, which took half of
+  the device time of a field. Their bounds cover many tiles that the
+  triangles do not touch.
+
+The table counts, over 4 fields, the uploads that ended a pass and the passes
+that remain.
+
+| Game | Uploads next to the pass | Uploads into its textures | Draw passes/field | Upload passes/field |
+|---|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 513 | 223 | 5.8 | 4.8 |
+| Robot Wars | 41 | 4 | 6.0 | 3.8 |
+| GTA: Vice City | 201 | 0 | 3.0 | 2.2 |
+| GTA: San Andreas | 192 | 2 | 11.5 | 2.5 |
+| Dragon Ball Z | 31 | 54 | 29.5 | 5.8 |
+| Fullmetal Alchemist 3 | 60 | 154 | 24.5 | 3.0 |
+| Tenchu | 31 | 251 | 13.0 | 7.5 |
+| Naruto | 41 | 29 | 13.5 | 4.8 |
+
+A field now needs one submission, or two in Robot Wars.
+
+### Accuracy errors found in the earlier code
+
+Directed scenes reproduced each one. None had shown up in the eight games.
+
+* A draw that sampled the depth of a page read a stale copy, if an earlier
+  draw of the batch had used a texture in the high bits of that page.
+* A CPU copy into a depth buffer took effect before pending draws that only
+  test against it.
+* If the device failed after a CPU copy and a transfer had replaced the same
+  page before one draw, the pixels of the transfer were lost.
+* The kernel could compute a zero Q with the wrong sign, which flips the sign
+  of S/Q and T/Q.
+* On Vulkan hosts that can lose the context, a stage after a GS reset copied
+  the device's old pages over the new ones.
+
+### Checks
+
+* `OBELISK_PS2_VERIFY_GPU=1` found no differing pixel in any of the eight
+  scenes over 40 and 180 fields, with 256 or 64 lanes. That build had
+  assertions and overflow checks enabled.
+* Synchronous and queued presentation gave the same pictures and sound over
+  60 fields in all eight scenes.
+* `scripts/build.sh check` passes with 2,715 tests, and `scripts/build.sh
+  cross` for all 16 targets.
+* Random mixes of draws, transfers, copies, readbacks and state captures on
+  shared pages match the software GS, also if the device fails or changes in
+  between. Other tests compare 13 upload formats, passes at their limits, and
+  fields in flight.
+* The device tests and the Tenchu and Dragon Ball Z captures pass on
+  MoltenVK, KosmicKrisp and lavapipe, with Khronos validation and shader
+  hazard checks enabled. The layer ignores buffer accesses in shaders unless
+  both `VK_KHRONOS_VALIDATION_VALIDATE_SYNC` and
+  `VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC` are 1.
+* Each of 110 deliberate errors in the new code made a test fail, 13 of them
+  in the Vulkan backend. Two others cannot change a result: Metal waits twice
+  for one event, and the bin kernel may keep a primitive that misses its tile.
+* One error got through all of this. Two draws of a pass could write the same
+  address. The [GS thread section](#a-race-in-the-passes) describes it.
+
+### Timing
+
+Three pairs of 60-field runs in A/B/B/A order, with Metal in both builds.
+"Before" is the build with one-pixel lanes and grouped uploads. In these
+pairs the core waits for each picture. "After, queued" is the same new build
+with queued presentation, from the runs of the next section. Rates are
+medians in fields/s.
+
+| Game | Before | After | Change | p95 before, ms | p95 after, ms | After, queued | Against before |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 12.61 | 13.07 | +3.6% | 85.27 | 79.98 | 15.12 | +20% |
+| Robot Wars | 13.75 | 18.76 | +36.4% | 75.98 | 58.07 | 23.02 | +67% |
+| GTA: Vice City | 22.06 | 25.54 | +15.8% | 77.96 | 75.76 | 33.43 | +52% |
+| GTA: San Andreas | 26.00 | 30.48 | +17.2% | 74.69 | 63.90 | 35.92 | +38% |
+| Dragon Ball Z | 34.04 | 41.24 | +21.2% | 57.25 | 47.69 | 49.56 | +46% |
+| Fullmetal Alchemist 3 | 33.41 | 35.58 | +6.5% | 46.99 | 45.12 | 43.73 | +31% |
+| Tenchu | 25.26 | 30.56 | +21.0% | 46.71 | 42.41 | 40.00 | +58% |
+| Naruto | 31.21 | 38.79 | +24.3% | 66.16 | 51.61 | 45.51 | +46% |
+
+Each change was also timed on its own against the state before it. The raw
+logs of these runs are lost, so the CSV does not include them. The first two
+columns use synchronous presentation, and the last one queued presentation.
+
+| Game | Raw uploads | GPU fallbacks | Queued presentation | Second region |
+|---|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | +3.1% | +1.0% | +5.8% | +7.8% |
+| Robot Wars | +14.9% | +0.6% | +39.1% | +0.0% |
+| GTA: Vice City | +1.8% | +12.3% | +12.2% | +13.3% |
+| GTA: San Andreas | +2.3% | +20.9% | +6.1% | +5.3% |
+| Dragon Ball Z | -0.7% | +16.9% | +7.0% | +18.4% |
+| Fullmetal Alchemist 3 | +2.9% | +1.3% | +4.9% | +10.1% |
+| Tenchu | +15.3% | +0.7% | +28.8% | -0.3% |
+| Naruto | +5.9% | +12.6% | +5.1% | +22.6% |
+
+### Device time
+
+Milliseconds per field for all GS kernels, median of three runs of 60 fields
+with synchronous presentation:
+
+| Game | Before | After | Change | Field budget | Later build |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 37.94 | 15.49 | -59% | 16.68 | 11.60 |
+| Robot Wars | 27.31 | 16.96 | -38% | 20.00 | 11.80 |
+| GTA: Vice City | 18.12 | 8.22 | -55% | 20.00 | 6.36 |
+| GTA: San Andreas | 12.55 | 7.27 | -42% | 20.00 | 4.56 |
+| Dragon Ball Z | 13.38 | 11.16 | -17% | 16.68 | 7.26 |
+| Fullmetal Alchemist 3 | 15.96 | 8.74 | -45% | 16.68 | 6.80 |
+| Tenchu | 31.06 | 7.22 | -77% | 20.00 | 5.72 |
+| Naruto | 9.51 | 6.51 | -32% | 20.00 | 4.49 |
+
+The GPU raises its clock with the load, so times of builds with different
+speeds do not compare exactly. "Later build" shows this: the
+[EE chains](#ee-chains-and-longer-windows) build has the same
+kernels, asks for more fields per second and gets shorter times. On captured
+fields, with every time divided by that of a fixed reference kernel, the
+larger passes and the cheaper kernels alone cut the device time by 44–81%.
+
+### Where the main thread spends its time
+
+A sampling profile of each scene with queued presentation, in percent of
+main-thread samples:
+
+| Game | GS on main thread | VU | EE | VIF, DMA, GIF | Scheduler | IOP, SPU2 | GPU waits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 5.3 | 37.9 | 37.5 | 8.7 | 8.5 | 1.0 | 0 |
+| Robot Wars | 9.1 | 25.9 | 49.1 | 6.0 | 7.3 | 1.2 | 0 |
+| GTA: Vice City | 4.9 | 27.7 | 49.4 | 4.3 | 10.3 | 1.7 | 0 |
+| GTA: San Andreas | 7.3 | 38.7 | 37.5 | 4.6 | 4.8 | 1.6 | 3.4 |
+| Dragon Ball Z | 12.5 | 29.1 | 40.1 | 6.5 | 6.1 | 3.8 | 0 |
+| Fullmetal Alchemist 3 | 7.1 | 33.8 | 40.1 | 7.3 | 4.5 | 3.3 | 0 |
+| Tenchu | 14.7 | 29.4 | 22.3 | 18.8 | 10.3 | 2.6 | 0 |
+| Naruto | 6.9 | 24.5 | 44.7 | 7.5 | 9.2 | 4.9 | 0 |
+
+VU and EE work take 52–77% of the main thread. The rest of this section
+measures that work for Steps 3 and 4.
+
+### VU1 work per field
+
+Counts in thousands per field, over 60 fields. A pair has an upper and a lower
+instruction.
+
+| | Simpsons | Robot Wars | Vice City | San Andreas | Dragon Ball Z | FMA 3 | Tenchu | Naruto |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cycles | 5,004 | 1,928 | 1,168 | 1,407 | 1,085 | 1,841 | 1,144 | 1,320 |
+| Pairs with two operations | 1,248 | 579 | 876 | 906 | 416 | 817 | 738 | 636 |
+| Pairs with one | 2,538 | 978 | 285 | 356 | 476 | 924 | 336 | 471 |
+| Pairs with none | 681 | 339 | 2 | 23 | 181 | 79 | 53 | 34 |
+| Stall cycles, % | 9.7 | 0.2 | 0.4 | 8.7 | 0.8 | 0.4 | 1.5 | 10.0 |
+| Scalar fallback, % of cycles | 0.02 | 1.54 | 0 | 0.01 | 0 | 0.39 | 0 | 1.44 |
+| Pairs between branches | 6.8 | 12.6 | 9.6 | 8.4 | 13.4 | 9.3 | 13.5 | 11.1 |
+| Stores under a mark | 671 | 135 | 265 | 219 | 110 | 217 | 211 | 221 |
+| First stores to a quadword | 338 | 96 | 172 | 163 | 97 | 193 | 190 | 177 |
+
+* Operations on the R register never occur. EFU operations and a few flag
+  writes are the only ones that leave the decoded path. Decoding them, the
+  first task of the old Step 3, would gain at most 1–2% of VU1 time in two
+  scenes.
+* The issue loop spends about 65 host instructions per cycle on code compares,
+  hazards, flag history and the divider, before any arithmetic.
+
+### EE work per field
+
+Counts in thousands per field, over 60 fields.
+
+| | Simpsons | Robot Wars | Vice City | San Andreas | Dragon Ball Z | FMA 3 | Tenchu | Naruto |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Instructions | 3,054 | 3,106 | 2,243 | 1,633 | 1,208 | 937 | 760 | 1,038 |
+| Per burst | 41 | 61 | 47 | 105 | 104 | 323 | 45 | 49 |
+| Loads and stores, % | 41 | 38 | 33 | 31 | 30 | 32 | 26 | 32 |
+| Fallback to `execute` | 125 | 133 | 144 | 115 | 100 | 29 | 49 | 48 |
+| Translation hits | 1,350 | 1,246 | 765 | 534 | 396 | 306 | 215 | 350 |
+| Translation misses | 117 | 47 | 48 | 35 | 11 | 20 | 18 | 18 |
+| Host time per instruction, ns | 8.3 | 7.1 | 6.8 | 6.4 | 6.8 | 10.7 | 7.5 | 9.3 |
+
+A second profile, with source lines, splits the EE time of four scenes by what
+the burst loop does. Percent of main-thread samples:
+
+| Part | Simpsons | Robot Wars | Vice City | Naruto |
+|---|---:|---:|---:|---:|
+| Checks around each instruction | 13.4 | 16.7 | 15.6 | 12.8 |
+| Address translation for loads and stores | 7.9 | 10.2 | 9.6 | 6.5 |
+| Integer dispatch and work | 6.1 | 7.9 | 8.9 | 5.8 |
+| Instruction fetch and decode lookup | 2.4 | 2.5 | 3.0 | 2.0 |
+| Loads and stores after translation | 2.7 | 3.8 | 3.9 | 2.3 |
+| COP1, COP2, MMI and `execute` | 1.6 | 5.6 | 3.7 | 1.6 |
+| Other | 1.2 | 0.8 | 1.3 | 0.6 |
+
+The checks are the cycle budget, the page, the word, the opcode class and the
+search for wait loops. Their answers are the same each time the code runs.
+
+### Experiments for Steps 3 and 4
+
+Each cell is the change in host cycles per field, with Metal and queued
+presentation. Other programs ran at the time, so treat differences below 1% as
+noise.
+
+| Change | Simpsons | Robot Wars | Vice City | San Andreas | FMA 3 |
+|---|---:|---:|---:|---:|---:|
+| Translation cache with 256 entries instead of 64 | -1.4% | -2.0% | -0.2% | -3.9% | |
+| Translation cache with 1,024 entries | -1.0% | -3.0% | -1.4% | -2.3% | |
+| Also `LQ` and `SQ` without a bus call | -0.1% | -2.4% | -0.9% | | |
+| Also 32,768 decode entries instead of 8,192 | -0.8% | +0.9% | -0.6% | | |
+| VU1 lines, first prototype | -3.8% | -4.0% | | -1.9% | -5.5% |
+| VU1 lines, second prototype | -2.6% | -3.5% | | -5.2% | -4.3% |
+
+The third and fourth rows compare with the 256-entry cache. The prototypes
+decode straight runs of pairs into lines, check the code once per line and
+know the stalls inside it. Both match the scalar interpreter over random
+programs and after rewinds. The second needs 3.6–6.1% fewer host instructions
+per field. Lines that read flags or wait for the divider still take a slower
+path in it, which uses 11% of the main thread in The Simpsons.
+
+The [plan](plan.md#step-3--vu1-lines-and-undo-deduplication) uses these
+numbers for Steps 3 and 4.
+
+### Open points
+
+* **The San Andreas blur.** Once per field, a draw samples its own target one
+  pixel away. The software GS shows each pixel the results of the ones before
+  it, and the GPU cannot repeat that order. Real hardware probably samples an
+  older copy from its texture cache. That needs a test on hardware before the
+  reference can change.
+* **Frontends that use Metal V1.** RetroPal offers Metal V2 only if
+  `RETROPAL_METAL_ASYNC=1`. With V1 the core waits for each picture, as in the
+  synchronous rows above.
+* **Failed submissions.** If a Metal command buffer fails, for example because
+  the app moved to the background, the core stops presenting pictures, and
+  pages that only the device had are lost. Step 7 of the plan tests this.
+* **Phones.** The draw kernel has 1 MB of SPIR-V. On the M4 Pro, Metal needs about 1.0 s for
+  the library and 1.5 s for the pipeline at the first launch, and about 1 ms
+  once they are cached. A phone needs longer. That is not measured yet.
+
+### Benchmark series
+
+* `metal_step2`: the build before raw uploads, then this one, both with Metal.
+  The core waited for each picture.
+
+## Exact interpolation fast path, one-pixel lanes and grouped GPU uploads
+
+Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+changes build on the
+[asynchronous kicks](#hardware-gs-parity-metal-timing-and-asynchronous-gpu-kicks)
+below. They complete item 5 of Step 2 in the
+[plan](plan.md#step-2--residual-gs-fallback-elimination-async-mid-field-kicks--tile-bandwidth-tuning)
+and part of item 6. The
+[technical reference](README.md#ps2-packets-worker-and-gpu-work) describes
+the resulting kernel.
+
+**GS device time fell by 16–57% per field, and the average field now fits
+the device budget in five of the eight scenes, up from one. Metal beats
+the software GS in Dragon Ball Z, Vice City and Fullmetal Alchemist 3, and
+reaches 75–95% of its rate in the other five.** Pictures, audio and GS
+memory stayed identical.
+
+These results come from Metal. No Vulkan device has run the new kernels.
+
+### What changed
+
+* **Exact fast path.** For every interpolated value, the kernel repeated
+  the CPU's 53-bit rounding with pairs of 32-bit integers. It now finds the
+  exact quotient and remainder first. It repeats the rounding only when the
+  remainder lies close enough to a boundary to change the result.
+* **One pixel per lane.** Each 16 × 16 tile ran 64 lanes that shaded four
+  pixels in turn. It now runs 256 lanes with one pixel each. This saved
+  more time than the cheaper arithmetic. Passes with a 16-bit color or
+  depth target keep both pixels of a word in one lane; without that rule
+  two lanes overwrite each other's half.
+* **Fallback for smaller devices.** Vulkan guarantees only 128 invocations
+  per workgroup. The kernel therefore defaults to 64 lanes with four
+  pixels each, and the Vulkan and Metal backends set its size constants
+  for 256 lanes where the device can run them.
+* **Grouped uploads.** The GPU upload path computed an address and queued
+  an entry for every pixel, except in aligned 32-bit transfers. It now
+  handles an aligned 64-bit IMAGE word of 16-bit, PSMT8 or PSMT4 pixels
+  with one address, as the CPU path already did. PSMT4 also queues 8
+  entries per IMAGE word instead of 16.
+* **Debug panic.** `defer` converted infinite texture bounds to integers
+  when the first vertex had a non-finite or very large texel coordinate.
+  It discarded the result, so release builds drew correctly, but debug
+  builds panicked. The random-triangle test below found it.
+
+### Checks
+
+* `scripts/build.sh check` passes: formatting, lint, tests in all four
+  feature configurations, the C core probes and the release build.
+  `scripts/build.sh cross` passes for all 16 targets, and the same lint
+  passes for Linux and Android targets.
+* `OBELISK_PS2_VERIFY_GPU=1` found no differing pixel in any of the eight
+  scenes over 40 and 180 fields, with 256 or 64 lanes. Video and audio
+  signatures match the asynchronous build.
+* A Rust copy of the shader's fast path matches the f64 reference over 3
+  million random cases. A second test places remainders next to the
+  rounding boundaries, where too small a margin gives a wrong result.
+* 15,000 random triangles, over five pairs of color and depth formats, give
+  the same GS memory on the CPU and on Metal with either lane count. Each
+  pass has more than 2,048 draws, so 64 lanes need two steps to load the
+  draw masks of a tile.
+* A unit test checks that the size chosen for Vulkan fits limits of 128,
+  255, 256 and 1,024, and that the compiled kernel exposes both size
+  constants. The kernel also passes `spirv-val` at either size.
+* Each of nine deliberate errors in the lane selection fails a test or the
+  shader build.
+* GPU upload entries match the per-pixel CPU path for 13 formats and nine
+  rectangles, and entries of one transfer never share bits. Each of six
+  deliberate errors in the new path fails the test.
+* The Tenchu and Dragon Ball Z captures replay on Metal with identical GS
+  memory.
+
+### Timing
+
+Both builds of each comparison used Metal. Each rate is the median of two
+60-field runs in A/B/B/A order, in fields/s. The kernel columns cover the
+fast path and the new lanes together.
+
+| Game | Before kernel | After kernel | Change | Before uploads | After uploads | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 11.045 | 11.940 | +8.1% | 11.880 | 12.600 | +6.1% |
+| Robot Wars | 12.945 | 13.640 | +5.4% | 13.735 | 13.815 | +0.6% |
+| GTA: Vice City | 19.040 | 22.015 | +15.6% | 22.185 | 22.525 | +1.5% |
+| GTA: San Andreas | 20.470 | 26.270 | +28.3% | 26.325 | 26.385 | +0.2% |
+| Dragon Ball Z | 24.390 | 33.865 | +38.8% | 34.325 | 34.190 | -0.4% |
+| Fullmetal Alchemist 3 | 21.255 | 33.150 | +56.0% | 33.600 | 33.685 | +0.3% |
+| Tenchu | 19.185 | 23.320 | +21.6% | 23.495 | 25.860 | +10.1% |
+| Naruto | 23.290 | 27.985 | +20.2% | 28.250 | 30.745 | +8.8% |
+
+Grouped uploads do not affect the software GS. Without Metal, builds with
+and without them agree within 0.8% in Dragon Ball Z, Fullmetal Alchemist 3,
+Tenchu and Naruto.
+
+The next table runs the software GS and Metal on the binary with both
+changes.
+
+| Game | Software | Metal | Metal / software | Software p95 ms | Metal p95 ms |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 13.415 | 12.775 | 0.952 | 91.03 | 83.23 |
+| Robot Wars | 17.215 | 13.910 | 0.808 | 61.93 | 75.43 |
+| GTA: Vice City | 21.070 | 22.280 | 1.057 | 88.78 | 76.72 |
+| GTA: San Andreas | 28.190 | 26.440 | 0.938 | 77.06 | 72.89 |
+| Dragon Ball Z | 30.115 | 34.185 | 1.135 | 65.04 | 57.66 |
+| Fullmetal Alchemist 3 | 32.485 | 33.595 | 1.034 | 48.91 | 47.02 |
+| Tenchu | 33.880 | 25.525 | 0.753 | 32.75 | 46.50 |
+| Naruto | 37.320 | 30.695 | 0.822 | 53.45 | 67.97 |
+
+Other applications disturbed the first attempt at this comparison: two
+software runs of Naruto differed by 11%. The table and the CSV use a
+complete second run of all eight scenes, in which the runs of each build
+agree within 3%.
+
+### Device time
+
+`recorded_case_gpu_time` replayed the same two captures as below. Each cell
+is the best of three runs, in milliseconds.
+
+| Draw kernel | Tenchu, 2 fields | Dragon Ball Z, 3 fields |
+|---|---:|---:|
+| Before | 76.7 | 92.0 |
+| Fast path for integer channels | 63.3 | 81.8 |
+| Fast path for STQ as well | 56.2 | 75.2 |
+| 128 lanes, two pixels each | 41.4 | 47.5 |
+| 256 lanes, one pixel each | 33.4 | 37.8 |
+
+Each scene also ran 60 fields alone, before grouped uploads.
+
+| Game | Before ms/field | After ms/field | Change | Field budget ms |
+|---|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 41.26 | 27.80 | -32.6% | 16.68 |
+| Robot Wars | 31.81 | 26.62 | -16.3% | 20.00 |
+| GTA: Vice City | 23.33 | 14.24 | -39.0% | 20.00 |
+| GTA: San Andreas | 20.18 | 9.10 | -54.9% | 20.00 |
+| Dragon Ball Z | 21.87 | 9.32 | -57.4% | 16.68 |
+| Fullmetal Alchemist 3 | 34.39 | 14.79 | -57.0% | 16.68 |
+| Tenchu | 41.63 | 23.38 | -43.8% | 20.00 |
+| Naruto | 17.11 | 8.57 | -49.9% | 20.00 |
+
+The Simpsons, Robot Wars and Tenchu still exceed their budget.
+
+`OBELISK_PS2_METAL=64` runs the kernel with 64 lanes on any Mac. The table
+compares both sizes with grouped uploads, as the mean of two 60-field runs.
+
+| Game | 256 lanes ms/field | 64 lanes ms/field | 256 lanes fields/s | 64 lanes fields/s |
+|---|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 24.30 | 31.81 | 12.58 | 12.06 |
+| Dragon Ball Z | 9.45 | 17.95 | 33.93 | 26.64 |
+| Fullmetal Alchemist 3 | 14.90 | 27.96 | 33.27 | 24.87 |
+| Tenchu | 24.52 | 29.36 | 25.09 | 23.05 |
+
+That build still compiled the two sizes as separate kernels, which added
+3.4 MB to the macOS probe. The single kernel takes the same device time:
+over four alternating runs of Tenchu and Dragon Ball Z at each size, the
+means differ by at most 5%, within the spread of the runs.
+
+### Where the main thread spends its time
+
+`sample` recorded 8 s of each scene with Metal and both changes. The columns
+follow the [table below](#where-the-main-thread-spends-its-time-1). Each
+cell is a percentage of main-thread samples.
+
+| Game | GS waits | Present waits | GS on main thread | VU | EE | VIF, DMA, GIF | Scheduler | IOP, SPU2 | Other |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 5.7 | 3.8 | 8.8 | 33.3 | 31.8 | 8.3 | 7.4 | 0.7 | 0.2 |
+| Robot Wars | 12.0 | 13.4 | 13.4 | 16.6 | 33.6 | 4.8 | 4.9 | 0.8 | 0.5 |
+| GTA: Vice City | 8.5 | 7.1 | 16.2 | 19.6 | 34.6 | 3.4 | 8.0 | 2.0 | 0.6 |
+| GTA: San Andreas | 16.0 | 1.6 | 10.9 | 31.8 | 30.4 | 3.4 | 3.6 | 1.6 | 0.6 |
+| Dragon Ball Z | 14.5 | 3.8 | 17.5 | 22.2 | 28.7 | 5.5 | 4.8 | 2.5 | 0.5 |
+| Fullmetal Alchemist 3 | 19.0 | 1.8 | 8.1 | 28.4 | 27.3 | 7.2 | 3.7 | 3.0 | 1.4 |
+| Tenchu | 7.5 | 10.5 | 24.4 | 20.5 | 14.5 | 13.6 | 7.2 | 1.6 | 0.2 |
+| Naruto | 13.3 | 7.6 | 12.3 | 12.3 | 38.4 | 4.2 | 6.6 | 4.6 | 0.7 |
+
+* VU and EE work together take 35–65% of the main thread, more than the GS
+  work and its waits in every scene except Tenchu.
+* Grouped uploads cut GS work on the main thread from 31.6% to 24.4% in
+  Tenchu, from 20.7% to 12.3% in Naruto and from 14.6% to 8.8% in The
+  Simpsons.
+* Queuing upload entries (`push_gpu_upload`) still takes 12.3% of Tenchu's
+  main thread.
+
+### Benchmark series
+
+[`ps2-bench.csv`](ps2-bench.csv) adds three series.
+
+| Series | Baseline | Candidate |
+|---|---|---|
+| `metal_kernel` | Asynchronous binary, Metal | Fast path and 256 lanes, Metal |
+| `metal_upload` | Fast path and 256 lanes, Metal | The same with grouped uploads, Metal |
+| `metal_upload_vs_software` | Binary with both changes, software GS | Same binary, Metal |
+
+The debug fix and the selectable lane count came after these runs. Neither
+changes what the kernel draws with 256 lanes.
+
+### Queued next
+
+1. Stage raw IMAGE words and compute their addresses in the shader. An
+   IMAGE word takes 8 bytes, and its queued entries take 24–192 bytes.
+2. Move the remaining CPU fallbacks to the GPU: depth alias (Dragon Ball Z),
+   copy origin (Fullmetal Alchemist 3), unsupported target formats (San
+   Andreas, Naruto) and within-draw feedback (Vice City, San Andreas,
+   Naruto). Each one stops to read pages back.
+3. Stage into a second region while the device runs the previous
+   submission.
+4. Capture The Simpsons and Robot Wars with `OBELISK_PS2_GPU_RECORD` and
+   find what keeps their device time above the budget.
+5. Continue with Steps 3 and 4 of the plan, the VU1 lead `PairCache` and
+   the EE data-page cache.
+
+## Hardware GS parity, Metal timing and asynchronous GPU kicks
+
+Measured the working tree on the Apple M4 Pro on 25 December 2026. These
+changes build on the
+[GPU checkpoint resolve](#gs-gpu-checkpoint-resolve-dirty-page-readback-and-shader-coverage)
+below. They complete Step 1 of the
+[plan](plan.md#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps)
+and its asynchronous kick item in Step 2. See the
+[technical reference](README.md#ps2-packets-worker-and-gpu-work) for the
+upload ordering and retire rules.
+
+**The Metal GS matched the software GS in every field of all eight scenes,
+and 99.96% of the primitives inside the scissor ran on the GPU. Metal was
+still slower than the software GS in every scene.** Over 60 fields the
+Metal build first ran at 36–76% of the software rate. Asynchronous kicks
+raised it by 3.7–56.1%, to 56–89% of the software rate. The device spends
+17–42 ms on GS work per field, more than the field budget in seven scenes.
+Exact double-precision interpolation takes 40–45% of that time.
+
+### Fixes found by the parity runs
+
+* **Upload order.** Dragon Ball Z diverged at field 10,352 (green off by
+  one) and Tenchu at field 4,201, and the number of differing words changed
+  from run to run. Two `HOST -> LOCAL` transfers in one GPU upload pass
+  wrote the same words, and the device applied their entries in no fixed
+  order. The batch now tracks the 256-byte blocks that earlier transfers in
+  the open pass wrote. A transfer that writes one of them again starts a
+  new upload pass. With the split disabled, the two captures differ by 2
+  and 16 words. With it, ten repeated replays of each match, and a
+  regression test fails without it.
+* **Stale pages after an asynchronous submission.** At field end, queued
+  Metal and controlled-destroy Vulkan submit without waiting and clear the
+  batch. The pages those passes write were not marked unmirrored until the
+  next stage, so a CPU read or state save in between could use stale CPU
+  pages. `Batch::retire` now marks every page the submitted passes may
+  write. The byte-for-byte Metal test fails with the old clear.
+* **Submission indices in the test.** The byte-for-byte test reused one
+  Metal scanout for several fresh GS instances, so submission indices from
+  one scene carried into the next. A session always creates its own
+  scanout, so only the test was affected. It now creates one per scene.
+
+### Coverage and staging changes
+
+* **Upload queue.** The GPU upload path refused a zero pitch for PSMT4 or
+  PSMT8 at DBW 1 (The Simpsons, Tenchu), PSMCT32 at DBW 0 (Dragon Ball Z)
+  and an unaligned base near a page end (Naruto). Each refusal synced pages
+  back to the CPU. Upload entries already use the CPU path's
+  `Surface::address` mapping, so the queue now accepts any format and pitch
+  when the destination has pending GPU work. Per field, The Simpsons fell
+  from 28.6 resolves and 29.7 readback syncs to 6.6 and 0.1, Tenchu from
+  13.9 and 13.9 to 6.0 and 0.0, and Dragon Ball Z from 5.2 and 12.6 to 1.5
+  and 4.0. The earlier counts cover 12 fields and the later ones 40.
+* **Staging.** Little-endian hosts copy the upload entries in one block,
+  and Metal stages directly into its shared buffer. Each 32-entry upload
+  workgroup gathers its dirty pages in shared memory and issues at most one
+  device atomic per mask word. Replay device time fell from 79.4 to 76.3 ms
+  on the Tenchu capture and from 92.2 to 91.2 ms on Dragon Ball Z.
+* **Reject reasons.** `ps2-metrics` builds count each CPU fallback by
+  reason.
+
+### Parity
+
+* `OBELISK_PS2_VERIFY_GPU=1` compares every Metal scanout with a CPU shadow
+  and stops at the first differing pixel. All eight scenes completed 40 and
+  180 fields with the final build, and 40 fields at each step before it.
+  The 180-field runs kept the same video and audio signatures through
+  asynchronous kicks.
+* The paired runner compares the pictures and audio of both builds before
+  it prints a row. It accepted all 116 runs below: 5,620 fields per build
+  in the Step 1 comparison and 960 per build in each asynchronous
+  comparison.
+* `OBELISK_PS2_GPU_CASE=1` replays deferred records on the CPU instead of
+  drawing immediately. It matched immediate drawing over 6 fields of Dragon
+  Ball Z and Tenchu, so record packing preserves every draw.
+* `OBELISK_PS2_GPU_RECORD` (with `ps2-debug`) captures the GS state and
+  input of a field range. The ignored tests `recorded_case_matches_devices`
+  and `recorded_case_gpu_time` replay a capture named by `OBELISK_GS_CASE`
+  on the CPU and on Metal. They compare GS memory, bisect a divergence and
+  time the device.
+
+### Metal against the software GS
+
+Step 1 ran one binary with the software GS (baseline) and with Metal
+(candidate, `--candidate-metal`). Each cell is the median of two runs in
+A/B/B/A order, in fields/s or p95 milliseconds.
+
+| Game | Fields | Software | Metal | Metal / software | Software p95 ms | Metal p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 60 | 14.105 | 8.630 | 0.612 | 87.16 | 120.53 |
+| Robot Wars | 60 | 18.205 | 12.290 | 0.675 | 57.79 | 85.55 |
+| GTA: Vice City | 60 | 22.110 | 16.795 | 0.760 | 83.53 | 102.22 |
+| GTA: San Andreas | 60 | 29.145 | 20.480 | 0.703 | 74.65 | 95.47 |
+| Dragon Ball Z | 60 | 30.800 | 22.110 | 0.718 | 63.64 | 90.60 |
+| Fullmetal Alchemist 3 | 60 | 33.390 | 16.870 | 0.505 | 48.02 | 109.34 |
+| Fullmetal Alchemist 3 | 180 | 35.100 | 19.100 | 0.544 | 48.16 | 108.23 |
+| Tenchu | 60 | 35.055 | 12.605 | 0.360 | 31.52 | 86.93 |
+| Naruto | 60 | 38.475 | 21.410 | 0.556 | 51.67 | 99.43 |
+
+The full movement sequences follow the
+[input schedule](#reproducing-the-comparison), with one run per build.
+
+| Game | Fields | Software | Metal | Metal / software | Software late | Metal late | Metal p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 600 | 14.02 | 8.58 | 0.612 | 600 | 600 | 124.96 |
+| Robot Wars | 500 | 16.68 | 11.43 | 0.685 | 500 | 500 | 102.08 |
+| GTA: Vice City | 500 | 20.29 | 16.03 | 0.790 | 491 | 477 | 97.01 |
+| GTA: San Andreas | 500 | 26.40 | 20.21 | 0.766 | 278 | 272 | 98.80 |
+| Dragon Ball Z | 600 | 25.74 | 21.94 | 0.852 | 300 | 300 | 93.20 |
+| Fullmetal Alchemist 3 | 600 | 33.94 | 18.16 | 0.535 | 300 | 300 | 112.85 |
+| Tenchu | 500 | 36.67 | 14.76 | 0.403 | 500 | 500 | 80.09 |
+| Naruto | 500 | 39.53 | 22.16 | 0.561 | 250 | 250 | 100.71 |
+
+### Where the drawing ran
+
+Each scene ran 40 fields with Metal and `ps2-metrics`. A culled primitive
+has no pixel inside the scissor. Upload words are 64-bit IMAGE words, each
+of which queues 2–16 upload entries.
+
+| Game | Primitives | GPU | CPU | Culled | CPU reasons | Upload words/field | Resolves/field | Readback syncs/field |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| The Simpsons: Hit & Run | 1,185,320 | 533,633 | 0 | 651,687 | | 175,333 | 6.6 | 0.1 |
+| Robot Wars | 739,856 | 499,842 | 0 | 240,014 | | 790,216 | 4.0 | 0.0 |
+| GTA: Vice City | 576,937 | 340,252 | 60 | 236,625 | feedback 60 | 91,454 | 2.0 | 0.2 |
+| GTA: San Andreas | 287,365 | 200,900 | 480 | 85,985 | target format 400, feedback 80 | 93,814 | 2.0 | 1.5 |
+| Dragon Ball Z | 781,948 | 549,173 | 320 | 232,455 | depth alias 320 | 136,931 | 1.5 | 4.0 |
+| Fullmetal Alchemist 3 | 656,408 | 567,513 | 160 | 88,735 | copy origin 160 | 86,041 | 2.5 | 4.0 |
+| Tenchu | 1,288,083 | 616,284 | 0 | 671,799 | | 415,360 | 6.0 | 0.0 |
+| Naruto | 484,575 | 309,608 | 344 | 174,623 | target format 20, feedback 324 | 100,467 | 4.7 | 2.5 |
+
+Of 3,618,569 primitives inside the scissor, 3,617,205 ran on the GPU.
+No scene rejected a draw for AA1, a wide guard band or a target wrap.
+
+### Where the main thread spends its time
+
+`sample` recorded 8 s of each run. Every sample counts toward the innermost
+subsystem on its stack. GS waits are waits for the software GS worker or,
+with Metal, for the device in a resolve. Present waits wait for the field's
+scanout. Each cell is a percentage of main-thread samples.
+
+| Game | GS | GS waits | Present waits | GS on main thread | VU | EE | VIF, DMA, GIF | Scheduler | IOP, SPU2 | Other |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | Software | 8.2 | 0.0 | 3.1 | 37.2 | 34.0 | 8.3 | 8.1 | 0.7 | 0.4 |
+|  | Metal, waiting | 35.2 | 3.1 | 9.5 | 21.6 | 19.7 | 5.0 | 5.0 | 0.6 | 0.3 |
+|  | Metal, async | 11.7 | 3.5 | 14.5 | 27.8 | 27.8 | 6.9 | 6.5 | 1.2 | 0.2 |
+| Robot Wars | Software | 18.7 | 0.0 | 6.2 | 21.2 | 41.0 | 5.8 | 5.8 | 0.8 | 0.4 |
+|  | Metal, waiting | 27.5 | 11.8 | 11.0 | 14.1 | 27.4 | 4.0 | 3.6 | 0.4 | 0.2 |
+|  | Metal, async | 15.0 | 13.8 | 13.0 | 15.7 | 32.4 | 4.5 | 4.5 | 0.7 | 0.4 |
+| GTA: Vice City | Software | 36.8 | 0.0 | 4.0 | 17.4 | 29.7 | 3.0 | 7.0 | 1.5 | 0.6 |
+|  | Metal, waiting | 29.3 | 9.0 | 12.7 | 13.9 | 24.3 | 2.6 | 6.4 | 1.4 | 0.4 |
+|  | Metal, async | 18.7 | 9.6 | 14.1 | 17.0 | 28.2 | 3.0 | 7.0 | 1.8 | 0.6 |
+| GTA: San Andreas | Software | 27.7 | 0.0 | 3.9 | 30.7 | 28.5 | 3.5 | 3.6 | 1.3 | 0.6 |
+|  | Metal, waiting | 33.5 | 2.9 | 8.6 | 23.4 | 24.3 | 2.6 | 2.5 | 1.6 | 0.6 |
+|  | Metal, async | 29.4 | 3.1 | 9.4 | 24.6 | 25.0 | 3.1 | 3.2 | 1.5 | 0.7 |
+| Dragon Ball Z | Software | 42.8 | 0.0 | 4.6 | 18.6 | 22.8 | 4.3 | 4.1 | 2.4 | 0.4 |
+|  | Metal, waiting | 43.1 | 8.0 | 10.4 | 13.7 | 16.2 | 3.3 | 3.1 | 1.6 | 0.5 |
+|  | Metal, async | 36.4 | 7.4 | 12.3 | 15.3 | 19.6 | 3.5 | 3.2 | 1.8 | 0.5 |
+| Fullmetal Alchemist 3 | Software | 37.6 | 0.0 | 5.6 | 23.7 | 20.8 | 5.7 | 3.4 | 2.3 | 0.9 |
+|  | Metal, waiting | 57.5 | 1.1 | 4.4 | 17.5 | 12.3 | 3.7 | 2.0 | 0.9 | 0.6 |
+|  | Metal, async | 44.0 | 1.4 | 6.3 | 20.3 | 17.8 | 5.3 | 2.7 | 1.5 | 0.8 |
+| Tenchu | Software | 17.4 | 0.0 | 5.5 | 26.3 | 19.5 | 17.8 | 9.8 | 2.6 | 1.0 |
+|  | Metal, waiting | 33.7 | 16.8 | 19.3 | 9.8 | 8.1 | 6.6 | 4.3 | 1.0 | 0.4 |
+|  | Metal, async | 7.8 | 17.3 | 29.2 | 15.8 | 10.7 | 11.5 | 6.0 | 1.2 | 0.5 |
+| Naruto | Software | 36.6 | 0.0 | 7.0 | 9.8 | 32.7 | 3.3 | 5.9 | 3.9 | 0.9 |
+|  | Metal, waiting | 32.4 | 5.9 | 21.0 | 12.9 | 16.6 | 3.7 | 5.2 | 1.7 | 0.6 |
+|  | Metal, async | 18.9 | 8.1 | 20.6 | 12.1 | 27.8 | 3.2 | 5.3 | 3.2 | 0.8 |
+
+* With the software GS, the emulation thread waits for the GS worker for
+  37–43% of its time in Dragon Ball Z, Fullmetal Alchemist 3, Vice City and
+  Naruto. The rasterizer limits those scenes on either path.
+* With waiting Metal, the device waits took 36–59% of the main thread. In
+  Tenchu and Naruto, building upload entries (`Raster::upload` and
+  `push_gpu_upload`) took most of the 19–21% of GS work on the main thread.
+* Asynchronous kicks cut the waits most in Tenchu (33.7% to 7.8%) and The
+  Simpsons (35.2% to 11.7%). Fullmetal Alchemist 3 still waits 44.0% of the
+  time. About 90% of it is a resolve waiting for the previous submission
+  before it reuses the shared staging buffer, reached from readback syncs
+  (55%) and capacity flushes (45%).
+
+### GPU cost
+
+The probe sums the GPU start-to-end time of every GS command buffer and
+prints it as `metal gs_gpu_ms`. Each scene ran 60 fields alone.
+
+| Game | Device ms/field | Command buffers/field | Field budget ms |
+|---|---:|---:|---:|
+| The Simpsons: Hit & Run | 41.26 | 7.8 | 16.68 |
+| Robot Wars | 31.81 | 5.0 | 20.00 |
+| GTA: Vice City | 23.33 | 2.9 | 20.00 |
+| GTA: San Andreas | 20.18 | 2.6 | 20.00 |
+| Dragon Ball Z | 21.87 | 2.0 | 16.68 |
+| Fullmetal Alchemist 3 | 34.39 | 2.9 | 16.68 |
+| Tenchu | 41.63 | 7.0 | 20.00 |
+| Naruto | 17.11 | 5.0 | 20.00 |
+
+`recorded_case_gpu_time` replayed a 2-field Tenchu capture and a 3-field
+Dragon Ball Z capture with parts of the draw kernel removed. Each cell is
+device time in milliseconds.
+
+| Draw kernel | Tenchu | Dragon Ball Z |
+|---|---:|---:|
+| Complete | 76.3 | 91.2 |
+| Constant texture sample | 75.9 | 85.0 |
+| Constant interpolation | 42.1 | 54.0 |
+| Record walk and bounds only, no per-pixel work | 23.2 | 23.8 |
+| None (binning and uploads only) | 8.8 | 8.2 |
+
+Binning and uploads take about 8.5 ms, walking the binned records about
+15 ms, tests, sampling and blending 19–30 ms, and interpolation 34–37 ms.
+The CPU reference replays the same two Tenchu fields in 75.3 ms on one
+core, so on this host the compute kernel is no faster than one CPU thread.
+The kernel reproduces the CPU's 64-bit barycentric arithmetic with 32-bit
+integer pairs, because Metal offers no double precision on this GPU.
+
+### Asynchronous GPU kicks
+
+A capacity or history flush that needs no pages back now submits without
+waiting on queued Metal and controlled-destroy Vulkan. `Batch::retire`
+marks the pages it may write, and the next stage waits for the device
+before it reuses the staging memory. The first columns compare the Step 1
+build with the asynchronous build, both with `--metal`. The last two
+compare the asynchronous build with the software GS on the same binary.
+Each rate is the median of two 60-field runs.
+
+| Game | Metal before | Metal after | Change | p95 before ms | p95 after ms | Software | Metal / software |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons: Hit & Run | 8.330 | 11.165 | +34.0% | 125.32 | 95.06 | 13.445 | 0.828 |
+| Robot Wars | 11.915 | 13.185 | +10.7% | 88.16 | 79.56 | 17.515 | 0.752 |
+| GTA: Vice City | 16.310 | 19.240 | +18.0% | 104.94 | 88.78 | 21.435 | 0.889 |
+| GTA: San Andreas | 20.010 | 20.760 | +3.7% | 97.75 | 94.26 | 28.675 | 0.719 |
+| Dragon Ball Z | 21.690 | 24.680 | +13.8% | 92.27 | 82.53 | 30.290 | 0.812 |
+| Fullmetal Alchemist 3 | 16.665 | 21.195 | +27.2% | 110.23 | 82.89 | 32.795 | 0.648 |
+| Tenchu | 12.425 | 19.395 | +56.1% | 88.45 | 59.84 | 34.550 | 0.561 |
+| Naruto | 20.980 | 23.740 | +13.2% | 102.18 | 90.17 | 37.700 | 0.625 |
+
+### Benchmark series
+
+[`ps2-bench.csv`](ps2-bench.csv) adds five series.
+
+| Series | Baseline | Candidate |
+|---|---|---|
+| `metal_paired` | Step 1 binary, software GS, 60 fields | Same binary, Metal |
+| `metal_paired180` | The same for Fullmetal Alchemist 3 over 180 fields | Same binary, Metal |
+| `metal_long` | Step 1 binary, software GS, full sequence | Same binary, Metal |
+| `metal_async` | Step 1 binary, Metal | Asynchronous binary, Metal |
+| `metal_async_vs_software` | Asynchronous binary, software GS | Same binary, Metal |
+
+## GS GPU checkpoint resolve, dirty-page readback and shader coverage
+
+Implemented Phases 0–2 of the GPU resolve and shader-coverage redesign in
+the working tree on 24 December 2026, building directly on the
+[exact bus loop, VU1 lead and IOP lead](#exact-bus-loop-vu1-lead-and-iop-lead)
+changes below. See the [technical reference](README.md#ps2-packets-worker-and-gpu-work)
+for the updated GS compute and residency architecture.
+
+### Diagnosis that motivated this checkpoint
+
+In previous builds, deferred GPU batches were cleared only by CPU software
+replay (`Batch::replay`), and nothing read GPU results back into GS local
+memory. Even with unlimited batch capacity and pass counts across 40-field
+traces of all eight retail games, forced mid-field checkpoints would still
+have replayed **89.7%** of deferred records on the CPU due to five causes:
+
+1. **Vertex coordinate range and `STQ` sprites (23.1%):** vertices outside
+   signed 16-bit range or perspective-textured `SPRITE` primitives.
+2. **Texture feedback (18.1%):** primitives sampling pages written earlier
+   in the open batch (or self-overlapping within a draw).
+3. **256-page history pressure (15.6%):** live texture modifications and
+   high-byte `Z` snapshots filling the history ring.
+4. **Uploads into pending targets (15.0%):** `HOST -> LOCAL` transfers
+   writing directly to CPU VRAM instead of ordering between GPU passes.
+5. **`LINE` and `LINESTRIP` primitives (13.0%):** lines forcing immediate
+   software checkpoints. (`LOCAL -> LOCAL` blits into pending targets
+   accounted for **0 records** across all eight titles.)
+
+### What is implemented at this checkpoint
+
+* **Zero-overhead release replay & macOS headless Metal (`Phase 0`):**
+  All `OBELISK_PS2_*` and `OBELISK_GS_TRACE` environment switches are
+  latched once via `OnceLock` (eliminating `1.9%–3.8%` `getenv` lock
+  overhead), snapshot save/load and `OBELISK_PS2_BENCH` run in pure
+  `--release --features reference` builds without `ps2-debug`, and
+  `gpu_hal::metal` builds on macOS under `feature = "reference"` (leaving
+  packaged `macos/obelisk_psx_libretro.dylib` free of `Metal.framework`)
+  to power `OBELISK_PS2_METAL=1` and `OBELISK_PS2_VERIFY_GPU=1`.
+* **Hazard-proof GPU checkpoint resolve & demand-only readback (`Phase 1`):**
+  Added `GsBackend` and `GsResidency` (`OnContextDestroy` on queued Metal V2
+  and controlled-destroy Vulkan v5; `BeforeFrontend` with 1-frame
+  `Batch::drop_prefix` context-loss retention on generic Vulkan hosts).
+  Attaching a hardware backend drains and drops the `obelisk-gs` worker so
+  `Raster` runs inline on the emulation thread without cross-thread GPU
+  handle hazards or `prepare_ps2` lock cycles. Capacity is now `16,384`
+  records across `64` passes (auto-split at `4,096` records per sub-pass).
+  Capacity and history overflows call `flush_batch()` (`0 B` readback, no
+  CPU replay); CPU fallbacks, `LOCAL -> HOST` downloads, state saves and
+  controlled teardowns call `sync_for_cpu`, pulling only
+  `gpu_unmirrored & needed_pages` tracked by a 512-bit (`16 × u32`) GPU
+  `DIRTY` page mask (via a `HOST_VISIBLE | HOST_CACHED` Vulkan readback
+  buffer when VRAM is uncached, and via `ob_metal_resolve_gs` clearing
+  `header[0..2]` on Metal's internal queue to prevent double-draws).
+* **Widened GS compute coverage & ordered GPU uploads (`Phase 2`):**
+  Packed full 18-bit signed GS vertex coordinates (`[-65535, 65535]`) into
+  unused upper bits of `record[37..38]` (`STRIDE = 42` preserved) with
+  64-bit `edge64` and 53-bit `ratio64` barycentrics; added perspective
+  `STQ` (`FST == 0`) and overflow-free `UV` `SPRITE` shading; added exact
+  candidate-step DDA `LINE`/`LINESTRIP` shading; tightened texture page
+  dependencies via clamped `Pages::texture_region` bounds; separated
+  read-only `ZMSK == 1` depth tests from depth writes; and added ordered
+  `HOST -> LOCAL` GPU upload sub-passes (`327,680` words in
+  `ps2_gs_bin.comp`).
+
+### Verification at this checkpoint
+
+* **Formatting, Clippy & builds:** `cargo fmt --all -- --check`, Clippy
+  with `-D warnings` across default features, `--no-default-features`, and
+  `--all-targets --all-features`, and the default release Libretro library
+  build all passed with zero warnings.
+* **Workspace unit & conformance tests:** All tests passed across default,
+  `--no-default-features`, and `--all-features` release configurations:
+  `gpu-hal` (94), `obelisk-core-psx` (454), `cpu-r5900` (52),
+  `cpu-r3000a` (83 across 5 suites), `audio-spu` (29), `obelisk-media`
+  (51), and `emu-common` (2).
+* **Focused GPU resolve & shader parity tests:** Dedicated tests verified
+  4,096-record sub-pass splitting and `Batch::drop_prefix` version
+  rebasing, zero-replay GPU checkpoint resolution with demand-only single-page
+  readback, and byte-for-byte VRAM + scanout parity across combined
+  18-bit guard-band triangles, `STQ` sprites with `NaN` `v[0].Q`,
+  `LINESTRIP`, tight-bounded `1024 × 512` textures, and `HOST -> LOCAL`
+  uploads into an active render target.
+
+The parity and timing runs that this section queued are complete. The
+current queue is in the [first section](#queued-next).
+
+## Exact bus loop, VU1 lead and IOP lead
+
+Measured the working tree against
+[d8458ea](https://github.com/koundinyalanka1/obelisk/commit/d8458ea)
+on 22 December 2026. See the
+[technical reference](README.md) for the bus loop, the VU1 lead and
+the IOP lead.
+
+**Every scene ran faster, by 9.4–56.6%.** Busy phases now retire every
+bus grant through one exact loop, and quiet phases can span IOP ticks.
+The guest timing therefore differs from d8458ea. The reference is
+`OBELISK_PS2_LOCKSTEP=1`, which retires every grant alone. The grouped
+build matched it on all eight scenes over 181 fields: every field picture,
+the audio, the pad polls and the final machine state.
+
+### Timing
+
+Both builds used `ps2-debug`, which snapshot loading requires. Each
+scene ran 24 fields three times per build in alternating order. The
+table gives the best rate of each build in fields/s.
+
+| Game | d8458ea | Working tree | Change |
+|---|---:|---:|---:|
+| The Simpsons: Hit & Run | 10.91 | 14.55 | +33.3% |
+| Robot Wars | 12.97 | 19.05 | +46.8% |
+| GTA: Vice City | 20.69 | 22.64 | +9.4% |
+| GTA: San Andreas | 31.33 | 35.62 | +13.7% |
+| Dragon Ball Z | 24.60 | 30.82 | +25.3% |
+| Fullmetal Alchemist 3 | 27.05 | 32.33 | +19.5% |
+| Tenchu | 26.46 | 35.36 | +33.7% |
+| Naruto | 23.76 | 37.21 | +56.6% |
+
+### Accuracy fixes found by the lockstep comparison
+
+* A Count delay loop (`MFC0 Count`, `SUBU`, `SLTIU`, `BNEZ`) repeats its
+  registers at every back edge. The burst loop detector treated it as
+  idle and skipped up to 1,024 cycles past its exit. Count now ends the
+  proof.
+* A grouped VU0 stall can spend up to eight cycles in one scalar step.
+  The timer deadline now accounts for them. QMTC2.I and CTC2.I resume at
+  an M bit and are not grouped.
+* An IOP lead must end before an EE DMA transfer reaches IOP memory.
+* VIF1 waits for a running program before a launch, but no longer
+  stalls after launching onto an idle VU1.
+
+### Not done
+
+Mid-field GPU submission, LINE and LOCAL→LOCAL work in the compute
+shader, a GPU-timed replay benchmark, multi-quadword VIF0, SIF and IPU
+runs, and a direct data-page cache in the EE interpreter. VIF0, SIF and
+IPU traffic was negligible in these scenes.
+
 ## Ordered GS passes, wait scheduling and EE decode
 
 Measured [978cf35](https://github.com/koundinyalanka1/obelisk/commit/978cf3510c4d0a7c7390084ae9238ccf35a24810)

@@ -1,0 +1,64 @@
+#version 450
+#include "ps2_gs_batch.glsl"
+// What a pass does to local memory before it draws: HOST -> LOCAL transfers
+// from raw IMAGE data, and copies of pages that its draws sample in the state
+// before a transfer. A workgroup owns one 256-byte block and each lane one of
+// its words. The lane takes all changes to the word in guest order, so that it
+// needs no atomic and no other lane reads or writes there.
+layout(local_size_x=64) in;
+
+// The pixels of a transfer in this lane's word, over the ones that it has.
+// `corner` is the block's first pixel in units of eight. Descriptor words
+// 0..5: IMAGE data, pixels of the rectangle before it, pixels in it, start,
+// size and pixel layout. See Transfer in gs/batch.rs.
+uint transferred(uint transfer, uvec2 corner, uint old) {
+    uint t=dispatchInfo.z+8u*transfer;
+    uint data=words[t], before=words[t+1u], count=words[t+2u], shape=words[t+5u];
+    uvec2 size=xy(words[t+4u]);
+    corner=corner*8u-xy(words[t+3u]);
+    uint bits=shape&255u, pixels=(shape>>8)&255u, first=(shape>>16)&255u;
+    bool columns=(shape>>24)!=0u;
+    uint lane=gl_LocalInvocationIndex;
+    // Undo the column swizzle: bits 0, 2 and 3 of the word give X, the others Y.
+    uvec2 p=uvec2((lane&1u)|((lane>>1)&6u),((lane>>1)&1u)|((lane>>3)&6u));
+    if(columns) p.y=(p.y&1u)|((p.y&6u)<<1);
+    uint pixelMask=bits==32u ? 0xffffffffu : (1u<<bits)-1u;
+    uint value=0u, mask=0u;
+    for(uint i=0u;i<pixels;i++) {
+        uvec2 q=p;
+        if(columns) {
+            // Two rows share the word, with X exchanged between its halves.
+            q.y|=(i&1u)<<1;
+            q.x=(q.x^((((q.y>>1)^(q.y>>2))&1u)<<2))|((i>>1)<<3);
+        } else {
+            q.x|=i<<3;
+        }
+        q=(q+corner)&2047u;
+        uint n=q.y*size.x+q.x-before;
+        if(any(greaterThanEqual(q,size)) || n>=count) continue;
+        uint source=data+((n*bits)>>5), shift=(n*bits)&31u;
+        uint v=words[source]>>shift;
+        if(shift+bits>32u) v|=words[source+1u]<<(32u-shift);
+        uint to=first+i*(32u/pixels);
+        value|=(v&pixelMask)<<to;
+        mask|=pixelMask<<to;
+    }
+    return (old&~mask)|value;
+}
+
+// Entries are described at Batch::blocks in gs/batch.rs.
+void main() {
+    uint at=dispatchInfo.x+2u*gl_WorkGroupID.x, entry=words[at];
+    // The group of an earlier entry for this block also takes this one.
+    if((entry&16384u)!=0u) return;
+    uint address=(entry&16383u)*64u+gl_LocalInvocationIndex, value=words[address];
+    while(true) {
+        uint more=words[at+1u], next=more>>16;
+        if((entry&32768u)!=0u) words[SLOTS+(entry>>16)*2048u+(address&2047u)]=value;
+        else value=transferred(entry>>16,uvec2(more&255u,(more>>8)&255u),value);
+        if(next==0u) break;
+        at=dispatchInfo.x+2u*next;
+        entry=words[at];
+    }
+    words[address]=value;
+}

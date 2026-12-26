@@ -198,7 +198,53 @@ pub struct Cpu {
     decoded: [execute::Special; 256],
 }
 
+/// Everything that an instruction can change inside the processor.
+#[derive(Clone, Copy)]
+pub struct Registers {
+    regs: [u32; 32],
+    pc: u32,
+    next_pc: u32,
+    hi: u32,
+    lo: u32,
+    pending: Load,
+    delay_slot: Option<DelaySlot>,
+    cop0: [u32; 16],
+}
+
 impl Cpu {
+    pub fn registers(&self) -> Registers {
+        Registers {
+            regs: self.regs,
+            pc: self.pc,
+            next_pc: self.next_pc,
+            hi: self.hi,
+            lo: self.lo,
+            pending: self.pending,
+            delay_slot: self.delay_slot,
+            cop0: self.cop0,
+        }
+    }
+
+    pub fn restore(&mut self, saved: &Registers) {
+        self.regs = saved.regs;
+        self.pc = saved.pc;
+        self.next_pc = saved.next_pc;
+        self.hi = saved.hi;
+        self.lo = saved.lo;
+        self.pending = saved.pending;
+        self.delay_slot = saved.delay_slot;
+        self.cop0 = saved.cop0;
+    }
+
+    /// The next step makes no data access, whether or not it traps.
+    pub fn next_is_internal(&self, bus: &impl PlainMemory) -> bool {
+        self.interrupt_pending()
+            || self.pc & 3 == 0
+                && bus
+                    .instruction(self.pc)
+                    .is_some_and(|word| word >> 26 < 0x12)
+    }
+
     pub fn new(pc: u32) -> Self {
         let mut cop0 = [0; 16];
         cop0[cop0::PRID] = 2;

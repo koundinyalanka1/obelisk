@@ -20,6 +20,7 @@ fn divide(x: u32, y: u32, signed: bool) -> (u32, u32) {
 }
 
 impl Cpu {
+    #[inline(always)]
     pub(crate) fn multiply(&mut self, op: u32, x: u32, y: u32, rd: usize, second: bool) {
         let (hi, lo) = if second {
             (&mut self.hi1, &mut self.lo1)
@@ -44,11 +45,16 @@ impl Cpu {
             self.write(rd, sx(product as u32))
         }
     }
-    pub(crate) fn mmi(&mut self, w: u32, s: usize, t: usize, d: usize) -> Result<(), u8> {
-        let a = self.gpr[s];
-        let b = self.gpr[t];
-        let f = w & 63;
-        let k = w >> 6 & 31;
+    pub(crate) fn mmi(&mut self, w: u32) -> Result<(), u8> {
+        self.mmi_op(w, w & 63, w >> 6 & 31)
+    }
+    /// With a constant function `f` and shift or second function `k`, only
+    /// that operation remains.
+    #[inline(always)]
+    pub(crate) fn mmi_op(&mut self, w: u32, f: u32, k: u32) -> Result<(), u8> {
+        let a = self.gpr[(w >> 21 & 31) as usize];
+        let b = self.gpr[(w >> 16 & 31) as usize];
+        let d = (w >> 11 & 31) as usize;
         let pair = |l: u64, h: u64| l as u128 | ((h as u128) << 64);
         match f {
             0 | 1 | 24..=27 | 32 | 33 => self.multiply(f & 31, a as u32, b as u32, d, f >= 24),
@@ -235,6 +241,7 @@ impl Cpu {
 
     // Each pair of halfwords shares a 64-bit accumulator. Only the even
     // word of each accumulator also goes to the destination GPR.
+    #[inline(always)]
     fn half_products(&mut self, a: u128, b: u128, k: u32) -> u128 {
         let product = |n: usize| {
             let x = (a >> n) as i16;
@@ -274,6 +281,7 @@ fn permute(v: u128, bits: usize, lanes: &[usize]) -> u128 {
         out | ((v >> (j * bits)) & ((1 << bits) - 1)) << (i * bits)
     })
 }
+#[inline(always)]
 fn packed(a: u128, b: u128, k: u32, one: bool, sa: u32) -> Result<u128, u8> {
     if !one && (k == 30 || k == 31) {
         let mut out = 0u128;
@@ -354,6 +362,7 @@ fn lanes(a: u128, b: u128, k: u32, one: bool) -> Result<u128, u8> {
     target_feature = "neon",
     target_endian = "little"
 ))]
+#[inline(always)]
 fn vector(a: u128, b: u128, k: u32, one: bool) -> Option<u128> {
     use core::{arch::aarch64::*, mem::transmute};
     macro_rules! op {
@@ -402,6 +411,7 @@ fn vector(a: u128, b: u128, k: u32, one: bool) -> Option<u128> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
 fn vector(a: u128, b: u128, k: u32, one: bool) -> Option<u128> {
     use core::{arch::x86_64::*, mem::transmute};
     // SSE2 is enabled at compile time. __m128i and u128 accept every
@@ -493,7 +503,7 @@ mod tests {
         cpu.gpr[1] = 0x0008_0007_0006_0005_0004_0003_0002_ffff;
         cpu.gpr[2] = 0x0002_0002_0002_0002_0002_0002_0002_0002;
         let op = |cpu: &mut Cpu, f: u32, k: u32| {
-            cpu.mmi(f | k << 6, 1, 2, 3).unwrap();
+            cpu.mmi(f | k << 6 | 1 << 21 | 2 << 16 | 3 << 11).unwrap();
             cpu.gpr[3]
         };
         assert_eq!(op(&mut cpu, 9, 28), 0x0000000e_0000000a_00000006_fffffffe);

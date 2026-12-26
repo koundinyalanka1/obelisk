@@ -1,0 +1,430 @@
+use super::issue::{PairCache, sets_mac};
+use super::*;
+use alloc::vec::Vec;
+
+const NOP: u64 = 0x2ff_8000033c;
+const END: u64 = 1 << 62;
+
+pub(crate) struct Random(pub u32);
+impl Random {
+    pub(crate) fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+    pub(crate) fn below(&mut self, n: u32) -> u32 {
+        ((u64::from(self.next()) * u64::from(n)) >> 32) as u32
+    }
+    pub(crate) fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u32) as usize]
+    }
+    /// Mostly ordinary numbers, with every edge of the format.
+    pub(crate) fn number(&mut self) -> u32 {
+        let v = self.next();
+        match v >> 28 {
+            0 => v & 0x807fffff,
+            1 => v | 0x7f800000,
+            2 => self.one(&[0, 1 << 31, 0x7fffffff, u32::MAX, 0x800000, 0x80800000]),
+            3 => self.one(&[0x7f7fffff, 0x7f800000, 0xff800000, 0x3f800000, 0xbf800000]),
+            4 => (v & 0x80ffffff) | 0x7e000000,
+            5 => (v & 0x807fffff) | self.below(3) << 23,
+            6 => self.below(65536) << 4,
+            _ => (v & 0x807fffff) | (120 + self.below(16)) << 23,
+        }
+    }
+}
+
+impl<const C: usize, const D: usize> VuCore<C, D> {
+    pub(crate) fn image(&mut self) -> Vec<u8> {
+        let epoch = self.epoch;
+        let mut bytes = alloc::vec![0; C + D + 1024];
+        self.state(&mut Stream::Write(&mut bytes)).unwrap();
+        self.epoch = epoch; // The code is the same.
+        bytes
+    }
+    fn shuffle(&mut self, random: &mut Random) {
+        self.vf.as_flattened_mut()[4..].fill_with(|| random.number());
+        self.acc.fill_with(|| random.number());
+        self.vi[1..].fill_with(|| random.next() as u16);
+        [self.q, self.i, self.p] = core::array::from_fn(|_| random.number());
+        self.top = random.below(1024) as u16;
+        self.itop = random.below(1024) as u16;
+        // Mostly a STATUS that vector operations could have left.
+        let mask = random.one(&[0x3c0, 0x3c0, 0x3c0, 0x3c0, 0x3c0, 4095]);
+        self.flags = Flags::new(0, 0, random.next() & 0xffffff);
+        self.flags.set_mac(random.next() as u16);
+        let status = random.next() as u16 & mask | self.flags.status() & 15;
+        self.flags.set_status(status);
+    }
+}
+
+#[test]
+fn upper_instructions_match_the_reference_for_every_mask_and_format_edge() {
+    let mut random = Random(19);
+    let mut slow = Vu0::default();
+    let mut fast = Vu0::default();
+    for round in 0..160 {
+        slow.shuffle(&mut random);
+        if round < 3 {
+            let edges = [0, 0x80000000, 0x7fffff, 0x807fffff, 0x7fffffff, 0xffffffff];
+            slow.vf[1] = core::array::from_fn(|l| edges[(l + round) % 6]);
+            slow.vf[2] = core::array::from_fn(|l| edges[(l + round + 3) % 6]);
+        }
+        fast.restore(slow.registers());
+        for f in 0..128 {
+            for dst in [0, 1, 3, 32] {
+                if dst < 32 && f >= 60 {
+                    continue;
+                }
+                let op = if dst == 32 {
+                    60 | (f & 3) | ((f & !3) << 4)
+                } else {
+                    f | (dst << 6)
+                };
+                for mask in 0..16 {
+                    let t = if f & 1 == 0 { 2 } else { 3 };
+                    let w = mask << 21 | t << 16 | 1 << 11 | op;
+                    let Some((run, args)) = upper_op(w) else {
+                        continue;
+                    };
+                    let saved = slow.registers();
+                    assert_eq!(slow.upper(w), Ok(()), "{w:x}");
+                    let since = fast.flags.since;
+                    fast.flags.since = run(&mut fast, args, &[], since);
+                    if sets_mac(w) {
+                        fast.flags.odd &= !15;
+                    }
+                    fast.vf[0] = ZERO;
+                    let state = |vu: &Vu0| (vu.vf, vu.acc, vu.flags, vu.vi);
+                    assert_eq!(state(&slow), state(&fast), "{w:x}");
+                    slow.restore(saved);
+                    fast.restore(saved);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn min_max_preserve_the_selected_bits_and_flags() {
+    let mut vu = Vu0::default();
+    vu.vf[1] = [0x80000000, 0x512a, 0x7f804567, 0xbf800000];
+    vu.vf[2] = [0x00000000, 0x4567, 0x7f800000, 0x80000001];
+    vu.vf[3] = [1, 2, 3, 4];
+    vu.flags = Flags::new(0x5555, 0xaaa, 0);
+    let xyzw = 15 << 21 | 2 << 16 | 1 << 11 | 3 << 6;
+    let yz = 6 << 21 | 1 << 16 | 1 << 11 | 3 << 6;
+    for op in [0x2b, 0x2f] {
+        vu.macro_op(yz | op).unwrap();
+        assert_eq!(vu.vf[3], [1, 0x512a, 0x7f804567, 4]);
+    }
+    vu.upper(xyzw | 0x2b).unwrap();
+    assert_eq!(vu.vf[3], [0, 0x4567, 0x7f804567, 0x80000001]);
+    vu.macro_op(xyzw | 0x15).unwrap(); // MINIy
+    assert_eq!(vu.vf[3], [0x4567, 0x4567, 0x4567, 0xbf800000]);
+    vu.i = 0x80000000;
+    vu.macro_op(xyzw | 0x1d).unwrap(); // MAXi
+    assert_eq!(vu.vf[3], [vu.i, vu.i, 0x7f804567, vu.i]);
+    assert_eq!((vu.flags.mac(), vu.flags.status()), (0x5555, 0xaaa));
+}
+
+#[test]
+fn status_gathers_each_mac_nibble() {
+    for mac in 0..=u16::MAX {
+        let mut flags = Flags::new(0, 0x803f, 7);
+        assert_eq!((flags.mac(), flags.status()), (0, 0x803f));
+        flags.set_mac(mac);
+        let lanes = (0..4).fold(0, |a, i| a | (u16::from((mac >> (i * 4)) & 15 != 0) << i));
+        assert_eq!(flags.mac(), mac);
+        assert_eq!(flags.status(), 0x8030 | lanes | lanes << 6);
+        assert_eq!(flags.clip, 7);
+    }
+}
+
+#[test]
+fn sticky_flags_stay_and_the_others_follow_each_operation() {
+    let mut vu = Vu0::default();
+    vu.vf[1] = [1f32.to_bits(); 4];
+    vu.vf[2] = [(-1f32).to_bits(); 4];
+    let add = |s: u32, t: u32| 15 << 21 | t << 16 | s << 11 | 3 << 6 | 0x28;
+    // Zero, a negative number and a positive one.
+    for (w, status) in [(add(1, 2), 0x41), (add(2, 2), 0xc2), (add(1, 1), 0xc0)] {
+        vu.macro_op(w).unwrap();
+        assert_eq!(vu.control(16), status, "{w:x}");
+    }
+    // Even flags that no result has set.
+    vu.set_control(16, 0x10f);
+    assert_eq!(vu.control(16), 0x10f);
+    vu.macro_op(add(1, 1)).unwrap();
+    assert_eq!(vu.control(16), 0x100);
+}
+
+// Few registers, so that hazards, aliased operands and shadowed results
+// are common. Branches stay close to their own address.
+pub(crate) fn pair(random: &mut Random) -> u64 {
+    if random.below(64) == 0 {
+        return u64::from(random.next()) << 32 | u64::from(random.next());
+    }
+    let mut hi = random.below(16) << 21
+        | random.below(5) << 16
+        | random.below(5) << 11
+        | random.below(5) << 6;
+    hi |= match random.below(8) {
+        0..=2 => 0,
+        3..=5 => random.below(48),
+        _ => {
+            let f = random.below(48);
+            60 | (f & 3) | (f & !3) << 4
+        }
+    };
+    if random.below(3) == 0 {
+        hi = 0x2ff;
+    }
+    hi |= u32::from(random.below(24) == 0) << 31
+        | u32::from(random.below(48) == 0) << 30
+        | u32::from(random.below(8) == 0) << 29;
+    let regs = random.below(16) << 21 | random.below(5) << 16 | random.below(5) << 11;
+    let near = random.below(12).wrapping_sub(4) & 2047;
+    let mut lo = match random.below(16) {
+        0..=2 => 0x8000033c,
+        3 => regs | near,
+        4 => 1 << 25 | regs | near,
+        5 => random.one(&[4, 5, 8, 9]) << 25 | regs | near,
+        6 | 7 => {
+            let sub = random.one(&[
+                0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3c, 0x3d, 0x3e, 0x3f, 0x64, 0x68, 0x69,
+            ]);
+            0x8000003c | regs | (sub & !3) << 4 | sub & 3
+        }
+        8 => {
+            let sub = 0x38 + random.below(4);
+            0x8000003c | regs | (sub & !3) << 4 | sub & 3
+        }
+        9 => 0x80000000 | regs | random.below(5) << 6 | random.one(&[0x30, 0x31, 0x32, 0x34, 0x35]),
+        10 => {
+            let op = random.one(&[0x20, 0x21, 0x28, 0x29, 0x2c, 0x2d, 0x2e, 0x2f]);
+            op << 25 | regs & 0x1fffff | near
+        }
+        11 => random.one(&[0x24, 0x25]) << 25 | regs & 0x1fffff,
+        12 | 13 => (0x10 + random.below(13)) << 25 | random.next() & 0x1e0ffff | regs & 0x1f0000,
+        14 if random.below(4) == 0 => 0x800006fc | regs,
+        14 => (random.below(128) << 25) | regs | random.below(2048),
+        _ => {
+            let sub = random.one(&[
+                0x40, 0x41, 0x42, 0x43, 0x70, 0x71, 0x72, 0x73, 0x76, 0x78, 0x79, 0x7a, 0x7b,
+            ]);
+            0x8000003c | regs | (sub & !3) << 4 | sub & 3
+        }
+    };
+    if lo >> 25 == 0x15 && random.below(8) != 0 {
+        lo &= !(1 << 21 | 1 << 10); // Keep out of the flags of the divider.
+    }
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+fn programs<const C: usize, const D: usize, const N: usize>(seed: u32, rounds: usize) {
+    let mut random = Random(seed);
+    let mut cache = alloc::boxed::Box::<PairCache<C, D, N>>::default();
+    let mut slow = alloc::boxed::Box::<VuCore<C, D>>::default();
+    let mut fast = alloc::boxed::Box::<VuCore<C, D>>::default();
+    let mut issued = 0;
+    for round in 0..rounds {
+        // Code changes under a warm cache. Registers and data carry over.
+        // Without E bits, half of the programs mostly end up in loops.
+        let bits = if round % 2 == 0 { u64::MAX } else { !END };
+        let start = random.next() as usize % (C / 8);
+        for n in 0..48 {
+            let at = (start + n) * 8 % C;
+            let pair = pair(&mut random) & bits;
+            slow.code_mut()[at..at + 8].copy_from_slice(&pair.to_le_bytes());
+        }
+        *fast.code_mut() = *slow.code();
+        // Loops soon repeat themselves, so start more than once.
+        for run in 0..36 {
+            if run % 12 == 0 || !slow.running {
+                slow.shuffle(&mut random);
+                if random.below(2) == 0 {
+                    slow.vi[1..].fill_with(|| start as u16 + random.below(48) as u16);
+                }
+                for n in 0..32 {
+                    let at = random.next() as usize % D / 16 * 16 + 4 * (n % 4);
+                    slow.data[at..at + 4].copy_from_slice(&random.number().to_le_bytes());
+                }
+                fast.data = slow.data;
+                slow.start(start as u16);
+                fast.restore(slow.registers());
+                (fast.top, fast.itop) = (slow.top, slow.itop);
+            }
+            let limit = random.one(&[1, 1, 2, 3, 7, 19, 60, 400]);
+            let hold = random.below(3) == 0;
+            let mut used = 0;
+            let mut event = Ok(None);
+            while used < limit && slow.running && event == Ok(None) {
+                if hold && slow.next_is_kick() {
+                    break;
+                }
+                event = slow.step_scalar();
+                used += 1;
+            }
+            issued += used;
+            if hold {
+                let event = event.map(|kick| assert_eq!(kick, None));
+                assert_eq!(fast.run_to_kick(&mut cache, limit), (used, event));
+            } else {
+                assert_eq!(fast.run_cached(&mut cache, limit), (used, event));
+            }
+            assert!(slow.image() == fast.image(), "at {:x}", slow.pc);
+            slow.running &= event.is_ok();
+            // Someone else may write to the micro memory between two runs.
+            if random.below(16) == 0 {
+                let at = (start + random.below(48) as usize) * 8 % C;
+                let pair = pair(&mut random).to_le_bytes();
+                slow.code_mut()[at..at + 8].copy_from_slice(&pair);
+                fast.code_mut()[at..at + 8].copy_from_slice(&pair);
+            }
+        }
+    }
+    assert!(issued as usize > rounds * 400, "{issued}");
+}
+
+#[test]
+fn decoded_programs_match_the_reference() {
+    programs::<4096, 4096, 512>(1, 1500);
+    programs::<16384, 16384, 2048>(2, 300);
+    // Distinct addresses may share an entry.
+    programs::<4096, 4096, 16>(3, 200);
+}
+
+#[test]
+fn cores_can_take_turns_with_one_cache() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    for n in 0..4 {
+        let mut vu = Vu0::default();
+        // IADDIU VI1,VI0,n in a line of its own, E and its delay slot.
+        let pairs = [0x2ff_10010000 | u64::from(n), NOP | END, NOP];
+        let code = pairs.map(u64::to_le_bytes);
+        vu.code_mut()[..24].copy_from_slice(code.as_flattened());
+        vu.start(0);
+        assert_eq!(vu.run_cached(&mut cache, 8), (3, Ok(None)));
+        assert_eq!(vu.vi[1], n);
+    }
+}
+
+#[test]
+fn a_changed_pair_leaves_no_line_that_held_it() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    let mut fast = Vu0::default();
+    let mut slow = Vu0::default();
+    let write = |fast: &mut Vu0, slow: &mut Vu0, at: usize, pair: u64| {
+        for vu in [fast, slow] {
+            vu.code_mut()[8 * at..][..8].copy_from_slice(&pair.to_le_bytes());
+        }
+    };
+    // The longest line has 15 pairs, a branch and its delay slot.
+    let add = |n: usize| 0x2ff_10010800 | n as u64; // IADDIU VI1,VI1,n
+    for n in 0..17 {
+        write(&mut fast, &mut slow, n, add(1 << (n % 11)));
+    }
+    write(&mut fast, &mut slow, 15, 0x2ff_40000000 | (40 - 16));
+    write(&mut fast, &mut slow, 40, NOP | END);
+    write(&mut fast, &mut slow, 41, NOP);
+    for changed in (0..17).filter(|n| *n != 15) {
+        let mut run = |fast: &mut Vu0, slow: &mut Vu0, start: usize| {
+            for vu in [&mut *fast, &mut *slow] {
+                vu.start(start as u16);
+            }
+            let mut cycles = 0;
+            while slow.running {
+                assert_eq!(slow.step_scalar(), Ok(None));
+                cycles += 1;
+            }
+            assert_eq!(fast.run_cached(&mut cache, 100), (cycles, Ok(None)));
+            assert!(slow.image() == fast.image(), "{changed} from {start}");
+        };
+        run(&mut fast, &mut slow, 0);
+        write(&mut fast, &mut slow, changed, add(3 + 5 * changed));
+        // A run that starts at the new pair decodes it before the line.
+        run(&mut fast, &mut slow, changed);
+        run(&mut fast, &mut slow, 0);
+    }
+}
+
+#[test]
+fn a_rewound_run_keeps_only_its_first_cycles() {
+    let mut random = Random(5);
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    let mut vu = Vu0::default();
+    let mut expected = Vu0::default();
+    for round in 0..3000 {
+        for at in (0..64 * 8).step_by(8) {
+            vu.code_mut()[at..at + 8].copy_from_slice(&pair(&mut random).to_le_bytes());
+        }
+        vu.shuffle(&mut random);
+        vu.data.fill_with(|| random.next() as u8);
+        vu.start(random.below(48) as u16);
+        *expected.code_mut() = *vu.code();
+        expected.data = vu.data;
+        expected.restore(vu.registers());
+        (expected.top, expected.itop) = (vu.top, vu.itop);
+        let limit = 1 + random.below(40);
+        let mut left = limit;
+        let before = vu.data;
+        vu.mark();
+        // The run may come in parts, and stops before the first event.
+        let mut done = 0;
+        let mut whole = round % 4 == 0;
+        while left != 0 && vu.running {
+            let part = 1 + random.below(left);
+            let (n, event) = vu.run_cached(&mut cache, part);
+            left -= n;
+            if event != Ok(None) {
+                done += n - 1;
+                whole = false;
+                break;
+            }
+            done += n;
+        }
+        // Every changed quadword is on record, and intervals can wrap.
+        for (n, old) in before.as_chunks::<16>().0.iter().enumerate() {
+            let stored = vu.quads(n as u16, 1, true).is_empty();
+            assert!(stored || vu.data[16 * n..][..16] == *old);
+            assert!(!stored || vu.touched(n, 1) && vu.touched(n + 250, 7));
+        }
+        let first = random.below(256) as usize;
+        let len = random.below(256) as usize;
+        let any = (first..first + len).any(|n| vu.touched(n, 1));
+        assert_eq!(vu.touched(first, len), any);
+        // A run of quadwords ends with the memory, or before a changed one.
+        let piece = &vu.data.as_chunks().0[first..256.min(first + len)];
+        let old = (first..first + piece.len())
+            .take_while(|&n| !vu.quads(n as u16, 1, true).is_empty())
+            .count();
+        let at = (first + 256 * random.below(4) as usize) as u16;
+        assert_eq!(vu.quads(at, len, false), piece);
+        assert_eq!(vu.quads(at, len, true), &piece[..old]);
+        // An outside write elsewhere may as well have come first.
+        if round % 2 == 0 {
+            for _ in 0..8 {
+                let n = random.below(256) as usize;
+                if !vu.touched(n, 1) {
+                    let value = random.next().to_le_bytes();
+                    vu.data[16 * n..][..4].copy_from_slice(&value);
+                    expected.data[16 * n..][..4].copy_from_slice(&value);
+                }
+            }
+        }
+        let keep = if whole {
+            vu.unmark();
+            done
+        } else {
+            let keep = random.below(done + 1);
+            vu.rewind(&mut cache, keep);
+            keep
+        };
+        for _ in 0..keep {
+            assert_eq!(expected.step_scalar(), Ok(None));
+        }
+        assert!(vu.image() == expected.image(), "round {round}");
+    }
+}

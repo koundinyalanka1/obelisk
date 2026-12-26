@@ -11,15 +11,17 @@ layout(std140, binding=1) uniform Display
 #else
 layout(push_constant) uniform Display
 #endif
-{ uvec4 display; };
+// DISPFB1, DISPFB2 and BGCOLOR. A field shows the registers of its own time,
+// even when it is drawn later.
+{ uvec4 display; uvec4 circuits; uvec4 background; };
 
 const uint SMOOTH=8u, DOUBLE_SIZE=16u, EDGES=32u;
 #include "ps2_gs_swizzle.glsl"
 
 // DISPFB1/2 point into the same swizzled allocation. The Z formats
 // and indexed formats are texture sources, never display circuits.
-uint circuit(uint reg, uvec2 p) {
-    uint low=words[CRTC+reg], high=words[CRTC+reg+1u];
+uint circuit(uvec2 dispfb, uvec2 p) {
+    uint low=dispfb.x, high=dispfb.y;
     uint fmt=(low>>15)&31u;
     uint x=p.x+(high&2047u), y=p.y+((high>>11)&2047u);
     bool halfWord=fmt==2u || fmt==10u;
@@ -38,10 +40,10 @@ uvec3 fieldPixel(ivec2 pos, ivec2 limit) {
     if ((display.z&4u)!=0u) p.y>>=1;
     else if ((display.z&1u)!=0u) p.y=(p.y&~1u)|(display.z>>1);
     uint pm=display.y;
-    uvec3 bg=rgb(words[CRTC+4u]);
-    uvec3 second=(pm&2u)!=0u ? rgb(circuit(2u,p)) : bg;
+    uvec3 bg=rgb(background.x);
+    uvec3 second=(pm&2u)!=0u ? rgb(circuit(circuits.zw,p)) : bg;
     if ((pm&1u)==0u) return second;
-    uint first=circuit(0u,p);
+    uint first=circuit(circuits.xy,p);
     if ((pm&130u)==0u) return rgb(first);
     uint a=(pm&32u)!=0u ? (pm>>8)&255u : first>>24;
     if ((pm&128u)!=0u) second=bg;

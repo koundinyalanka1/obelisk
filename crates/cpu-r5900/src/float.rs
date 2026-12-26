@@ -70,10 +70,14 @@ fn portable_sqrt(x: f64) -> f64 {
 
 impl crate::Cpu {
     pub(crate) fn floating(&mut self, w: u32) -> Result<(), u8> {
+        self.float_op(w, w & 63)
+    }
+    /// With a constant `op`, only that operation remains.
+    #[inline(always)]
+    pub(crate) fn float_op(&mut self, w: u32, op: u32) -> Result<(), u8> {
         let d = (w >> 6 & 31) as usize;
         let s = (w >> 11 & 31) as usize;
         let t = (w >> 16 & 31) as usize;
-        let op = w & 63;
         // MOV.S also copies packed integer fields between LWC1 and SWC1.
         // Arithmetic conversion would flush small bit patterns to zero.
         if op == 6 {

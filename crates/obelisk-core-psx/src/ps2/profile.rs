@@ -39,9 +39,9 @@ impl Profile {
     pub(super) fn record(&mut self, b: &Board, budget: u32, spent: u32) {
         self.cycles += u64::from(spent);
         if budget <= 2 {
-            let flags = u16::from(b.vu1.running)
+            let flags = u16::from(b.vu1_running())
                 | u16::from(b.kick.is_some()) << 1
-                | u16::from(b.vif[1].waiting(b.vu1.running, &b.gif)) << 2
+                | u16::from(b.vif[1].waiting(b.vu1_running(), &b.gif)) << 2
                 | u16::from(b.gif.can_drain()) << 3
                 | u16::from(b.vu0.running) << 4;
             self.short[usize::from(b.dmac.armed_mask() | flags << 10)] += 1;
@@ -53,14 +53,14 @@ impl Profile {
             _ => 3,
         }] += 1;
         self.vu[0] += u64::from(b.vu0.running) * u64::from(spent);
-        self.vu[1] += u64::from(b.vu1.running) * u64::from(spent);
+        self.vu[1] += u64::from(b.vu1_running()) * u64::from(spent);
     }
 
     // Sample at grant boundaries so profiling does not force single steps.
     // Index both halves of the live pair, including MPG code replacements.
     pub(super) fn sample_vu(&mut self, b: &Board) {
         let pc = b.vu1.pc as usize & 2047;
-        let pair = u64::from_le_bytes(b.vu1.code.as_chunks::<8>().0[pc]);
+        let pair = u64::from_le_bytes(b.vu1.code().as_chunks::<8>().0[pc]);
         let (lo, hi) = (pair as u32, (pair >> 32) as u32);
         let sub = |w: u32| (w >> 4 & 0x7c | w & 3) as usize;
         let upper = if hi & 63 >= 60 {

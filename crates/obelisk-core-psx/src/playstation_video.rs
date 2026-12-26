@@ -186,6 +186,7 @@ impl Output {
         let out = match self {
             #[cfg(not(target_os = "ios"))]
             Self::Vulkan(vk) => {
+                gs.finish();
                 let generation = vk
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -194,6 +195,7 @@ impl Output {
             }
             #[cfg(target_os = "ios")]
             Self::Metal(metal) => {
+                gs.finish();
                 let ok = metal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -248,6 +250,18 @@ impl Output {
             Self::Pixels(_) => {}
             #[cfg(not(target_os = "ios"))]
             Self::Vulkan(vk) => _machine.set_renderer(Box::new(Arc::clone(vk))),
+        }
+    }
+
+    pub(super) fn attach_ps2(&self, machine: &mut crate::ps2::Machine) {
+        match self {
+            Self::Software(_) => (),
+            #[cfg(target_os = "ios")]
+            Self::Metal(metal) => machine.gs().attach_backend(Box::new(Arc::clone(metal))),
+            #[cfg(test)]
+            Self::Pixels(_) => {}
+            #[cfg(not(target_os = "ios"))]
+            Self::Vulkan(vk) => machine.gs().attach_backend(Box::new(Arc::clone(vk))),
         }
     }
 

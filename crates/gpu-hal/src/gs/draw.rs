@@ -1,3 +1,4 @@
+use super::footprint::Pages;
 use super::{Raster, Surface, Vertex, channel, channels, expand};
 
 pub(super) fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
@@ -5,7 +6,7 @@ pub(super) fn edge(a: Vertex, b: Vertex, x: i32, y: i32) -> i64 {
 }
 // Intersect a horizontal span with all three half planes using the
 // top-left rule. The unbiased edge values still drive interpolation.
-fn triangle_span(
+pub(super) fn triangle_span(
     [a, b, c]: [Vertex; 3],
     area: i64,
     xs: std::ops::Range<i32>,
@@ -181,10 +182,24 @@ pub(super) fn pack16(v: u32) -> u32 {
 
 // Interpolating the ratio first can round a source row just below a
 // texel boundary (e.g. 61/448 * 448). Divide the combined numerator once.
-fn sprite_uv(a: u16, b: u16, offset: i32, span: i32) -> u16 {
+pub(super) fn sprite_uv(a: u16, b: u16, offset: i32, span: i32) -> u16 {
     let start = i64::from(a);
     let delta = i64::from(b) - start;
     ((start * i64::from(span) + delta * i64::from(offset)) / i64::from(span)) as u16
+}
+
+#[inline]
+pub(super) fn sprite_st(a: u32, b: u32, offset: i32, span: i32) -> u32 {
+    let t = f64::from(offset) / f64::from(span);
+    let start = f32::from_bits(a);
+    (start + (f32::from_bits(b) - start) * t as f32).to_bits()
+}
+
+/// S / Q or T / Q in sixteenths of a texel. The sampler drops the fraction.
+#[inline]
+pub(super) fn project(tex: u64, i: usize, coord: u32, q: u32) -> f32 {
+    let size = 1i32 << ((tex >> (26 + 4 * i)) & 15);
+    f32::from_bits(coord) * (size * 16) as f32 / f32::from_bits(q)
 }
 
 impl Axis {
@@ -285,7 +300,12 @@ impl Raster {
             return;
         }
         if kick {
-            self.checkpoint();
+            if self.backend.is_some() {
+                let (read, write) = self.primitive_pages(kind, &[a, b, c][..want]);
+                self.sync_for_cpu(read, write);
+            } else {
+                self.checkpoint();
+            }
         }
         #[cfg(feature = "ps2-debug")]
         let report = self
@@ -396,6 +416,24 @@ impl Raster {
             .sum()
     }
 
+    /// Pages that a primitive reads, and pages that it writes.
+    fn primitive_pages(&self, kind: u64, vertices: &[Vertex]) -> (Pages, Pages) {
+        let area = self.pixels(kind, vertices).filter(|_| kind <= 6);
+        let Some(area) = area else {
+            return (Pages::EMPTY, Pages::EMPTY);
+        };
+        let draw = self.draw(kind, vertices);
+        let pages = draw.footprint(area, false).pages();
+        let (mut read, mut write) = (pages.texture, pages.color);
+        read.insert(pages.high);
+        if draw.z_write {
+            write.insert(pages.depth);
+        } else {
+            read.insert(pages.depth);
+        }
+        (read, write)
+    }
+
     pub(super) fn primitive(&mut self, kind: u64, [a, b, c]: [Vertex; 3]) {
         match kind {
             0 => self.pixel(a.x >> 4, a.y >> 4, a),
@@ -426,7 +464,10 @@ impl Raster {
                 let xs = range(a.x, b.x, last.x, sc);
                 let ys = range(a.y, b.y, last.y, sc >> 32);
                 #[cfg(feature = "ps2-debug")]
-                if xs.len() * ys.len() >= 8192 && std::env::var_os("OBELISK_PS2_DRAWS").is_some() {
+                if xs.len() * ys.len() >= 8192 && {
+                    static DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *DRAWS.get_or_init(|| std::env::var_os("OBELISK_PS2_DRAWS").is_some())
+                } {
                     eprintln!(
                         "GS draw prim={prim:x} rect={xs:?},{ys:?} rgba={:x} uv={:?},{:?} stq={:x?},{:x?} frame={:x} tex={:x} filter={:x} clamp={:x} test={:x} zbuf={:x} alpha={:x}",
                         last.rgba,
@@ -504,9 +545,7 @@ impl Raster {
                             if prim & 256 != 0 {
                                 p.uv[i] = sprite_uv(a.uv[i], b.uv[i], dx, len);
                             } else {
-                                let t = dx as f64 / len as f64;
-                                let u = f32::from_bits(a.stq[i]);
-                                p.stq[i] = (u + (f32::from_bits(b.stq[i]) - u) * t as f32).to_bits()
+                                p.stq[i] = sprite_st(a.stq[i], b.stq[i], dx, len);
                             }
                         }
                         self.pixel(x, y, p)
@@ -661,7 +700,7 @@ impl Raster {
     }
 
     #[inline(always)]
-    fn interpolate(&self, v: [Vertex; 3], wb: f64, wc: f64, z: u32) -> Vertex {
+    pub(super) fn interpolate(&self, v: [Vertex; 3], wb: f64, wc: f64, z: u32) -> Vertex {
         // Interpolate differences so constant alpha and depth stay exact.
         // Independently rounded weights can otherwise sum to just under 1,
         // losing a unit on truncation and failing an equality test.
@@ -985,8 +1024,7 @@ impl Raster {
             let fixed = if self.prim() & 256 != 0 {
                 p.uv[i] as i32
             } else {
-                let size = 1i32 << ((tex >> (26 + 4 * i)) & 15);
-                (f32::from_bits(p.stq[i]) * (size * 16) as f32 / f32::from_bits(p.stq[2])) as i32
+                project(tex, i, p.stq[i], p.stq[2]) as i32
             };
             Axis::new(tex, clamp, linear, i, fixed)
         };

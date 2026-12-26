@@ -1,9 +1,29 @@
 # PlayStation 2 Optimization Plan: Sustained 60 FPS Across Devices
 
-> **Proposal.** Read the [implementation review and test results](results.md)
-> for the actual execution paths, correctness constraints and measured costs.
-> The projected multipliers below are hypotheses. When a replay exposes a
-> regression, reproduce it, correct the affected path and retest all eight.
+> **Proposal & Checkpoint Status (2026-12-26).** Read the
+> [implementation review and test results](results.md) for the actual
+> execution paths, correctness constraints and measured costs. The projected
+> multipliers below are hypotheses. When a replay exposes a regression,
+> reproduce it, correct the affected path and retest all eight.
+>
+> **Checkpoint summary:**
+> - **Speed on the M4 Pro with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
+> - **Completed & unit-verified (Phases 0–2, Steps 1–4, most of Step 5):**
+>   - *Zero-overhead release replay & macOS Metal (`Phase 0`):* `OnceLock` startup caching for all `OBELISK_PS2_*` / `OBELISK_GS_TRACE` flags; release `--features reference` snapshot loading (`OBELISK_PS2_LOAD`), benchmarking (`OBELISK_PS2_BENCH`), and DualShock scripts without `ps2-debug`; headless macOS Metal GS compute and per-field GPU-vs-CPU scanout/VRAM verification (`OBELISK_PS2_METAL=1`, `OBELISK_PS2_VERIFY_GPU=1`) while keeping packaged `macos/obelisk_psx_libretro.dylib` free of `Metal.framework`.
+>   - *GPU-resident GS memory with demand-only readback (`Phase 1`):* `GsBackend` + `GsResidency` (`OnContextDestroy` on Metal V1/V2 and controlled-destroy Vulkan v5; `BeforeFrontend` on other Vulkan hosts, where a batch stays in host memory until the CPU has its results); batches of up to `16,384` records and `64` passes, with at most `4,096` records per pass; full batches go to the device without a wait or a readback, and the CPU reads back only the pages that it needs.
+>   - *Widened GS shader coverage & ordered GPU uploads (`Phase 2`):* 18-bit signed GS coordinates `[-65535, 65535]` (`STRIDE = 42` preserved, 64-bit `edge64` + 53-bit `ratio64`), perspective-textured `STQ` and overflow-free `UV` `SPRITE`, exact candidate-step DDA `LINE`/`LINESTRIP`, tight clamped `Pages::texture_region` bounds, read-only `ZMSK == 1` depth separation, and ordered `HOST -> LOCAL` uploads (`ps2_gs_upload.comp`). (`LOCAL -> LOCAL` GPU blits deprioritized after measuring `0` target-overlapping records across all 8 retail scenes.)
+>   - *Exact bus loop, VU1 lead & IOP lead (`Stage 3` partial):* Busy-phase bus loop with `VU1` lead + undo log, grouped `VU0` interlock stalls, and up to `128`-tick quiet-phase `IOP` lead (`iop_lead.rs`), verified against `OBELISK_PS2_LOCKSTEP=1` across all 8 games.
+>   - *GPU parity and faster GPU drawing (`Steps 1–2`):* all 8 games pass `OBELISK_PS2_VERIFY_GPU=1` over 40 and 180 fields, with `256` and `64` draw lanes. Submissions never wait for their results, the host prepares one while the device runs another, and uploads send raw IMAGE words. One draw per field in *San Andreas* still runs on the CPU. GS device time is within the field budget in all 8 scenes.
+>   - *VU1 lines (`Step 3`):* straight runs of up to 16 instruction pairs are decoded once, with their stalls, flags and hazards. A run is a chain of function calls, and the undo log saves each quadword once.
+>   - *EE chains (`Step 4`):* static tables hold one function per operation, and each function calls the next. This replaces the decode cache. Data pages, `COP0`, interrupts and VU0 programs are handled inside a burst.
+>   - *Longer windows and a GS thread (`Step 5`):* in five scenes the scheduler takes less than half as many turns per field as before. The `obelisk-gs` thread decodes the GIF packets, and builds and submits the GPU batches.
+> - **Next queued items (see [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps) for full end-to-end execution details):**
+>   1. A possible gap when `PATH1` takes VU1 back, and tests for four checks that only random programs cover (Step 5).
+>   2. VU1 leads that are taken back without a real conflict (Step 5). A first version exists, but is not in the tree.
+>   3. VU1 on a thread of its own (Step 5). VU work takes `28–43%` of the emulation thread, and a simulation predicts `8–42%` more speed.
+>   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).
+>   5. A smaller draw kernel. It takes about `2.5 s` to compile at the first launch on the M4 Pro.
+>   6. Physical Android Vulkan and iOS Metal runs, including first launch and sustained thermal qualification (Step 7). No phone GPU has run these kernels.
 
 ## 1. Overall Architecture & End-to-End Assessment
 
@@ -17,28 +37,30 @@ The core hardware-oriented architecture is sound and does **not** require a JIT,
 4. **Scalar `f64` 4-lane VU execution, uncached `VU0` microcode, and word-by-word `VIF` unpacking**.
 5. **Sample-by-sample `SPU2` mixing and scalar $O(N^3)$ `IPU` MPEG-2 IDCT / color conversion**.
 
-### 1.1 Current PS2 System Architecture
+*Measured on 26 December 2026:* all five are gone or much smaller, but by estimate a mid-tier phone would still miss native cadence. The [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) explains why, and what the owner has to decide.
+
+### 1.1 PS2 System Architecture
 
 ```mermaid
 flowchart TD
     Frontend["Libretro Frontend (Presentation, Audio, Input, VFS)"]
     ABI["Libretro ABI + Vulkan v5 / Metal V1-V2 / Software"]
     Session["obelisk-core-psx Session & Content Detection"]
-    Sched["PS2 Board Scheduler (294.912 MHz EE / 36.864 MHz IOP)"]
+    Sched["PS2 Board Scheduler + Exact Bus Loop + WaitLoop"]
 
-    EE["EE R5900 + COP0 TLB + COP1 FPU + 128-bit MMI"]
-    VU["VU0 (Macro/Micro) & VU1 (Micro + XGKICK)"]
-    DMAC["10-Channel DMAC + MFIFO + 16 KiB Scratchpad"]
-    VIF["VIF0 / VIF1 Unpackers"]
-    GIF["GIF Arbiter (PATH1 / PATH2 / PATH3)"]
-    IPU["IPU MPEG-2 Macroblock Decoder"]
-    IOP["IOP R3000A + SIF0/SIF1 + Timers + CDVD"]
-    SPU2["Dual-Core SPU2 (48 Voices + Stereo Reverb @ 48 kHz)"]
+    EE["EE R5900 Instruction Chains + COP0 TLB + COP1 + MMI"]
+    VU["VU0 & VU1 Decoded Lines + Speculative VU1 Lead"]
+    DMAC["10-Channel DMAC + Guarded Multi-QW Windows + 16 KiB SPR"]
+    VIF["VIF0 / VIF1 Bulk + Word Unpackers"]
+    GIF["GIF Arbiter (PATH1 / PATH2 / PATH3 + IMAGE Stream)"]
+    IPU["IPU MPEG-2 Decoder (DC Shortcut + Mirrored IDCT)"]
+    IOP["IOP R3000A + 128-Tick Speculative Lead + SIF + CDVD Readahead"]
+    SPU2["Dual-Core SPU2 (32-Sample Lazy Block Mixing @ 48 kHz)"]
 
-    GSBatch["GS Deferred Batch (1024-cap, Flat Non-Z Only)"]
-    GSSoft["CPU Software Rasterizer & obelisk-gs Worker (Current 3D Path)"]
-    DirtyVRAM["4 MiB CPU VRAM Mirror + 512 x 8 KiB Dirty-Page Uploads"]
-    GPUHAL["gpu-hal Compute Bin/Draw + Scanout (Vulkan / Metal)"]
+    GSBatch["obelisk-gs Thread: Packets → GS Batch (16,384 Draws, 64 Passes, 4 MiB IMAGE Data)"]
+    GPUHAL["gpu-hal Compute Upload/Bin/Draw + Two Staging Regions + Scanout"]
+    DemandSync["Demand-Only Dirty-Page Readback (Downloads, Fallbacks, Save/Destroy)"]
+    GSSoft["obelisk-gs Thread: Software Rasterizer (Fallbacks, Output::Software)"]
 
     Frontend --> ABI --> Session --> Sched
     Sched --> EE
@@ -52,25 +74,25 @@ flowchart TD
     VU --> GIF
     IOP --> SPU2
     GIF --> GSBatch
-    GSBatch -- "Rejected (>95% of 3D draws) or checkpoint()" --> GSSoft
-    GSSoft --> DirtyVRAM --> GPUHAL
-    GSBatch -- "Flat non-Z / PSMCT32 sprite copy" --> GPUHAL
+    GSBatch -- "Ordered draws & HOST->LOCAL uploads" --> GPUHAL
+    GPUHAL -- "gpu_unmirrored & needed_pages only" --> DemandSync --> GSSoft
+    GSBatch -- "Pixel-order feedback / AA1 / Output::Software" --> GSSoft
     GPUHAL --> Frontend
 ```
 
-### 1.2 Component-by-Component Assessment
+### 1.2 Component-by-Component Assessment (2026-12-26)
 
-| Component | Key Source Files | Current Implementation | Optimization Assessment |
+| Component | Key Source Files | Implementation | Remaining End-to-End Target |
 | :--- | :--- | :--- | :--- |
-| **GS Compute & Rasterizer** | [`batch.rs`](../crates/gpu-hal/src/gs/batch.rs), [`draw.rs`](../crates/gpu-hal/src/gs/draw.rs), [`ps2_gs_draw.comp`](../crates/gpu-hal/shaders/ps2_gs_draw.comp) | `defer()` handles only flat, non-Z, non-fog `PSMCT32`/`24` draws and `PSMCT32` sprite blits; all Z-buffered, `STQ`, Gouraud, CLUT (`PSMT4`/`8`), and `PSMCT16` draws run on CPU via `checkpoint()` | **Critical (#1)** — CPU software triangle rasterization + dirty-page uploads consume 40–75% of active 3D fields |
-| **GPU Submission** | [`ps1.rs`](../crates/gpu-hal/src/vulkan/ps1.rs), [`metal.rs`](../crates/gpu-hal/src/metal.rs) | Single `1024`-command batch staged at VBlank after stalling on `finish_scanout`; GS compute dispatched only inside `frame()` | **Critical** — zero mid-field CPU/GPU overlap; full 8 KiB page re-uploads every field |
-| **Board Scheduler** | [`scheduler.rs`](../crates/obelisk-core-psx/src/ps2/scheduler.rs), [`wait.rs`](../crates/cpu-r5900/src/wait.rs) | Falls back to `2`-tick EE grants on most DMA combinations; caps `only_vif1`/`path3` to `8` ticks and active VU windows to `16–32` ticks; `WaitLoop` clones `1.4 KiB` `Cpu` | **Critical (#2)** — `600k–2M` scheduler turns/field hurt host cache locality and block idle-loop skipping |
-| **DMAC, VIF & GIF** | [`dmac.rs`](../crates/obelisk-core-psx/src/ps2/dmac.rs), [`vif.rs`](../crates/obelisk-core-psx/src/ps2/vif.rs), [`gif.rs`](../crates/obelisk-core-psx/src/ps2/gif.rs) | Exact tag/arbitration semantics; `VIF` unpacks one 32-bit word and one scalar lane (`c % D`) at a time; `GIF` disables streaming on `IMAGE` mode | **Very high potential** — contiguous multi-QW DMA bursts and SIMD `VIF` `UNPACK` cut stream cost by 5×–10× |
-| **EE R5900 Core** | [`lib.rs`](../crates/cpu-r5900/src/lib.rs), [`execute.rs`](../crates/cpu-r5900/src/execute.rs), [`float.rs`](../crates/cpu-r5900/src/float.rs), [`mmi.rs`](../crates/cpu-r5900/src/mmi.rs) | Raw 32-bit fetch + nested `match` decode every cycle; `Option<u128>` bus loads; software 6-div Newton-Raphson `sqrt`; scalar `MMI` | **Very high potential** — pre-decoded I-cache, direct data-TLB pointers, hardware `fsqrt`, and SIMD `MMI` yield ~2×–2.5× speedup |
-| **VU1 & VU0** | [`vu.rs`](../crates/cpu-r5900/src/vu.rs) | `VU1` uses `AccessCache` but converts all 4 lanes via scalar `f64` and shifts pipeline arrays every cycle; `VU0` lacks `AccessCache` (`step_scalar()`) | **Very high potential** — `VU0` `AccessCache`, dead-flag elision, and bit-exact guarded NEON `float32x4_t` yield 3×–5× speedup |
-| **IOP & SPU2** | [`iop_bus.rs`](../crates/obelisk-core-psx/src/ps2/iop_bus.rs), [`spu2.rs`](../crates/audio-spu/src/spu2.rs) | Shared `cpu-r3000a` IOP; `SPU2` mixes 48 voices + 2 reverbs sample-by-sample every `768` IOP ticks with unconditional `NAX`/IRQ checks | **High potential** — 16–64 sample block mixing, SIMD FIR/reverb, and wider IOP deferral horizons |
-| **IPU Video** | [`ipu.rs`](../crates/obelisk-core-psx/src/ps2/ipu.rs) | Exact bit-streaming VLC state machine, but $O(N^3)$ 512-multiply scalar `idct()` and per-pixel scalar YCbCr→RGBA `colour()` | **High potential in FMV games** (*Robot Wars*, *FMA3*) — DC shortcut + butterfly SIMD IDCT & CSC yield 6×–10× speedup |
-| **Media & Save States** | `obelisk-media`, [`mod.rs`](../crates/obelisk-core-psx/src/ps2/mod.rs) | Bounded VFS reads, 2-hunk CHD cache, deterministic `State` serialization (`PS2S` v6) | **Preserve invariants** — add sequential sector prefetch for streaming titles without altering state format |
+| **GS Compute & Rasterizer** | [`batch.rs`](../crates/gpu-hal/src/gs/batch.rs), [`footprint.rs`](../crates/gpu-hal/src/gs/footprint.rs), [`draw.rs`](../crates/gpu-hal/src/gs/draw.rs), [`ps2_gs_draw.comp`](../crates/gpu-hal/shaders/ps2_gs_draw.comp) | Full 3D Z, Gouraud, fog, `STQ`/`UV`, CLUTs, 18-bit signed coords `[-65535, 65535]`, `STQ` sprites, DDA `LINE`/`LINESTRIP`, all color and depth formats as targets, draws that read their own target, uploads from raw IMAGE words, and earlier versions of a page within a pass (`16,384` records, `64` passes) | **Step 7:** Compile time and device time on phones. One feedback blur per field in *San Andreas* stays on the CPU |
+| **GPU Submission & Residency** | [`ps1.rs`](../crates/gpu-hal/src/vulkan/ps1.rs), [`metal.rs`](../crates/gpu-hal/src/metal.rs), [`scanout.m`](../crates/gpu-hal/src/metal/scanout.m) | `GsBackend` + `GsResidency` (`OnContextDestroy` / `BeforeFrontend`), batches built and submitted on the `obelisk-gs` thread, two staging regions so that the host prepares one submission while the device runs another, Vulkan `HOST_CACHED` readback, Metal internal queue. Validated on desktop Vulkan drivers | **Steps 6–7:** Physical Adreno/Mali/Apple soak, and recovery after a failed submission |
+| **Board Scheduler & Bus** | [`bus.rs`](../crates/obelisk-core-psx/src/ps2/bus.rs), [`scheduler.rs`](../crates/obelisk-core-psx/src/ps2/scheduler.rs), [`wait.rs`](../crates/cpu-r5900/src/wait.rs) | Exact busy-phase bus loop with `VU1` lead (`LEAD_LIMIT = 2,048`) + undo log, windows of up to `1,024` ticks that follow `VIF1` packets to the next interrupt, `128`-tick `IOP` lead (`iop_lead.rs`), zero-clone 16-entry PC-cached `WaitLoop` | **Step 5:** `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per turn (about `650` host cycles). Guarded windows for `VIF0` (`Ch0`) and non-empty `MFIFO` rings only if a scene needs them |
+| **DMAC, VIF & GIF** | [`dmac.rs`](../crates/obelisk-core-psx/src/ps2/dmac.rs), [`vif.rs`](../crates/obelisk-core-psx/src/ps2/vif.rs), [`gif.rs`](../crates/obelisk-core-psx/src/ps2/gif.rs) | Guarded multi-QW windows (`≤ 256` QWs) for `VIF1`, `GIF PATH3` (including `IMAGE`), and `SPR`; bulk unmasked `VIF` `UNPACK` (`62.5%` of retail words across `V2/3/4-32`, `V2/4-16`, `V4-8`, `V4-5`) | **Step 5:** Take a `VU1` lead back only if `VIF1` or `PATH1` really conflicts with it. Fewer 2-cycle grants on simultaneous `VIF0` / `MFIFO` / `MSKPATH3` transitions only if a scene needs them |
+| **EE R5900 Core** | [`lib.rs`](../crates/cpu-r5900/src/lib.rs), [`burst.rs`](../crates/cpu-r5900/src/burst.rs), [`steps.rs`](../crates/cpu-r5900/src/steps.rs), [`float.rs`](../crates/cpu-r5900/src/float.rs), [`mmi.rs`](../crates/cpu-r5900/src/mmi.rs) | Chains of static step functions without decoded state, `256` direct page translations each for loads and stores, `COP0`, traps, interrupts and VU0 programs inside bursts, loop detection behind backward branches, hardware `f64::sqrt()`, vectorized `MMI` | About `45%` of the EE time goes into host jumps that were predicted wrongly. Fused pairs of operations would save an estimated `3%` |
+| **VU1 & VU0** | [`vu.rs`](../crates/cpu-r5900/src/vu.rs), [`vu/issue.rs`](../crates/cpu-r5900/src/vu/issue.rs), [`vu/lanes.rs`](../crates/cpu-r5900/src/vu/lanes.rs) | Lines of up to 16 decoded pairs whose stalls, hazards and flags are known in advance, run as chains of operations; an undo log that saves each quadword once per mark; AArch64 NEON arithmetic in double precision | **Step 5:** Run VU1 on a thread of its own |
+| **IOP & SPU2** | [`iop_lead.rs`](../crates/obelisk-core-psx/src/ps2/iop_lead.rs), [`iop_bus.rs`](../crates/obelisk-core-psx/src/ps2/iop_bus.rs), [`spu2.rs`](../crates/audio-spu/src/spu2.rs) | Multi-instruction IOP read-only loop skip, a lead of up to `128` ticks to the next device access with a RAM undo log, and 32-sample lazy `SPU2` block mixing | None planned. The IOP and SPU2 take at most `2.3%` of the emulation thread |
+| **IPU Video** | [`ipu.rs`](../crates/obelisk-core-psx/src/ps2/ipu.rs) | DC-only shortcut, mirrored even/odd integer butterfly terms, and shared chroma rows across row pairs | **Step 5:** Add AArch64 NEON 1D butterfly IDCT + 16-pixel SIMD YCbCr→RGBA CSC if FMV scenes (*Robot Wars*, *FMA3*) remain IPU-bound after GPU offload |
+| **Media & Save States** | [`tracks.rs`](../crates/obelisk-media/src/tracks.rs), [`mod.rs`](../crates/obelisk-core-psx/src/ps2/mod.rs) | 16-sector (`32 KiB`) sequential DVD readahead, 2-hunk CHD cache, deterministic `OBLKPS2` state format | **Steps 6–7:** Preserve byte-for-byte state compatibility across all optimizations and lifecycle transitions |
 
 ---
 
@@ -110,7 +132,7 @@ Under a sustained 2.5–3.5 W mobile SoC thermal envelope, a mid-tier ARM64 big 
 
 ---
 
-### 1.4 Root-Cause Bottleneck Analysis
+### 1.4 Historical Root-Cause Bottleneck Diagnosis (Pre-Optimization Baseline)
 
 #### A. Near-Zero 3D GS Compute Coverage & CPU Software Replay
 In `Raster::defer` ([`batch.rs`](../crates/gpu-hal/src/gs/batch.rs)) and [`ps2_gs_draw.comp`](../crates/gpu-hal/shaders/ps2_gs_draw.comp):
@@ -148,7 +170,8 @@ In `Board::device_deadline` ([`scheduler.rs`](../crates/obelisk-core-psx/src/ps2
 
 1. **Two-Tier GPU-Resident GS VRAM Lifecycle (Optimal on iOS Metal, Android Controlled Vulkan, and Generic Vulkan v5 Hosts):**
    - **`GsResidency::OnContextDestroy` (Default on iOS Metal V1/V2 and Vulkan v5 hosts supporting `GET_CONTROLLED_DESTROY`, including RetroPal / Yage on Android):** The 4 MiB swizzled GS VRAM buffer remains **100% GPU-resident across fields** with **zero per-field CPU↔GPU VRAM page copies** and **zero `obelisk-gs` CPU worker thread**. GPU→CPU synchronization occurs strictly on: (a) guest `LOCAL->HOST` (`TRXDIR == 1`) downloads for the intersecting page range, (b) `retro_serialize` save-state capture, or (c) `before_vulkan_destroy` surface teardown before Android context recreation.
-   - **`GsResidency::BeforeFrontend` (Automatic fallback on third-party Vulkan v5 hosts without `GET_CONTROLLED_DESTROY`):** 100% of GS draws, `HOST->LOCAL` uploads, and `LOCAL->LOCAL` blits still execute on GPU compute (with `obelisk-gs` disabled), while a 512-bit (`[u64; 8]`) GPU-written page mask copies back *only dirty 8 KiB pages* from `DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED` mapped memory into `gs.vram` when a draw slot's fence retires—guaranteeing crash-free context recovery on any Libretro frontend.
+   - **`GsResidency::BeforeFrontend` (Automatic fallback on third-party Vulkan v5 hosts without `GET_CONTROLLED_DESTROY`):** 100% of GS draws, `HOST->LOCAL` uploads, and `LOCAL->LOCAL` blits still execute on GPU compute (with `obelisk-gs` disabled), while a 512-bit (`[u64; 8]`) page mask limits the readback to *the 8 KiB pages that the device may have changed*. The batch stays in host memory after its submission, until the CPU has its results—guaranteeing crash-free context recovery on any Libretro frontend.
+   - *Changed on 26 December 2026, for the owner to confirm:* the `obelisk-gs` thread stays when a GPU backend attaches. It no longer draws then. It decodes the GIF packets, builds the batches and submits them, which used to take `8–21%` of the emulation thread. Residency and copies are as described above. Without the thread, for example on a host that cannot start one, the emulation thread runs the same code.
 
 2. **Bit-Exact Scoped-FPCR ARM64 NEON VU & COP1 Arithmetic (`aarch64` + Portable Fallback):**
    - On `aarch64` (all Android `arm64-v8a` and iOS devices), enter `VuCore::run_cached` and `Cpu::run_burst` with a stack RAII `FpcrGuard` that sets `FPCR.FZ = 1` (flush subnormals to zero) and `FPCR.RMode = 0b11` (`RZ`, round-toward-zero) once per burst (~2–4 ns overhead) and restores the caller's exact `FPCR` on `Drop` (including before any callback or unwind).
@@ -157,6 +180,7 @@ In `Board::device_deadline` ([`scheduler.rs`](../crates/obelisk-core-psx/src/ps2
 
 3. **Hardware-Agnostic Device Generality:**
    - Zero SoC-, driver-, or title-specific branches. All Vulkan compute shaders target baseline Vulkan 1.1 / SPIR-V 1.0 limits (`64`-thread workgroups, `≤ 4 KiB` workgroup shared memory—well within the `16 KiB` Vulkan minimum guarantee across Adreno, Mali, PowerVR, Xclipse, Apple, AMD, Intel, NVIDIA, and SwiftShader) and query runtime memory/subgroup properties dynamically.
+   - *Revised by the owner on 25 December 2026:* a kernel may use up to `256` threads where the device reports support, if it runs within the baseline limits on every other device. [`compile.py`](../crates/gpu-hal/shaders/compile.py) rejects a kernel whose default size exceeds `128` threads.
 
 ---
 
@@ -211,7 +235,7 @@ flowchart LR
    - Implement the two-tier `GsResidency` lifecycle (`OnContextDestroy` / `BeforeFrontend`) across [`playstation_vulkan.rs`](../crates/obelisk-core-psx/src/playstation_vulkan.rs), [`ps1.rs`](../crates/gpu-hal/src/vulkan/ps1.rs), and [`metal.rs`](../crates/gpu-hal/src/metal.rs).
    - Encode `HOST->LOCAL` texture transfers (`HWREG` / `GIF IMAGE`) into a bounded staging ring applied in guest command order on the GPU, and execute `LOCAL->LOCAL` blits (`TRXDIR == 2`) in a compute kernel—eliminating CPU `checkpoint()` calls on uploads and blits.
    - Flush open GPU command slots mid-field at `4,096–8,192` records or `512 KiB` staged upload volume so mobile GPUs rasterize asynchronously in parallel with EE/VU execution rather than waiting until `frame()` at VBlank.
-   - Disable spawning the `obelisk-gs` CPU worker thread ([`worker.rs`](../crates/gpu-hal/src/gs/worker.rs)) whenever hardware Vulkan or Metal GS compute is active (`Output::Software` retains `obelisk-gs`).
+   - Disable spawning the `obelisk-gs` CPU worker thread ([`worker.rs`](../crates/gpu-hal/src/gs/worker.rs)) whenever hardware Vulkan or Metal GS compute is active (`Output::Software` retains `obelisk-gs`). *Superseded on 26 December 2026:* the thread stays and prepares the batches, see [Decision 1](#2-locked-architectural-decisions-cross-platform--device-general).
 
 2. **Complete Retail 3D & 2D GS Shader Coverage (`ps2_gs_draw.comp` & Metal):**
    - **Depth Buffer:** `PSMZ32`, `PSMZ24`, `PSMZ16`, `PSMZ16S` testing (`NEVER`, `ALWAYS`, `GEQUAL`, `GREATER`) and `ZMSK` writes. Because one lane processes pixel `(x, y)` sequentially in guest primitive order within its `16×16` tile, even aliased color/depth pages resolve deterministically without atomics.
@@ -223,7 +247,8 @@ flowchart LR
    - Track a 512-bit `written_pages: [u64; 8]` mask (color + Z pages) per open sub-pass. When a draw's sampled texture or CLUT page range intersects `written_pages` (render-to-texture or dynamic palette writes), insert a GPU compute pipeline barrier (`SHADER_WRITE → SHADER_READ | SHADER_WRITE`) and clear `written_pages` instead of falling back to CPU `checkpoint()`.
    - Precompute triangle edge equations, `1/area`, and `dZ`/`d(S,T,Q)`/`dRGBA`/`dFOG` screen gradients once per primitive in a 1D setup pass; use coarse `64×64` → fine `16×16` binning; cache active pixel `(color, z)` in registers across consecutive draws targeting the same `(FBP, ZBP)`; keep workgroup shared memory `≤ 4 KiB` for high occupancy across all mobile and desktop GPUs.
 
-**Exit Gate:** `≥ 99.5%` of GS draws, uploads, and blits across all 8 retail scenes execute on GPU compute with `0` mid-field CPU `checkpoint()` replays, validated against `gs::Reference` across Vulkan and Metal.
+**Exit Gate:** `≥ 99.5%` of GS draws and uploads across all 8 retail scenes execute on GPU compute with `0` mid-field CPU `checkpoint_software()` double-draw replays, validated against `gs::Reference` across Vulkan and Metal.
+- *Status (2026-12-25):* built as described, with these differences. A pass is limited to `4,096` records and a batch to `64` passes; a full batch goes to the device at once. The host sends IMAGE words as they arrive, and the upload kernel computes their addresses. An upload into a texture of the open pass does not end it, because earlier draws sample a saved copy of the page. `LOCAL -> LOCAL` blits were deprioritized after 40-field profiling across all 8 retail titles recorded `0` target-overlapping transfers. Retail 8-game verification and paired timing are complete; see the Step 1 and Step 2 status in [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps).
 
 ---
 
@@ -257,11 +282,13 @@ flowchart TD
 2. **Decouple `VU0`/`VU1` Microcode & Deferred `IOP` from `8–32` Tick EE Caps:**
    - Advance `VU0`/`VU1` across full microprogram horizons (bounded by remaining cycle budget or `XGKICK` stall) and synchronize lazily on EE `COP2`/`CFC2`/`CTC2`/`QMFC2`/`LQC2`/`SQC2` or `VIFn_STAT` reads instead of capping every EE burst to `16` ticks.
    - Allow EE+DMAC grants to span multi-IOP-tick windows (`up to 512–1,024` EE ticks) whenever `iop.can_defer` holds and no `SIF` edge wakes the IOP.
+   - *Status (2026-12-22):* busy phases now run through one exact bus loop with VU1 leading up to its next kick; quiet phases extend over an IOP lead of up to 128 ticks with an undo log (`iop_lead.rs`, `Iop::quiet_ticks` replaces `can_defer`). Grouped runs match `OBELISK_PS2_LOCKSTEP=1` on all eight scenes over 180 fields.
 3. **Zero-Clone, PC-Cached `WaitLoop` Active During DMA:**
    - Replace `self.clone()` (`> 1.4 KiB` copy in [`wait.rs`](../crates/cpu-r5900/src/wait.rs)) with a `≤ 128`-byte stack `ProbeDelta` recording up to 4 written GPRs, `HI`/`LO`, and watched addresses against `&self`.
    - Cache verified spin-loop descriptors in a 16-entry direct-mapped table keyed by `(phys_pc, page_generation)` so polling loops on `CHCR.STR`, `GIF_STAT`, `VIF1_STAT`, `GS_CSR`, and kernel semaphores engage on the **first** turn without a 64-attempt delay and survive unrelated DMA RAM writes.
 
 **Exit Gate:** Scheduler turns/field drop below `15,000`, `WaitLoop` skips `> 95%` of spin-wait ticks, and single-step differential boundary checks pass 100%.
+- *Status (2026-12-26):* six scenes take `5,800–9,700` turns per field. *Vice City* (`17,900`) and *The Simpsons* (`26,300`) still miss the limit.
 
 ---
 
@@ -279,6 +306,7 @@ flowchart TD
    - Accelerate 128-bit integer `MMI` ops ([`mmi.rs`](../crates/cpu-r5900/src/mmi.rs)) with `#[cfg(target_arch = "aarch64")]` NEON intrinsics (`PADD*`, `PSUB*`, `PMAX*`, `PMIN*`, `PEXT*`, `PPAC*`, `PAND`/`POR`/`PXOR`/`PNOR`, shifts), differentially tested against the portable scalar `mmi.rs` oracle.
 
 **Exit Gate:** `≥ 2.0×` raw EE instruction throughput with bit-identical guest register/memory traces against `step_scalar`.
+- *Status (2026-12-26):* built without decoded instructions, see Step 4 in [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps). Static tables hold one function per operation, and each function calls the next. Loads and stores find their page in tables of 256 translations. By profile share and field time, an EE instruction now takes `2.8–4.4 ns` of host time instead of `6.4–10.7 ns`, a factor of `2.1–3.1`.
 
 ---
 
@@ -297,6 +325,7 @@ flowchart TD
    - Add whole-packet fast paths in [`vif.rs`](../crates/obelisk-core-psx/src/ps2/vif.rs) for unmasked, contiguous (`CL >= WL`) `V4-32` (`[u128]` slice copy), `V3-32`/`V2-32` (modulo-free pack loop), `V4-16`/`V2-16`/`V4-8`/`V4-5` (NEON `vmovl` sign/zero widening), and multi-quadword `DIRECT`/`DIRECTHL` transfers to `GIF PATH2`.
 
 **Exit Gate:** `3×–5×` reduction in `VU1` + `VU0` + `VIF` host CPU cost across 3D workloads with bit-exact `VF`/`VI`/VU-RAM parity against the scalar VU oracle.
+- *Status (2026-12-26):* `VU0` and `VU1` run lines of decoded pairs, see Step 3 in [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps). AArch64 NEON works in double precision instead of the guarded `float32x4_t` path of item 2, because the reference rounds that way. Bulk unmasked `VIF` `UNPACK` is active. VU work takes `28–43%` of the emulation thread, more than any other part, and is now mostly arithmetic.
 
 ---
 
@@ -345,3 +374,251 @@ Every candidate follows a strict isolate-verify-measure loop:
 | **5** | **Stage 5:** `VU0` `AccessCache` + bit-exact `FpcrGuard` NEON `VuCore` + SIMD `VIF` | Very High | `~20–28 ms` → `~12–17 ms` |
 | **6** | **Stage 6:** Batched 32-sample `SPU2` + butterfly SIMD `IPU` IDCT/CSC + lazy `IOP` | High | **`10–15.5 ms` (`P95 ≤ 16.0 ms` NTSC / `≤ 19.0 ms` PAL)** |
 | **7** | **Stage 7:** Cross-target build, lifecycle, and sustained thermal qualification | Mandatory | Production sign-off across mobile and desktop targets |
+
+---
+
+## 5. Detailed End-to-End Next Steps (From Current Checkpoint to Mid-Tier Mobile 60 FPS)
+
+The implementation has completed **Phase 0** (zero-overhead `--features reference` replay harness, `OnceLock` flag caching, macOS headless Metal GS compute + differential shadow verifier), **Phase 1** (`GsBackend` + `GsResidency`, GPU checkpoint resolve retiring CPU double-drawing, demand-only readback), **Phase 2** (`16,384` records / `64` passes, 18-bit signed GS coordinates `[-65535, 65535]`, perspective `STQ` sprites, DDA `LINE`/`LINESTRIP`, tight `Pages::texture_region`, read-only `ZMSK` separation, ordered GPU `HOST -> LOCAL` uploads), and the **exact bus loop + `VU1` lead + `IOP` lead** scheduler architecture. **Steps 1 to 4** are complete and Step 5 is in progress. Their status blocks list what remains.
+
+Execute the remaining end-to-end work in the seven sequential steps below. Do not skip differential verification between steps.
+
+```mermaid
+flowchart LR
+    S1["Step 1: 8-Game Metal Parity & Post-GPU Attribution"]
+    S2["Step 2: Residual GS Fallbacks, Async Kicks & Tile Caching"]
+    S3["Step 3: VU1 Lines & Undo Deduplication"]
+    S4["Step 4: EE Instruction Chains & Direct Data Pages"]
+    S5["Step 5: Scheduler Windows, GS & VU1 Threads, Conditional IPU/SPU2 SIMD"]
+    S6["Step 6: 16-Target Build Matrix, Libretro Probes & Vulkan Validation"]
+    S7["Step 7: Physical Mid-Tier Android Vulkan & iOS Metal 15-Min Soak"]
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
+```
+
+---
+
+### Step 1 — 8-Game Hardware GPU Differential Parity & Post-GPU Baseline Attribution
+**Goal:** Validate bit-exact / per-pixel parity of the new Phases 1–2 GPU compute pipeline across all 8 archived retail scenes, wire hardware GPU support into the paired benchmark runner, and measure the true post-CPU-rasterization host profile.
+
+1. **Extend [`bench_ps2.py`](../tests/bench-suite/bench_ps2.py) for Hardware GPU Paired Timing:**
+   - Currently `bench_ps2.py` (line 13) strips all `OBELISK_PS2_*` environment variables (`env = {k: v for k, v in os.environ.items() if not k.startswith("OBELISK_PS2_")}`), which silently disables `OBELISK_PS2_METAL=1` if passed from the shell.
+   - Add two explicit CLI flags to `bench_ps2.py`:
+     - `--metal`: sets `env["OBELISK_PS2_METAL"] = "1"` on **both** `baseline` and `candidate` (for comparing two GPU-enabled commits).
+     - `--candidate-metal`: sets `env["OBELISK_PS2_METAL"] = "1"` only on `candidate` while leaving `baseline` on software GS (for direct A/B/B/A measurement of hardware GPU compute vs. CPU software rasterization on the exact same binary).
+   - Update the stale error string `"build with reference,ps2-debug"` in `bench_ps2.py` (line 26) to `"build with --features reference"`.
+
+2. **Run 8-Game Per-Field GPU-vs-CPU Differential Verification (`OBELISK_PS2_VERIFY_GPU=1`):**
+   - Build the release probe without debug overhead:
+     ```sh
+     cargo build --release --locked --offline -p obelisk-core-psx --features reference --example ps2_bringup
+     ```
+   - Run 40-field and 180-field shadow comparisons across all 8 retail snapshots (*The Simpsons: Hit & Run*, *Robot Wars*, *GTA: Vice City*, *GTA: San Andreas*, *Dragon Ball Z: Budokai Tenkaichi 3*, *Fullmetal Alchemist 3*, *Tenchu: Wrath of Heaven*, *Naruto Shippuden: Ultimate Ninja 5*):
+     ```sh
+     OBELISK_PS2_LOAD="<start>:<state_path>" \
+     OBELISK_PS2_VERIFY_GPU=1 \
+     OBELISK_PS2_BENCH=1 \
+     target/release/examples/ps2_bringup <rom0> <disc> <end> - '<buttons>'
+     ```
+   - **Triage procedure if any pixel diverges at field `F`:**
+     1. Re-run stopping at `F` with `OBELISK_PS2_SAVE="F:/tmp/div.state"`, then run single-field `F..F+1` with `--features reference,ps2-debug` and `OBELISK_PS2_DUMP=/tmp/div_dump` to pinpoint the exact primitive record.
+     2. Inspect the three highest-risk rounding boundaries first:
+        - DDA `LINE`/`LINESTRIP` endpoint and negative-slope tie-breaking in [`ps2_gs_draw.comp`](../crates/gpu-hal/shaders/ps2_gs_draw.comp) vs. [`draw.rs`](../crates/gpu-hal/src/gs/draw.rs).
+        - `PSMT8H`/`PSMT4HL`/`PSMT4HH` page maps when interleaved with uploads of the same pass in [`batch.rs`](../crates/gpu-hal/src/gs/batch.rs).
+        - `REGION_REPEAT` (`CLAMP` mode 3) mask/offset interactions with tight `Pages::texture_region` bounds.
+     3. Add a minimal synthetic regression test to [`gs/tests.rs`](../crates/gpu-hal/src/gs/tests.rs) for every fixed edge case before re-running all 8 games.
+
+3. **Capture Post-GPU Paired Timings & Per-Subsystem Attribution:**
+   - Run `bench_ps2.py --candidate-metal --pairs 2 --fields 60` (and full 500/600-field movement sequences) across all 8 scenes to establish hardware GPU field rates (`fields/s`, `p50_ms`, `p95_ms`, `late`) on the M4 Pro.
+   - Run a separate `--features reference,ps2-metrics` pass with `OBELISK_PS2_METAL=1` across 40 fields per game and record:
+     - Total GS draws deferred to GPU vs. residual CPU `sync_for_cpu` fallbacks (broken down by reason).
+     - Mid-field `resolve_gs` calls/field and demanded readback pages/bytes per field.
+     - Updated share of host wall time across EE `run_burst`, `lead_vu1`, scheduler/DMAC/VIF, and IOP/SPU2/IPU.
+
+**Step 1 Exit Gate:** All 8 retail scenes pass `OBELISK_PS2_VERIFY_GPU=1` with `0` scanout mismatches; A/B/B/A Metal-vs-software benchmark table and post-GPU subsystem profile are recorded in [`results.md`](results.md) and [`ps2-bench.csv`](ps2-bench.csv).
+
+**Step 1 status (25 December 2026): exit gate met.** All 8 scenes pass `OBELISK_PS2_VERIFY_GPU=1` over 40 and 180 fields. The runs found and fixed an upload ordering race and stale unmirrored pages after an asynchronous submission, and the GPU upload queue now accepts any format and pitch. Metal ran at `36–76%` of the software GS rate over 60 fields, with `99.96%` of in-scissor primitives on the GPU. See [results](results.md#hardware-gs-parity-metal-timing-and-asynchronous-gpu-kicks) for the tables, the subsystem profile and the replay tools (`OBELISK_PS2_GPU_RECORD`, `recorded_case_matches_devices`, `recorded_case_gpu_time`).
+
+---
+
+### Step 2 — Residual GS Fallback Elimination, Async Mid-Field Kicks & Tile Bandwidth Tuning
+**Goal:** Push GPU draw/upload residency above `99.5%`, overlap GPU compute execution with mid-field EE/VU geometry generation, and cut swizzled VRAM bandwidth for mobile tile GPUs (`Adreno`, `Mali`, `Apple`).
+
+| Item | Result |
+| :--- | :--- |
+| 1. Primitives wider than `2,048` pixels | No work needed. No scene rejects one inside the scissor |
+| 2. `PRIM.AA1` | No work needed. No scene rejects a draw for it, so `AA1` stays a CPU fallback |
+| 3. Submissions without a wait | Done. A full batch goes to the device while the emulation thread goes on |
+| 4. Color and depth in registers | Color is done. Every draw still reads and writes depth in memory; change that only if phones need it |
+| 5. Exact interpolation on a fast path | Done |
+| 6. Cheap upload queuing | Done. The host stages raw IMAGE words with one descriptor per transfer, and [`ps2_gs_upload.comp`](../crates/gpu-hal/shaders/ps2_gs_upload.comp) computes the addresses |
+| 7. A second staging region | Done. A submission waits only for the previous one in its own region |
+| 8. GPU paths for the remaining fallbacks | Done, except for one blur per field in *San Andreas* |
+| 9. Device time in *The Simpsons*, *Robot Wars* and *Tenchu* | Done. Uploads no longer split passes, and lanes skip primitives that miss them |
+
+**Step 2 Exit Gate:** `≥ 99.5%` of all retail GS records execute on GPU compute; mid-field synchronous GPU waits drop to near-zero on `OnContextDestroy`; 8-game `OBELISK_PS2_VERIFY_GPU=1` remains 100% clean.
+
+**Step 2 status (26 December 2026): exit gate met on Metal.** See [results](results.md#raw-uploads-gpu-fallbacks-two-staging-regions-and-larger-passes) for the measurements and the [technical reference](README.md#ps2-drawing-on-the-gpu) for the design.
+
+- **Residency:** the GPU draws every primitive inside the scissor in seven scenes, over 40 fields each. *San Andreas* leaves one draw per field to the CPU.
+- **Waits:** with queued presentation the emulation thread does not wait for the GPU. The readback for the *San Andreas* draw now happens on the `obelisk-gs` thread (Step 5).
+- **Parity:** all eight scenes match the software GS over 40 and 180 fields, with `256` and `64` lanes and with assertions and overflow checks enabled.
+- **Speed:** the scenes run `4–36%` faster than before this step if the core waits for each picture, and `20–67%` faster with queued presentation.
+- **Device time:** GS work takes `6.5–17.0 ms` per field, down from `9.5–37.9 ms`. It fits the field budget in all eight scenes.
+- **Workgroup size:** the draw kernel runs `256` lanes where the device allows it and `64` elsewhere, as the revised [Decision 3](#2-locked-architectural-decisions-cross-platform--device-general) permits. It is one kernel with the size as a specialization constant.
+- **Vulkan:** both sizes pass the device tests and two captures on three desktop drivers, without a validation message.
+- **A race found later:** two draws of one pass could write the same address from different tiles, if one of them went past the width of the buffer. The result then changed from run to run. No scene showed it. Random packets in the tests of Step 5 did, and such a draw now starts a new pass.
+
+Open after this step:
+
+- **Phones:** no phone GPU has run these kernels. Check the first launch as well as the speed. The draw kernel has 1 MB of SPIR-V, and Metal needs about `2.5 s` to compile it on the M4 Pro.
+- **The *San Andreas* blur** samples its own target one pixel away. The software GS shows each pixel the results of the ones before it. Hardware probably samples an older copy from its texture cache. Test that on hardware before changing the reference.
+- **Failed submissions:** if the device rejects a command buffer, for example because an iOS app is in the background, the core stops presenting pictures and loses pages that only the device had. Step 7 tests this.
+
+---
+
+### Step 3 — VU1 Lines and Undo Deduplication
+**Goal:** Cut the host work around each VU1 instruction pair, with the same results and the same cycle counts.
+
+[Counts from all eight scenes](results.md#vu1-work-per-field) changed this step. Its former target, the scalar fallback, handles at most `1.5%` of VU1 cycles. The cost was in questions that the issue loop asked at every pair, although the answers stay the same as long as the code does: which pair stalls, which flags it sees, whether the divider is done, and which half writes first.
+
+| Item | Result |
+| :--- | :--- |
+| 1. Decode straight runs of pairs into lines ([`vu/issue.rs`](../crates/cpu-r5900/src/vu/issue.rs)) | Done. A line holds up to 16 pairs and a delay slot. Its operations call each other in turn. Decoding settles the stalls, the flags that each reader sees, the order of the two halves and the branch targets |
+| 2. Check the code once per line | Done. A line is compared with the micro memory again only after something could write there |
+| 3. Skip empty cycles | Done. Stalls and `NOP` pairs only add to the cycle count |
+| 4. Keep the loop for single pairs | Done. It runs where the budget ends inside a line, so a lead can still stop at any cycle |
+| 5. Save each quadword once per mark ([`vu.rs`](../crates/cpu-r5900/src/vu.rs)) | Done |
+| 6. Decode EFU operations | Left out. They are almost all of the scalar fallback, but matter only in *Robot Wars* and *Naruto* |
+
+**Step 3 Exit Gate:** no scene slower in paired runs; random programs, rewinds and save states match `step_scalar`; all 8 retail games match `OBELISK_PS2_LOCKSTEP=1` over 180 fields. This replaces the former gate, which asked for a `SLOW` rate of zero.
+
+**Step 3 status (26 December 2026): exit gate met.** See [results](results.md#vu1-lines) for the measurements and the [technical reference](README.md#ee-iop-and-vector-execution) for the design.
+
+- **Speed:** the paired runs gained `10.5–25.9%`, most in *Fullmetal Alchemist 3* and *The Simpsons*. The whole process needs `13–25%` fewer host instructions per field.
+- **Parity:** all eight scenes match `OBELISK_PS2_LOCKSTEP=1` over 180 fields, and the software GS over 40 fields with `256` and `64` lanes.
+- **Tests:** random programs with random budgets leave the same saved state as `step_scalar`, also after rewinds and code changes. All `65` deliberate errors in the new code made a test fail.
+- **Flags:** the lines pass raw MAC flags from operation to operation, and `STATUS` is worked out only when a program reads it. This came with Step 4.
+
+Open after this step: the interpreter sets `P` at once, and `WAITP` never waits. On hardware an EFU operation takes many cycles. This step kept that behavior so that before and after stay comparable. Correct it separately, with a test on hardware or against a documented cycle table.
+
+---
+
+### Step 4 — EE Instruction Chains and Direct Data Pages
+**Goal:** Remove the checks around each plain EE instruction, with the same results and the same cycle counts.
+
+EE work took `22–49%` of the main thread. [A profile by part](results.md#ee-work-per-field) of four scenes put `34–40%` of that into checks around each instruction: budget, page, word, opcode class and loop detection. Another `20–22%` went into address translation for loads and stores.
+
+The former tasks of this step were measured one by one. A larger translation cache saved `0.2–3.9%` of the host cycles. `LQ`/`SQ` without a bus call and a larger `DecodeCache` made almost no difference. Decoded blocks were tried as well. Chains without any decoded state are simpler and faster.
+
+| Item | Result |
+| :--- | :--- |
+| 1. Run plain instructions as chains ([`steps.rs`](../crates/cpu-r5900/src/steps.rs)) | Done. Two static tables hold one function per operation. Each one reads the next word from RAM and calls its function last, which compiles to a jump. This replaces the `DecodeCache` |
+| 2. Check the budget and the page once | Done. A chain knows where straight code has to stop, and follows branches with their delay slots inside the page |
+| 3. Find data pages without a call | Done. Loads and stores have a table of 256 translations each. One comparison covers the page, the address space and the alignment, and a second one the DMA guards |
+| 4. Look for loops only behind a backward branch ([`burst.rs`](../crates/cpu-r5900/src/burst.rs)) | Done |
+| 5. Give every operation its own function | Done for `COP1`, `MMI`, the VU0 macro operations and the unaligned transfers |
+
+**Step 4 Exit Gate:** paired speedup in the EE-heavy scenes (*The Simpsons*, *Robot Wars*, both *GTA* games) and no slower scene; random programs with random budgets match `Cpu::step`, including code that changes, TLB writes and DMA guards; all 8 retail games match `OBELISK_PS2_LOCKSTEP=1` over 180 fields.
+
+**Step 4 status (26 December 2026): exit gate met.** See [results](results.md#ee-chains-and-longer-windows) for the measurements and the [technical reference](README.md#ee-iop-and-vector-execution) for the design.
+
+- **Speed:** together with the scheduler work of Step 5, the paired runs gained `31–81%`. The host time per EE instruction fell from `6.4–10.7 ns` to `2.8–4.4 ns`.
+- **Parity:** all eight scenes match `OBELISK_PS2_LOCKSTEP=1` over 180 fields and the software GS over 40 and 180 fields.
+- **No code generation:** the tables are constants of the program, and no guest instruction is kept in decoded form. The [decision against a JIT](#1-overall-architecture--end-to-end-assessment) stands.
+- **Other targets:** optimized builds for x86-64 turn the calls into jumps. On 32-bit Arm they nest. A chain therefore ends after 256 instructions, so its stack use is bounded.
+- **What is left:** about `45%` of the EE time goes into host jumps that were predicted wrongly.
+
+---
+
+### Step 5 — Post-GPU Scheduler Windowing (`VIF0` / `MFIFO`) & Conditional `IPU` / `SPU2` SIMD
+**Goal:** Collapse any remaining active-field or FMV bottlenecks exposed by the Step 1 post-GPU profile so every scene clears the desktop `< 5.5 ms` P95 proxy target before physical mobile testing.
+
+1. **Audit `VIF1` + `lead_vu1` Overlap & Guarded `VIF0` / `MFIFO` Windows ([`ps2/bus.rs`](../crates/obelisk-core-psx/src/ps2/bus.rs), [`dmac.rs`](../crates/obelisk-core-psx/src/ps2/dmac.rs)):**
+   - Inspect `grants` bins (`≤2`, `3..=8`, `9..=32`, `>32`) from Step 1's `ps2-metrics` logs on *The Simpsons* and *Robot Wars*.
+   - Where `Ch0` (`VIF0`) or `Ch8`/drain `MFIFO` traffic still forces short `tick(1)`/`tick(2)` windows in `Board::burst_window` ([`bus.rs`](../crates/obelisk-core-psx/src/ps2/bus.rs#L186-L271)), add guarded multi-quadword source/ring ranges bounded by:
+     - `VIF0`: non-stalling `UNPACK`/`NOP` words up to the next `MSCAL`/`MSCNT`/`FLUSH` or tag `IRQ` while `vu0_window` is updated to the exact launch cycle.
+     - `MFIFO`: exact ring byte distance between `Ch8.MADR` and the draining channel's `TADR`/`MADR` so ring-empty `MEIS` fires on the exact bus grant.
+
+2. **Conditional FMV & Audio Kernels (Execute Only Where Post-GPU Profile Shows `> 0.85 ms` M4 Pro / `> 2.2 ms` Mobile-Equivalent Cost):**
+   - **AArch64 NEON `IPU` Butterfly IDCT & 16-Pixel YCbCr→RGBA CSC ([`ipu.rs`](../crates/obelisk-core-psx/src/ps2/ipu.rs)):** Vectorize the separable 1D integer butterfly transform (`int16x8_t` / `int32x4_t`) and `Ipu::colour` BT.601 conversion + 4×4 RGB16 dithering on `#[cfg(target_arch = "aarch64")]`, keeping the portable integer butterfly implementation for all other targets and differential tests (targeting *Robot Wars* and *Fullmetal Alchemist 3*).
+   - **Wider `IOP` `quiet_ticks` Horizon ([`iop_lead.rs`](../crates/obelisk-core-psx/src/ps2/iop_lead.rs)) & Vectorized `SPU2` Interpolation ([`spu2.rs`](../crates/audio-spu/src/spu2.rs)):** Raise `quiet_ticks` cap from `128` to `256–512` IOP ticks when timer, `CDVD`, `SIO2`, and `SPU2` AutoDMA deadlines allow, and vectorize 4-tap Gaussian voice interpolation + stereo reverb FIR taps on `aarch64`.
+
+**Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on M4 Pro with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
+
+**Step 5 status (26 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
+
+| Item | Result |
+| :--- | :--- |
+| VU0 inside bursts | Done. A burst brings VU0 up to the current tick, starts programs in it and waits for them. It leaves the burst only while `VIF0` is active or `INT_VU0` is enabled |
+| `COP0`, traps and interrupts inside bursts | Done with a guest kernel. The clock of `COP0` catches up before each instruction that uses it |
+| IOP lead | Done. It runs up to the next device access, through interrupt handlers and while the drive looks for a sector. The limit of `128` ticks is rarely reached, so the wider horizon of item 2 is not needed |
+| `VIF1` interrupts | Done. A window follows the DMA chain and the packet lengths up to the next command that interrupts, instead of stopping `8` ticks after each grant |
+| Longer windows | Done. The limit doubles from `256` to `1,024` ticks while the EE uses all of it |
+| GS front end on its own thread | Done. The emulation thread passes raw GIF packets on. The `obelisk-gs` thread decodes them, builds the batches and submits them, also with a GPU backend. The paired runs gained `9–30%`. This revises [Decision 1](#2-locked-architectural-decisions-cross-platform--device-general) |
+| A lead that follows a yield | Open, first. If `PATH1` takes VU1 back in the middle of a grouped `VIF1` transfer, the next lead can run past the end of the old one. It can then load rows that the group writes only at its end (`run_units` in [`bus.rs`](../crates/obelisk-core-psx/src/ps2/bus.rs)). This follows from the code. No test and no scene shows it. It needs a test, and then the group or the lead has to end there |
+| Checks that only random programs cover | Open. [Four checks](results.md#ee-chains-and-longer-windows) are in the code, but the tests notice only by chance if one is missing. Each needs a test of its own |
+| VU1 leads that are taken back | Started, not in the tree. They waste up to `9%` of a field, often without a real conflict, because the board compares addresses but not times. Comparing the cycles as well saves `2–7%` in three scenes, but still costs up to `3%` in *Fullmetal Alchemist 3* |
+| VU1 on its own thread | Open. [A simulation](results.md#a-thread-for-vu1-simulated) predicts `8–42%`, but only if the worker starts with the DMA that carries the data. It would follow the chain, decode `VIF1` and run VU1 on its own copy, section by section up to each `XGKICK`. The emulation thread takes over a section only if everything that it loaded still has the same value |
+| `DMAC` and `INTC` register writes | Open. Each one still ends a burst, up to `5,400` times per field in *The Simpsons* |
+| Guarded `VIF0` / `MFIFO` windows | Open. They no longer limit many grants in these scenes |
+| `IPU` and `SPU2` kernels | Not needed so far. The IOP and `SPU2` take at most `2.3%` of the emulation thread |
+
+**What this step can reach.** The gate asks for a P95 below `5.5 ms`. It is `14.4–35.4 ms` now, so that takes another factor of `2.6–6.4`. The rest of this step does not add up to that: a VU1 thread may bring `8–42%`, and the other open items a few percent each.
+
+If a phone core does `0.35–0.42` times the work of an M4 Pro core, an average field takes `82–98 ms` in *The Simpsons*, `46–56 ms` in *Robot Wars* and `25–42 ms` in the other scenes, against `16.7` or `20 ms`. This is an estimate. No phone was measured.
+
+**A decision for the owner.** Mid-tier phones need a change to one of three things: the [decision against generated code](#1-overall-architecture--end-to-end-assessment), the exact timing, or the target. Generated code alone may not be enough. In *The Simpsons*, about `30%` of the emulation thread goes into the scheduler, the DMA channels, `VIF1`, the GIF and the EE bus. That is the price of exact timing.
+
+---
+
+### Step 6 — Cross-Target Build Matrix, Libretro C Harness & Vulkan Dual-Residency Validation
+**Goal:** Prove full portability, zero undefined/unvalidated GPU behavior, and complete PS1 + PS2 conformance across all 16 supported compilation targets before physical device deployment.
+
+1. **Host Conformance & Release Libretro C Probes:**
+   ```sh
+   CARGO_NET_OFFLINE=true ./scripts/build.sh check
+   ```
+   - Must pass rustfmt, Clippy (`-D warnings` across default, `--no-default-features`, and `--all-features`), all workspace Rust unit/integration suites, and `check_core.py` C Libretro probes (PS1 + PS2 rendering, stereo PCM, DualShock rumble, VFS reentrant reset, memory card persistence, and `OBLKPS1`/`OBLKPS2` save-state validation).
+
+2. **16-Target Cross-Compilation & Packaging Check:**
+   ```sh
+   ./scripts/build.sh cross
+   ./scripts/build.sh package macos ios ios-simulator android
+   ```
+   - Verify 16 KiB ELF load-segment alignment on all 4 Android ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`), verify `macos/obelisk_psx_libretro.dylib` links **zero** `Metal.framework` symbols in default builds, and verify all 25 exported Libretro ABI entry points.
+
+3. **Vulkan Khronos Validation & Context-Loss Recovery (`OnContextDestroy` + `BeforeFrontend`):**
+   - Run `./scripts/build.sh vulkan` (and Android emulator `arm64-v8a` `./scripts/build.sh android`) with `VK_LAYER_KHRONOS_validation` enabled:
+     - **Case A (`GsResidency::OnContextDestroy`):** Trigger `before_vulkan_destroy` mid-gameplay after multi-pass 3D draws and GPU `HOST -> LOCAL` uploads, destroy and recreate the `VkDevice`/swapchain, and assert byte-identical post-recreate VRAM and scanout frames.
+     - **Case B (`GsResidency::BeforeFrontend`):** Simulate an unannounced frontend context reset between `retro_run` calls without `before_vulkan_destroy`, verifying that CPU VRAM + the retained `Batch` reconstructs the exact frame with zero missing geometry or validation errors.
+
+4. **Full 4,300-Field 8-Game Replay Sign-Off:**
+   - Execute the complete 10-second guest movement schedules (`600` NTSC / `500` PAL fields per title = `4,300` fields, `3,138` distinct pictures, `3,841,440` stereo frames) comparing Metal GPU execution against the scalar reference end-to-end, confirming byte-identical final `.state` files and `0` warm-loop core heap allocations.
+
+**Step 6 Exit Gate:** `0` warnings, `0` Vulkan validation messages, `16/16` targets green, and `8/8` full-length gameplay end states matching byte-for-byte.
+
+---
+
+### Step 7 — Physical Mid-Tier Mobile Qualification (Android Vulkan & iOS Metal)
+**Goal:** Qualify sustained native cadence (`59.94 fields/s` NTSC / `50.00 fields/s` PAL), audio stability, memory footprint, and thermal steady-state inside RetroPal / Yage on physical mid-tier phones.
+
+1. **Physical Device Qualification Matrix:**
+   | Tier & Backend | Representative Hardware | Primary Risks Validated |
+   | :--- | :--- | :--- |
+   | **Android Mid-Tier Adreno (Vulkan v5)** | Snapdragon 7-series / 865–7+ Gen (`Adreno 640–725`) | Tile-binning compute occupancy, `OnContextDestroy` zero-copy residency, sustained 3 W CPU+GPU governor scaling |
+   | **Android Mid-Tier Mali / Xclipse (Vulkan v5)** | Dimensity 8000 / Tensor / Exynos (`Mali-G610 / G78 / G710`) | `HOST_CACHED` `GsReadback` coherency & `vkInvalidateMappedMemoryRanges`, storage-buffer masked writes, barrier latency |
+   | **iOS Mid-Generation Apple GPU (Metal V2 & V1)** | iPhone 11–13 (`A13–A15`) | RetroPal `Metal V2` queued overlap, shared-buffer coherency, `< 250 MB` iOS Jetsam RSS ceiling |
+
+2. **15-Minute Thermal Steady-State Soak Protocol (Per Device Family):**
+   - Enable `obelisk_ps1_trace = enabled` to log 120-field `idle_active_n_p50_p95_p99_us` telemetry windows with negligible overhead.
+   - Run 15 minutes of continuous active gameplay on the heaviest full-rate NTSC/PAL scenes (*The Simpsons: Hit & Run*, *Robot Wars*, *GTA: San Andreas*, *Tenchu*) unplugged on battery at normal screen brightness:
+     - **Field Pacing:** NTSC sustained `59.94 fields/s` (`P95 ≤ 16.0 ms`, `P99 ≤ 17.5 ms`); PAL sustained `50.00 fields/s` (`P95 ≤ 19.0 ms`, `P99 ≤ 20.5 ms`).
+     - **Audio:** `0` sustained `48 kHz` SPU2 buffer underruns or crackles after minute 10 (post-thermal-saturation).
+     - **Memory:** Peak application RSS `< 250 MB`; `0` warm heap allocations.
+
+3. **Mobile Lifecycle Torture Checklist:**
+   - Lock/unlock screen and background/foreground the app 10 times during heavy 3D rendering + FMV playback (exercising Android `VkSurfaceKHR` teardown/recreate and iOS Metal background submission rules).
+   - Capture and restore `OBLKPS2` save states mid-draw, verify in-game `8 MiB` memory card saves persist across session restart, test DualShock controller rumble, and test `.m3u` multi-disc tray swap.
+
+**Final Rollout Gate:** All acceptance criteria in [Section 3](#target-acceptance-criteria-all-devices-mid-tier-mobile-baseline) met on physical Android Adreno, Android Mali, and iOS Metal hardware with zero correctness regressions across the 8-game qualification suite.

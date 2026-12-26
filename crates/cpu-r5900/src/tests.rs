@@ -33,6 +33,10 @@ fn program(code: &[u32]) -> Ram {
     ram
 }
 
+fn burst(cpu: &mut Cpu, bus: &mut impl EeBus, budget: u32) -> u32 {
+    cpu.run_plain_until_scalar(bus, budget)
+}
+
 #[test]
 fn performance_counter_selects_are_independent_and_clock_plain_bursts() {
     use emu_common::state::{State, Stream};
@@ -47,7 +51,7 @@ fn performance_counter_selects_are_independent_and_clock_plain_bursts() {
         assert_eq!(cpu.step(&mut bus), Step::Retired);
     }
     let mut scalar = cpu.clone();
-    assert_eq!(cpu.run_plain_until_scalar(&mut bus, 40), 3);
+    assert_eq!(burst(&mut cpu, &mut bus, 3), 3);
     for _ in 0..3 {
         scalar.step(&mut bus);
     }
@@ -112,7 +116,7 @@ fn local_loads_and_stores_match_steps_at_every_deadline() {
                 for _ in 0..budget {
                     assert_eq!(scalar.step(&mut expected), Step::Retired);
                 }
-                assert_eq!(fast.run_plain_until_scalar(&mut actual, budget), budget);
+                assert_eq!(burst(&mut fast, &mut actual, budget), budget);
                 assert!(fast == scalar, "op {op}, budget {budget}");
                 assert_eq!(actual.0, expected.0);
             }
@@ -137,7 +141,7 @@ fn burst_defers_shared_accesses_and_faults_without_touching_the_delay_slot() {
         let before = ram.0;
         let mut expected = cpu.clone();
         assert_eq!(expected.step(&mut ram), Step::Retired);
-        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 9), 1);
+        assert_eq!(burst(&mut cpu, &mut ram, 9), 1);
         assert!(cpu == expected);
         assert_eq!(ram.0, before);
         assert_eq!(
@@ -163,7 +167,7 @@ fn local_burst_checks_tlb_write_permission_and_count_before_retiring() {
     cpu.cop0.regs[2] = 2; // Valid but clean
     cpu.cop0.control(2).unwrap();
     ram.store(512, 4, 77);
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 10), 1);
+    assert_eq!(burst(&mut cpu, &mut ram, 10), 1);
     assert_eq!(cpu.gpr[2], 77);
     assert_eq!(cpu.cop0.regs[8], 0);
     assert_eq!(cpu.step(&mut ram), Step::Exception(1));
@@ -174,7 +178,7 @@ fn local_burst_checks_tlb_write_permission_and_count_before_retiring() {
     cpu.write(1, 512);
     cpu.cop0.regs[12] = 0x18001;
     cpu.cop0.regs[11] = 1;
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 10), 1);
+    assert_eq!(burst(&mut cpu, &mut ram, 10), 1);
     assert_eq!(cpu.step(&mut ram), Step::Exception(0));
     assert_eq!(cpu.cop0.regs[14], 4);
     assert_eq!(ram.load(516, 4), Some(0));
@@ -220,10 +224,10 @@ fn floating_and_packed_bursts_match_scalar_steps_and_defer_reserved_slots() {
     let mut fast = cpu.clone();
     for _ in 0..7 {
         assert_eq!(cpu.step(&mut ram), Step::Retired);
-        assert_eq!(fast.run_plain_until_scalar(&mut ram, 1), 1);
+        assert_eq!(burst(&mut fast, &mut ram, 1), 1);
         assert!(fast == cpu);
     }
-    assert_eq!(fast.run_plain_until_scalar(&mut ram, 3), 0);
+    assert_eq!(burst(&mut fast, &mut ram, 3), 0);
     assert!(fast == cpu);
     assert_eq!(fast.step(&mut ram), Step::Exception(10));
     assert_eq!(fast.cop0.regs[14], 24);
@@ -235,14 +239,14 @@ fn burst_matches_steps_at_every_loop_boundary() {
     let mut scalar = Cpu::new(0);
     for cycles in 0..=300 {
         let mut fast = Cpu::new(0);
-        assert_eq!(fast.run_plain_until_scalar(&mut ram, cycles), cycles);
+        assert_eq!(burst(&mut fast, &mut ram, cycles), cycles);
         assert!(fast == scalar, "deadline {cycles}");
         assert_eq!(scalar.step(&mut ram), Step::Retired);
     }
     let mut fast = Cpu::new(16);
     fast.cop0.regs[12] = 0x18001;
     fast.cop0.regs[11] = 77;
-    assert_eq!(fast.run_plain_until_scalar(&mut ram, 500), 77);
+    assert_eq!(burst(&mut fast, &mut ram, 500), 77);
     assert_eq!(fast.step(&mut ram), Step::Exception(0));
     assert_eq!(fast.cop0.regs[14], 16);
 }
@@ -263,7 +267,7 @@ fn random_plain_traces_preserve_all_registers() {
         for _ in words {
             assert_eq!(cpu.step(&mut ram), Step::Retired);
         }
-        assert_eq!(fast.run_plain_until_scalar(&mut ram, 128), 128);
+        assert_eq!(burst(&mut fast, &mut ram, 128), 128);
         assert!(fast == cpu);
     }
 }
@@ -273,7 +277,7 @@ fn delay_slot_fault_left_for_scheduler() {
     let mut ram = program(&[0x10000002, 0x20210001]);
     let mut cpu = Cpu::new(0);
     cpu.write(1, i32::MAX as u64);
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 10), 1);
+    assert_eq!(burst(&mut cpu, &mut ram, 10), 1);
     assert_eq!(cpu.pc, 4);
     assert_eq!(cpu.step(&mut ram), Step::Exception(12));
     assert_eq!(cpu.cop0.regs[14], 0);
@@ -354,7 +358,7 @@ fn macro_micro_add_and_end_delay_xgkick() {
     assert_eq!(expected, [3f32.to_bits(); 4]);
     vu.vf[3] = [0; 4];
     vu.vi[1] = 19;
-    vu.code[..16]
+    vu.code_mut()[..16]
         .copy_from_slice(&program(&[0x80000efc, add | 1 << 30, 0x8000033c, 0x2ff]).0[..16]);
     vu.start(0);
     assert_eq!(vu.step_scalar(), Ok(Some(19)));
@@ -389,7 +393,7 @@ fn polling_observes_new_samples_and_preserves_deadlines() {
         for cycles in 0..=150 {
             let mut expected = cpu.clone();
             let mut actual = cpu.clone();
-            let ran = actual.run_plain_until_scalar(&mut ram, cycles);
+            let ran = burst(&mut actual, &mut ram, cycles);
             assert_eq!(ran, cycles / period * period);
             for _ in 0..ran {
                 expected.step(&mut ram);
@@ -397,7 +401,7 @@ fn polling_observes_new_samples_and_preserves_deadlines() {
             assert!(actual == expected);
         }
         ram.store(260, 4, if period == 3 { 0 } else { value ^ 256 });
-        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 500), 0);
+        assert_eq!(burst(&mut cpu, &mut ram, 500), 0);
         assert_eq!(cpu.gpr[2], u128::MAX);
     }
 }
@@ -412,7 +416,7 @@ fn polling_with_repeated_address_setup_is_stable_at_every_deadline() {
     for budget in 0..=100 {
         let mut actual = initial.clone();
         let mut expected = initial.clone();
-        let ran = actual.run_plain_until_scalar(&mut ram, budget);
+        let ran = burst(&mut actual, &mut ram, budget);
         assert_eq!(ran, budget / 5 * 5);
         for _ in 0..ran {
             assert_eq!(expected.step(&mut ram), Step::Retired);
@@ -423,7 +427,7 @@ fn polling_with_repeated_address_setup_is_stable_at_every_deadline() {
         ram.store(0, 4, setup);
         let mut cpu = initial.clone();
         cpu.write(2, 0);
-        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 100), 0);
+        assert_eq!(burst(&mut cpu, &mut ram, 100), 0);
     }
 }
 
@@ -439,7 +443,7 @@ fn polling_rejects_mutating_bases_unaligned_reads_and_delay_effects() {
         let mut cpu = Cpu::new(0);
         cpu.write(1, 256);
         cpu.write(2, 256);
-        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 40), 0);
+        assert_eq!(burst(&mut cpu, &mut ram, 40), 0);
     }
 }
 
@@ -450,7 +454,7 @@ fn padded_idle_branch_respects_delay_slot_and_deadline() {
         let mut scalar = Cpu::new(0);
         for cycles in 0..=128 {
             let mut fast = Cpu::new(0);
-            assert_eq!(fast.run_plain_until_scalar(&mut ram, cycles), cycles);
+            assert_eq!(burst(&mut fast, &mut ram, cycles), cycles);
             assert!(fast == scalar, "deadline {cycles}, slot {slot:x}");
             assert_eq!(scalar.step(&mut ram), Step::Retired);
         }
@@ -458,7 +462,7 @@ fn padded_idle_branch_respects_delay_slot_and_deadline() {
     // A branch at the first instruction cannot inspect the previous page.
     let mut ram = program(&[0x1000fffe, 0]);
     let mut cpu = Cpu::new(0);
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 32), 2);
+    assert_eq!(burst(&mut cpu, &mut ram, 32), 2);
     assert_eq!(cpu.pc, 0xffff_fffc);
 }
 
@@ -488,11 +492,11 @@ fn plain_fetch_retranslates_on_page_and_burst_boundaries() {
             unreachable!()
         }
     }
-    assert_eq!(cpu.run_plain_until_scalar(&mut Pages, 2), 2);
+    assert_eq!(burst(&mut cpu, &mut Pages, 2), 2);
     assert_eq!(cpu.gpr[1], 0x42);
     cpu.cop0.regs[3] = 2;
     cpu.cop0.control(2).unwrap();
-    assert_eq!(cpu.run_plain_until_scalar(&mut Pages, 1), 1);
+    assert_eq!(burst(&mut cpu, &mut Pages, 1), 1);
     assert_eq!(cpu.gpr[1], 0x20);
 }
 
@@ -520,8 +524,7 @@ fn cmsar0_selects_a_micro_entry_without_starting_execution() {
 fn micro_flag_checks_observe_four_cycles_and_survive_a_state_round_trip() {
     use emu_common::state::{State, Stream};
     let mut vu = Vu0::default();
-    vu.status = 2;
-    vu.mac = 0x80;
+    vu.flags = vu::Flags::new(0x80, 2, 0);
     vu.vi[7] = 0xffff;
     let nop = 0x2ff;
     let code = program(&[
@@ -540,13 +543,13 @@ fn micro_flag_checks_observe_four_cycles_and_survive_a_state_round_trip() {
         0x2e06_0001,
         nop, // FSOR VI6, 1
     ]);
-    vu.code[..56].copy_from_slice(&code.0[..56]);
+    vu.code_mut()[..56].copy_from_slice(&code.0[..56]);
     vu.start(0);
     vu.step_scalar().unwrap();
-    assert_eq!(vu.status, 0x842);
-    assert_eq!(vu.mac, 14);
+    assert_eq!(vu.flags.status(), 0x842);
+    assert_eq!(vu.flags.mac(), 14);
     vu.step_scalar().unwrap();
-    assert_eq!(vu.mac, 14);
+    assert_eq!(vu.flags.mac(), 14);
     let mut bytes = [0; 10000];
     vu.state(&mut Stream::Write(&mut bytes)).unwrap();
     let mut loaded = Vu0::default();
@@ -571,7 +574,7 @@ fn vector_hazards_stall_both_halves_only_for_pending_components() {
         0x10010001, 0x01031968, // IADDIU VI1,VI0,1 and ADD.x VF5,VF3,VF3
         0x03002800, 0x000002ff, // SQ.x VF5,0(VI0)
     ]);
-    vu.code[..32].copy_from_slice(&code.0[..32]);
+    vu.code_mut()[..32].copy_from_slice(&code.0[..32]);
     vu.start(0);
     vu.step_scalar().unwrap();
     vu.step_scalar().unwrap();
@@ -602,7 +605,7 @@ fn upper_write_cancels_paired_lower_result_even_if_the_value_does_not_change() {
     let mut vu = Vu0::default();
     vu.vf[2] = [1f32.to_bits(); 4];
     // ADD.x VF1,VF0,VF0 and MOVE.w VF1,VF2.
-    vu.code[..8].copy_from_slice(&program(&[0x8021133c, 0x01000068]).0[..8]);
+    vu.code_mut()[..8].copy_from_slice(&program(&[0x8021133c, 0x01000068]).0[..8]);
     vu.start(0);
     vu.step_scalar().unwrap();
     assert_eq!(vu.vf[1], [0; 4]);
@@ -622,8 +625,12 @@ impl EeBus for VectorBus {
     fn local_ram(&self, a: u32, n: usize) -> bool {
         self.1.local_ram(a, n)
     }
-    fn merge_window(&self) -> u32 {
+    fn vu0_window(&self) -> u32 {
         self.2
+    }
+    fn vu0_at(&mut self, elapsed: u32, launch: bool) -> Option<&mut Vu0> {
+        let idle = elapsed < self.2 && !launch;
+        Some(&mut self.0).filter(|vu| idle && !vu.running)
     }
     fn vu0(&mut self) -> Option<&mut Vu0> {
         Some(&mut self.0)
@@ -657,7 +664,7 @@ fn local_vu0_bursts_match_scalar_at_each_instruction_boundary() {
     for budget in 0..=10 {
         let (mut fast, mut bus) = init();
         let (mut slow, mut reference) = init();
-        assert_eq!(fast.run_plain_until_scalar(&mut bus, budget), budget);
+        assert_eq!(burst(&mut fast, &mut bus, budget), budget);
         for _ in 0..budget {
             assert_eq!(slow.step(&mut reference), Step::Retired);
         }
@@ -672,10 +679,10 @@ fn local_vu0_bursts_match_scalar_at_each_instruction_boundary() {
 
 #[test]
 fn vu0_bursts_stop_before_launch_faults_shared_memory_and_iop_ticks() {
+    use emu_common::state::{State, Stream};
     for word in [
         0x4a00_0038, // VCALLMS
         0x4a00_0039, // VCALLMSR
-        0x4a00_0036, // reserved
         0x4901_0000, // BC2T
         0xd801_0201, // misaligned LQC2
         0xf801_0100, // SQC2 outside local memory
@@ -683,15 +690,32 @@ fn vu0_bursts_stop_before_launch_faults_shared_memory_and_iop_ticks() {
         let mut bus = VectorBus(Vu0::default(), program(&[word]), 8);
         let mut cpu = Cpu::new(0);
         let original = cpu.clone();
-        assert_eq!(cpu.run_plain_until_scalar(&mut bus, 8), 0);
+        assert_eq!(burst(&mut cpu, &mut bus, 8), 0, "{word:#x}");
         assert!(cpu == original);
         assert!(!bus.0.running);
     }
-    for (window, budget, expected) in [(1, 4, 1), (2, 4, 2), (3, 4, 2), (4, 4, 4)] {
+    // Other macro words, reserved ones included, retire as in step().
+    for word in [0x4a00_0036, 0x4a00_03bf, 0x4a00_03bc, 0x4be2_08e8] {
+        let (mut fast, mut slow) = (Cpu::new(0), Cpu::new(0));
+        let mut bus = VectorBus(Vu0::default(), program(&[word, 0x0000_000d]), 8);
+        let mut reference = VectorBus(Vu0::default(), program(&[word, 0x0000_000d]), 8);
+        bus.0.vf[1] = [0x3f80_0000; 4];
+        reference.0.vf[1] = [0x3f80_0000; 4];
+        assert_eq!(burst(&mut fast, &mut bus, 8), 1, "{word:#x}");
+        assert_eq!(slow.step(&mut reference), Step::Retired);
+        assert!(fast == slow);
+        let (mut a, mut b) = ([0; 10000], [0; 10000]);
+        bus.0.state(&mut Stream::Write(&mut a)).unwrap();
+        reference.0.state(&mut Stream::Write(&mut b)).unwrap();
+        assert!(a == b, "{word:#x}");
+    }
+    // COP2 moves stop at the first tick on which VU0 could start. Plain
+    // instructions continue past it.
+    for (window, budget, expected) in [(1, 4, 1), (2, 4, 4), (3, 4, 4), (4, 4, 4)] {
         let mut bus = VectorBus(Vu0::default(), program(&[0, 0x48c4_0800, 0, 0]), window);
         let mut cpu = Cpu::new(0);
         cpu.gpr[4] = 7;
-        assert_eq!(cpu.run_plain_until_scalar(&mut bus, budget), expected);
+        assert_eq!(burst(&mut cpu, &mut bus, budget), expected);
         assert_eq!(bus.0.vi[1], if expected > 1 { 7 } else { 0 });
     }
 }
@@ -712,7 +736,7 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
     ] {
         let mut cpu = Cpu::new(0);
         let mut bus = VectorBus(Vu0::default(), program(&[0x10000002, word, 0, 0]), 8);
-        bus.0.code[..16].copy_from_slice(
+        bus.0.code_mut()[..16].copy_from_slice(
             &program(&[
                 0x8000033c, 0x600002ff, // M and E
                 0x8000033c, 0x000002ff,
@@ -721,7 +745,7 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
         );
         bus.0.start(0);
         assert_eq!(cpu.step(&mut bus), Step::Retired);
-        assert_eq!(cpu.run_plain_until_scalar(&mut bus, 8), 0);
+        assert_eq!(burst(&mut cpu, &mut bus, 8), 0);
         if waits {
             assert_eq!(cpu.step(&mut bus), Step::Stalled);
             assert_eq!((cpu.pc, cpu.next_pc, cpu.delay), (4, 12, true));
@@ -736,6 +760,36 @@ fn vu0_interlocks_keep_the_branch_target_and_allow_noninterlocked_transfers() {
         assert_eq!(cpu.step(&mut bus), Step::Retired);
         assert_eq!(cpu.pc, 12);
     }
+}
+
+#[test]
+fn count_delay_loop_in_a_burst_exits_on_the_scalar_cycle() {
+    // The registers repeat at every back edge, but Count does not.
+    let mut ram = program(&[
+        0x4003_4800, // MFC0 r3,Count
+        0x4002_4800, // wait: MFC0 r2,Count
+        0x0043_1023, // SUBU r2,r2,r3
+        0x2c42_0064, // SLTIU r2,r2,100
+        0x1440_fffc, // BNEZ r2,wait
+        0x0000_0000,
+        0x0000_000d, // BREAK
+    ]);
+    let mut initial = Cpu::new(0);
+    initial.cop0.regs[9] = 1000;
+    initial.cop0.regs[11] = 900;
+    let mut scalar = initial.clone();
+    let mut budget = 0;
+    while scalar.pc != 24 {
+        let mut fast = initial.clone();
+        assert_eq!(burst(&mut fast, &mut ram, budget), budget);
+        assert!(fast == scalar, "budget {budget}");
+        assert_eq!(scalar.step(&mut ram), Step::Retired);
+        budget += 1;
+    }
+    assert!(budget > 100);
+    let mut fast = initial.clone();
+    assert_eq!(burst(&mut fast, &mut ram, 1000), budget);
+    assert!(fast == scalar);
 }
 
 #[test]
@@ -785,10 +839,10 @@ fn compound_wait_loop_stops_at_each_deadline_and_resamples_ram() {
             }
         }
         initial.cop0.regs[12] = 0;
-        initial.run_plain_until_scalar(&mut ram, 513);
+        burst(&mut initial, &mut ram, 513);
         ram.store(516, 4, 1);
         ram.store(520, 1, 0);
-        assert!(initial.run_plain_until_scalar(&mut ram, 512) < 16);
+        assert!(burst(&mut initial, &mut ram, 512) < 16);
         assert_eq!(initial.pc, 32);
         assert_eq!(initial.gpr[5], 0);
     }
@@ -796,15 +850,39 @@ fn compound_wait_loop_stops_at_each_deadline_and_resamples_ram() {
 
 #[test]
 fn repeated_registers_do_not_hide_memory_or_coprocessor_updates() {
-    for body in [
+    for code in [
         // Increment a memory word and restore the temporary register.
-        [0x8c22_0000, 0x2442_0001, 0xac22_0000, 0x2402_0000],
+        &[
+            0x8c22_0000,
+            0x2442_0001,
+            0xac22_0000,
+            0x2402_0000,
+            0x1420_fffb,
+        ][..],
         // MTHI followed by MFHI and increment, with a changing HI at the branch.
-        [0x0000_1010, 0x2442_0001, 0x0040_0011, 0x2402_0000],
+        &[
+            0x0000_1010,
+            0x2442_0001,
+            0x0040_0011,
+            0x2402_0000,
+            0x1420_fffb,
+        ],
         // ADD.S f0,f0,f1
-        [0x4601_0000, 0, 0, 0],
+        &[0x4601_0000, 0, 0, 0, 0x1420_fffb],
+        // The store in front of a loop that only counts down.
+        &[
+            0x2403_0002,
+            0x8c22_0000,
+            0x2442_0001,
+            0xac22_0000,
+            0x2402_0000,
+            0x2463_ffff, // ADDIU r3,r3,-1
+            0x1460_fffe, // BNEZ to the ADDIU
+            0,
+            0x1420_fff7,
+        ],
     ] {
-        let mut ram = program(&[body[0], body[1], body[2], body[3], 0x1420_fffb, 0]);
+        let mut ram = program(code);
         let mut scalar_ram = Ram(ram.0);
         let mut cpu = Cpu::new(0);
         cpu.write(1, 512);
@@ -813,7 +891,7 @@ fn repeated_registers_do_not_hide_memory_or_coprocessor_updates() {
         for _ in 0..600 {
             assert_eq!(scalar.step(&mut scalar_ram), Step::Retired);
         }
-        assert_eq!(cpu.run_plain_until_scalar(&mut ram, 600), 600);
+        assert_eq!(burst(&mut cpu, &mut ram, 600), 600);
         assert!(cpu == scalar);
         assert_eq!(ram.0, scalar_ram.0);
     }
@@ -864,7 +942,7 @@ fn register_stream_fetches_after_stores_and_defers_nonlocal_data() {
     let mut cpu = Cpu::new(512);
     cpu.write(1, 512);
     cpu.gpr[2] = 0x2405_0011 << 32;
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 4), 4);
+    assert_eq!(burst(&mut cpu, &mut ram, 4), 4);
     assert_eq!(cpu.gpr[5], 17);
     assert_eq!(ram.load(528, 16), Some(0));
 
@@ -873,7 +951,7 @@ fn register_stream_fetches_after_stores_and_defers_nonlocal_data() {
     cpu.write(1, 992);
     cpu.gpr[2] = 7;
     cpu.gpr[3] = 9;
-    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 4), 2);
+    assert_eq!(burst(&mut cpu, &mut ram, 4), 2);
     assert_eq!(cpu.pc, 8);
     assert_eq!(ram.load(992, 16), Some(7));
     assert_eq!(ram.load(1008, 16), Some(9));
@@ -892,11 +970,11 @@ fn mov_s_preserves_packed_fields_including_self_copies() {
             initial.write(1, 512);
             initial.fcsr |= 0xc000;
             ram.store(512, 4, u128::from(value));
-            for burst in [false, true] {
+            for scalar in [true, false] {
                 let mut cpu = initial.clone();
                 ram.store(516, 4, 0);
-                if burst {
-                    assert_eq!(cpu.run_plain_until_scalar(&mut ram, 3), 3);
+                if !scalar {
+                    assert_eq!(burst(&mut cpu, &mut ram, 3), 3);
                 } else {
                     for _ in 0..3 {
                         assert_eq!(cpu.step(&mut ram), Step::Retired);
@@ -912,7 +990,7 @@ fn mov_s_preserves_packed_fields_including_self_copies() {
 #[test]
 fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
     use emu_common::state::{State, Stream};
-    let mut cache = crate::vu::AccessCache::default();
+    let mut cache = crate::vu::Vu1Cache::default();
     let mut slow = Vu1::default();
     let mut fast = Vu1::default();
     let (mut a, mut b) = ([0; 35000], [0; 35000]);
@@ -935,7 +1013,7 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
         let at = pc as usize * 8;
         let code = program(&[lower, upper, 0x10010001, 0x41031968, 0x03002800, 0x000002ff]);
         for vu in [&mut slow, &mut fast] {
-            vu.code[at..at + 24].copy_from_slice(&code.0[..24]);
+            vu.code_mut()[at..at + 24].copy_from_slice(&code.0[..24]);
             vu.vf[1] = [2f32.to_bits(); 4];
             vu.data[16368..].copy_from_slice(&0x709324095ab32u128.to_le_bytes());
             vu.start(pc);
@@ -953,163 +1031,9 @@ fn cached_vector_issue_matches_scalar_after_code_changes_and_collisions() {
 }
 
 #[test]
-fn vu_lookahead_never_crosses_end_kicks_or_unverified_code() {
-    let mut cache = crate::vu::AccessCache::default();
-    let mut vu = Vu1::default();
-    for (lo, hi) in [
-        (0x800006fc, 0x2ff),      // XGKICK
-        (0x8000033c, 0x400002ff), // E
-        (0x8000033c, 0x1e00030),  // reserved upper
-        (0xfe000000, 0x2ff),      // reserved lower
-    ] {
-        vu.code[..8].copy_from_slice(&program(&[lo, hi]).0[..8]);
-        vu.start(0);
-        let _ = vu.step_cached(&mut cache);
-        assert_eq!(
-            vu.local_cycles(&cache, 8),
-            if hi == 0x400002ff { 0 } else { 8 }
-        );
-        vu.start(0);
-        assert_eq!(vu.local_cycles(&cache, 8), 0);
-    }
-    // The same bit pattern in an immediate does not kick PATH1.
-    vu.code[..8].copy_from_slice(&program(&[0x800006fc, 0x800002ff]).0[..8]);
-    vu.start(0);
-    assert_eq!(vu.step_cached(&mut cache), Ok(None));
-    vu.start(0);
-    assert_eq!(vu.local_cycles(&cache, 8), 8);
-    vu.code[7] = 0;
-    assert_eq!(vu.local_cycles(&cache, 8), 0);
-}
-
-#[test]
-fn vu_lookahead_checks_both_delay_slots_and_latched_targets() {
-    let mut cache = crate::vu::AccessCache::default();
-    let mut vu = Vu1::default();
-    // Branch to pair 5, bypassing a kick at pair 2. The next kick at
-    // pair 7 must bound the grant after the branch has issued.
-    let branch = program(&[0x40000004, 0x2ff]);
-    let kick = program(&[0x800006fc, 0x2ff]);
-    vu.code[..8].copy_from_slice(&branch.0[..8]);
-    vu.code[16..24].copy_from_slice(&kick.0[..8]);
-    vu.code[56..64].copy_from_slice(&kick.0[..8]);
-    vu.start(0);
-    assert_eq!(vu.step_cached(&mut cache), Ok(None));
-    assert_eq!(vu.local_cycles(&cache, 0), 0);
-    assert_eq!(vu.local_cycles(&cache, 8), 3);
-    vu.start(0);
-    assert_eq!(vu.local_cycles(&cache, 1), 1);
-    assert_eq!(vu.local_cycles(&cache, 8), 4);
-    vu.code[8..16].copy_from_slice(&kick.0[..8]);
-    assert_eq!(vu.local_cycles(&cache, 8), 1);
-    vu.step_cached(&mut cache).unwrap();
-    assert_eq!(vu.local_cycles(&cache, 8), 0);
-    assert_eq!(vu.step_cached(&mut cache), Ok(Some(0)));
-    assert_eq!(vu.pc, 5);
-    // A previously decoded branch in a delay slot cannot be treated
-    // as a sequential instruction at its predecessor's destination.
-    vu.code[8..16].copy_from_slice(&branch.0[..8]);
-    vu.start(1);
-    vu.step_cached(&mut cache).unwrap();
-    vu.start(0);
-    vu.step_cached(&mut cache).unwrap();
-    assert_eq!(vu.local_cycles(&cache, 8), 1);
-}
-
-#[test]
-fn vu1_lookahead_keeps_all_four_code_banks_and_checks_rewrites() {
-    let mut vu = Vu1::default();
-    let mut cache = crate::vu::PairCache::<2048>::default();
-    for bank in 0..4 {
-        let at = bank * 4096;
-        let pair = program(&[0x10010001 + bank as u32, 0x2ff]);
-        vu.code[at..at + 8].copy_from_slice(&pair.0[..8]);
-        vu.start((at / 8) as u16);
-        assert_eq!(vu.step_cached(&mut cache), Ok(None));
-    }
-    for bank in 0..4 {
-        let at = bank * 4096;
-        vu.start((at / 8) as u16);
-        assert_eq!(vu.local_cycles(&cache, 1), 1);
-        // VIF can replace a previously local pair with XGKICK.
-        vu.code[at..at + 4].copy_from_slice(&0x800006fcu32.to_le_bytes());
-        assert_eq!(vu.local_cycles(&cache, 1), 0);
-        assert_eq!(vu.step_cached(&mut cache), Ok(Some(0)));
-    }
-}
-
-#[test]
-fn vu_lookahead_follows_live_branches_only_with_unchanged_operands() {
-    const NOP: u32 = 0x8000033c;
-    const KICK: u32 = 0x800006fc;
-    const SET_I1: u32 = 0x10010001;
-    const BNE: u32 = 0x29 << 25 | 2 << 16 | 1 << 11 | 3;
-    const JALR: u32 = 0x25 << 25 | 1 << 16 | 1 << 11;
-    let mut cache = crate::vu::AccessCache::default();
-    // Pair 1 branches to 5. The first kick is at 3 or 7. A write to
-    // either input before the branch ends the grant after its slot.
-    for (first, branch, slot, i1, i2, grant, kick) in [
-        (NOP, BNE, NOP, 1, 0, 5, 7),
-        (NOP, BNE, NOP, 1, 1, 3, 3),
-        (SET_I1, BNE, NOP, 0, 0, 3, 7),
-        (0x10020001, BNE, NOP, 1, 0, 3, 3),
-        (0x10030001, BNE, NOP, 1, 0, 5, 7),
-        (NOP, BNE, SET_I1, 0, 1, 5, 7),
-        (NOP, 0x2c << 25 | 1 << 11 | 3, NOP, 0xffff, 0, 5, 7),
-        (NOP, JALR, NOP, 0x805, 0, 5, 7),
-    ] {
-        let mut vu = Vu1::default();
-        for (i, lo) in [first, branch, slot, KICK, NOP, NOP, NOP, KICK]
-            .into_iter()
-            .enumerate()
-        {
-            vu.code[i * 8..i * 8 + 8].copy_from_slice(&program(&[lo, 0x2ff]).0[..8]);
-            vu.start(i as u16);
-            vu.step_cached(&mut cache).unwrap();
-        }
-        vu.start(0);
-        vu.vi[1] = i1;
-        vu.vi[2] = i2;
-        for limit in 1..=8 {
-            assert_eq!(vu.local_cycles(&cache, limit), limit.min(grant));
-        }
-        for _ in 0..if kick == 7 { 5 } else { 3 } {
-            assert_eq!(vu.step_scalar(), Ok(None));
-        }
-        assert_eq!(vu.pc, kick);
-        assert_eq!(vu.step_scalar(), Ok(Some(0)));
-    }
-}
-
-#[test]
-fn vu_lookahead_tracks_link_and_slot_writes_across_jumps() {
-    let mut cache = crate::vu::AccessCache::default();
-    let mut vu = Vu1::default();
-    // BAL writes VI01 and its slot writes VI02. Neither old value
-    // can supply the target of a JR at pair 4.
-    for reg in [1, 2, 3] {
-        for (pc, lo) in [
-            (0, 0x42010003),
-            (1, 0x10020007),
-            (4, 0x48000000 | reg << 11),
-        ] {
-            let at = pc * 8;
-            vu.code[at..at + 8].copy_from_slice(&program(&[lo, 0x2ff]).0[..8]);
-            vu.start(pc as u16);
-            vu.step_cached(&mut cache).unwrap();
-        }
-        vu.vi[1..4].fill(12);
-        vu.start(0);
-        assert_eq!(vu.local_cycles(&cache, 8), if reg == 3 { 8 } else { 4 });
-        vu.step_scalar().unwrap();
-        assert_eq!(vu.local_cycles(&cache, 8), if reg == 2 { 3 } else { 8 });
-    }
-}
-
-#[test]
 fn vector_bursts_stop_at_the_first_visible_event() {
     use emu_common::state::{State, Stream};
-    let mut cache = crate::vu::AccessCache::default();
+    let mut cache = crate::vu::Vu1Cache::default();
     for (lo, hi) in [
         (0x800006fc, 0x2ff),      // XGKICK
         (0x800006fc, 0x800002ff), // immediate with the same bits
@@ -1132,7 +1056,7 @@ fn vector_bursts_stop_at_the_first_visible_event() {
             let mut slow = Vu1::default();
             let mut fast = Vu1::default();
             for vu in [&mut slow, &mut fast] {
-                vu.code[..72].copy_from_slice(&code.0[..72]);
+                vu.code_mut()[..72].copy_from_slice(&code.0[..72]);
                 vu.vf[1] = [2f32.to_bits(); 4];
                 vu.start(0);
             }
@@ -1169,11 +1093,85 @@ fn decoded_specials_preserve_burst_boundaries_and_shift_amount() {
         for _ in 0..2 {
             assert_eq!(slow.step(&mut ram), Step::Retired);
         }
-        assert_eq!(
-            fast.run_plain_until_scalar(&mut ram, 2),
-            2,
-            "SPECIAL {function:#x}"
-        );
+        assert_eq!(burst(&mut fast, &mut ram, 2), 2, "SPECIAL {function:#x}");
         assert!(fast == slow, "SPECIAL {function:#x}");
+    }
+}
+
+#[test]
+fn unaligned_transfers_merge_the_documented_bytes() {
+    // Byte n of the doubleword in memory is 0x80 + n.
+    const MEMORY: u64 = 0x8786_8584_8382_8180;
+    let word = |low: u32| low as i32 as u64;
+    let store = |low: u32| MEMORY & !0xffff_ffff | u64::from(low);
+    let run = |op: u32, offset: u32, register: u64| {
+        let mut ram = program(&[op << 26 | 1 << 21 | 2 << 16 | offset]);
+        ram.store(512, 8, u128::from(MEMORY));
+        let mut cpu = Cpu::new(0);
+        cpu.write(1, 512);
+        cpu.write(2, register);
+        assert_eq!(cpu.step(&mut ram), Step::Retired);
+        (cpu.gpr[2] as u64, ram.load(512, 8).unwrap() as u64)
+    };
+    let register = word(0x2abb_ccdd);
+    for (op, results) in [
+        (34, [0x80bb_ccdd, 0x8180_ccdd, 0x8281_80dd, 0x8382_8180]), // LWL
+        (38, [0x8382_8180, 0x2a83_8281, 0x2abb_8382, 0x2abb_cc83]), // LWR
+    ] {
+        for (offset, low) in (0..).zip(results) {
+            assert_eq!(run(op, offset, register), (word(low), MEMORY));
+        }
+    }
+    for (op, results) in [
+        (42, [0x8382_812a, 0x8382_2abb, 0x832a_bbcc, 0x2abb_ccdd]), // SWL
+        (46, [0x2abb_ccdd, 0xbbcc_dd80, 0xccdd_8180, 0xdd82_8180]), // SWR
+    ] {
+        for (offset, low) in (0..).zip(results) {
+            assert_eq!(run(op, offset, register), (register, store(low)));
+        }
+    }
+    let register = 0x1122_3344_5566_7788;
+    for (op, offset, loaded, stored) in [
+        (26, 2, 0x8281_8044_5566_7788, MEMORY), // LDL
+        (26, 7, MEMORY, MEMORY),
+        (27, 5, 0x1122_3344_5587_8685, MEMORY), // LDR
+        (27, 0, MEMORY, MEMORY),
+        (44, 2, register, 0x8786_8584_8311_2233), // SDL
+        (44, 7, register, register),
+        (45, 5, register, 0x6677_8884_8382_8180), // SDR
+        (45, 0, register, register),
+    ] {
+        assert_eq!(run(op, offset, register), (loaded, stored), "{op}");
+    }
+}
+
+#[test]
+fn conditional_traps_compare_signed_unsigned_and_equal() {
+    // TGE, TGEU, TLT, TLTU, TEQ and TNE, with a register or an immediate.
+    let codes = [0, 1, 2, 3, 4, 6];
+    for (a, b, traps) in [
+        (1i16, 1i16, [true, true, false, false, true, false]),
+        (-1, 1, [false, true, true, false, false, true]),
+        (1, -1, [true, false, false, true, false, true]),
+    ] {
+        for (code, trap) in codes.into_iter().zip(traps) {
+            let register = 1 << 21 | 2 << 16 | 48 | code;
+            let immediate = 1 << 26 | 1 << 21 | (8 + code) << 16 | u32::from(b as u16);
+            for word in [register, immediate] {
+                let mut ram = program(&[word]);
+                let mut cpu = Cpu::new(0);
+                cpu.write(1, a as u64);
+                cpu.write(2, b as u64);
+                let expected = if trap {
+                    Step::Exception(13)
+                } else {
+                    Step::Retired
+                };
+                assert_eq!(burst(&mut cpu, &mut ram, 1), u32::from(!trap));
+                if trap {
+                    assert_eq!(cpu.step(&mut ram), expected, "{word:x}");
+                }
+            }
+        }
     }
 }

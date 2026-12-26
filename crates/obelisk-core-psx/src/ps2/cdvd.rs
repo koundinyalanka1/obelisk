@@ -236,8 +236,12 @@ impl Cdvd {
         }
         b
     }
+    /// DMA has to wait for the next sector.
+    pub fn empty(&self) -> bool {
+        self.cursor >= self.valid
+    }
     pub fn pop(&mut self) -> Option<u32> {
-        if self.cursor >= self.valid {
+        if self.empty() {
             return None;
         }
         let raw: [u8; 4] = self.data[self.cursor..self.cursor + 4].try_into().unwrap();

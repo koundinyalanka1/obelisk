@@ -2,16 +2,33 @@
 #include "ps2_gs_batch.glsl"
 // One bit per command in guest order. No atomics or cross-tile sorting.
 layout(local_size_x=32) in;
+
+// Whether any pixel of a box is on the inner side of an edge. The corner
+// that lies furthest that way decides.
+bool reaches(ivec2 start, ivec2 edge, ivec2 lo, ivec2 hi) {
+    ivec2 best=ivec2(edge.y<0?hi.x:lo.x,edge.x>0?hi.y:lo.y);
+    return cross32(edge,best*16-start)>=0;
+}
+// Whether a primitive can draw in the tile at `lo`. Long thin triangles have
+// most tiles of their bounds for nothing.
+bool overlaps(uint r, ivec2 lo) {
+    ivec2 first=ivec2(xy(words[r])), last=ivec2(xy(words[r+1u]))-1, hi=lo+15;
+    if(any(greaterThan(first,hi)) || any(lessThan(last,lo))) return false;
+    if((words[r+4u]&NEAR)==0u) return true;
+    // Outside the bounds the products could overflow.
+    lo=max(lo,first);
+    hi=min(hi,last);
+    Triangle t=nearTriangle(r);
+    return reaches(t.a,t.ab,lo,hi) && reaches(t.b,t.bc,lo,hi) && reaches(t.c,t.ca,lo,hi);
+}
 void main() {
-    uvec2 lo=origin();
+    ivec2 lo=ivec2(origin());
     uint lane=gl_LocalInvocationIndex;
     uint count=dispatchInfo.y;
     for(uint group=lane;group<(count+31u)/32u;group+=32u) {
         uint first=group*32u, bits=0u;
         for(uint i=first;i<min(first+32u,count);i++) {
-            uint r=firstRecord()+STRIDE*i;
-            if (all(lessThan(xy(words[r]),lo+16u)) && all(greaterThan(xy(words[r+1u]),lo)))
-                bits|=1u<<(i-first);
+            if(overlaps(firstRecord()+STRIDE*i,lo)) bits|=1u<<(i-first);
         }
         words[tileStart()+group]=bits;
     }

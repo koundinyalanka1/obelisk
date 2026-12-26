@@ -10,9 +10,7 @@ pub struct Probe<F: ReadAt> {
     pub version: u16,
     pub sectors: u64,
     pub audio_frames: u64,
-    #[cfg(feature = "ps2-debug")]
     pub sticks: [u8; 4],
-    #[cfg(feature = "ps2-debug")]
     pub second_pad: Option<(u16, [u8; 4])>,
 }
 
@@ -54,9 +52,7 @@ impl<F: ReadAt> Probe<F> {
             version,
             sectors: 0,
             audio_frames: 0,
-            #[cfg(feature = "ps2-debug")]
             sticks: [128; 4],
-            #[cfg(feature = "ps2-debug")]
             second_pad: None,
         })
     }
@@ -71,17 +67,12 @@ impl<F: ReadAt> Probe<F> {
         audio: &mut [[i16; 2]; 1024],
     ) -> Result<usize, &'static str> {
         let m = &mut self.guest;
-        #[cfg(feature = "ps2-debug")]
-        let sticks = self.sticks;
-        #[cfg(not(feature = "ps2-debug"))]
-        let sticks = [128; 4];
         m.input(
             0,
             Some(Controller::DualShock { analog: true }),
             buttons,
-            sticks,
+            self.sticks,
         );
-        #[cfg(feature = "ps2-debug")]
         match self.second_pad {
             Some((buttons, axes)) => m.input(
                 1,
@@ -108,7 +99,7 @@ impl<F: ReadAt> Probe<F> {
 
     pub fn pcs(&self) -> (u32, u32) {
         let m = &self.guest;
-        (m.pc(), m.iop_cpu.pc())
+        (m.pc(), m.board.iop_cpu.pc())
     }
 
     pub fn take_unsupported_drive_command(&mut self) -> Option<u8> {
@@ -122,21 +113,37 @@ impl<F: ReadAt> Probe<F> {
         m.scanout(&mut pixels);
         (w, h, pixels)
     }
-}
 
-/// `ps2-debug` helpers: whole-machine snapshots for resuming a run at a
-/// field, and a dump of memories and registers.
-#[cfg(feature = "ps2-debug")]
-impl<F: ReadAt> Probe<F> {
     /// Defer eligible primitives just as a hardware frontend would.
     pub fn enable_compute(&mut self) {
         self.guest.gs().enable_compute();
+    }
+
+    pub fn gs_mut(&mut self) -> &mut gpu_hal::gs::Reference {
+        self.guest.gs()
+    }
+
+    pub fn bob(&self) -> bool {
+        self.guest.bob
+    }
+
+    pub fn picture_rate(&self) -> f64 {
+        self.guest.picture().field_rate
+    }
+
+    pub fn step_field(
+        &mut self,
+        buttons: u16,
+        audio: &mut [[i16; 2]; 1024],
+    ) -> Result<usize, &'static str> {
+        self.run_field(buttons, audio)
     }
 
     #[cfg(feature = "ps2-metrics")]
     pub fn take_metrics(&mut self) -> super::FieldMetrics {
         self.guest.take_metrics()
     }
+
     /// Includes software scanout. Caller reuses both buffers across fields.
     pub fn measure_field(
         &mut self,
@@ -164,6 +171,7 @@ impl<F: ReadAt> Probe<F> {
         out.extend_from_slice(&buf[..used]);
         std::fs::write(path, out).unwrap();
     }
+
     pub fn load_state(&mut self, path: &str) {
         use emu_common::state::{State, Stream};
         let mut data = std::fs::read(path).unwrap();
@@ -200,6 +208,11 @@ impl<F: ReadAt> Probe<F> {
         let mut s = Stream::Read(&data[16..]);
         self.guest.state(&mut s).unwrap();
     }
+}
+
+/// `ps2-debug` dump of memories and internal device registers.
+#[cfg(feature = "ps2-debug")]
+impl<F: ReadAt> Probe<F> {
     pub fn dump(&mut self, dir: &str) -> String {
         use std::fmt::Write;
         let m = &mut self.guest;
@@ -226,7 +239,7 @@ impl<F: ReadAt> Probe<F> {
             n: usize,
             v: &cpu_r5900::vu::VuCore<C, D>,
         ) {
-            std::fs::write(format!("{dir}/vu{n}_code.bin"), v.code.as_slice()).unwrap();
+            std::fs::write(format!("{dir}/vu{n}_code.bin"), v.code().as_slice()).unwrap();
             std::fs::write(format!("{dir}/vu{n}_data.bin"), v.data.as_slice()).unwrap();
             writeln!(
                 o,
@@ -328,9 +341,11 @@ impl<F: ReadAt> Probe<F> {
         )
         .ok();
         if super::debug_env("OBELISK_PS2_GPU_CASE") {
-            let (bytes, grid) = m.board.gs.debug_submission();
+            let (bytes, passes) = m.board.gs.debug_submission();
             std::fs::write(format!("{dir}/gs_buffer.bin"), bytes).unwrap();
-            writeln!(o, "GS submission grid={}x{}", grid[0], grid[1]).ok();
+            for pass in passes {
+                writeln!(o, "GS pass {pass:08x?}").ok();
+            }
         }
         std::fs::write(format!("{dir}/gs_vram.bin"), m.board.gs.debug_vram()).unwrap();
         writeln!(
@@ -359,7 +374,7 @@ impl<F: ReadAt> Probe<F> {
             )
             .ok();
         }
-        let ic = &m.iop_cpu;
+        let ic = &m.board.iop_cpu;
         writeln!(
             o,
             "IOP pc={:#010x} sr={:#010x} cause={:#010x} epc={:#010x}",

@@ -2,15 +2,61 @@
 //! framebuffer operations and CRTC all address a single swizzled 4 MiB RAM.
 mod batch;
 mod draw;
-pub use batch::GS_BUFFER_SIZE;
-#[cfg(any(feature = "vulkan", target_os = "ios", test))]
-pub(crate) use batch::Submission;
+mod footprint;
+mod packet;
+pub use batch::{Batch, GS_BUFFER_SIZE, GS_DRAW_LANES};
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference"),
+    test
+))]
+pub(crate) use batch::{REGIONS, Submission, copy_dirty_pages};
 mod swizzle;
 #[cfg(test)]
 mod tests;
 mod worker;
 use emu_common::{PageRam, state_fields};
+pub use packet::{Quad, Tag};
 pub use swizzle::Surface;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GsResidency {
+    OnContextDestroy,
+    BeforeFrontend,
+}
+
+pub trait GsBackend: Send {
+    fn residency(&self) -> GsResidency;
+    fn resolve_gs(
+        &mut self,
+        vram: &mut [u8],
+        dirty: &mut [u64; 8],
+        gpu_unmirrored: &mut [u64; 8],
+        batch: &mut Batch,
+        need_pages: [u64; 8],
+    ) -> bool;
+}
+
+impl<T: GsBackend + ?Sized> GsBackend for std::sync::Arc<std::sync::Mutex<T>> {
+    fn residency(&self) -> GsResidency {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .residency()
+    }
+    fn resolve_gs(
+        &mut self,
+        vram: &mut [u8],
+        dirty: &mut [u64; 8],
+        gpu_unmirrored: &mut [u64; 8],
+        batch: &mut Batch,
+        need_pages: [u64; 8],
+    ) -> bool {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolve_gs(vram, dirty, gpu_unmirrored, batch, need_pages)
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Vertex {
@@ -50,18 +96,93 @@ impl emu_common::state::State for Dirty {
 pub struct Activity {
     pub draws: u64,
     pub queued: u64,
+    /// Draws kept on the CPU, indexed by the `batch` reject reasons:
+    /// CPU only, AA1, target format, non-finite STQ, target wrap,
+    /// depth alias, feedback.
+    pub rejected: [u64; batch::REJECT_REASONS],
     pub replayed: u64,
     /// Headless software scanout forces the remaining draws to replay.
     pub scanout_replay: u64,
     /// Scissored samples before Z/alpha tests, counting overdraw.
     pub covered: u64,
     pub submitted_samples: u64,
+    /// Bytes that the host wrote for the device.
     pub staged_bytes: u64,
     pub upload_words: u64,
+    /// IMAGE words whose addresses the device computes.
+    pub gpu_upload_words: u64,
+    /// Transfers that write an address twice, which keeps them on the CPU.
+    pub aliased_uploads: u64,
+    pub gpu_resolves: u64,
+    pub readback_syncs: u64,
     pub worker_ns: u64,
     pub tail_ns: u64,
     pub queue_ns: u64,
     pub drain_ns: u64,
+}
+
+/// GS input captured from a known state, replayed offline to compare the
+/// CPU rasterizer with a GPU backend record by record (`ps2-debug`).
+#[cfg(any(feature = "ps2-debug", test))]
+#[derive(Default)]
+pub struct Recording {
+    /// The serialized `Reference` when the capture started.
+    pub state: Vec<u8>,
+    /// Register writes (`0..=127`), then the [`op`] codes, in guest order.
+    pub ops: Vec<(u16, u64)>,
+}
+
+/// Non-register entries of a [`Recording`].
+#[cfg(any(feature = "ps2-debug", test))]
+pub mod op {
+    pub const IMAGE: u16 = 128;
+    pub const DOWNLOAD: u16 = 0x100;
+    pub const RESET: u16 = 0x101;
+    pub const CHECKPOINT: u16 = 0x102;
+    /// A completed field. The value is the bob flag.
+    pub const SCANOUT: u16 = 0x103;
+    pub const CSR: u16 = 0x104;
+    /// `DISPLAY + i` sets privileged display register image `i`.
+    pub const DISPLAY: u16 = 0x110;
+}
+
+#[cfg(any(feature = "ps2-debug", test))]
+impl Recording {
+    const OPS: &'static str = "gs_ops.bin";
+    const STATE: &'static str = "gs_state.bin";
+
+    /// Write `gs_state.bin` and `gs_ops.bin` (little-endian op and value
+    /// pairs, 16 bytes each) into `dir`.
+    pub fn write_to(&self, dir: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(format!("{dir}/{}", Self::STATE), &self.state)?;
+        let mut ops = Vec::with_capacity(16 * self.ops.len());
+        for &(op, value) in &self.ops {
+            ops.extend_from_slice(&u64::from(op).to_le_bytes());
+            ops.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(format!("{dir}/{}", Self::OPS), ops)
+    }
+
+    pub fn read_from(dir: &str) -> std::io::Result<Self> {
+        let state = std::fs::read(format!("{dir}/{}", Self::STATE))?;
+        let bytes = std::fs::read(format!("{dir}/{}", Self::OPS))?;
+        let (pairs, rest) = bytes.as_chunks::<16>();
+        if !rest.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let ops = pairs
+            .iter()
+            .map(|p| {
+                let (op, value) = p.split_at(8);
+                (
+                    u64::from_le_bytes(op.try_into().unwrap()) as u16,
+                    u64::from_le_bytes(value.try_into().unwrap()),
+                )
+            })
+            .collect();
+        Ok(Self { state, ops })
+    }
 }
 
 struct Raster {
@@ -69,7 +190,12 @@ struct Raster {
     activity: Activity,
     #[cfg(feature = "ps2-debug")]
     watch: Option<(i32, i32)>,
+    #[cfg(any(feature = "ps2-debug", test))]
+    recording: Option<Box<Recording>>,
+    packet: packet::Packet,
     batch: batch::Batch,
+    backend: Option<Box<dyn GsBackend>>,
+    gpu_unmirrored: [u64; 8],
     dirty: Dirty,
     vram: PageRam<{ 4 << 20 }>,
     regs: [u64; 128],
@@ -99,6 +225,7 @@ impl emu_common::state::State for Reference {
         let r = self.raster.as_mut().unwrap();
         if s.reading() {
             r.batch.clear();
+            r.gpu_unmirrored = [0; 8];
         } else {
             r.checkpoint();
         }
@@ -125,8 +252,9 @@ impl emu_common::state::State for Reference {
 impl Reference {
     #[cfg(feature = "ps2-metrics")]
     pub fn take_activity(&mut self) -> Activity {
-        self.finish();
-        let mut result = std::mem::take(&mut self.raster.as_mut().unwrap().activity);
+        let r = self.settled();
+        let mut result = std::mem::take(&mut r.activity);
+        result.staged_bytes = r.batch.staged_bytes.take();
         [result.queue_ns, result.drain_ns] = std::mem::take(&mut self.wait_ns);
         result
     }
@@ -142,7 +270,12 @@ impl Reference {
                     let (x, y) = s.split_once(',')?;
                     Some((x.parse().ok()?, y.parse().ok()?))
                 }),
+                #[cfg(any(feature = "ps2-debug", test))]
+                recording: None,
+                packet: Default::default(),
                 batch: Default::default(),
+                backend: None,
+                gpu_unmirrored: [0; 8],
                 dirty: Dirty([u64::MAX; 8]),
                 vram: PageRam::new()?,
                 regs: [0; 128],
@@ -162,10 +295,13 @@ impl Reference {
         gs.reset();
         Some(gs)
     }
+    /// Reset the GS, but not the GIF.
     pub fn reset(&mut self) {
-        self.finish();
-        let r = self.raster.as_mut().unwrap();
+        let r = self.settled();
+        #[cfg(any(feature = "ps2-debug", test))]
+        r.record(op::RESET, 0);
         r.batch.clear();
+        r.gpu_unmirrored = [0; 8];
         r.dirty.0.fill(u64::MAX);
         r.vram.as_mut_slice().fill(0);
         r.regs.fill(0);
@@ -174,50 +310,117 @@ impl Reference {
         r.regs[0x40..=0x41].fill(0x07ff000007ff0000);
         r.regs[0x4c..=0x4d].fill(10 << 16);
         r.regs[0x4e..=0x4f].fill(1 << 32);
-        self.display.fill(0);
         r.count = 0;
         r.vertices.fill(Vertex::default());
+        r.cursor = 0;
+        r.pack = 0;
+        r.held = 0;
+        self.display.fill(0);
         self.csr = 0x551b4000;
         self.imr = 0x7f00;
         self.busdir = 0;
         self.siglbl = 0;
-        r.cursor = 0;
-        r.pack = 0;
-        r.held = 0;
     }
     /// Local memory after pending work, for `ps2-debug` dumps.
     #[cfg(any(feature = "ps2-debug", test))]
     pub fn debug_vram(&mut self) -> &[u8] {
-        self.checkpoint();
+        self.sync();
         self.raster.as_ref().unwrap().vram.as_slice()
     }
     pub fn read(&mut self, s: Surface, x: usize, y: usize) -> u32 {
-        self.checkpoint();
+        self.sync();
         self.raster.as_ref().unwrap().raw_read(s, x, y)
     }
     pub fn write(&mut self, s: Surface, x: usize, y: usize, v: u32) {
-        self.checkpoint();
+        self.sync();
         self.raster.as_mut().unwrap().raw_write(s, x, y, v)
     }
     pub fn enable_compute(&mut self) {
-        self.finish();
-        self.raster.as_mut().unwrap().enable_compute();
+        self.settled().enable_compute();
+    }
+    /// Draw on a device from now on. The worker sends it batches while the
+    /// caller goes on, so finish the GS before you lock the device.
+    pub fn attach_backend(&mut self, backend: Box<dyn GsBackend>) {
+        let r = self.settled();
+        r.enable_compute();
+        // A new device has nothing that the CPU lacks.
+        r.gpu_unmirrored = [0; 8];
+        r.backend = Some(backend);
+    }
+    pub fn has_backend(&mut self) -> bool {
+        self.finished().backend.is_some()
+    }
+    pub fn frontend_boundary(&mut self) -> bool {
+        let r = self.settled();
+        #[cfg(any(feature = "ps2-debug", test))]
+        r.record(op::CHECKPOINT, 0);
+        if r.backend
+            .as_ref()
+            .is_some_and(|b| b.residency() == GsResidency::BeforeFrontend)
+        {
+            r.checkpoint();
+            return r.backend.is_some();
+        }
+        true
+    }
+    pub fn checkpoint_vram(&mut self) -> bool {
+        let r = self.settled();
+        #[cfg(any(feature = "ps2-debug", test))]
+        r.record(op::CHECKPOINT, 0);
+        let had_backend = r.backend.is_some();
+        r.checkpoint();
+        !had_backend || r.backend.is_some()
     }
     pub fn checkpoint(&mut self) {
-        self.finish();
-        self.raster.as_mut().unwrap().checkpoint();
+        #[cfg(any(feature = "ps2-debug", test))]
+        self.settled().record(op::CHECKPOINT, 0);
+        self.sync();
+    }
+    /// Bring the CPU copy up to date without recording a guest boundary.
+    fn sync(&mut self) {
+        self.settled().checkpoint();
     }
     pub fn download(&mut self) -> u64 {
-        self.finish();
-        self.raster.as_mut().unwrap().download()
+        let r = self.settled();
+        #[cfg(any(feature = "ps2-debug", test))]
+        r.record(op::DOWNLOAD, 0);
+        r.download()
     }
-    pub fn upload(&mut self, v: u64) {
-        self.submit(worker::IMAGE, v)
+    /// Take whole quadwords of GIF packets. The caller reports those that
+    /// the EE can observe to [`Self::signal`].
+    #[inline]
+    pub fn packet(&mut self, quads: &[Quad]) {
+        if self.worker.is_some() {
+            self.submit(quads);
+        } else {
+            self.raster.as_mut().unwrap().unpack(quads);
+        }
     }
+    /// The GIF loses the rest of its packet.
+    pub fn drop_packet(&mut self) {
+        self.settled().packet = Default::default();
+    }
+    /// Save or restore how far the current packet has been unpacked. Return
+    /// its tag, and how many registers or quadwords of it are left.
+    pub fn packet_state(
+        &mut self,
+        s: &mut emu_common::state::Stream<'_>,
+    ) -> Result<(Tag, u32), emu_common::state::InvalidState> {
+        let packet = &mut self.settled().packet;
+        emu_common::state::State::state(packet, s)?;
+        Ok((packet.tag, packet.left))
+    }
+    /// Write to a register outside any packet, for tests and replays.
     pub fn reg(&mut self, id: usize, v: u64) {
-        let id = id & 127;
-        // SIGNAL, FINISH and LABEL are observed synchronously by the EE.
-        // Only their ordinary register images belong in the command queue.
+        self.signal(id & 127, v);
+        self.settled().command(id & 127, v);
+    }
+    /// Pass on an IMAGE word outside any packet, for tests and replays.
+    pub fn upload(&mut self, v: u64) {
+        self.settled().image(&[v.to_le_bytes()]);
+    }
+    /// SIGNAL, FINISH and LABEL reach the EE at once, ahead of the drawing.
+    pub fn signal(&mut self, id: usize, v: u64) {
         match id {
             0x60 | 0x62 => {
                 let shift = if id == 0x60 {
@@ -232,10 +435,53 @@ impl Reference {
             0x61 => self.csr |= 2,
             _ => (),
         }
-        self.submit(id as u8, v);
+    }
+}
+
+#[cfg(any(feature = "ps2-debug", test))]
+impl Reference {
+    /// Capture GS input from the current state until [`Self::take_recording`].
+    pub fn start_recording(&mut self) {
+        let mut state = vec![0; (4 << 20) + 65536];
+        let capacity = state.len();
+        let mut stream = emu_common::state::Stream::Write(&mut state);
+        emu_common::state::State::state(self, &mut stream).expect("GS state exceeds capture");
+        let used = capacity - stream.remaining();
+        state.truncate(used);
+        self.settled().recording = Some(Box::new(Recording {
+            state,
+            ops: Vec::new(),
+        }));
+    }
+
+    pub fn take_recording(&mut self) -> Option<Recording> {
+        self.settled().recording.take().map(|r| *r)
+    }
+
+    /// Apply one recorded entry. A scanout only marks a field boundary.
+    pub fn replay(&mut self, op: u16, value: u64) {
+        match op {
+            0..=127 => self.reg(op as usize, value),
+            op::IMAGE => self.upload(value),
+            op::DOWNLOAD => {
+                self.download();
+            }
+            op::RESET => self.reset(),
+            op::CHECKPOINT => self.checkpoint(),
+            op::CSR => self.csr = value,
+            op::DISPLAY..0x120 => self.display[usize::from(op - op::DISPLAY)] = value,
+            _ => (),
+        }
     }
 }
 impl Raster {
+    #[cfg(any(feature = "ps2-debug", test))]
+    #[inline(always)]
+    fn record(&mut self, op: u16, value: u64) {
+        if let Some(r) = &mut self.recording {
+            r.ops.push((op, value));
+        }
+    }
     #[inline(always)]
     fn raw_read(&self, s: Surface, x: usize, y: usize) -> u32 {
         self.read_at(s.address(x, y))
@@ -290,7 +536,16 @@ impl Raster {
         if self.regs[0x53] & 3 != 0 {
             return;
         }
+        if self.pixels_left() == 0 {
+            self.held = 0;
+            self.pack = 0;
+            return;
+        }
         self.prepare_transfer(false);
+        if self.batch.gpu_transfer {
+            self.upload_gpu(&[v.to_le_bytes()]);
+            return;
+        }
         let dst = Surface::transfer(self.regs[0x50] >> 32);
         // A complete IMAGE word in one row can share its coordinate
         // calculation, page lookup and dirty bit across the whole group.
@@ -298,6 +553,30 @@ impl Raster {
             return;
         }
         self.upload_partial(dst, v);
+    }
+
+    /// Pixels of the rectangle that the transfer has not reached.
+    fn pixels_left(&self) -> usize {
+        let size = self.regs[0x52];
+        let total = (size as usize & 4095) * ((size >> 32) as usize & 4095);
+        total.saturating_sub(self.cursor)
+    }
+
+    /// As `upload` for each word. Nothing can come between them, so the first
+    /// one decides which side handles them all.
+    fn upload_words(&mut self, mut words: &[[u8; 8]]) {
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.activity.upload_words += words.len() as u64;
+        }
+        while let Some((&first, rest)) = words.split_first() {
+            self.upload(u64::from_le_bytes(first));
+            words = if self.batch.gpu_transfer {
+                self.upload_gpu(rest)
+            } else {
+                rest
+            };
+        }
     }
 
     #[inline]
@@ -384,7 +663,11 @@ impl Raster {
         if self.regs[0x53] & 3 != 1 {
             return 0;
         }
-        self.checkpoint();
+        if !self.batch.transfer_checked {
+            let src = self.transfer_footprint(false);
+            self.sync_for_cpu(src, footprint::Pages::EMPTY);
+            self.batch.transfer_checked = true;
+        }
         let src = Surface::transfer(self.regs[0x50]);
         while self.held < 64 {
             let Some((x, y)) = self.coord(false) else {
@@ -410,10 +693,11 @@ impl Raster {
         let id = id & 127;
         // ps2-debug: texture and transfer setup. Without the feature the
         // condition is a constant false.
-        if cfg!(feature = "ps2-debug")
-            && matches!(id, 6 | 7 | 0x53)
-            && std::env::var_os("OBELISK_GS_TRACE").is_some()
-        {
+        #[cfg(feature = "ps2-debug")]
+        if matches!(id, 6 | 7 | 0x53) && {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *TRACE.get_or_init(|| std::env::var_os("OBELISK_GS_TRACE").is_some())
+        } {
             if id == 6 || id == 7 {
                 eprintln!(
                     "GS TEX0 ctx{} tbp={:#x} tbw={} psm={:#x} tw={} th={} tcc={} tfx={} cbp={:#x} cpsm={:#x} csm={} csa={} cld={}",
@@ -452,6 +736,7 @@ impl Raster {
         self.regs[id] = v;
         if (0x50..=0x53).contains(&id) {
             self.batch.transfer_checked = false;
+            self.batch.gpu_transfer = false;
         }
         match id {
             0 => self.count = 0,
@@ -510,14 +795,23 @@ impl Reference {
         (w.clamp(1, 1280) as usize, h.clamp(1, 1024) as usize)
     }
     pub fn scanout(&mut self, out: &mut [u32], bob: bool) {
+        #[cfg(any(feature = "ps2-debug", test))]
+        {
+            let (display, csr) = (self.display, self.csr);
+            let r = self.settled();
+            for (i, v) in (0..).zip(display) {
+                r.record(op::DISPLAY + i, v);
+            }
+            r.record(op::CSR, csr);
+            r.record(op::SCANOUT, u64::from(bob));
+        }
         #[cfg(feature = "ps2-metrics")]
         {
-            self.finish();
-            let gs = self.raster.as_mut().unwrap();
+            let gs = self.settled();
             gs.activity.scanout_replay += gs.batch.pending();
             gs.activity.submitted_samples += gs.batch.samples;
         }
-        self.checkpoint();
+        self.sync();
         let r = self.raster.as_ref().unwrap();
         let (w, h) = self.size();
         let pm = self.display[0];
@@ -592,6 +886,21 @@ impl Reference {
         }
     }
 }
+/// Constants of ps2_gs_scanout.comp: the caller's four words, then DISPFB1,
+/// DISPFB2 and BGCOLOR as they were when the field was staged.
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference")
+))]
+pub(crate) fn scanout_constants(display: [u32; 4], crtc: [u64; 3]) -> [u32; 12] {
+    let mut words = [0; 12];
+    words[..4].copy_from_slice(&display);
+    for (pair, v) in words[4..].as_chunks_mut::<2>().0.iter_mut().zip(crtc) {
+        *pair = [v as u32, (v >> 32) as u32];
+    }
+    words
+}
 fn expand(c: u32, s: Surface) -> u32 {
     if s.bits() != 16 {
         return c;
@@ -605,48 +914,52 @@ fn channels(f: impl Fn(u32) -> u32) -> u32 {
     (0..4).fold(0, |c, l| c | ((f(l) & 255) << (l * 8)))
 }
 
-#[cfg(any(feature = "vulkan", target_os = "ios", test))]
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference"),
+    test
+))]
 impl Reference {
-    /// Stage a fresh device's complete input before replaying the same
-    /// pending commands on the CPU. Used by the headless comparison probe.
+    /// The buffer of a new device before its first pass, and the constants of
+    /// each pass. Used by the headless comparison probe, which replays the
+    /// same pending commands on the CPU.
     #[cfg(any(feature = "ps2-debug", test))]
-    pub fn debug_submission(&mut self) -> (Vec<u8>, [u32; 2]) {
+    pub fn debug_submission(&mut self) -> (Vec<u8>, Vec<[u32; 4]>) {
         let mut buffer = vec![0; GS_BUFFER_SIZE];
         let mut submission = Submission::default();
         submission.stage(self, true, |offset, bytes| {
             buffer[offset..offset + bytes.len()].copy_from_slice(bytes);
         });
-        (buffer, submission.grid)
+        submission.copy_pages(&mut buffer);
+        (buffer, submission.work().1.to_vec())
     }
 
-    /// Upload complete 8 KiB pages, merging adjacent writes. A new context
-    /// gets a complete copy. CRTC parameters occupy a six-word suffix.
-    fn stage(&mut self, full: bool, mut copy: impl FnMut(usize, &[u8])) {
-        self.finish();
-        let r = self.raster.as_mut().unwrap();
-        if full {
-            r.dirty.0.fill(u64::MAX)
-        }
-        let mut start = None;
-        for page in 0..=512 {
-            if page < 512 && r.dirty.0[page / 64] & (1 << (page % 64)) != 0 {
-                start.get_or_insert(page * 8192);
-            } else if let Some(offset) = start.take() {
-                #[cfg(feature = "ps2-metrics")]
-                {
-                    r.activity.staged_bytes += (page * 8192 - offset) as u64;
-                }
-                copy(offset, &r.vram.as_slice()[offset..page * 8192]);
-            }
-        }
-        r.dirty.0.fill(0);
-        let mut suffix = [0; 24];
-        for (v, dst) in [self.display[7], self.display[9], self.display[14]]
-            .iter()
-            .zip(suffix.as_chunks_mut::<8>().0.iter_mut())
-        {
-            dst.copy_from_slice(&v.to_le_bytes())
-        }
-        copy(4 << 20, &suffix);
+    #[cfg_attr(
+        not(any(
+            feature = "vulkan",
+            target_os = "ios",
+            all(target_os = "macos", feature = "reference")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn vram_and_state_mut(
+        &mut self,
+    ) -> (
+        &mut [u8],
+        &mut [u64; 8],
+        &mut [u64; 8],
+        &mut Batch,
+        [u64; 3],
+    ) {
+        let crtc = [self.display[7], self.display[9], self.display[14]];
+        let r = self.finished();
+        (
+            r.vram.as_mut_slice(),
+            &mut r.dirty.0,
+            &mut r.gpu_unmirrored,
+            &mut r.batch,
+            crtc,
+        )
     }
 }

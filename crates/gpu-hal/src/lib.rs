@@ -1,7 +1,7 @@
 pub mod gs;
 pub mod raster;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", all(target_os = "macos", feature = "reference")))]
 pub mod metal;
 
 #[cfg(feature = "vulkan")]

@@ -12,6 +12,7 @@ use obelisk_media::{ElfImage, Region};
 
 #[cfg(feature = "reference")]
 pub mod bringup;
+mod bus;
 mod cdvd;
 mod dmac;
 mod ee_bus;
@@ -19,6 +20,7 @@ pub(crate) mod firmware;
 mod gif;
 mod hle_elf;
 mod iop_bus;
+mod iop_lead;
 mod ipu;
 #[cfg(feature = "ps2-debug")]
 mod profile;
@@ -56,7 +58,67 @@ mod vif;
 /// stay compiled in every build and cost nothing outside debug builds.
 #[inline]
 pub(crate) fn debug_env(name: &str) -> bool {
-    cfg!(feature = "ps2-debug") && std::env::var_os(name).is_some()
+    #[cfg(not(feature = "ps2-debug"))]
+    {
+        let _ = name;
+        false
+    }
+    #[cfg(feature = "ps2-debug")]
+    {
+        const NAMES: [&str; 19] = [
+            "OBELISK_PS2_TRACE",
+            "OBELISK_PS2_PAD",
+            "OBELISK_PS2_CARD",
+            "OBELISK_PS2_DMATAG",
+            "OBELISK_PS2_RPC",
+            "OBELISK_PS2_ADMA",
+            "OBELISK_PS2_SERIAL",
+            "OBELISK_PS2_LOCKSTEP",
+            "OBELISK_PS2_PROFILE",
+            "OBELISK_PS2_IOP_IRQ",
+            "OBELISK_PS2_EXCEPTION",
+            "OBELISK_PS2_SYSCALL",
+            "OBELISK_PS2_VU",
+            "OBELISK_PS2_MPG",
+            "OBELISK_PS2_CSR",
+            "OBELISK_PS2_IPU",
+            "OBELISK_PS2_XGKICK",
+            "OBELISK_PS2_GPU_CASE",
+            "OBELISK_PS2_DRAWS",
+        ];
+        static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let bits = *FLAGS.get_or_init(|| {
+            let mut mask = 0u32;
+            for (i, key) in NAMES.iter().enumerate() {
+                if std::env::var_os(key).is_some() {
+                    mask |= 1 << i;
+                }
+            }
+            mask
+        });
+        match name {
+            "OBELISK_PS2_TRACE" => bits & (1 << 0) != 0,
+            "OBELISK_PS2_PAD" => bits & (1 << 1) != 0,
+            "OBELISK_PS2_CARD" => bits & (1 << 2) != 0,
+            "OBELISK_PS2_DMATAG" => bits & (1 << 3) != 0,
+            "OBELISK_PS2_RPC" => bits & (1 << 4) != 0,
+            "OBELISK_PS2_ADMA" => bits & (1 << 5) != 0,
+            "OBELISK_PS2_SERIAL" => bits & (1 << 6) != 0,
+            "OBELISK_PS2_LOCKSTEP" => bits & (1 << 7) != 0,
+            "OBELISK_PS2_PROFILE" => bits & (1 << 8) != 0,
+            "OBELISK_PS2_IOP_IRQ" => bits & (1 << 9) != 0,
+            "OBELISK_PS2_EXCEPTION" => bits & (1 << 10) != 0,
+            "OBELISK_PS2_SYSCALL" => bits & (1 << 11) != 0,
+            "OBELISK_PS2_VU" => bits & (1 << 12) != 0,
+            "OBELISK_PS2_MPG" => bits & (1 << 13) != 0,
+            "OBELISK_PS2_CSR" => bits & (1 << 14) != 0,
+            "OBELISK_PS2_IPU" => bits & (1 << 15) != 0,
+            "OBELISK_PS2_XGKICK" => bits & (1 << 16) != 0,
+            "OBELISK_PS2_GPU_CASE" => bits & (1 << 17) != 0,
+            "OBELISK_PS2_DRAWS" => bits & (1 << 18) != 0,
+            _ => std::env::var_os(name).is_some(),
+        }
+    }
 }
 
 pub const RAM_SIZE: usize = 32 << 20;
@@ -107,7 +169,6 @@ impl Medium {
 
 pub(crate) struct Machine {
     cpu: Cpu,
-    iop_cpu: cpu_r3000a::Cpu,
     interrupted: Option<Cpu>,
     board: Board,
     image: Option<ElfImage>,
@@ -124,13 +185,6 @@ pub(crate) struct Machine {
     profile: Option<Box<profile::Profile>>,
 }
 
-// Host-only source guard. stream_bytes spans the verified source, including partial grants.
-#[derive(Clone, Copy)]
-enum DmaStream {
-    Path3(u32),
-    Vif1(u32),
-}
-
 struct Board {
     ram: PageRam<RAM_SIZE>,
     scratch: PageRam<SCRATCH_SIZE>,
@@ -138,30 +192,48 @@ struct Board {
     gs: Reference,
     vu0: Box<Vu0>,
     vu1: Box<Vu1>,
-    decode: Box<cpu_r5900::DecodeCache>,
-    vu0_cache: Box<cpu_r5900::vu::AccessCache>,
+    vu0_cache: Box<cpu_r5900::vu::Vu0Cache>,
     // One entry per 8-byte pair. A shorter bank aliases hot routines
     // spaced 4 KiB apart and repeatedly loses the verified VIF window.
-    vu1_cache: Box<cpu_r5900::vu::PairCache<2048>>,
+    vu1_cache: Box<cpu_r5900::vu::Vu1Cache>,
+    lead: bus::Lead,
     kick: Option<u16>,
+    lockstep: bool,
     // Local to host execution. Invalidate EE wait hints after RAM or SPR DMA.
     #[cfg(feature = "ps2-metrics")]
     metrics: FieldMetrics,
     dma_writes: u64,
-    stream: Option<DmaStream>,
-    stream_bytes: u32,
-    iop_window: u32,
-    group_local: bool,
-    // Verified VU1 cycles while every DMA channel is blocked.
-    local_vu: u32,
-    // Nonzero holds the original bus slice until the EE wait validates.
-    wait_bus: u32,
-    issued_vu: u32,
+    // EE cycles left in this field, where a snapshot can be taken.
+    horizon: u32,
+    // The current grant, all host-only. A busy bus needs exact two-cycle
+    // grants, which the devices run after the EE or, during a wait, first.
+    busy: bool,
+    phase: u32,
+    /// The longest window for the EE, which grows while the EE uses it up.
+    stretch: u32,
+    issued: u32,
+    // An EE load has to wait for the devices, as in a loop that polls them.
+    polled: std::cell::Cell<bool>,
+    // EE cycles before a device can change what an instruction observes,
+    // and the memory it must not touch from then on.
+    exact: u32,
+    guards: bus::Guards,
+    // Interrupt lines to watch, and the cycles on which they were requested.
+    lines: u32,
+    raised: [Option<u32>; 2],
+    // EE cycles in which VIF0 leaves VU0 alone, and cycles that VU0 has
+    // already spent in the current grant.
+    vu0_window: u32,
+    vu0_done: u32,
+    // Interrupt lines that may rise during a burst without ending it.
+    unseen: u32,
     dmac: dmac::Dmac,
     vif: [vif::Vif; 2],
     gif: gif::Gif,
     ipu: ipu::Ipu,
     iop: Box<Iop>,
+    iop_cpu: cpu_r3000a::Cpu,
+    ahead: iop_lead::IopLead,
     regs: Registers,
 }
 #[derive(Default)]
@@ -179,9 +251,9 @@ struct Registers {
     sema: [Option<u32>; 32],
     waiting: u32,
     handlers: [[u32; 16]; 2],
-    /// EE cycles a newly raised INTC or DMAC request has spent on its way
-    /// to the core; zero when none is in flight.
-    irq_wait: u32,
+    /// EE cycles that a new INTC and a new DMAC request have spent on their
+    /// way to the core; zero when none is in flight.
+    irq_wait: [u16; 2],
     // Derived from CSR and IMR at scheduler boundaries and on restore.
     gs_asserted: bool,
 }
@@ -203,8 +275,9 @@ emu_common::state_fields!(
 );
 impl State for Machine {
     fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
+        self.board.sync_iop();
         self.cpu.state(s)?;
-        self.iop_cpu.state(s)?;
+        self.board.iop_cpu.state(s)?;
         s.option(&mut self.interrupted, Cpu::power_on)?;
         self.fraction.state(s)?;
         self.credit.state(s)?;
@@ -212,6 +285,7 @@ impl State for Machine {
         self.halt.state(s)?;
         self.ticks.state(s)?;
         let b = &mut self.board;
+        b.sync_vu1();
         b.regs.state(s)?;
         b.ram.state(s)?;
         b.scratch.state(s)?;
@@ -225,7 +299,7 @@ impl State for Machine {
         b.kick.state(s)?;
         b.dmac.state(s)?;
         b.vif.state(s)?;
-        b.gif.state(s)?;
+        b.gif.state(&mut b.gs, s)?;
         b.ipu.state(s)?;
         // Keep these extensions at the end for older debug snapshots.
         b.regs.irq_wait.state(s)?;
@@ -236,7 +310,10 @@ impl State for Machine {
             .any(|t| t[0] > 65535 || t[2] > 65535 || t[4] >= 512)
             || b.regs.blank_ticks > EE_HZ as u32 / 50
             || b.regs.waiting > 32
-            || b.regs.irq_wait > scheduler::IRQ_LATENCY
+            || b.regs
+                .irq_wait
+                .iter()
+                .any(|&n| u32::from(n) > scheduler::IRQ_LATENCY)
             || self.fraction >= 60000
             || self.credit >= 8
             || self.beam >= EE_HZ * 1001
@@ -307,31 +384,39 @@ impl Machine {
             gs: Reference::new()?,
             vu0: Box::default(),
             vu1: Box::default(),
-            decode: Box::default(),
             vu0_cache: Box::default(),
             vu1_cache: Box::default(),
+            lead: Default::default(),
             kick: None,
+            lockstep: debug_env("OBELISK_PS2_LOCKSTEP"),
             #[cfg(feature = "ps2-metrics")]
             metrics: Default::default(),
             dma_writes: 0,
-            stream: None,
-            stream_bytes: 64,
-            iop_window: 8,
-            group_local: false,
-            local_vu: 0,
-            wait_bus: 0,
-            issued_vu: 0,
+            horizon: 0,
+            busy: false,
+            phase: 0,
+            issued: 0,
+            polled: false.into(),
+            exact: u32::MAX,
+            stretch: bus::BURST_LIMIT,
+            guards: Default::default(),
+            lines: 0,
+            raised: [None; 2],
+            vu0_window: u32::MAX,
+            vu0_done: 0,
+            unseen: 0,
             dmac: Default::default(),
             gif: Default::default(),
             vif: Default::default(),
             ipu: Default::default(),
             iop,
+            iop_cpu: cpu_r3000a::Cpu::power_on_iop(),
+            ahead: Default::default(),
             regs: Default::default(),
         };
         Some(Box::new(Self {
             cpu: Cpu::power_on(),
             interrupted: None,
-            iop_cpu: cpu_r3000a::Cpu::power_on_iop(),
             board,
             image: None,
             identity,
@@ -376,15 +461,17 @@ impl Machine {
         b.gs.reset();
         *b.vu0 = Vu0::default();
         *b.vu1 = Vu1::default();
+        b.lead = Default::default();
         b.kick = None;
         b.dmac = Default::default();
-        b.gif = Default::default();
+        b.gif.reset(&mut b.gs);
         b.vif = Default::default();
         b.ipu = Default::default();
         b.regs = Default::default();
         self.cpu = Cpu::power_on();
         self.interrupted = None;
-        self.iop_cpu = cpu_r3000a::Cpu::power_on_iop();
+        b.iop_cpu = cpu_r3000a::Cpu::power_on_iop();
+        b.ahead = Default::default();
         self.fraction = 0;
         self.credit = 0;
         self.beam = 0;

@@ -1,6 +1,6 @@
 //! EE DMA. Each service grant consumes at most one quadword or tag.
 //! An empty destination FIFO leaves the transfer live for the next turn.
-use super::Board;
+use super::{Board, scheduler::IRQ_LATENCY, vif::Scan};
 use emu_common::{
     state::{self, State, Stream},
     state_fields,
@@ -15,6 +15,15 @@ struct Channel {
     lane: u8,
 }
 const TAG_WORD: u8 = 4;
+/// What a channel does over the next bus grants.
+pub(super) struct Reach {
+    /// Those that stay inside the guarded memory.
+    pub grants: u32,
+    /// The last of them ends the transfer, or suspends it for good.
+    pub end: bool,
+    /// Those before one with a command that interrupts, if any does.
+    pub quiet: u32,
+}
 state_fields!(Channel, regs, end, burst, lane; |c| c.lane <= TAG_WORD);
 pub(super) struct Dmac {
     ch: [Channel; 10],
@@ -49,6 +58,48 @@ impl State for Dmac {
     }
 }
 
+/// Looks for the first grant that lets a VIF interrupt.
+struct Watch {
+    scan: Option<Scan>,
+    /// The grants before that one.
+    quiet: u32,
+}
+impl Watch {
+    /// The grants from `at` on deliver this data, some words of which the
+    /// VIF has already seen.
+    fn see(&mut self, at: u32, data: &[u8], seen: usize) {
+        let scan = self.scan.as_mut();
+        if let Some(word) = scan.and_then(|s| s.find(&data[4 * seen..])) {
+            self.stop(at + (seen + word) as u32 / 4);
+        }
+    }
+    fn stop(&mut self, at: u32) {
+        if self.scan.take().is_some() {
+            self.quiet = at;
+        }
+    }
+}
+
+/// Up to `count` quadwords from `addr` on, short of where the memory wraps.
+#[inline]
+fn dma_span<'a>(ram: &'a [u8], scratch: &'a [u8], addr: u32, count: u32) -> &'a [u8] {
+    let data = if addr >> 31 != 0 {
+        &scratch[addr as usize & 0x3ff0..]
+    } else {
+        &ram[addr as usize & 0x1fffff0..]
+    };
+    &data[..data.len().min(16 * count as usize)]
+}
+
+/// Where a DMA address is on the EE bus.
+fn physical(addr: u32) -> u32 {
+    if addr >> 31 != 0 {
+        0x70000000 | addr & 0x3ff0
+    } else {
+        addr & 0x1fffff0
+    }
+}
+
 // Preserve channel priority, even when several transfers finish together.
 fn channels(mut bits: u16) -> impl Iterator<Item = usize> {
     core::iter::from_fn(move || {
@@ -74,16 +125,6 @@ impl Dmac {
     pub fn spr_burst(&self) -> bool {
         self.global[0] & 3 == 1 && self.enable & 65536 == 0 && self.armed & 0x300 != 0
     }
-    // A single SPR master owns the bus. A tag, an empty QWC or a
-    // competing SPR master still needs its own arbitration point.
-    pub fn spr_words(&self) -> u32 {
-        let n = match self.armed & 0x300 {
-            0x100 => 8,
-            0x200 => 9,
-            _ => return 0,
-        };
-        self.ch[n].regs[2].min(256)
-    }
     pub fn poll(&self, at: u32) -> Option<u32> {
         match at {
             0xe000 => Some(self.global[0]),
@@ -95,100 +136,123 @@ impl Dmac {
             _ => None,
         }
     }
+    /// A register the devices cannot change before the EE is synchronized.
+    pub fn settled(&self, at: u32) -> bool {
+        at != 0xe010
+            && BASES
+                .iter()
+                .position(|&base| at.wrapping_sub(base) < 0x90)
+                .is_none_or(|n| !self.armed(n))
+    }
+    pub fn armed(&self, n: usize) -> bool {
+        self.armed & 1 << n != 0
+    }
+    /// The armed channels of an enabled controller.
+    pub fn served(&self) -> u16 {
+        let on = self.global[0] & 1 != 0 && self.enable & 65536 == 0;
+        if on { self.armed } else { 0 }
+    }
+    /// As served, in priority order.
+    pub fn channels(&self) -> impl Iterator<Item = usize> + use<> {
+        channels(self.served())
+    }
     pub fn active(&self, sif: &super::sif::Sif, ipu: &super::ipu::Ipu) -> bool {
-        self.global[0] & 1 != 0
-            && self.enable & 65536 == 0
-            && channels(self.armed).any(|n| {
-                let c = &self.ch[n];
-                // Blocked payloads cannot advance inside a plain EE burst.
-                // A tag fetch, completion or the opposite IPU channel can
-                // still require a bus grant at the next half-rate tick.
-                let payload = c.regs[2] != 0;
-                match n {
-                    // Once the empty event has latched, a stalled MFIFO
-                    // drain cannot advance until SPR_FROM moves MADR or
-                    // the EE changes a register. An active producer still
-                    // requests its own bus grant below.
-                    1 | 2
-                        if self.global[1] & (1 << 14) != 0
-                            && self.global[0] >> 2 & 3 == n as u32 + 1
-                            && c.regs[0] & 12 == 4
-                            && c.lane != TAG_WORD =>
-                    {
-                        let producer = self.ch[8].regs[1];
-                        if payload {
-                            c.reference_tag() || c.regs[1] != producer
-                        } else {
-                            c.end || c.regs[3] != producer
-                        }
-                    }
-                    3 if payload => !ipu.output_empty(),
-                    4 if payload => !ipu.input_full(),
-                    5 => !c.sif_wait(sif),
-                    _ => true,
-                }
-            })
+        self.channels().any(|n| self.can_use_bus(n, sif, ipu))
     }
-    // The SIF destination can remain armed while it waits for the IOP.
-    // A zero-length completion still needs the next bus grant.
-    pub fn only_vif1(&self, sif: &super::sif::Sif, gif: &super::gif::Gif) -> bool {
-        // PATH3 DMA also sleeps while a full FIFO cannot drain. A
-        // VIF command, XGKICK or EE register write ends this interval.
-        let armed = if gif.full() && !gif.can_drain() {
-            self.armed & !4
-        } else {
-            self.armed
-        };
-        armed == 2 || armed == 0x22 && self.ch[5].sif_wait(sif)
-    }
-    // Forward VIF1 transfers with a linear source in main RAM. Stop
-    // before a tag, a final quadword, an empty MFIFO or a ring wrap.
-    pub fn vif_source(&self, max_words: u32) -> Option<(u32, u32)> {
-        let ch = &self.ch[1];
-        let [ctrl, addr, count, ..] = ch.regs;
-        if ctrl & 9 != 1 || ch.lane != 0 || addr > 0x1ffffc0 || count <= 2 {
-            return None;
-        }
-        let mut n = (count - 1).min(max_words).min((0x2000000 - addr) / 16);
-        if self.global[0] >> 2 & 3 == 2 && ctrl & 12 == 4 {
-            let producer = self.ch[8].regs[1];
-            if ch.reference_tag() {
-                if ch.regs[3] == producer {
-                    return None;
-                }
-            } else {
-                let mask = self.global[4] & 0x7fff_fff0;
-                let base = self.global[5] & 0x7fff_fff0;
-                let mut a = addr;
-                for i in 0..n {
-                    let next = base | ((a + 16) & mask);
-                    if a == producer || next != a + 16 {
-                        n = i;
-                        break;
-                    }
-                    a = next;
+    /// Blocked payloads sleep until the EE, the IOP or another channel
+    /// intervenes. A tag fetch or completion still takes a bus grant.
+    pub fn can_use_bus(&self, n: usize, sif: &super::sif::Sif, ipu: &super::ipu::Ipu) -> bool {
+        let c = &self.ch[n];
+        let payload = c.regs[2] != 0;
+        match n {
+            // Once the empty event has latched, a stalled MFIFO drain
+            // cannot advance until SPR_FROM moves MADR or the EE changes a
+            // register. An active producer still requests its own grant.
+            1 | 2
+                if self.global[1] & (1 << 14) != 0
+                    && self.global[0] >> 2 & 3 == n as u32 + 1
+                    && c.regs[0] & 12 == 4
+                    && c.lane != TAG_WORD =>
+            {
+                let producer = self.ch[8].regs[1];
+                if payload {
+                    c.reference_tag() || c.regs[1] != producer
+                } else {
+                    c.end || c.regs[3] != producer
                 }
             }
+            3 if payload => !ipu.output_empty(),
+            4 if payload => !ipu.input_full(),
+            5 => !c.sif_wait(sif),
+            _ => true,
         }
-        Some((addr & !15, n))
     }
-    // The FIFO drains and refills at the same rate during linear PATH3
-    // transfers. Stay before QWC completion, tags and any address wrap.
-    pub fn path3_source(&self, sif: &super::sif::Sif, vif_blocked: bool) -> Option<(u32, u32)> {
-        if self.global[0] & 1 == 0
-            || self.enable & 65536 != 0
-            || self.global[0] >> 2 & 3 == 3
-            || self.armed & !0x22 != 4
-            || self.armed & 2 != 0 && !vif_blocked
-            || self.armed & 0x20 != 0 && !self.ch[5].sif_wait(sif)
-        {
-            return None;
+    /// Payload ahead of the quadword that completes a plain GIF transfer.
+    pub fn path3_words(&self) -> u32 {
+        let [ctrl, _, count, ..] = self.ch[2].regs;
+        if self.armed(2) && ctrl & 8 == 0 && !self.ring(2) {
+            count.saturating_sub(1)
+        } else {
+            0
         }
-        let [ctrl, addr, count, ..] = self.ch[2].regs;
-        if ctrl & 8 != 0 || addr > 0x1ffffc0 || count <= 4 {
-            return None;
+    }
+    /// As path3_words, for a VIF1 transfer at a quadword boundary.
+    pub fn vif1_words(&self) -> u32 {
+        let c = &self.ch[1];
+        if !self.armed(1) || c.regs[0] & 9 != 1 || c.lane != 0 {
+            return 0;
         }
-        Some((addr & !15, (count - 1).min((0x2000000 - addr) / 16)))
+        let words = c.regs[2].saturating_sub(1);
+        if !self.drains(1) {
+            words
+        } else if !c.reference_tag() {
+            words.min(self.ring_words(c.regs[1]))
+        } else if c.regs[3] == self.ch[8].regs[1] && self.global[1] & 1 << 14 == 0 {
+            0 // This payload still has to report the empty ring.
+        } else {
+            words
+        }
+    }
+    /// The IOP observes these transfers on its next tick.
+    pub fn reaches_iop(&self, sif: &super::sif::Sif) -> bool {
+        self.armed & 0xc0 != 0 || self.armed & 32 != 0 && !self.ch[5].sif_wait(sif)
+    }
+    /// The end of this transfer, or an empty MFIFO, interrupts the EE.
+    pub fn signals(&self, n: usize) -> bool {
+        let empty = if self.ring(n) { 1 << 14 } else { 0 };
+        self.global[1] >> 16 & (1 << n | empty) != 0
+    }
+    // SPR_FROM feeds VIF1 or GIF through a ring buffer in RAM.
+    fn ring(&self, n: usize) -> bool {
+        match self.global[0] >> 2 & 3 {
+            2 => n == 1 || n == 8,
+            3 => n == 2 || n == 8,
+            _ => false,
+        }
+    }
+    // A source chain that takes its tags and inline payloads from the ring.
+    pub fn drains(&self, n: usize) -> bool {
+        n != 8 && self.ring(n) && self.ch[n].regs[0] & 12 == 4
+    }
+    // Quadwords from this one up to the producer or the end of the ring.
+    fn ring_words(&self, addr: u32) -> u32 {
+        let producer = self.ch[8].regs[1];
+        let mask = self.global[4] & 0x7fff_fff0;
+        if addr == producer {
+            0
+        } else if self.wrap(addr) != addr {
+            1
+        } else {
+            let end = (mask - (addr & mask)) / 16 + 1;
+            if producer > addr {
+                end.min((producer - addr) / 16)
+            } else {
+                end
+            }
+        }
+    }
+    fn wrap(&self, addr: u32) -> u32 {
+        self.global[5] & 0x7fff_fff0 | addr & self.global[4] & 0x7fff_fff0
     }
     pub fn irq(&self) -> bool {
         let status = self.global[1];
@@ -314,25 +378,34 @@ impl Board {
         let running = if n == 0 {
             self.vu0.running
         } else {
-            self.vu1.running
+            self.vu1_running()
         };
         self.vif[n].waiting(running, &self.gif) || self.vif[n].direct() && !self.gif.ready(2)
     }
+    /// A launch command that holds up its VIF starts the microprogram on
+    /// the first bus grant that finds the unit and the GIF paths idle.
+    pub(super) fn service_vif(&mut self) -> bool {
+        let mut moved = false;
+        for n in 0..2 {
+            if self.vif[n].launching() && !self.vif_blocked(n) {
+                let asserted = self.vif[n].irq;
+                if n == 0 {
+                    self.vif[0].launch(&mut self.vu0);
+                } else {
+                    self.vif[1].launch(&mut self.vu1);
+                }
+                self.raise_vif(n, asserted);
+                moved = true;
+            }
+        }
+        moved
+    }
     fn dma_read(&self, addr: u32) -> u128 {
-        let data = if addr >> 31 != 0 {
-            &self.scratch.as_slice()[addr as usize & 0x3ff0..]
-        } else {
-            &self.ram.as_slice()[addr as usize & 0x1fffff0..]
-        };
-        u128::from_le_bytes(data[..16].try_into().unwrap())
+        let data = dma_span(self.ram.as_slice(), self.scratch.as_slice(), addr, 1);
+        u128::from_le_bytes(data.try_into().unwrap())
     }
     fn dma_write(&mut self, addr: u32, v: u128) {
-        let physical = if addr >> 31 != 0 {
-            0x70000000 | addr & 0x3ff0
-        } else {
-            addr & 0x1fffff0
-        };
-        self.dma_writes |= cpu_r5900::WaitLoop::page_bit(physical);
+        self.dma_writes |= cpu_r5900::WaitLoop::page_bit(physical(addr));
         let data = if addr >> 31 != 0 {
             &mut self.scratch.as_mut_slice()[addr as usize & 0x3ff0..]
         } else {
@@ -340,59 +413,188 @@ impl Board {
         };
         data[..16].copy_from_slice(&v.to_le_bytes())
     }
-    // No other channel can advance before this PATH3 grant expires.
-    // Even a one-word FIFO must drain before each corresponding refill.
-    pub fn stream_path3(&mut self, grants: u32) {
-        debug_assert_eq!(self.gif.path3_words(grants), grants);
-        let addr = self.dmac.ch[2].regs[1];
-        for i in 0..grants {
-            self.gif.drain_one(&mut self.gs);
-            let word = self.dma_read(addr + 16 * i);
-            let queued = self.gif.enqueue(word);
-            debug_assert!(queued);
+    // Guard up to `count` quadwords. Return how many are now protected.
+    fn guard(&mut self, addr: u32, count: u32, write: bool) -> u32 {
+        let start = physical(addr);
+        let end = if addr >> 31 != 0 {
+            0x70004000
+        } else {
+            0x2000000
+        };
+        let count = count.min((end - start) / 16);
+        if count != 0 && self.guards.add(start, count * 16, write) {
+            count
+        } else {
+            0
         }
-        self.dmac.ch[2].regs[1] += grants * 16;
+    }
+
+    /// Follow a channel for up to `limit` bus grants without moving it, and
+    /// guard the memory they touch. Later grants stay unknown. `scan` looks
+    /// at the data, which only the channels before this one may replace.
+    pub fn reach(&mut self, n: usize, limit: u32, scan: Option<Scan>) -> Reach {
+        let quiet = u32::MAX;
+        let mut watch = Watch { scan, quiet };
+        let (grants, end) = self.walk(n, limit, &mut watch);
+        let quiet = watch.quiet;
+        Reach { grants, end, quiet }
+    }
+
+    fn walk(&mut self, n: usize, limit: u32, watch: &mut Watch) -> (u32, bool) {
+        let mut ch = self.dmac.ch[n];
+        let mode = ch.regs[0] >> 2 & 3;
+        let ring = self.dmac.ring(n);
+        let drain = ring && n != 8 && mode == 1;
+        let producer = self.dmac.ch[8].regs[1];
+        let latched = self.dmac.global[1] >> 14 & 1;
+        let from = matches!(n, 3 | 5 | 8);
+        let transfer = matches!(n, 9) && ch.regs[0] & 64 != 0;
+        let mut grants = 0;
+        if mode > 1 || n == 7 {
+            return (0, false);
+        }
+        // SPR_FROM can refill the ring. Otherwise the drain sleeps from
+        // the grant that latches the empty event.
+        let refills = self.dmac.armed(8);
+        let empty = |grants| (grants + if refills { 0 } else { 1 - latched }, !refills);
+        // Nothing matters any more once the interrupt has reached the EE.
+        while grants < limit.min(watch.quiet.saturating_add(1 + IRQ_LATENCY / 2)) {
+            if n <= 1 && ch.lane == TAG_WORD {
+                watch.see(grants, &ch.burst.to_le_bytes(), 0);
+                ch.lane = 0;
+                grants += 1;
+            } else if ch.regs[2] == 0 && mode == 1 && !ch.end {
+                if drain && ch.regs[3] == producer {
+                    return empty(grants);
+                }
+                // A destination tag arrives with the data, and another
+                // channel may still write a source tag.
+                if from
+                    || self.guards.replaces(physical(ch.regs[3]), 16)
+                    || self.guard(ch.regs[3], 1, false) == 0
+                    || transfer && self.guard(ch.regs[8] | 1 << 31, 1, true) == 0
+                {
+                    break;
+                }
+                let tag = self.dma_read(ch.regs[3]);
+                ch.tag(tag, false);
+                if watch.scan.is_some() && ch.regs[0] & 64 != 0 {
+                    watch.see(grants, &tag.to_le_bytes(), 2);
+                }
+                if transfer {
+                    ch.regs[8] = ch.regs[8].wrapping_add(16) & 16383;
+                }
+                if drain {
+                    ch.regs[3] = self.dmac.wrap(ch.regs[3]);
+                    if ch.regs[2] != 0 && !ch.reference_tag() {
+                        ch.regs[1] = self.dmac.wrap(ch.regs[1]);
+                    }
+                }
+                grants += 1;
+            } else if ch.regs[2] == 0 {
+                grants += 1;
+            } else {
+                let a = ch.regs[1];
+                let mut count = ch.regs[2].min(limit - grants);
+                let inline = drain && !ch.reference_tag();
+                if inline && a == producer {
+                    return empty(grants);
+                }
+                if drain && !inline && ch.regs[3] == producer && self.dmac.global[1] >> 30 & 1 != 0
+                {
+                    break; // Each external quadword reports the empty ring.
+                }
+                if inline || n == 8 && ring {
+                    let mask = self.dmac.global[4] & 0x7fff_fff0;
+                    count = if self.dmac.wrap(a) == a {
+                        count.min((mask - (a & mask)) / 16 + 1)
+                    } else {
+                        1
+                    };
+                    if inline && producer > a {
+                        count = count.min((producer - a) / 16);
+                    }
+                }
+                count = self.guard(a, count, from || n == 1 && ch.regs[0] & 1 == 0);
+                if n >= 8 {
+                    count = self.guard(ch.regs[8] | 1 << 31, count, n == 9);
+                    ch.regs[8] = ch.regs[8].wrapping_add(16 * count) & 16383;
+                }
+                if count == 0 {
+                    break;
+                }
+                if watch.scan.is_some() && (n == 0 || ch.regs[0] & 1 != 0) {
+                    if self.guards.replaces(physical(a), 16 * count) {
+                        watch.stop(grants);
+                    }
+                    let data = dma_span(self.ram.as_slice(), self.scratch.as_slice(), a, count);
+                    watch.see(grants, data, ch.lane.into());
+                    ch.lane = 0;
+                }
+                ch.regs[2] -= count;
+                ch.regs[1] = a.wrapping_add(16 * count);
+                if inline || n == 8 && ring {
+                    ch.regs[1] = self.dmac.wrap(ch.regs[1]);
+                }
+                grants += count;
+            }
+            if ch.regs[2] == 0 && (mode != 1 || ch.end) {
+                return (grants, true);
+            }
+        }
+        (grants, false)
+    }
+
+    /// Each grant drains one PATH3 quadword and refills the FIFO.
+    pub fn stream_path3(&mut self, grants: u32) {
+        let addr = self.dmac.ch[2].regs[1];
+        let (ram, scratch) = (self.ram.as_slice(), self.scratch.as_slice());
+        self.gif.stream_fifo(&mut self.gs, grants, |i, count| {
+            dma_span(ram, scratch, addr.wrapping_add(16 * i), count)
+        });
+        let ch = &mut self.dmac.ch[2].regs;
+        ch[1] = addr.wrapping_add(16 * grants);
+        ch[2] -= grants;
         #[cfg(feature = "ps2-metrics")]
         {
             self.metrics.dma[2] += u64::from(grants);
-            if grants > 1 {
-                self.metrics.grouped[2] += u64::from(grants);
-            }
+            self.metrics.grouped[2] += u64::from(grants);
         }
-        self.dmac.ch[2].regs[2] -= grants;
     }
 
-    pub fn vif_grants(&self, src: u32, count: u32) -> u32 {
-        let vif = &self.vif[1];
-        if vif.direct() {
-            // The grant protects this RAM range from EE stores until
-            // the exact words inspected here have reached PATH2.
-            vif.direct_grants(&self.gif, count, |i| self.dma_read(src + 16 * i))
-        } else {
-            count.min(vif.payload_grants())
-        }
-    }
-    pub fn stream_vif(&mut self, grants: u32) {
+    /// Each grant moves one quadword from inside a VIF1 packet.
+    pub fn stream_vif1(&mut self, grants: u32) {
         let addr = self.dmac.ch[1].regs[1];
-        debug_assert_eq!(self.vif_grants(addr, grants), grants);
-        for i in 0..grants {
-            let data = self.dma_read(addr + 16 * i);
-            self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, data);
+        let (ram, scratch) = (self.ram.as_slice(), self.scratch.as_slice());
+        let mut i = 0;
+        while i < grants {
+            let data = dma_span(ram, scratch, addr.wrapping_add(16 * i), grants - i);
+            self.vif[1].stream(&mut self.vu1, &mut self.gif, &mut self.gs, data);
+            i += data.len() as u32 / 16;
         }
-        self.dmac.ch[1].regs[1] += grants * 16;
+        let mut next = addr.wrapping_add(16 * grants);
+        if self.dmac.drains(1) && !self.dmac.ch[1].reference_tag() {
+            next = self.dmac.wrap(next);
+        }
+        let ch = &mut self.dmac.ch[1].regs;
+        ch[1] = next;
+        ch[2] -= grants;
         #[cfg(feature = "ps2-metrics")]
         {
             self.metrics.dma[1] += u64::from(grants);
-            if grants > 1 {
-                self.metrics.grouped[1] += u64::from(grants);
+            self.metrics.grouped[1] += u64::from(grants);
+            if self.vu1_running() {
+                self.metrics.concurrent_unpack += u64::from(grants);
             }
         }
-        self.dmac.ch[1].regs[2] -= grants;
     }
 
-    pub fn service_dma(&mut self, ticks: u32) {
+    /// Give every eligible channel a bus grant per two cycles. Return
+    /// whether any of them could use one.
+    pub fn service_dma(&mut self, ticks: u32) -> bool {
+        let mut moved = false;
         if ticks == 0 || self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
-            return;
+            return moved;
         }
         let mask = if self.dmac.spr_burst() { 0x300 } else { 0x3ff };
         for n in channels(self.dmac.armed & mask) {
@@ -401,24 +603,16 @@ impl Board {
             // Keep zero-length completions eligible even with an empty FIFO.
             if n <= 1 && self.vif_blocked(n)
                 || n == 2 && self.gif.full()
-                || n == 5 && self.dmac.ch[5].sif_wait(&self.iop.sif)
+                || !self.dmac.can_use_bus(n, &self.iop.sif, &self.ipu)
             {
                 continue;
             }
+            moved = true;
             let mut ch = self.dmac.ch[n];
             let mode = ch.regs[0] >> 2 & 3;
             let from = matches!(n, 3 | 5 | 8);
             let sq = self.dmac.global[3];
-            let ring = match self.dmac.global[0] >> 2 & 3 {
-                2 => n == 1 || n == 8,
-                3 => n == 2 || n == 8,
-                _ => false,
-            };
-            let (mask, base) = (
-                self.dmac.global[4] & 0x7fff_fff0,
-                self.dmac.global[5] & 0x7fff_fff0,
-            );
-            let wrap = |a: u32| base | (a & mask);
+            let ring = self.dmac.ring(n);
             let drain = ring && n != 8 && mode == 1;
             let producer = self.dmac.ch[8].regs[1];
             'grant: for _ in 0..ticks.div_ceil(2) {
@@ -465,9 +659,9 @@ impl Board {
                     }
                     ch.tag(tag, from);
                     if drain {
-                        ch.regs[3] = wrap(ch.regs[3]);
+                        ch.regs[3] = self.dmac.wrap(ch.regs[3]);
                         if ch.regs[2] != 0 && !ch.reference_tag() {
-                            ch.regs[1] = wrap(ch.regs[1]);
+                            ch.regs[1] = self.dmac.wrap(ch.regs[1]);
                         }
                     }
                     if n <= 1 && ch.regs[0] & 64 != 0 {
@@ -501,6 +695,7 @@ impl Board {
                             if n == 0 {
                                 self.vif[0].payload(&mut self.vu0, &mut self.gif, &mut self.gs, v);
                             } else {
+                                self.claim_vu1();
                                 self.vif[1].payload(&mut self.vu1, &mut self.gif, &mut self.gs, v);
                             }
                         }
@@ -555,6 +750,9 @@ impl Board {
                     }
                     #[cfg(feature = "ps2-metrics")]
                     {
+                        if n == 1 && self.vu1_running() {
+                            self.metrics.concurrent_unpack += 1;
+                        }
                         self.metrics.dma[n] += 1;
                         if ticks >= 4 {
                             self.metrics.grouped[n] += 1;
@@ -563,7 +761,7 @@ impl Board {
                     ch.regs[2] -= 1;
                     ch.regs[1] = a.wrapping_add(16);
                     if inline || n == 8 && ring {
-                        ch.regs[1] = wrap(ch.regs[1]);
+                        ch.regs[1] = self.dmac.wrap(ch.regs[1]);
                     }
                     if mode == 2 {
                         ch.burst = ch.burst.wrapping_add(1);
@@ -582,6 +780,7 @@ impl Board {
             }
             self.dmac.ch[n] = ch
         }
+        moved
     }
 }
 
@@ -713,35 +912,44 @@ fn blocked_ipu_payloads_sleep_until_the_fifo_changes() {
 }
 
 #[test]
-fn vif_launch_holds_later_words_in_the_same_dma_grant() {
+fn vif_launch_waits_only_for_a_running_program() {
     let mut m = super::Machine::new(None, 0).unwrap();
     let b = &mut m.board;
     b.dmac.reg(0xe000, Some(1));
     // MSCAL followed by STCYCL, first in a payload, then in an END tag
     // with tag transfer enabled and no payload to keep the channel busy.
-    for (ctrl, packet, lane, qwc) in [
-        (0x101, 0x01000101_14000000, 1, 1),
-        (0x145, 0x01000101_14000000_00000000_70000000, TAG_WORD, 0),
+    for (ctrl, packet, qwc) in [
+        (0x101, 0x01000101_14000000, 1),
+        (0x145, 0x01000101_14000000_00000000_70000000, 0),
     ] {
-        b.vif[1].regs[4] = 0;
-        b.dma_write(0x100, packet);
-        b.dmac.reg(0xe010, Some(2));
-        b.dmac.reg(0x9010, Some(0x100));
-        b.dmac.reg(0x9020, Some(qwc));
-        b.dmac.reg(0x9030, Some(0x100));
-        b.dmac.reg(0x9000, Some(ctrl));
-        b.service_dma(8);
-        assert!(b.vu1.running);
-        assert_eq!(b.dmac.ch[1].lane, lane);
-        assert_eq!(b.dmac.reg(0x9020, None), qwc);
-        assert_eq!(b.dmac.reg(0xe010, None) & 2, 0);
-        assert_eq!(b.vif[1].regs[4], 0);
-        b.vu1.running = false;
-        b.service_dma(2);
-        assert_eq!(b.vif[1].regs[4], 0x101);
-        assert_eq!(b.dmac.ch[1].lane, 0);
-        assert_eq!(b.dmac.reg(0x9000, None) & 256, 0);
-        assert_eq!(b.dmac.reg(0xe010, None) & 2, 2);
+        for busy in [false, true] {
+            b.vu1.running = busy;
+            b.vif[1].regs[4] = 0;
+            b.dma_write(0x100, packet);
+            b.dmac.reg(0xe010, Some(2));
+            b.dmac.reg(0x9010, Some(0x100));
+            b.dmac.reg(0x9020, Some(qwc));
+            b.dmac.reg(0x9030, Some(0x100));
+            b.dmac.reg(0x9000, Some(ctrl));
+            b.service_dma(8);
+            assert!(b.vu1.running);
+            if busy {
+                // The launch waits for the program, and so do later words.
+                assert_eq!(b.vif[1].regs[4], 0);
+                assert_ne!(b.dmac.reg(0x9000, None) & 256, 0);
+                assert_eq!(b.dmac.reg(0xe010, None) & 2, 0);
+                b.vu1.running = false;
+                b.service_dma(2);
+                assert!(b.vu1.running);
+                b.service_dma(6);
+            }
+            // The program runs beside the rest of the stream.
+            assert_eq!(b.vif[1].regs[4], 0x101);
+            assert_eq!(b.dmac.ch[1].lane, 0);
+            assert_eq!(b.dmac.reg(0x9000, None) & 256, 0);
+            assert_eq!(b.dmac.reg(0xe010, None) & 2, 2);
+            b.vu1.running = false;
+        }
     }
 }
 

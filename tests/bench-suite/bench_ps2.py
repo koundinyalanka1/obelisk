@@ -8,10 +8,14 @@ import sys
 from pathlib import Path
 
 
-def run(probe, args):
+def run(probe, args, metal, queued):
     # Inherited trace, dump, save or input switches would invalidate the pair.
     env = {k: v for k, v in os.environ.items() if not k.startswith("OBELISK_PS2_")}
     env["OBELISK_PS2_BENCH"] = "1"
+    if metal:
+        env["OBELISK_PS2_METAL"] = "1"
+        if queued:
+            env["OBELISK_PS2_QUEUED"] = "1"
     env["OBELISK_PS2_LOAD"] = f"{args.start}:{args.state}"
     for key in ("sticks", "pad2", "sticks2"):
         value = getattr(args, key)
@@ -25,7 +29,7 @@ def run(probe, args):
     stats = [row.split()[1:] for row in rows if row.startswith("bench ")]
     scanout = [row for row in rows if row.startswith("scanout ")]
     if len(stats) != 1 or len(scanout) != 1:
-        raise ValueError("expected one benchmark and scanout report, build with reference,ps2-debug")
+        raise ValueError("expected one benchmark and scanout report, build with --features reference")
     values = dict(item.split("=", 1) for item in stats[0])
     if int(values["fields"]) != args.fields or int(values["audio_frames"]) <= 0:
         raise ValueError("unexpected field count or missing PCM")
@@ -47,9 +51,18 @@ def main():
     parser.add_argument("--pad2")
     parser.add_argument("--sticks2")
     parser.add_argument("--require-sound", action="store_true")
+    gpu = parser.add_mutually_exclusive_group()
+    gpu.add_argument("--metal", action="store_true",
+                     help="run both builds with headless Metal GS compute")
+    gpu.add_argument("--candidate-metal", action="store_true",
+                     help="run only the candidate with Metal, the baseline with software GS")
+    parser.add_argument("--queued", choices=("both", "candidate"),
+                        help="keep up to two Metal pictures in flight, as a frontend does")
     args = parser.parse_args()
     if min(args.fields, args.pairs) < 1 or args.start < 0:
         parser.error("start must be nonnegative and fields and pairs must be positive")
+    if args.queued and not (args.metal or args.candidate_metal):
+        parser.error("--queued needs --metal or --candidate-metal")
     columns = ("fields", "fields/s", "speed", "p50_ms", "p95_ms", "late", "audio_frames", "nonzero", "peak")
     results = []
     expected = None
@@ -57,7 +70,9 @@ def main():
     for pair in range(1, args.pairs + 1):
         for name in order:
             try:
-                values, signature = run(getattr(args, name), args)
+                metal = args.metal or (args.candidate_metal and name == "candidate")
+                queued = args.queued == "both" or (args.queued == "candidate" and name == "candidate")
+                values, signature = run(getattr(args, name), args, metal, queued)
                 if expected is not None and expected != signature:
                     raise ValueError("scanout or audio mismatch, compare field logs before timing")
                 expected = signature

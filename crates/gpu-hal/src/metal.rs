@@ -1,9 +1,10 @@
+use crate::gs::{GS_DRAW_LANES, REGIONS};
 use crate::raster::{Batch, DrawStats, DrawWait, copy_vram};
 use core::{
     ffi::{c_char, c_void},
     ptr::NonNull,
 };
-use obelisk_abi::retropal_metal::{Render, Submit};
+use obelisk_abi::retropal_metal::{Encode, Render, Submit};
 use std::ffi::CString;
 
 // The Objective-C encoder consumes this descriptor synchronously. Only the
@@ -45,6 +46,7 @@ unsafe extern "C" {
         scratch_bytes: usize,
         cache_bytes: usize,
         gs_bytes: usize,
+        max_lanes: u32,
     ) -> *mut c_void;
     fn ob_metal_now() -> u64;
     fn ob_metal_take_draw(objects: *mut c_void) -> *mut c_void;
@@ -89,6 +91,31 @@ unsafe extern "C" {
         timing_command: *mut *mut c_void,
     ) -> bool;
     fn ob_metal_finished_duration(command: *mut c_void) -> f64;
+    fn ob_metal_available() -> bool;
+    fn ob_metal_gs_vram(objects: *mut c_void) -> *const u8;
+    fn ob_metal_submit_gs(
+        objects: *mut c_void,
+        copies: *const [u32; 3],
+        copy_count: usize,
+        passes: *const [u32; 4],
+        pass_count: usize,
+    ) -> *mut c_void;
+    fn ob_metal_gs_timing(objects: *mut c_void, enable: bool);
+    fn ob_metal_take_gs_time(objects: *mut c_void, out: *mut u64);
+    #[cfg(test)]
+    pub(crate) fn ob_metal_headless_queue() -> *mut c_void;
+    pub(crate) fn ob_metal_headless_submit(
+        width: u32,
+        height: u32,
+        queue: *mut c_void,
+        encode: Encode,
+        context: *mut c_void,
+    ) -> bool;
+    pub(crate) fn ob_metal_headless_take(
+        queue: *mut c_void,
+        pixels: *mut u32,
+        capacity: usize,
+    ) -> usize;
 }
 
 pub enum Presenter {
@@ -138,7 +165,12 @@ impl Drop for ScanSample {
 
 pub struct Scanout {
     gs: bool,
+    needs_vram: bool,
     gs_submission: crate::gs::Submission,
+    /// The command buffer that reads each region of the GS buffer.
+    gs_work: [Option<NonNull<c_void>>; REGIONS],
+    /// DISPFB1, DISPFB2 and BGCOLOR of the staged field.
+    crtc: [u64; 3],
     staged_ns: u64,
     queued_ns: u64,
     staged_sample: ScanSample,
@@ -170,6 +202,20 @@ impl Scanout {
     /// # Safety
     /// The frontend must implement the negotiated RetroPal Metal contract.
     pub unsafe fn for_console(presenter: Presenter, profile: bool, gs: bool) -> Option<Self> {
+        unsafe { Self::create(presenter, profile, gs, GS_DRAW_LANES) }
+    }
+
+    /// `max_lanes` below [`GS_DRAW_LANES`] runs the GS draw kernel with 64
+    /// lanes even where the device can run all of them.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::for_console`].
+    pub(crate) unsafe fn create(
+        presenter: Presenter,
+        profile: bool,
+        gs: bool,
+        max_lanes: u32,
+    ) -> Option<Self> {
         let shader = CString::new(if gs {
             concat!(
                 include_str!("metal/fullscreen.metal"),
@@ -204,7 +250,12 @@ impl Scanout {
             include_str!(concat!(env!("OUT_DIR"), "/fill.metal"))
         })
         .ok()?;
-        let copy = CString::new(include_str!(concat!(env!("OUT_DIR"), "/copy.metal"))).ok()?;
+        let copy = CString::new(if gs {
+            include_str!(concat!(env!("OUT_DIR"), "/gs_upload.metal"))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/copy.metal"))
+        })
+        .ok()?;
         #[cfg(feature = "geometry-timing")]
         let timing = [
             CString::new(include_str!(concat!(
@@ -260,7 +311,10 @@ impl Scanout {
         let (timing_ptr, scratch_bytes) = (core::ptr::null(), 0);
         Some(Self {
             gs,
+            needs_vram: true,
             gs_submission: Default::default(),
+            gs_work: [None; REGIONS],
+            crtc: [0; 3],
             cache_live: false,
             encoding_failed: false,
             objects: NonNull::new(unsafe {
@@ -294,6 +348,7 @@ impl Scanout {
                         0
                     },
                     if gs { crate::gs::GS_BUFFER_SIZE } else { 0 },
+                    max_lanes,
                 )
             })?,
             presenter,
@@ -311,6 +366,59 @@ impl Scanout {
         })
     }
 
+    pub fn available() -> bool {
+        unsafe { ob_metal_available() }
+    }
+
+    /// A GS renderer with a frontend of its own that has no screen. It queues
+    /// each presented picture for [`Self::take_picture`].
+    pub fn new_headless_gs(profile: bool) -> Option<Self> {
+        Self::new_headless_gs_with_lanes(profile, GS_DRAW_LANES)
+    }
+
+    /// [`Self::new_headless_gs`] with a workgroup limit, to run the kernel
+    /// at the size that smaller devices use.
+    pub fn new_headless_gs_with_lanes(profile: bool, max_lanes: u32) -> Option<Self> {
+        let presenter = Presenter::Queued(ob_metal_headless_submit);
+        unsafe { Self::create(presenter, profile, true, max_lanes) }
+    }
+
+    /// Sum the device time of GS command buffers from now on.
+    pub fn enable_gs_timing(&mut self) {
+        unsafe { ob_metal_gs_timing(self.objects.as_ptr(), true) }
+    }
+
+    /// GS device nanoseconds and completed command buffers since the
+    /// previous call, after [`Self::enable_gs_timing`].
+    pub fn take_gs_time(&mut self) -> (u64, u64) {
+        let mut out = [0u64; 2];
+        unsafe { ob_metal_take_gs_time(self.objects.as_ptr(), out.as_mut_ptr()) };
+        (out[0], out[1])
+    }
+
+    /// The device's copy of local memory once it is idle.
+    pub fn gs_vram(&mut self) -> &[u8] {
+        assert!(self.gs);
+        self.wait_gs();
+        unsafe { core::slice::from_raw_parts(ob_metal_gs_vram(self.objects.as_ptr()), 4 << 20) }
+    }
+
+    /// Wait for every picture on the device.
+    pub fn finish(&mut self) {
+        self.drain_scans();
+    }
+
+    /// Wait for the oldest picture that a renderer without a screen has
+    /// presented, and return its number of pixels. The renderer draws at
+    /// most two at a time, but keeps every picture until this call.
+    pub fn take_picture(&mut self, pixels: &mut [u32]) -> Option<usize> {
+        let count = unsafe {
+            let queue = ob_metal_queue(self.objects.as_ptr());
+            ob_metal_headless_take(queue, pixels.as_mut_ptr(), pixels.len())
+        };
+        (count != 0).then_some(count)
+    }
+
     pub fn take_stats(&mut self) -> DrawStats {
         self.stats.as_mut().map(core::mem::take).unwrap_or_default()
     }
@@ -323,25 +431,99 @@ impl Scanout {
             && batch.queued_upload_runs().is_some()
     }
 
+    /// Start the work of a field, which [`Self::present`] then shows.
     pub fn stage_gs(&mut self, gs: &mut crate::gs::Reference) -> bool {
-        if !self.gs || self.encoding_failed {
+        if !self.gs {
             return false;
         }
-        self.drain_scans();
-        self.gs_submission
-            .stage(gs, self.field == 0, |offset, src| {
-                assert!(offset + src.len() <= crate::gs::GS_BUFFER_SIZE);
-                unsafe {
-                    ob_metal_stage(
-                        self.objects.as_ptr(),
-                        src.as_ptr().cast(),
-                        offset,
-                        src.len(),
-                    )
-                }
-            });
+        let resident = gs.has_backend();
+        let (vram, dirty, gpu_unmirrored, batch, crtc) = gs.vram_and_state_mut();
+        if !self.submit_gs(vram, dirty, batch) {
+            return false;
+        }
+        if resident {
+            batch.mark(gpu_unmirrored);
+            batch.clear();
+        }
+        // A V1 frontend draws on a queue of its own, unordered with ours.
+        if matches!(self.presenter, Presenter::Synchronous(_)) && !self.wait_gs() {
+            return false;
+        }
+        self.crtc = crtc;
         self.field += 1;
         true
+    }
+
+    /// Start whatever the device does not have yet, without waiting for it.
+    /// The batch stays, so that the CPU can still replay it.
+    fn submit_gs(
+        &mut self,
+        vram: &[u8],
+        dirty: &mut [u64; 8],
+        batch: &mut crate::gs::Batch,
+    ) -> bool {
+        if self.encoding_failed {
+            return false;
+        }
+        let full = self.needs_vram;
+        if !self.gs_submission.is_due(dirty, batch, full) {
+            return true;
+        }
+        let region = self.gs_submission.region();
+        if !self.wait_gs_region(region) {
+            return false;
+        }
+        let objects = self.objects.as_ptr();
+        let buffer = unsafe { ob_metal_gs_vram(objects) }.cast_mut();
+        self.gs_submission
+            .stage_parts(vram, dirty, batch, full, |offset, src| {
+                assert!(offset + src.len() <= crate::gs::GS_BUFFER_SIZE);
+                // SAFETY: Shared storage. The device has finished with this
+                // region, and never writes to one.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), buffer.add(offset), src.len())
+                }
+            });
+        let (copies, passes) = self.gs_submission.work();
+        let command = unsafe {
+            ob_metal_submit_gs(
+                objects,
+                copies.as_ptr(),
+                copies.len(),
+                passes.as_ptr(),
+                passes.len(),
+            )
+        };
+        self.gs_work[region] = NonNull::new(command);
+        self.encoding_failed = command.is_null();
+        if self.encoding_failed {
+            return false;
+        }
+        self.gs_submission.commit();
+        self.needs_vram = false;
+        true
+    }
+
+    /// Wait until the device has finished with a region. Its passes failed if
+    /// this returns false.
+    fn wait_gs_region(&mut self, region: usize) -> bool {
+        let Some(command) = self.gs_work[region].take() else {
+            return true;
+        };
+        let none = core::ptr::null_mut();
+        // SAFETY: The command buffer is committed, and this releases it.
+        let ok = unsafe { ob_metal_wait(command.as_ptr(), false, none, core::ptr::null_mut()) };
+        self.encoding_failed |= !ok;
+        ok
+    }
+
+    /// Wait for all passes on the device.
+    fn wait_gs(&mut self) -> bool {
+        let mut ok = true;
+        for region in 0..REGIONS {
+            ok &= self.wait_gs_region(region);
+        }
+        ok
     }
 
     pub fn stage(&mut self, vram: &[u16], uploads: &mut Batch) -> bool {
@@ -498,7 +680,7 @@ impl Scanout {
         }
         struct Frame {
             objects: NonNull<c_void>,
-            display: [u32; 4],
+            display: [u32; 12],
             timing_command: *mut *mut c_void,
             encoded: Option<u64>,
         }
@@ -526,15 +708,9 @@ impl Scanout {
             return false;
         }
         let mut command = core::ptr::null_mut();
-        let mut display = display;
-        if self.gs {
-            // Only PS1 uses word zero for a display offset.
-            let [x, y] = self.gs_submission.grid;
-            display[0] = x | (y << 16);
-        }
         let mut frame = Frame {
             objects: self.objects,
-            display,
+            display: crate::gs::scanout_constants(display, self.crtc),
             encoded: (queued && self.stats.is_some()).then_some(0),
             timing_command: if queued || self.stats.is_some() {
                 &raw mut command
@@ -571,9 +747,6 @@ impl Scanout {
             // submit. Release without waiting on an uncommitted command.
             self.record_scan(unsafe { ob_metal_finished_duration(command) });
         }
-        if self.gs && ok {
-            self.gs_submission.commit();
-        }
         ok
     }
 }
@@ -581,6 +754,7 @@ impl Scanout {
 impl Drop for Scanout {
     fn drop(&mut self) {
         self.drain_scans();
+        self.wait_gs();
         for cb in self.pending.iter_mut().filter_map(Option::take) {
             unsafe {
                 // A failed encoder can leave a partial blit in the open
@@ -798,6 +972,35 @@ impl crate::raster::Rasterizer for Scanout {
     }
 }
 
+impl crate::gs::GsBackend for Scanout {
+    fn residency(&self) -> crate::gs::GsResidency {
+        crate::gs::GsResidency::OnContextDestroy
+    }
+
+    fn resolve_gs(
+        &mut self,
+        vram: &mut [u8],
+        dirty: &mut [u64; 8],
+        gpu_unmirrored: &mut [u64; 8],
+        batch: &mut crate::gs::Batch,
+        need_pages: [u64; 8],
+    ) -> bool {
+        if !self.gs || !self.submit_gs(vram, dirty, batch) {
+            return false;
+        }
+        batch.mark(gpu_unmirrored);
+        let mut pages = gpu_unmirrored.iter().zip(&need_pages);
+        if pages.any(|(unmirrored, need)| unmirrored & need != 0) {
+            if !self.wait_gs() {
+                return false;
+            }
+            crate::gs::copy_dirty_pages(self.gs_vram(), vram, gpu_unmirrored, need_pages);
+        }
+        batch.clear();
+        true
+    }
+}
+
 impl Scanout {
     fn drain_slots(&mut self, reason: DrawWait) -> bool {
         !self.encoding_failed
@@ -909,6 +1112,9 @@ fn invalid_blit_never_publishes_a_prefix_or_commits_an_abandoned_group() {
         false
     }
     // Use real Metal buffers without a presentation callback.
+    if cfg!(target_os = "macos") && !Scanout::available() {
+        return;
+    }
     let scanout = unsafe { Scanout::new(Presenter::Queued(unused), false) }.unwrap();
     let objects = scanout.objects.as_ptr();
     let cpu = [0x5432u16; 32];

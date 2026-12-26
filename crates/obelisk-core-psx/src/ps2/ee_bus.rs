@@ -1,10 +1,16 @@
-use super::{Board, Cpu, DmaStream, Vu0};
+use super::{Board, Cpu, Vu0, scheduler::IRQ_LATENCY};
 use cpu_r5900::EeBus;
 
 impl Board {
     // The inlined bus entry points handle main RAM directly. Keep the
     // device and mirror checks out of the ordinary instruction path.
     fn mapped_load(&mut self, a: u32, n: usize) -> Option<u128> {
+        if a >> 15 == 0x11008000 >> 15 {
+            self.sync_vu1();
+        }
+        if (0x1a000000..0x1fc00000).contains(&a) {
+            self.sync_iop();
+        }
         if let Some(data) = self.mapped_memory(a) {
             return Self::read_bytes(data, n);
         }
@@ -19,11 +25,17 @@ impl Board {
 
     fn mapped_store(&mut self, addr: u32, n: usize, v: u128) -> bool {
         let a = addr as usize;
+        if addr >> 15 == 0x11008000 >> 15 {
+            self.sync_vu1();
+        }
+        if (0x1a000000..0x1fc00000).contains(&addr) {
+            self.sync_iop();
+        }
         let data = match addr {
             0x70000000..=0x70003fff => &mut self.scratch.as_mut_slice()[a & 16383..],
-            0x11000000..=0x11003fff => &mut self.vu0.code[a & 4095..],
+            0x11000000..=0x11003fff => &mut self.vu0.code_mut()[a & 4095..],
             0x11004000..=0x11007fff => &mut self.vu0.data[a & 4095..],
-            0x11008000..=0x1100bfff => &mut self.vu1.code[a & 16383..],
+            0x11008000..=0x1100bfff => &mut self.vu1.code_mut()[a & 16383..],
             0x1100c000..=0x1100ffff => &mut self.vu1.data[a & 16383..],
             0x1c000000..=0x1c1fffff => &mut self.iop.ram.as_mut_slice()[a & 0x1fffff..],
             _ => {
@@ -68,11 +80,12 @@ impl Board {
     }
 
     fn mapped_word(&self, a: u32) -> Option<u32> {
-        // A running program can write data memory. VIF1 uploads
-        // can replace either code or data during the current grant.
-        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1.running
-            || (0x11008000..=0x1100ffff).contains(&a)
-                && matches!(self.stream, Some(DmaStream::Vif1(_)))
+        // A running program can write data memory. VIF uploads can
+        // replace either code or data while the EE runs ahead.
+        if (0x1100c000..=0x1100ffff).contains(&a) && self.vu1_running()
+            || (0x11000000..=0x11007fff).contains(&a) && self.vu0.running
+            || (0x11000000..=0x1100ffff).contains(&a) && self.exact != u32::MAX
+            || (0x1c000000..=0x1c1fffff).contains(&a) && self.ahead.left != 0
         {
             return None;
         }
@@ -83,9 +96,9 @@ impl Board {
         let a = addr as usize;
         Some(match addr {
             0x70000000..=0x70003fff => &self.scratch.as_slice()[a & 16383..],
-            0x11000000..=0x11003fff => &self.vu0.code[a & 4095..],
+            0x11000000..=0x11003fff => &self.vu0.code()[a & 4095..],
             0x11004000..=0x11007fff => &self.vu0.data[a & 4095..],
-            0x11008000..=0x1100bfff => &self.vu1.code[a & 16383..],
+            0x11008000..=0x1100bfff => &self.vu1.code()[a & 16383..],
             0x1100c000..=0x1100ffff => &self.vu1.data[a & 16383..],
             0x1c000000..=0x1c1fffff => &self.iop.ram.as_slice()[a & 0x1fffff..],
             0x1fc00000..=0x1fffffff => &self.rom.as_ref()?.as_slice()[a & 0x3fffff..],
@@ -95,13 +108,27 @@ impl Board {
     pub fn vif_word(&mut self, n: usize, w: u32) {
         let asserted = self.vif[n].irq;
         if n == 0 {
-            self.vif[0].word(&mut self.vu0, &mut self.gif, &mut self.gs, w)
+            let running = self.vu0.running;
+            self.vif[0].word(&mut self.vu0, running, &mut self.gif, &mut self.gs, w)
         } else {
-            self.vif[1].word(&mut self.vu1, &mut self.gif, &mut self.gs, w)
+            self.claim_vu1();
+            let running = self.vu1_running();
+            self.vif[1].word(&mut self.vu1, running, &mut self.gif, &mut self.gs, w)
         }
+        self.raise_vif(n, asserted);
+    }
+    pub(super) fn raise_vif(&mut self, n: usize, asserted: bool) {
         if self.vif[n].irq && !asserted {
             self.regs.stat |= 1 << (4 + n)
         }
+    }
+    fn vif_status(&self, n: usize) -> u32 {
+        let running = if n == 0 {
+            self.vu0.running
+        } else {
+            self.vu1_running()
+        };
+        self.vif[n].status(running, &self.gif)
     }
     fn io(&mut self, addr: u32, write: Option<u128>, n: usize) -> Option<u128> {
         let v = write.unwrap_or(0);
@@ -132,7 +159,7 @@ impl Board {
                     if let Some(value) = w {
                         self.gs.csr &= !(value as u64 & 31);
                         if value & 512 != 0 {
-                            self.gif = Default::default();
+                            self.gif.reset(&mut self.gs);
                             self.gs.csr = 0x551b4000
                         }
                         self.sample_gs_irq();
@@ -235,7 +262,7 @@ impl Board {
             0x3000 => {
                 if let Some(v) = w {
                     if v & 1 != 0 {
-                        self.gif = Default::default()
+                        self.gif.reset(&mut self.gs)
                     }
                     self.gif.stopped = v & 8 != 0
                 }
@@ -266,15 +293,20 @@ impl Board {
                 let Some(r) = vif.regs.get_mut(ix) else {
                     return Some(0);
                 };
-                if ix != 1
-                    && let Some(v) = w
-                {
-                    *r = v
+                if let Some(v) = w {
+                    match ix {
+                        // Only the FIFO direction of VIF1 is writable.
+                        0 if i == 1 => *r = *r & !(1 << 23) | v & 1 << 23,
+                        0 | 1 => (),
+                        _ => *r = v,
+                    }
                 }
-                *r
+                let value = *r;
+                if ix == 0 { self.vif_status(i) } else { value }
             }
             0x4000..=0x5fff => {
                 if write.is_some() {
+                    self.sync_vu1();
                     for i in 0..(n / 4).max(1) {
                         self.vif_word(at as usize >> 12 & 1, (v >> (32 * i)) as u32)
                     }
@@ -361,13 +393,24 @@ impl Board {
 }
 impl EeBus for Board {
     #[inline(always)]
-    fn decode(&mut self, address: u32, word: u32) -> cpu_r5900::DecodedOp {
-        self.decode.decode(address, word)
+    fn guards(&self) -> [u64; 2] {
+        self.guards.pages()
+    }
+    fn has_code(&self, a: u32) -> bool {
+        (a as usize) < super::RAM_SIZE
+    }
+    #[inline(always)]
+    fn code(&self, a: u32) -> u32 {
+        const LAST: usize = super::RAM_SIZE - 4;
+        let word = &self.ram.as_slice()[a as usize & LAST..];
+        u32::from_le_bytes(*word.first_chunk().unwrap())
     }
     #[inline(always)]
     fn local_page(&mut self, base: usize) -> Option<&mut [u8; 4096]> {
+        // The mask spares a second comparison.
+        const LAST: usize = super::RAM_SIZE - 4096;
         if base < super::RAM_SIZE {
-            self.ram.as_mut_slice()[base..].first_chunk_mut()
+            self.ram.as_mut_slice()[base & LAST..].first_chunk_mut()
         } else {
             self.scratch
                 .as_mut_slice()
@@ -388,75 +431,114 @@ impl EeBus for Board {
     #[inline(always)]
     fn local_ram(&self, a: u32, n: usize) -> bool {
         // Naturally aligned accesses cannot straddle the ends of the
-        // apertures or the quadword-aligned range for PATH3 or VIF1.
-        // Retire conflicting stores at their own bus boundaries.
+        // apertures or a quadword that DMA is about to use. Retire
+        // conflicting accesses at their own bus boundaries.
         debug_assert_eq!(a as usize & (n - 1), 0);
-        matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff)
-            && self.stream.is_none_or(|stream| {
-                let (DmaStream::Path3(src) | DmaStream::Vif1(src)) = stream;
-                a.wrapping_sub(src) >= self.stream_bytes
-            })
+        matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff) && self.guards.load(a)
     }
-    fn merge_window(&self) -> u32 {
-        self.iop_window
+    #[inline(always)]
+    fn local_store(&self, a: u32, n: usize) -> bool {
+        debug_assert_eq!(a as usize & (n - 1), 0);
+        matches!(a, 0..=0x1ffffff | 0x70000000..=0x70003fff) && self.guards.store(a)
     }
-    fn adjacent_local(&self, addr: u32) -> bool {
-        self.group_local
-            && self
-                .plain(addr)
-                .is_some_and(|w| matches!(w >> 26, 18 | 26 | 27 | 34 | 38 | 42 | 44..=46 | 54 | 62))
+    fn fetch_page(&self, a: u32) -> bool {
+        self.guards.fetch(a)
     }
-    fn wait_grant(&mut self, ticks: u32) -> u32 {
-        if self.wait_bus == 0 || ticks <= self.wait_bus {
-            return ticks;
+    fn vu0_window(&self) -> u32 {
+        self.vu0_window
+    }
+    fn vu0_at(&mut self, elapsed: u32, launch: bool) -> Option<&mut Vu0> {
+        if !self.vu0.running && !launch {
+            // It stays idle until VIF0 gets a grant.
+            return (elapsed < self.vu0_window).then_some(&mut self.vu0);
         }
-        self.issued_vu = self.vu1.run_local(&mut self.vu1_cache, ticks);
-        if self.issued_vu == 0 {
-            self.wait_bus
+        // VIF0 and INT_VU0 follow the end of a program.
+        if self.vu0_window != u32::MAX || self.regs.mask & 64 != 0 || self.lockstep() {
+            return None;
+        }
+        self.clock_vu0(elapsed - self.vu0_done);
+        self.vu0_done = elapsed;
+        Some(&mut self.vu0)
+    }
+    fn vu0_wait(&mut self, w: u32, limit: u32) -> u32 {
+        // QMTC2.I and CTC2.I also resume at an M bit, which a run to the
+        // end of the program would pass.
+        let step = if matches!(w >> 21 & 31, 5 | 6) {
+            1
         } else {
-            self.issued_vu
+            limit
+        };
+        let mut n = 0;
+        while n < limit && self.vu0.interlocked(w) {
+            n += self.clock_vu0(step.min(limit - n));
         }
+        self.vu0_done += n;
+        n
+    }
+    fn kernel(&self) -> bool {
+        // These traces come from the scheduler.
+        self.rom.is_some()
+            && !self.lockstep()
+            && !super::debug_env("OBELISK_PS2_SYSCALL")
+            && !super::debug_env("OBELISK_PS2_EXCEPTION")
+    }
+    fn unseen(&self, elapsed: u32) -> u32 {
+        // No request can reach the core earlier. A finished channel changes
+        // the condition of BC0 at once.
+        let lines = if elapsed <= IRQ_LATENCY {
+            0
+        } else {
+            self.unseen
+        };
+        lines | u32::from(elapsed >= self.exact) << 2
+    }
+    fn wait_grant(&mut self, ticks: u32, pages: u64, samples: &[(u32, u32)]) -> u32 {
+        self.wait_devices(ticks, pages, samples)
     }
     fn wait_word(&self, a: u32) -> Option<u32> {
-        match (self.stream, a) {
-            // Stable status registers have no read-to-clear effects.
-            // A grouped stream must not hide its intermediate updates.
-            (None, 0x10003020)
-                if !self.gif.can_drain() && self.kick.is_none() && !self.vu1.running =>
-            {
-                Some(self.gif.status())
+        match a {
+            // Stable status registers have no read-to-clear effects. PATH1
+            // can change these two between bus grants, and the end of a
+            // program in VU0 goes unnoticed.
+            0x10003020 | 0x12001000 if self.kick.is_some() || self.vu1_running() => None,
+            0x10003800 if self.vu0.running => None,
+            0x10003020 => Some(self.gif.status()),
+            0x12001000 => Some(self.gs.csr as u32),
+            0x10003800 => Some(self.vif_status(0)),
+            0x10003c00 => Some(self.vif_status(1)),
+            0x1000f000 => Some(self.regs.stat),
+            0x1000f200..=0x1000f270 if a & 15 == 0 => {
+                Some(self.iop.sif.read(a as usize >> 4 & 7, false))
             }
-            (None, 0x10003800) => Some(self.vif[0].regs[0]),
-            (None, 0x10003c00) => Some(self.vif[1].regs[0]),
-            (None, 0x12001000)
-                if !self.gif.can_drain() && self.kick.is_none() && !self.vu1.running =>
-            {
-                Some(self.gs.csr as u32)
-            }
-            _ => self.burst_word(a),
+            _ => self.burst_word(a, 0),
         }
     }
-    fn burst_word(&self, a: u32) -> Option<u32> {
-        match (self.stream, a) {
-            (Some(DmaStream::Path3(_)), 0x1000a010 | 0x1000a020)
-            | (Some(DmaStream::Vif1(_)), 0x10009010 | 0x10009020) => return None,
-            // TADR advances with MADR for inline CNT/END payloads.
-            (Some(DmaStream::Vif1(_)), 0x10009030) if self.dmac.tracks_payload(1) => return None,
-            _ => (),
-        }
-        // Other DMA registers change only on a grant or an EE write. Both
+    fn burst_word(&self, a: u32, elapsed: u32) -> Option<u32> {
+        // DMA registers change only on a grant or an EE write. Both
         // terminate the burst, even when an MFIFO wait spans a branch.
-        if (0x10008000..=0x1000e010).contains(&a) {
+        if (0x10008000..=0x1000e010).contains(&a)
+            && (elapsed < self.exact || self.dmac.settled(a & 65535))
+        {
             return self.dmac.poll(a & 65535);
         }
+        self.polled.set(true);
         None
     }
     fn poll_word(&self, a: u32) -> Option<u32> {
+        if self.exact != u32::MAX {
+            // The loop keeps this sample beyond the first bus grant.
+            return match self.burst_word(a, self.exact) {
+                None if self.guards.load(a) => self.plain(a),
+                value => value,
+            };
+        }
         match a {
             0x10003020 => Some(self.gif.status()),
-            0x10003800 => Some(self.vif[0].regs[0]),
-            0x10003c00 => Some(self.vif[1].regs[0]),
-            0x10008000..=0x1000e010 => self.burst_word(a),
+            0x10003800 => Some(self.vif_status(0)),
+            0x10003c00 => Some(self.vif_status(1)),
+            0x10008000..=0x1000e010 => self.burst_word(a, 0),
+            // A burst can start VU0, which reports an error here.
+            0x1000f000 if self.vu0.running => None,
             0x1000f000 => Some(self.regs.stat),
             0x1000f010 => Some(self.regs.mask),
             0x1000f200..=0x1000f270 if a & 15 == 0 => {
@@ -487,6 +569,9 @@ impl EeBus for Board {
     }
     fn condition(&self) -> bool {
         self.dmac.condition()
+    }
+    fn vu1_busy(&self) -> bool {
+        self.vu1_running()
     }
     fn syscall(&mut self, cpu: &mut Cpu) -> bool {
         self.elf_syscall(cpu)
@@ -546,20 +631,39 @@ fn wait_samples_do_not_extend_ordinary_mmio_bursts() {
     assert!(b.store(0, 4, 0x8c220000)); // LW v0, 0(at)
     for addr in status {
         assert!(b.wait_word(addr).is_some());
-        assert_eq!(b.burst_word(addr), None);
+        assert_eq!(b.burst_word(addr, 0), None);
         let mut cpu = Cpu::new(0);
         cpu.gpr[1] = u128::from(addr);
         assert_eq!(cpu.run_plain_until_scalar(b, 8), 0);
         assert_eq!(cpu.pc, 0);
     }
-    b.stream = Some(DmaStream::Vif1(0));
-    for addr in status {
-        assert_eq!(b.wait_word(addr), None);
-    }
-    b.stream = None;
+    // PATH1 moves GIF_STAT and CSR between grants.
+    b.kick = Some(0);
+    assert_eq!(b.wait_word(0x10003020), None);
+    assert_eq!(b.wait_word(0x12001000), None);
+    b.kick = None;
     b.vu1.running = true;
     assert_eq!(b.wait_word(0x10003020), None);
     assert_eq!(b.wait_word(0x12001000), None);
+    // The end of a program shows in the status of its VIF.
+    assert!(b.wait_word(0x10003800).is_some());
+    b.vu0.running = true;
+    assert_eq!(b.wait_word(0x10003800), None);
+}
+
+#[test]
+fn a_burst_polls_nothing_that_a_running_vu0_can_change() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let watched = [0x1000f000, 0x11000000, 0x11004000, 0x11007ffc];
+    for running in [false, true, false] {
+        b.vu0.running = running;
+        for a in watched {
+            assert_eq!(b.poll_word(a).is_none(), running, "{a:x}");
+        }
+        assert!(b.poll_word(0x11008000).is_some());
+        assert!(b.poll_word(0x1000f010).is_some());
+    }
 }
 
 #[test]
@@ -590,7 +694,7 @@ fn plain_fetch_uses_live_ram_and_observes_the_end_of_each_aperture() {
 }
 
 #[test]
-fn decoded_pages_observe_live_stores_alignment_and_stream_guards() {
+fn decoded_pages_observe_live_stores_alignment_and_dma_guards() {
     let mut m = super::Machine::new(None, 0).unwrap();
     let b = &mut m.board;
     // SW r2,4(r0) replaces the next ADDIU after its decode slot is warm.
@@ -647,11 +751,12 @@ fn decoded_pages_observe_live_stores_alignment_and_stream_guards() {
                 cpu = Cpu::new(0);
                 cpu.gpr[1] = bad.into();
                 if bad == base + off {
-                    b.stream = Some(DmaStream::Vif1(bad & !15));
+                    // DMA reads this quadword at a later grant.
+                    assert!(b.guards.add(bad & !15, 16, false));
                 }
                 assert_eq!(cpu.run_plain_until_scalar(b, 2), 0);
                 assert_eq!(cpu.pc, 0);
-                b.stream = None;
+                b.guards.clear();
             }
         }
     }

@@ -262,7 +262,16 @@ package_windows() {
     (
         BUILDER='' ZIG_TRIPLE=''
         choose_linker "$triple" "$native" "$mingw"
-        cargo_build "$triple"
+        if [ "$BUILDER" = zigbuild ]; then
+            # Zig's MinGW driver can auto-export every object in the DLL.
+            # Use the same public ABI list that the package verifier checks.
+            def="$BUILD_DIR/$triple.def"
+            mkdir -p "$BUILD_DIR"
+            printf '%s\n' EXPORTS $EXPORTS > "$def"
+            cargo_build "$triple" -C "link-arg=$def"
+        else
+            cargo_build "$triple"
+        fi
     )
     place "$(built "$triple")" "$DIST/$1/$CORE.dll"
     verify "$DIST/$1/$CORE.dll" pe

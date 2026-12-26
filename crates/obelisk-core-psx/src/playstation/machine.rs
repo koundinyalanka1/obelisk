@@ -63,7 +63,7 @@ impl GuestMachine {
     pub fn checkpoint_vram(&mut self) -> bool {
         match self {
             Self::Ps1(m) => m.checkpoint_vram(),
-            Self::Ps2(_) => true,
+            Self::Ps2(m) => m.gs().checkpoint_vram(),
         }
     }
     pub fn begin_field(&mut self) -> Option<u64> {
@@ -85,7 +85,7 @@ impl GuestMachine {
     pub fn before_disc_io(&mut self) -> bool {
         match self {
             Self::Ps1(m) => m.before_disc_io(),
-            Self::Ps2(_) => true,
+            Self::Ps2(m) => m.gs().frontend_boundary(),
         }
     }
     pub fn supply(&mut self, request: DiscRequest, data: &[u8; 2352], kind: Option<SectorFormat>) {

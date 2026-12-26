@@ -21,7 +21,11 @@ const TEXEL_LIMIT: u32 = 1 << ORDINAL_BITS;
 // Bit zero is free because lane zero always belongs to the first span. It
 // marks groups crossing gaps in the span array (empty or untextured spans).
 pub(super) type Anchor = [u32; 2];
-#[cfg(any(feature = "vulkan", target_os = "ios"))]
+#[cfg(any(
+    feature = "vulkan",
+    target_os = "ios",
+    all(target_os = "macos", feature = "reference")
+))]
 pub(crate) const SCRATCH_BYTES: usize = if cfg!(feature = "geometry-timing") {
     (PALETTE_WORDS as usize + 2 * TEXEL_LIMIT as usize + 2 * SNAPSHOTS as usize + 2 * 256) * 4
 } else {
@@ -621,7 +625,11 @@ mod tests {
 
     #[cfg(all(
         feature = "geometry-timing",
-        any(feature = "vulkan", target_os = "ios")
+        any(
+            feature = "vulkan",
+            target_os = "ios",
+            all(target_os = "macos", feature = "reference")
+        )
     ))]
     #[test]
     fn shade_groups_cover_partial_rows_and_preserve_cache_operations() {
@@ -1285,7 +1293,11 @@ mod tests {
                 }
                 assert_eq!(row, idx, "ordinal {ord}");
             }
-            #[cfg(any(feature = "vulkan", target_os = "ios"))]
+            #[cfg(any(
+                feature = "vulkan",
+                target_os = "ios",
+                all(target_os = "macos", feature = "reference")
+            ))]
             assert_eq!(
                 batch.uploads()[2][1],
                 base * 4 + expected.len().div_ceil(32) * size_of::<Anchor>()

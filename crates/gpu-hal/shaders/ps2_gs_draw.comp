@@ -1,19 +1,14 @@
 #version 450
 #include "ps2_gs_batch.glsl"
+// Each lane draws four pixels of a 16 x 16 tile, or one where the device can
+// run 256 lanes in a workgroup and the backend sets both sizes to 16.
 layout(local_size_x=8,local_size_y=8) in;
+layout(local_size_x_id=0,local_size_y_id=1) in;
+const uint LANES=gl_WorkGroupSize.x*gl_WorkGroupSize.y;
 shared uint bin[128];
+// The words of `bin` that are not zero, if a pass has more than 32.
+shared uint filled[4];
 
-int edge(ivec2 a, ivec2 b, ivec2 p) {
-    ivec2 d=b-a, q=p-a;
-    return d.x*q.y-d.y*q.x;
-}
-bool inside(ivec2 a,ivec2 b,ivec2 p) {
-    int e=edge(a,b,p);
-    return e>0 || (e==0 && (b.y<a.y || (b.y==a.y && b.x>a.x)));
-}
-ivec2 vertexXY(uint packedXY) {
-    return ivec2(int(packedXY<<16)>>16,int(packedXY)>>16);
-}
 bool alphaTest(uint test,uint a) {
     if((test&1u)==0u) return true;
     uint mode=(test>>1)&7u, refAlpha=(test>>4)&255u;
@@ -34,6 +29,63 @@ uvec4 rgba(uint c) {return uvec4(c,c>>8,c>>16,c>>24)&255u;}
 #include "ps2_gs_texture.glsl"
 #include "ps2_gs_interpolate.glsl"
 
+ivec2 edge64(ivec2 a, ivec2 b, ivec2 p) {
+    ivec2 d=b-a, q=p-a;
+    return sub64(mul64(d.x,q.y),mul64(d.y,q.x));
+}
+bool inside64(ivec2 a,ivec2 b,ivec2 p) {
+    int s=sign64(edge64(a,b,p));
+    return s>0 || (s==0 && (b.y<a.y || (b.y==a.y && b.x>a.x)));
+}
+ivec2 vertexAt(uint r, uint n) {
+    uint lo=words[r+9u+n];
+    uint hx=(words[r+37u]>>(24u+2u*n))&3u;
+    uint hy=(words[r+38u]>>(24u+2u*n))&3u;
+    return ivec2(int(((lo&65535u)|(hx<<16))<<14)>>14,
+                 int(((lo>>16)|(hy<<16))<<14)>>14);
+}
+// Twice the areas of a triangle and of its parts between the pixel and the
+// edges opposite the second and the third corner.
+struct Areas { uvec2 b; uvec2 c; uvec2 all; };
+bool inside32(ivec2 edge, ivec2 q) {
+    int s=cross32(edge,q);
+    return s>0 || (s==0 && (edge.y<0 || (edge.y==0 && edge.x>0)));
+}
+// Whether the pixel is in the bounds of a primitive and, for a NEAR triangle,
+// between its edges. Only then does the total area become known. The edges of
+// a triangle without area add up to nothing, so one of them fails the test.
+bool covers(uint r, uvec2 p, out Areas s) {
+    s=Areas(uvec2(0u),uvec2(0u),uvec2(0u));
+    if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) return false;
+    if((words[r+4u]&NEAR)==0u) return true;
+    ivec2 pos=ivec2(p)*16;
+    Triangle t=nearTriangle(r);
+    s=Areas(uvec2(cross32(t.ca,pos-t.c),0u),uvec2(cross32(t.ab,pos-t.a),0u),uvec2(t.area,0u));
+    return inside32(t.ab,pos-t.a) && inside32(t.bc,pos-t.b) && inside32(t.ca,pos-t.c);
+}
+// The same for any triangle whose bounds have the pixel. Few need this, so it
+// stays out of the search for the next primitive.
+bool coversFar(uint r, ivec2 pos, out Areas s) {
+    ivec2 a=vertexAt(r,0u), b=vertexAt(r,1u), c=vertexAt(r,2u), area=edge64(a,b,c);
+    int turn=sign64(area);
+    if(turn==0) return false;
+    ivec2 u=turn<0?c:b, v=turn<0?b:c;
+    if(!inside64(a,u,pos) || !inside64(u,v,pos) || !inside64(v,a,pos)) return false;
+    s=Areas(abs64(edge64(c,a,pos)),abs64(edge64(a,b,pos)),abs64(area));
+    return true;
+}
+int spriteUvAxis(uint aUv, uint bUv, int offset, int span) {
+    uint uoff=uint(abs(offset)), uspan=uint(abs(span));
+    return int((aUv*(uspan-uoff)+bUv*uoff)/uspan);
+}
+uint spriteStAxis(uint aBits, uint bBits, int offset, int span) {
+    uint t32=toSingle(ratio(uint(abs(offset)),uint(abs(span))));
+    Wide u0=singleValue(aBits), u1=singleValue(bBits);
+    Wide diff=singleValue(toSingle(sumWide(u1,Wide(u0.m,u0.e,!u0.neg))));
+    Wide prod=singleValue(toSingle(productWide(diff,singleValue(t32))));
+    return toSingle(sumWide(u0,prod));
+}
+
 uint texel32(uint r,uint tex, uvec2 uv) {
     return textureWord(r,gsAddress((tex>>5)&511u,(tex>>14)&63u,0u,uv.x,uv.y));
 }
@@ -42,11 +94,12 @@ uvec2 lanes(uint c) {
 }
 uint spriteSample(uint r,uvec2 p) {
     uint tex=words[r+11u], mode=words[r+15u];
-    uvec2 start=xy(words[r+9u])>>4;
-    uvec2 advance=(p-start)*xy(words[r+13u]);
+    // The sprite can start left of or above the target.
+    ivec2 start=vertexAt(r,0u)>>4;
+    uvec2 advance=uvec2(ivec2(p)-start)*xy(words[r+13u]);
     uvec2 uv=xy(words[r+12u]);
     if(mode==0u) return texel32(r,tex,uv+advance);
-    uv+=advance/((xy(words[r+10u])>>4)-start);
+    uv+=advance/uvec2((vertexAt(r,1u)>>4)-start);
     uvec2 w=uv&15u;
     uv>>=4;
     uint a=texel32(r,tex,uv);
@@ -64,7 +117,7 @@ uint spriteSample(uint r,uvec2 p) {
     return ((sum.x>>8)&0xff00ffu)|(sum.y&0xff00ff00u);
 }
 // One loop shares the precision path across RGBA, UV/STQ and fog.
-void attributes(uint r, uint flags, Weights w, inout uint src, out ivec2 uv, inout uint fog) {
+void attributes(uint r, uint flags, inout Weights w, inout uint src, out ivec2 uv, inout uint fog) {
     bool fst=(flags&256u)!=0u;
     uint first=(flags&8u)!=0u?0u:4u;
     uint end=(flags&16u)!=0u?(fst?6u:7u):4u;
@@ -80,12 +133,20 @@ void attributes(uint r, uint flags, Weights w, inout uint src, out ivec2 uv, ino
             uv[i-4u]=int(integerAt(w,(words[r+18u]>>shift)&65535u,
                 (words[r+19u]>>shift)&65535u,(words[r+20u]>>shift)&65535u));
         } else {
-            uint at=r+17u+i;
-            stq[i-4u]=toSingle(interpolateWide(w,singleValue(words[at]),
-                singleValue(words[at+3u]),singleValue(words[at+6u])));
+            uint at=r+17u+i, fast;
+            if(exactSingle(w,words[at],words[at+3u],words[at+6u],fast)) {
+                stq[i-4u]=fast;
+            } else {
+                ready(w);
+                stq[i-4u]=toSingle(interpolateWide(w,singleValue(words[at]),
+                    singleValue(words[at+3u]),singleValue(words[at+6u])));
+            }
         }
     }
     if(!fst && (flags&16u)!=0u) {
+        // `sumWide` can return a negative zero, which would turn an
+        // infinite quotient around. The sums of the reference cannot.
+        if((stq.z<<1)==0u) stq.z=0u;
         uint sizes=(words[r+30u]>>26)|(words[r+31u]<<6);
         uv=ivec2(project(stq.x,stq.z,4u+(sizes&15u)),project(stq.y,stq.z,4u+((sizes>>4)&15u)));
     }
@@ -93,27 +154,12 @@ void attributes(uint r, uint flags, Weights w, inout uint src, out ivec2 uv, ino
         fog=integerAt(w,fog&255u,(fog>>8)&255u,(fog>>16)&255u);
 }
 
-uint apply(uint r, uvec2 p, uint old, uint fmt) {
-    uint f=words[r+4u], prim=f&7u;
-    if(((f>>11)&3u)==2u+(p.y&1u)) return old;
-    bool tri=prim>=3u && prim<=5u;
+uint shadeFragment(uint r, uint f, uint prim, uvec2 p, uint old, uint fmt,
+                   ivec2 a, ivec2 b, ivec2 pos, inout Weights w, uint z) {
+    bool interpolated=prim>=1u && prim<=5u;
     bool narrow=fmt==2u || fmt==10u, rgb24=fmt==1u;
     uint src=words[r+5u], test=words[r+8u], mask=words[r+3u];
-    uint z=words[r+14u], fog=words[r+37u];
-    ivec2 a=vertexXY(words[r+9u]), b=vertexXY(words[r+10u]), pos=ivec2(p)*16;
-    Weights w;
-    if(tri) {
-        ivec2 c=vertexXY(words[r+11u]);
-        int area=edge(a,b,c);
-        if(area==0) return old;
-        ivec2 u=area<0?c:b, v=area<0?b:c;
-        if(!inside(a,u,pos) || !inside(u,v,pos) || !inside(v,a,pos)) return old;
-        if((f&(1048576u|56u))!=0u) {
-            w.b=ratio(uint(abs(edge(c,a,pos))),uint(abs(area)));
-            w.c=ratio(uint(abs(edge(a,b,pos))),uint(abs(area)));
-            if((f&1048576u)!=0u) z=integerAt(w,words[r+16u],words[r+17u],z);
-        }
-    }
+    uint fog=words[r+37u];
     bool writeZ=false;
     uint za=0u, oldZ=0u, zmask=0xffffffffu, zshift=0u;
     if((f&65536u)!=0u) {
@@ -134,14 +180,22 @@ uint apply(uint r, uvec2 p, uint old, uint fmt) {
         src=(spriteSample(r,p)&keep)|(src&~keep);
     } else if((f&56u)!=0u) {
         ivec2 uv=ivec2(0);
-        if(tri) {
+        if(interpolated) {
             attributes(r,f,w,src,uv,fog);
         } else if(prim==6u) {
             fog=(fog>>8)&255u;
             if((f&16u)!=0u) {
-                ivec2 start=ivec2(xy(words[r+18u]));
-                ivec2 delta=ivec2(xy(words[r+19u]))-start;
-                uv=(start*(b-a)+delta*(pos-a))/(b-a);
+                if((f&256u)!=0u) {
+                    uvec2 start=xy(words[r+18u]), endUv=xy(words[r+19u]);
+                    uv=ivec2(spriteUvAxis(start.x,endUv.x,pos.x-a.x,b.x-a.x),
+                             spriteUvAxis(start.y,endUv.y,pos.y-a.y,b.y-a.y));
+                } else {
+                    uint sizes=(words[r+30u]>>26)|(words[r+31u]<<6);
+                    uint s=spriteStAxis(words[r+21u],words[r+24u],pos.x-a.x,b.x-a.x);
+                    uint t=spriteStAxis(words[r+22u],words[r+25u],pos.y-a.y,b.y-a.y);
+                    uint q=words[r+26u];
+                    uv=ivec2(project(s,q,4u+(sizes&15u)),project(t,q,4u+((sizes>>4)&15u)));
+                }
             }
         } else {
             fog&=255u;
@@ -171,9 +225,9 @@ uint apply(uint r, uvec2 p, uint old, uint fmt) {
     if((f&64u)!=0u && ((f&16384u)==0u || (src>>31)!=0u)) {
         uint alpha=words[r+6u], sel=(alpha>>4)&3u;
         int factor=int(sel==0u ? src>>24 : (sel==1u ? dst>>24 : words[r+7u]&255u));
-        ivec3 a=rgb(src), b=rgb(dst);
-        ivec3 result=(((selectColor(alpha,a,b)-selectColor(alpha>>2,a,b))*factor)>>7)
-                      +selectColor(alpha>>6,a,b);
+        ivec3 ca=rgb(src), cb=rgb(dst);
+        ivec3 result=(((selectColor(alpha,ca,cb)-selectColor(alpha>>2,ca,cb))*factor)>>7)
+                      +selectColor(alpha>>6,ca,cb);
         if((f&32768u)!=0u) result=clamp(result,ivec3(0),ivec3(255));
         uvec3 c=uvec3(result)&255u;
         src=(src&0xff000000u)|c.x|(c.y<<8)|(c.z<<16);
@@ -193,34 +247,114 @@ uint apply(uint r, uvec2 p, uint old, uint fmt) {
     if(rgb24) mask|=0xff000000u;
     return (old&mask)|(src&~mask);
 }
+
+uint apply(uint r, uvec2 p, uint old, uint fmt, Areas s) {
+    uint f=words[r+4u], prim=f&7u;
+    if(((f>>11)&3u)==2u+(p.y&1u)) return old;
+    ivec2 a=vertexAt(r,0u), b=vertexAt(r,1u), pos=ivec2(p)*16;
+    uint z=words[r+14u];
+    Weights w=noWeights();
+    if(prim==0u) {
+        if((a.x>>4)!=int(p.x) || (a.y>>4)!=int(p.y)) return old;
+        return shadeFragment(r,f,prim,p,old,fmt,a,b,pos,w,z);
+    }
+    if(prim==1u || prim==2u) {
+        ivec2 d=b-a;
+        int adx=abs(d.x), ady=abs(d.y);
+        int n=max((max(adx,ady)+15)/16,1);
+        int i0=0, i1=0;
+        if(n>1) {
+            int est=adx>=ady
+                ? int((float(int(p.x)*16+8-a.x)*float(n))/float(d.x))
+                : int((float(int(p.y)*16+8-a.y)*float(n))/float(d.y));
+            i0=clamp(est-4,0,n-1);
+            i1=clamp(est+4,0,n-1);
+        }
+        for(int step=i0;step<=i1;step++) {
+            if(((a.x+(d.x*step)/n)>>4)==int(p.x) && ((a.y+(d.y*step)/n)>>4)==int(p.y)) {
+                Weights lw=weightsOf(uvec2(uint(step),0u),uvec2(0u),uvec2(uint(n),0u));
+                uint lz=(f&1048576u)!=0u ? integerAt(lw,words[r+16u],words[r+17u],z) : z;
+                old=shadeFragment(r,f,prim,p,old,fmt,a,b,pos,lw,lz);
+            }
+        }
+        return old;
+    }
+    if(prim>=3u && prim<=5u) {
+        if((f&NEAR)==0u && !coversFar(r,pos,s)) return old;
+        if((f&(1048576u|56u))!=0u) {
+            w=weightsOf(s.b,s.c,s.all);
+            if((f&1048576u)!=0u) z=integerAt(w,words[r+16u],words[r+17u],z);
+        }
+    }
+    return shadeFragment(r,f,prim,p,old,fmt,a,b,pos,w,z);
+}
 void main(){
     uint lane=gl_LocalInvocationIndex;
-    uint groups=(dispatchInfo.y+31u)/32u;
-    for(uint i=lane;i<groups;i+=64u) bin[i]=words[tileStart()+i];
+    uint groups=(dispatchInfo.y+31u)/32u, parts=(groups+31u)/32u;
+    // Most tiles meet few primitives of a large pass. Every lane would step
+    // over the same empty words.
+    if(parts>1u) {
+        if(lane<4u) filled[lane]=0u;
+        barrier();
+    }
+    for(uint i=lane;i<groups;i+=LANES) {
+        uint bits=words[tileStart()+i];
+        bin[i]=bits;
+        if(parts>1u && bits!=0u) atomicOr(filled[i>>5],1u<<(i&31u));
+    }
     barrier();
-    uint frame=words[firstRecord()+2u], fmt=(frame>>24)&63u;
-    for(uint j=0u;j<4u;j++){
-        uvec2 p=origin()+gl_LocalInvocationID.xy+uvec2(j&1u,j>>1)*8u;
-        uint address=gsAddress(frame&511u,(frame>>16)&63u,fmt,p.x,p.y);
-        // Aligned tile X means j=0,1 and j=2,3 own the two halves
-        // of each swizzled 16-bit word. No other lane can write it.
+    // The depth formats 48 to 58 store the same pixels in another block order.
+    uint frame=words[firstRecord()+2u], fmt=(frame>>24)&15u;
+    uint blockOrder=(frame&0x30000000u)==0x30000000u ? 1536u : 0u;
+    // A 16-bit color or depth word holds the pixels at X and X + 8. Tile X
+    // is aligned, so one lane can own both and no other lane writes the word.
+    // Of 256 lanes, the left half draws both pixels and the right half idles.
+    // Lanes next to each other often run as one, so each 32 share 8 x 4 pixels.
+    uvec2 local=uvec2(lane&7u,(lane>>3)&7u);
+    uint pixels=4u;
+    if(LANES==256u) {
+        local+=uvec2((lane>>6)&1u,lane>>7)*8u;
+        pixels=(dispatchInfo.w&16384u)==0u ? 1u : (local.x<8u ? 2u : 0u);
+    }
+    for(uint j=0u;j<pixels;j++){
+        uvec2 p=origin()+local+uvec2(j&1u,j>>1u)*8u;
+        uint address=gsAddress(frame&511u,(frame>>16)&63u,fmt,p.x,p.y)^blockOrder;
         bool narrow=fmt==2u || fmt==10u;
         uint shift=narrow?(p.x&8u)*2u:0u;
         uint color=0u, original=0u;
         bool loaded=false;
-        for(uint i=0u;i<groups;i++){
-            uint bits=bin[i];
-            while(bits!=0u) {
-                uint r=firstRecord()+STRIDE*(32u*i+uint(findLSB(bits)));
-                bits&=bits-1u;
-                if(any(lessThan(p,xy(words[r]))) || any(greaterThanEqual(p,xy(words[r+1u])))) continue;
-                if(!loaded) {
-                    original=words[address];
-                    color=narrow?(original>>shift)&65535u:original;
-                    loaded=true;
+        uint part=0u, left=parts>1u ? filled[0] : 0xffffffffu>>(32u-groups);
+        uint first=0u, bits=0u;
+        while(true) {
+            // Each lane looks for its own next primitive. Those that find
+            // one shade together, whichever it is.
+            uint r=0u;
+            Areas s;
+            bool found=false;
+            while(!found) {
+                if(bits==0u) {
+                    if(left==0u) {
+                        if(++part>=parts) break;
+                        left=filled[part];
+                        continue;
+                    }
+                    uint i=32u*part+uint(findLSB(left));
+                    left&=left-1u;
+                    bits=bin[i];
+                    first=firstRecord()+STRIDE*32u*i;
+                    continue;
                 }
-                color=apply(r,p,color,fmt);
+                r=first+STRIDE*uint(findLSB(bits));
+                bits&=bits-1u;
+                found=covers(r,p,s);
             }
+            if(!found) break;
+            if(!loaded) {
+                original=words[address];
+                color=narrow?(original>>shift)&65535u:original;
+                loaded=true;
+            }
+            color=apply(r,p,color,fmt,s);
         }
         if(loaded) words[address]=narrow ? (original&~(65535u<<shift))|(color<<shift) : color;
     }

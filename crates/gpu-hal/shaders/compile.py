@@ -1,6 +1,7 @@
 """Compile the GPU programs into Cargo's output directory."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ KERNELS = (
     "raster", "fill", "copy", "draw", "timing_serial", "timing_bin",
     "timing_prefix", "timing_resolve", "timing_shade", "geometry_serial",
     "geometry_bin", "geometry_prefix", "geometry_prefix_shuffle", "geometry_shade",
-    "scanout", "gs_bin", "gs_draw", "gs_scanout",
+    "scanout", "gs_bin", "gs_upload", "gs_draw", "gs_scanout",
 )
 DIAGNOSTICS = (
     ("generate.comp", "generate.comp", ()),
@@ -49,6 +50,16 @@ def check_layout(cross, spv):
             if member["offset"] >= 65536:
                 raise ValueError(f"{spv.name} binding {block['binding']} has a member "
                                  f"at byte {member['offset']}, bind that region separately")
+    # Vulkan guarantees 128 invocations per workgroup. A backend may raise a
+    # size that is a specialization constant, but the default must always fit.
+    entry = layout["entryPoints"][0]
+    defaults = {c["id"]: c["default_value"] for c in layout.get("specialization_constants", [])}
+    lanes = math.prod(
+        defaults[size] if constant else size
+        for size, constant in zip(entry["workgroup_size"],
+                                  entry["workgroup_size_is_spec_constant_id"]))
+    if lanes > 128:
+        raise ValueError(f"{spv.name} defaults to {lanes} invocations per workgroup")
 
 
 def compile_program(compiler, validator, source, dest, defines, stage=None):
@@ -71,11 +82,12 @@ def symbols(kernel):
     return []
 
 
-def translate(cross, spv, kernel, stage, out):
+def translate(cross, spv, kernel, stage, out, ios=True):
     # Only the shuffle variant needs Metal 2.2 SIMD-group functions.
     options = ["--msl-version", "20100"]
     if kernel.endswith("_shuffle"):
-        options = ["--msl-ios", "--msl-ios-use-simdgroup-functions", "--msl-version", "20200"]
+        options = (["--msl-ios", "--msl-ios-use-simdgroup-functions", "--msl-version", "20200"]
+                   if ios else ["--msl-version", "20200"])
     entry = "ps1_" + kernel.replace("geometry_", "timing_").removesuffix("_shuffle")
     if kernel.startswith("gs_"):
         entry = "ps2_" + kernel
@@ -89,6 +101,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--vulkan", action="store_true")
     parser.add_argument("--metal", action="store_true")
+    parser.add_argument("--macos", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
     args = parser.parse_args()
     compiler, validator, cross = map(tool, ("glslc", "spirv-val", "spirv-cross"))
@@ -113,13 +126,13 @@ def main():
                 spv = Path(temp, f"{kernel}.spv")
                 if kernel in ("scanout", "gs_scanout"):
                     compile_program(compiler, validator, source, spv, ["METAL_FRAGMENT"], "frag")
-                    translate(cross, spv, kernel, "frag", args.out)
+                    translate(cross, spv, kernel, "frag", args.out, not args.macos)
                     kernel, flags = kernel + "_pair", ["METAL_PAIR"]
-                if kernel in ("gs_bin", "gs_draw"):
+                if kernel in ("gs_bin", "gs_upload", "gs_draw"):
                     flags = flags + ["METAL_GS"]
                 compile_program(compiler, validator, source, spv, flags, "comp")
                 check_layout(cross, spv)
-                translate(cross, spv, kernel, "comp", args.out)
+                translate(cross, spv, kernel, "comp", args.out, not args.macos)
 
 
 if __name__ == "__main__":

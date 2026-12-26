@@ -51,7 +51,7 @@ pub(super) fn request(env: EnvironmentFn, profile: bool, gs: bool) -> Option<Sha
     // Opt in only when the frontend guarantees a live destroy callback before
     // replacing a device in a continuing session. Other v5 hosts may lose it.
     let mut version = 0u32;
-    let controlled_destroy = cfg!(feature = "geometry-timing")
+    let controlled_destroy = (cfg!(feature = "geometry-timing") || gs)
         && unsafe {
             env(
                 obelisk_abi::vulkan::GET_CONTROLLED_DESTROY,
@@ -128,8 +128,9 @@ unsafe extern "C" fn reset() {
     }
     if provided
         && let Some(api) = unsafe { VulkanInterface::from_header(base) }
-        && let Ok(renderer) = unsafe { Renderer::for_console(api, ctx.profile, ctx.gs) }
+        && let Ok(mut renderer) = unsafe { Renderer::for_console(api, ctx.profile, ctx.gs) }
     {
+        renderer.set_gs_controlled(ctx.controlled_destroy);
         ctx.active = Some(Active { api, renderer });
         return;
     }
@@ -254,6 +255,31 @@ impl Rasterizer for Context {
         self.active
             .as_mut()
             .is_some_and(|a| a.renderer.resolve(vram, written))
+    }
+}
+
+impl gpu_hal::gs::GsBackend for Context {
+    fn residency(&self) -> gpu_hal::gs::GsResidency {
+        if self.controlled_destroy {
+            gpu_hal::gs::GsResidency::OnContextDestroy
+        } else {
+            gpu_hal::gs::GsResidency::BeforeFrontend
+        }
+    }
+
+    fn resolve_gs(
+        &mut self,
+        vram: &mut [u8],
+        dirty: &mut [u64; 8],
+        gpu_unmirrored: &mut [u64; 8],
+        batch: &mut gpu_hal::gs::Batch,
+        need_pages: [u64; 8],
+    ) -> bool {
+        self.active.as_mut().is_some_and(|a| {
+            a.renderer
+                .resolve_gs(vram, dirty, gpu_unmirrored, batch, need_pages)
+                .is_ok()
+        })
     }
 }
 
