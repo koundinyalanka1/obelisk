@@ -57,8 +57,12 @@ divided clocks, including zero-return mode.
 With the same buttons, the parent `d8458ea` reached 30,838 reads and the
 garden at field 6,700. Replaying the broken build's state from field 6,500
 with only the timer change resumed reads at 6,518 and reached the same
-sector count and scene. This is a check of the failure mechanism. A cold
-boot is an independent requirement.
+sector count and scene. An uninterrupted boot with the timer fix on top
+of `6e5a310` also reached 30,838 reads through field 6,700. The last
+picture matched the corresponding replay from the hardware-corrected
+build's own field 6,500 state. A second cold run with the EE and VIF
+corrections continued through the garden and reached the first gameplay
+input at field 6,960. These checks exercise one movie skip and one load.
 
 ### Disc formats and hardware comparison
 
@@ -74,10 +78,11 @@ dual-layer reference remains untested.
 The [hardware comparison](README.md#ps2-compatibility-checks) matched
 55 of 78 programs initially and 70 of 78 after correcting EE integer and
 floating-point behavior, branch delay slots, VU transfers, DMA addressing
-and VIF unpacking. All 23 IOP tests matched. Two further tests passed
-individually after correcting the performance register selectors and
-letting normal forward DMA fill a VIF input FIFO during an interrupt
-stall. The following programs still need investigation.
+and VIF unpacking. After correcting the performance register selectors
+and allowing forward DMA to fill a VIF input FIFO during an interrupt
+stall, a fresh run on `6e88b4b` matched **72 of 78** (49 of 55 EE and
+23 of 23 IOP). It used the shared firmware startup state described in
+the runner instructions. Six programs still differ.
 
 | Component | Tests that differ |
 |---|---|
@@ -112,6 +117,36 @@ needs a separate measurement.
   records share the decision. Tests exercise both sides of zero and
   compare scaled copies. Variable level of detail, mip selection,
   between-level filtering and EXTBUF write-back remain open.
+
+### Retail replay checks on `6e88b4b`
+
+These are 180 consecutive fields each, with software drawing and other
+jobs active. Two scenes started from earlier gameplay snapshots. The
+other two were booted from firmware with their own input scripts before
+saving and reloading the scene. The same hash comparisons held for 40
+fields. A match means agreement with an earlier recorded replay. It does
+not establish that the guest output is correct on physical hardware.
+
+| Scene | Start | Fields/s | P95 ms | Late / 180 | PCM frames | Video | PCM |
+|---|---|---:|---:|---:|---:|---|---|
+| Robot Wars | Saved | 1.61 | 691.14 | 180 | 172,800 | Match | Match |
+| Tenchu | Saved | 4.78 | 330.18 | 180 | 172,800 | Differs | Match |
+| Vice City | Cold | 3.17 | 743.02 | 173 | 172,800 | Match | Match |
+| Fullmetal Alchemist 3 | Cold | 4.76 | 444.18 | 180 | 144,144 | Match | Match |
+
+The Tenchu 40-field replay gave `e530c0bc892a28f6` for video on both
+x86-64 and emulated AArch64 with the same Linux state. The reference is
+`4b928a4acdfb6116`. Both produced the reference audio
+`b42750145f0f8b06`. The first five video and audio digests and a saved
+state after four fields agreed between architectures and with lockstep.
+The cause of the video difference remains unknown.
+
+For the DMA setup change, a further 41 fields of Vice City and 21 fields
+of Fullmetal Alchemist 3 agreed across the prior path, grouped path and
+lockstep. Six alternating pairs of short timing runs per change in Robot
+Wars and Tenchu still had more than 3% spread within each build. Do not
+infer a speedup from those timings or use the table to project phone
+performance. The earlier Metal measurements below used different builds.
 
 ## GS front end on its own thread
 

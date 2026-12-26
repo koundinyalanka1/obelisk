@@ -18,7 +18,7 @@
 >   - *EE chains (`Step 4`):* static tables hold one function per operation, and each function calls the next. This replaces the decode cache. Data pages, `COP0`, interrupts and VU0 programs are handled inside a burst.
 >   - *Longer windows and a GS thread (`Step 5`):* in five scenes the scheduler takes less than half as many turns per field as before. The `obelisk-gs` thread decodes the GIF packets, and builds and submits the GPU batches.
 > - **Next queued items (see [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps) for full end-to-end execution details):**
->   1. Check startup and gameplay separately. Include the timer wrap, interrupted VIF1 transfers and controller input on both ports. See the [power-on checks](results.md#power-on-and-hardware-checks).
+>   1. Keep the [power-on checks](results.md#power-on-and-hardware-checks) separate from saved gameplay. Recheck the movie skip after timing changes. Resolve the six hardware test differences and the outstanding Tenchu video mismatch before accepting new reference hashes for that scene.
 >   2. Measure how often VIF1 still rewinds VU1 after limiting checks to the next upload. Check both address and cycle overlap before extending this optimization.
 >   3. VU1 on a thread of its own (Step 5). VU work takes `28–43%` of the emulation thread, and a simulation predicts `8–42%` more speed.
 >   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).
