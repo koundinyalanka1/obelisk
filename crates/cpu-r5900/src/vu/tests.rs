@@ -428,3 +428,28 @@ fn a_rewound_run_keeps_only_its_first_cycles() {
         assert!(vu.image() == expected.image(), "round {round}");
     }
 }
+
+#[test]
+fn flag_readers_in_the_next_line_observe_the_previous_tail() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    for slot in 0..3 {
+        let mut vu = Vu0::default();
+        vu.vi[7] = 0xffff;
+        // A branch and delay slot end the first line. Put the ADD exactly
+        // four cycles before FMAND, so its MAC must cross the line boundary.
+        let mut pairs = [NOP; 12];
+        pairs[3] = 0x2ff_40000002; // B to pair 6
+        pairs[1 + slot] = 0x01e00068_00000000 | (pairs[1 + slot] & 0xffffffff);
+        pairs[6 + slot] = 0x2ff_34023800; // FMAND VI2, VI7
+        pairs[10] |= END;
+        vu.code_mut()[..96].copy_from_slice(pairs.map(u64::to_le_bytes).as_flattened());
+        // Prime the second line. A miss would settle the first line
+        // unconditionally, hiding a missing flag dependency.
+        vu.start(6);
+        assert_eq!(vu.run_cached(&mut cache, 16), (6, Ok(None)));
+        assert_eq!(vu.vi[2], 0);
+        vu.start(0);
+        assert_eq!(vu.run_cached(&mut cache, 16), (11, Ok(None)));
+        assert_eq!(vu.vi[2], 14, "reader in slot {slot}");
+    }
+}

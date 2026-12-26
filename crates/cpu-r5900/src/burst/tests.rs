@@ -846,3 +846,23 @@ fn chains_take_every_plain_instruction() {
     });
     assert!(alone.is_empty() && chained > 5000, "{alone:x?} {chained}");
 }
+
+#[test]
+fn straight_code_stops_before_a_page_that_dma_can_replace() {
+    let mut bus = Bus {
+        memory: vec![0; RAM as usize],
+        guards: vec![(4096, 16, true)],
+        ..Bus::default()
+    };
+    // Four identical ADDIU instructions, two on each side of the boundary.
+    for at in [4088, 4092, 4096, 4100] {
+        bus.put(at, 0x24210001);
+    }
+    let mut cpu = Cpu::new(0x80000ff8);
+    assert_eq!(cpu.run_plain_until_scalar(&mut bus, 4), 2);
+    assert_eq!((cpu.pc, cpu.gpr[1]), (0x80001000, 2));
+    bus.put(4096, 0x24210010);
+    bus.guards.clear();
+    assert_eq!(cpu.run_plain_until_scalar(&mut bus, 2), 2);
+    assert_eq!(cpu.gpr[1], 19);
+}

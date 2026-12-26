@@ -437,7 +437,8 @@ impl Board {
 
     /// Run VU0, VU1 and PATH1 for up to `limit` cycles. Stop early after
     /// one that can release a channel or interrupt the EE, i.e. on which
-    /// VU1 stops, or PATH1 completes a packet or signals the GS.
+    /// VU1 stops, or PATH1 completes a packet, signals the GS or forces
+    /// the speculative VU1 run to yield.
     fn run_units(&mut self, limit: u32) -> (u32, bool) {
         let mut used = 0;
         let mut event = false;
@@ -461,10 +462,12 @@ impl Board {
                 if sending {
                     (n, event) = self.stream_path1(n);
                     if n == 0 {
-                        // VU1 waits for its old data to leave.
+                        // VIF1 checked only the old lead. Retire the grants
+                        // through this cycle before a new lead can load rows
+                        // that the grouped transfer still has to write.
                         self.yield_vu1();
-                        event = self.step_units();
-                        event |= self.gs_irq() != self.regs.gs_asserted;
+                        self.step_units();
+                        event = true;
                         n = 1;
                     }
                 }

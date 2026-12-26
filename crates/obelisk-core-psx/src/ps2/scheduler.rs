@@ -2177,3 +2177,76 @@ fn validated_wait_follows_live_branches_and_stops_at_the_event() {
     b.advance(n, false, 0);
     assert!(!b.vu1.running);
 }
+
+#[test]
+fn path1_yield_preserves_in_flight_vif1_uploads() {
+    use cpu_r5900::EeBus;
+    let run = |single: bool| {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.lockstep = single;
+        // PATH1 needs row zero before the speculative store. The first
+        // eight VU cycles never touch the VIF destination, but a lead
+        // taken after the conflict can run past the end of that window.
+        assert!(!b.gif.push(&mut b.gs, 1, 2u128 << 64 | 1 << 60 | 0x8010));
+        b.kick = Some(0);
+        let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+        pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+        pairs[2] = 0x000002ff_03e00800u64.to_le_bytes(); // SQ vf1, 0(vi0)
+        pairs[8] = 0x000002ff_01e20040u64.to_le_bytes(); // LQ vf2, 64(vi0)
+        b.vu1.start(0);
+        assert!(b.store(0x80, 16, 42));
+        b.vif_word(1, 0x6c100040); // V4-32, row 64
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x80));
+        b.dmac.reg(0x9020, Some(8));
+        b.dmac.reg(0x9000, Some(257));
+        for cycles in [8, 6] {
+            b.horizon = cycles;
+            b.deadline(cycles, 0);
+            b.advance(cycles, false, 0);
+        }
+        b.sync_vu1();
+        assert_eq!(b.vu1.quad(64), 42);
+        b.vu1.vf[2][0]
+    };
+    assert_eq!(run(true), 42);
+    assert_eq!(run(false), 42);
+}
+
+// The scratchpad channel can write the memory that VIF1 is about to read.
+// A neighbouring transfer must leave the window open.
+#[test]
+fn dma_cannot_follow_a_tag_another_channel_can_replace() {
+    use cpu_r5900::EeBus;
+    for (dest, grants) in [(0x100, 0), (0x110, 1)] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xd010, Some(dest));
+        b.dmac.reg(0xd020, Some(1));
+        b.dmac.reg(0xd000, Some(0x100));
+        assert_eq!(b.reach(8, 1, None).grants, 1);
+        assert!(b.store(0x100, 16, 0x70000000)); // END
+        b.dmac.reg(0x9030, Some(0x100));
+        b.dmac.reg(0x9000, Some(0x105));
+        assert_eq!(b.reach(1, 1, None).grants, grants);
+    }
+}
+
+#[test]
+fn dma_cannot_exclude_an_interrupt_in_replaceable_vif_data() {
+    for (dest, quiet) in [(0x110, 0), (0x120, u32::MAX)] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xd010, Some(dest));
+        b.dmac.reg(0xd020, Some(1));
+        b.dmac.reg(0xd000, Some(0x100));
+        assert_eq!(b.reach(8, 1, None).grants, 1);
+        b.dmac.reg(0x9010, Some(0x100));
+        b.dmac.reg(0x9020, Some(2));
+        b.dmac.reg(0x9000, Some(0x101));
+        let reach = b.reach(1, 2, b.vif[1].scan());
+        assert_eq!(reach.grants, 2);
+        assert_eq!(reach.quiet, quiet);
+    }
+}
