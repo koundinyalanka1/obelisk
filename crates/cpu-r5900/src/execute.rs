@@ -2,14 +2,18 @@ use crate::steps::merged;
 use crate::{Cpu, EeBus, sx};
 
 impl Cpu {
-    fn branch(&mut self, take: bool, likely: bool, w: u32) {
+    fn branch(&mut self, take: bool, likely: bool, w: u32, pc: u32) {
         if !take && likely {
             self.pc = self.next_pc;
             self.next_pc = self.pc.wrapping_add(4)
         } else {
             self.delay = true;
             if take {
-                self.next_pc = self.pc.wrapping_add_signed((w as i16 as i32) * 4)
+                // A branch can itself occupy a delay slot. Its PC and
+                // the address of the next instruction can be unrelated.
+                self.next_pc = pc
+                    .wrapping_add(4)
+                    .wrapping_add_signed((w as i16 as i32) * 4)
             }
         }
     }
@@ -69,7 +73,7 @@ impl Cpu {
                         match func {
                             17 => self.hi = a,
                             19 => self.lo = a,
-                            _ => self.sa = x & 127,
+                            _ => self.sa = (x & 15) * 8,
                         }
                         return Ok(());
                     }
@@ -88,7 +92,7 @@ impl Cpu {
                     37 => a | b,
                     38 => a ^ b,
                     39 => !(a | b),
-                    40 => self.sa as u64,
+                    40 => u64::from(self.sa >> 3),
                     42 => u64::from(i < j),
                     43 => u64::from(a < b),
                     44 => i.checked_add(j).ok_or(12)? as u64,
@@ -111,7 +115,7 @@ impl Cpu {
                     if rt & 16 != 0 {
                         self.write(31, link)
                     }
-                    self.branch((i < 0) == (rt & 1 == 0), rt & 2 != 0, w)
+                    self.branch((i < 0) == (rt & 1 == 0), rt & 2 != 0, w, pc)
                 }
                 8..=12 | 14 => return trap(rt as u32 & 7, a, imm as u64),
                 24 => self.sa = ((x ^ w) & 15) * 8,
@@ -123,7 +127,7 @@ impl Cpu {
                     self.write(31, link)
                 }
                 self.delay = true;
-                self.next_pc = (self.pc & 0xf0000000) | (w & 0x3ffffff) << 2
+                self.next_pc = (pc.wrapping_add(4) & 0xf0000000) | (w & 0x3ffffff) << 2
             }
             4..=7 | 20..=23 => self.branch(
                 match op & 3 {
@@ -134,6 +138,7 @@ impl Cpu {
                 },
                 op >= 20,
                 w,
+                pc,
             ),
             8..=15 | 24 | 25 => self.write(
                 rt,
@@ -170,7 +175,7 @@ impl Cpu {
                         _ => r[rd] = y,
                     }
                 }
-                8 => self.branch(bus.condition() == (rt & 1 != 0), rt & 2 != 0, w),
+                8 => self.branch(bus.condition() == (rt & 1 != 0), rt & 2 != 0, w, pc),
                 16 => {
                     if let Some(dest) = self.cop0.control(func)? {
                         self.pc = dest;
@@ -181,22 +186,26 @@ impl Cpu {
             },
             17 => match rs {
                 0 => self.write(rt, sx(self.fpr[rd])),
-                2 => self.write(rt, sx(if rd == 0 { 0x2e00 } else { self.fcsr })),
+                2 => self.write(rt, sx(self.read_fcr(rd))),
                 4 => self.fpr[rd] = y,
-                6 => {
-                    if rd == 31 {
-                        self.fcsr = y
-                    }
-                }
-                8 => self.branch((self.fcsr >> 23 & 1) as usize == rt & 1, rt & 2 != 0, w),
+                6 => self.write_fcr(rd, y),
+                8 => self.branch((self.fcsr >> 23 & 1) as usize == rt & 1, rt & 2 != 0, w, pc),
                 16 | 20 if !BURST => self.floating(w)?,
                 _ => return Err(10),
             },
             47 | 51 => (), // CACHE, PREF
             _ if BURST => return Err(10),
             18 => {
+                if bus.vu0().is_none() {
+                    return Err(11);
+                }
                 let busy = bus.vu1_busy();
-                self.cop2(bus.vu0().ok_or(11)?, busy, w)?
+                match (rs, rd) {
+                    (8, _) => self.branch(busy == (rt & 1 != 0), rt & 2 != 0, w, pc),
+                    (2, 31) => self.write(rt, u64::from(bus.vu1_entry())),
+                    (6, 31) => bus.start_vu1(y as u16),
+                    _ => self.cop2(bus.vu0().ok_or(11)?, busy, w)?,
+                }
             }
             28 => self.mmi(w)?,
             26 | 27 | 34 | 38 | 42 | 44..=46 => self.merge::<false>(bus, op, rt, addr)?,
@@ -220,7 +229,6 @@ impl Cpu {
             }
             5 => vu.set_vector(rd, self.gpr[rt]),
             6 => vu.set_control(rd, self.gpr[rt] as u32),
-            8 => self.branch(busy == (rt & 1 != 0), rt & 2 != 0, w),
             16..=31 => vu.macro_op(w)?,
             _ => return Err(10),
         }

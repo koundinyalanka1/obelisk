@@ -220,6 +220,7 @@ impl Cpu {
             }
             52 | 54 | 55 | 60 | 62 | 63 => {
                 let bits = if f < 60 { 16 } else { 32 };
+                let k = k & (bits as u32 - 1);
                 let mut out = 0;
                 for n in (0..128).step_by(bits) {
                     let v = (b >> n) as i64;
@@ -265,10 +266,12 @@ impl Cpu {
                 21 => y.wrapping_sub(x),
                 _ => combine(*acc as u32, x),
             };
-            let hi = if k & 1 != 0 {
-                (*acc >> 32) as u32
-            } else {
-                combine((*acc >> 32) as u32, y)
+            // Horizontal operations also write the odd product into the
+            // upper half of each accumulator. PHMSBH leaves it inverted.
+            let hi = match k {
+                17 => y,
+                21 => !y,
+                _ => combine((*acc >> 32) as u32, y),
             };
             *acc = u64::from(lo) | (u64::from(hi) << 32);
             out |= u128::from(lo) << (32 * i);

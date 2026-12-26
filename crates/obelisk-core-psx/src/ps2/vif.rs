@@ -23,7 +23,11 @@ emu_common::state_fields!(Vif,regs,code,left,addr,cycle,packed,bits,irq;
 /// The lengths of a write cycle, CL and WL.
 fn cycle_lengths(cycle: u32) -> (usize, usize) {
     let length = |v: usize| (v.wrapping_sub(1) & 255) + 1;
-    (length(cycle as usize), length(cycle as usize >> 8))
+    let wl = length(cycle as usize >> 8);
+    // CL zero writes successive rows without gaps. WL still determines
+    // when the mask and column indices start over.
+    let cl = (cycle & 255) as usize;
+    (if cl == 0 { wl } else { cl }, wl)
 }
 /// The elements of an UNPACK, their size, and the bits for a row.
 fn unpack_shape(code: u32) -> (usize, usize, usize) {
@@ -189,7 +193,7 @@ impl Vif {
                 self.unpack(v, (data >> (i * 32)) as u32);
             }
         }
-        self.regs[6] = self.left & 255;
+        self.update_num();
     }
 
     /// As `payload` for each quadword of `data`.
@@ -203,7 +207,7 @@ impl Vif {
         if self.direct() && self.bits == 0 {
             gif.stream(gs, 2, data);
             self.left -= data.len() as u32 / 4;
-            self.regs[6] = self.left & 255;
+            self.update_num();
             return;
         }
         for &quad in data.as_chunks().0 {
@@ -238,7 +242,7 @@ impl Vif {
             let xy = f as u64;
             let bytes = match op & 15 {
                 12 => f.to_le_bytes(),
-                8 => ((f & (u128::MAX >> 32)) | (f << 96)).to_le_bytes(),
+                8 => (f & (u128::MAX >> 32)).to_le_bytes(),
                 4 => (u128::from(xy) | u128::from(xy) << 64).to_le_bytes(),
                 kind => {
                     let lanes: [u32; 4] = match kind {
@@ -346,6 +350,8 @@ impl Vif {
                 2 | 1 << 3
             } else if self.launching() {
                 2
+            } else if self.left != 0 && self.code >> 24 & 127 >= 0x60 {
+                1 // UNPACK is waiting for data.
             } else {
                 0
             }
@@ -479,8 +485,17 @@ impl Vif {
         }
         self.complete()
     }
+    fn update_num(&mut self) {
+        // Track a full 256 rows for VIF1. VIF0 masks the upper bit
+        // when the EE reads NUM.
+        self.regs[6] = if self.code >> 24 & 127 >= 0x60 {
+            self.left
+        } else {
+            self.left & 255
+        };
+    }
     fn complete(&mut self) {
-        self.regs[6] = self.left & 255;
+        self.update_num();
         if self.left == 0 && self.code >> 31 != 0 && self.regs[2] & 1 == 0 {
             self.irq = true;
             self.regs[0] |= 1 << 11;
@@ -522,7 +537,11 @@ impl Vif {
                         ((self.packed >> (5 * lane)) as u32 & 31) << 3
                     }
                 } else {
-                    let value = (self.packed >> (size * (lane % n))) as u32;
+                    // V3 has no defined W. Use the padding bits already
+                    // present in the input word, zero when none remain.
+                    // Only S and V2 repeat their first component.
+                    let component = if n == 3 { lane } else { lane % n };
+                    let value = (self.packed >> (size * component)) as u32;
                     if self.code & 0x4000 != 0 {
                         value & (u32::MAX >> (32 - size))
                     } else {
@@ -533,6 +552,10 @@ impl Vif {
                     1 => row,
                     2 => self.regs[20 + self.cycle.min(3)],
                     _ if fill => row,
+                    _ if self.regs[5] & 3 == 3 && size != 4 => {
+                        self.regs[16 + lane] = value;
+                        value
+                    }
                     _ if self.regs[5] & 3 != 0 && size != 4 => {
                         let sum = row.wrapping_add(value);
                         if self.regs[5] & 3 == 2 {
@@ -577,11 +600,14 @@ fn unpack_handles_widths_masks_stride_and_fill() {
         for _ in 0..words {
             send(u32::MAX);
         }
-        let expected = if width == 4 {
+        let mut expected = if width == 4 {
             [248, 248, 248, 128]
         } else {
             [u32::MAX >> (32 - width); 4]
         };
+        if count == 3 && width == 32 {
+            expected[3] = 0;
+        }
         assert_eq!(
             vu.quad(0),
             expected
@@ -761,4 +787,41 @@ fn a_scan_finds_the_next_word_that_interrupts() {
         }
     }
     assert!(found > 20000, "{found}");
+}
+
+#[test]
+fn zero_cl_restarts_the_mask_without_advancing_over_a_gap() {
+    let mut vif = Vif::default();
+    let mut vu = cpu_r5900::Vu1::default();
+    let mut gif = Gif::default();
+    let mut gs = Reference::new().unwrap();
+    for word in [
+        0x01000200, 0x20000000, 0xaaaaaaaa, 0x31000000, 1, 2, 3, 4, 0x70040000, 0, 0, 0, 0,
+    ] {
+        vif.word(&mut vu, false, &mut gif, &mut gs, word);
+    }
+    for (i, want) in [1, 2, 1, 2].into_iter().enumerate() {
+        assert_eq!(vu.quad(i as u16) as u32, want);
+    }
+}
+
+#[test]
+fn unpack_reports_full_num_and_payload_wait_until_data_arrives() {
+    let mut vif = Vif::default();
+    let mut vu = cpu_r5900::Vu1::default();
+    let mut gif = Gif::default();
+    let mut gs = Reference::new().unwrap();
+    vif.word(&mut vu, false, &mut gif, &mut gs, 0x68000000);
+    assert_eq!(vif.status(false, &gif) & 3, 1);
+    assert_eq!(vif.regs[6], 256);
+    for word in [1, 2, 3] {
+        vif.word(&mut vu, false, &mut gif, &mut gs, word);
+    }
+    assert_eq!(vu.quad(0), 0x00000000_00000003_00000002_00000001);
+    assert_eq!(vif.regs[6], 255);
+    for _ in 0..255 * 3 {
+        vif.word(&mut vu, false, &mut gif, &mut gs, 0);
+    }
+    assert_eq!(vif.status(false, &gif) & 3, 0);
+    assert_eq!(vif.regs[6], 0);
 }

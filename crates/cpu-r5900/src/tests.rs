@@ -1175,3 +1175,125 @@ fn conditional_traps_compare_signed_unsigned_and_equal() {
         }
     }
 }
+
+#[test]
+fn ee_partial_lwr_preserves_the_unloaded_register_bytes() {
+    let old = 0x88776655_44332211;
+    for (offset, expected) in [
+        (0, 0xffffffff_87654321),
+        (1, 0x88776655_44876543),
+        (2, 0x88776655_44338765),
+        (3, 0x88776655_44332287),
+    ] {
+        assert_eq!(steps::merged(38, offset, old, 0x87654321), expected);
+    }
+}
+
+#[test]
+fn ee_shift_register_counts_bytes_and_halfword_shifts_mask_the_count() {
+    let mut ram = program(&[
+        0x00200029, // MTSA r1
+        0x00001028, // MFSA r2
+        0x04390001, // MTSAH r1,1
+        0x00001828, // MFSA r3
+        0x70042c34, // PSLLH r5,r4,16
+        0x700437f6, // PSRLH r6,r4,31
+    ]);
+    for fast in [false, true] {
+        let mut cpu = Cpu::new(0);
+        cpu.write(1, 0xff);
+        cpu.gpr[4] = u128::MAX;
+        if fast {
+            assert_eq!(burst(&mut cpu, &mut ram, 6), 6);
+        } else {
+            for _ in 0..6 {
+                assert_eq!(cpu.step(&mut ram), Step::Retired);
+            }
+        }
+        assert_eq!((cpu.gpr[2], cpu.gpr[3]), (15, 12));
+        assert_eq!(cpu.gpr[5], u128::MAX);
+        assert_eq!(cpu.gpr[6], u128::MAX / 65535);
+    }
+}
+
+#[test]
+fn ee_fpu_bit_operations_preserve_the_selected_significand() {
+    let mut cpu = Cpu::new(0);
+    for (op, x, y, expected) in [
+        (5, 0x80000001, 0, 1),
+        (7, 0x1234, 0, 0x80001234),
+        (40, 0, 0x80000000, 0),
+        (41, 0x80000000, 0, 0x80000000),
+        (40, 0x80000003, 0x80000002, 0x80000002),
+        (41, 1, 0x3f800000, 1),
+    ] {
+        cpu.fpr[1] = x;
+        cpu.fpr[2] = y;
+        cpu.floating(0x460208c0 | op).unwrap();
+        assert_eq!(cpu.fpr[3], expected);
+    }
+}
+
+#[test]
+fn ee_fpu_control_aliases_and_reserved_fields() {
+    let mut ram = program(&[
+        0x44c1f800, // CTC1 r1, FCR31
+        0x44427800, // CFC1 r2, FCR15
+        0x44438000, // CFC1 r3, FCR16
+        0x44c0f800, // CTC1 r0, FCR31
+        0x4444f800, // CFC1 r4, FCR31
+    ]);
+    for fast in [false, true] {
+        let mut cpu = Cpu::new(0);
+        cpu.write(1, u64::MAX);
+        if fast {
+            assert_eq!(burst(&mut cpu, &mut ram, 5), 5);
+        } else {
+            for _ in 0..5 {
+                assert_eq!(cpu.step(&mut ram), Step::Retired);
+            }
+        }
+        assert_eq!(cpu.gpr[2..5], [0x2e30, 0x0183c079, 0x01000001]);
+    }
+}
+
+#[test]
+fn ee_horizontal_products_replace_both_accumulator_words() {
+    let mut cpu = Cpu::new(0);
+    cpu.gpr[1] = 3 << 16 | 2;
+    cpu.gpr[2] = 7 << 16 | 5;
+    cpu.lo = u64::MAX;
+    for (k, hi, lo) in [(17, 21u32, 31), (21, !21, 11)] {
+        cpu.mmi(9 | k << 6 | 1 << 21 | 2 << 16 | 3 << 11).unwrap();
+        assert_eq!(cpu.gpr[3], u128::from(lo));
+        assert_eq!(cpu.lo, u64::from(hi) << 32 | lo);
+    }
+}
+
+#[test]
+fn ee_division_flushes_tiny_quotients_without_arithmetic_underflow() {
+    let mut cpu = Cpu::new(0);
+    cpu.fpr[1] = 0x00800000;
+    cpu.fpr[2] = 0x40400000;
+    cpu.floating(0x460208c3).unwrap(); // DIV.S f3,f1,f2
+    assert_eq!((cpu.fpr[3], cpu.fcsr & 0x4008), (0, 0));
+    cpu.fpr[2] = 0x3f000000;
+    cpu.floating(0x460208c2).unwrap(); // MUL.S f3,f1,f2
+    assert_eq!((cpu.fpr[3], cpu.fcsr & 0x4008), (0, 0x4008));
+}
+
+#[test]
+fn branch_in_a_delay_slot_uses_its_own_address_for_the_target() {
+    for inner in [0x10000005, 0x50000005, 0x45020005] {
+        // The two branches target 16 and 28. The first target is the
+        // delay slot of the second branch, not its displacement base.
+        let mut ram = program(&[0x10000003, inner, 0, 0, 0x2402002a]);
+        let mut cpu = Cpu::new(0);
+        cpu.step(&mut ram);
+        cpu.step(&mut ram);
+        assert_eq!(cpu.pc, 16);
+        cpu.step(&mut ram);
+        assert_eq!(cpu.gpr[2], 42);
+        assert_eq!(cpu.pc, 28);
+    }
+}

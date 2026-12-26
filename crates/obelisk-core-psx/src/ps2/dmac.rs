@@ -289,7 +289,14 @@ impl Dmac {
                 ch.regs[0] &= !256;
                 return ch.regs[0];
             }
-            ch.regs[i] = if i == 2 { v & 65535 } else { v };
+            ch.regs[i] = match i {
+                // The scratchpad channels have a separate local address.
+                // MADR always addresses the main bus on these ports.
+                1 if n >= 8 => v & 0x7fff_fff0,
+                2 => v & 65535,
+                8 if n >= 8 => v & 0x3ff0,
+                _ => v,
+            };
             if i == 0 {
                 // A nonzero QWC resumes the current payload. Its tag can
                 // terminate the chain before the next TADR fetch.
@@ -354,7 +361,9 @@ impl Channel {
         self.regs[2] = size;
         self.end = self.last_tag(dest);
         self.regs[3] = match id {
-            1 | 7 => after,
+            1 => after,
+            7 if !dest => tag, // END has inline data but no next source tag
+            7 => after,
             2 => addr,
             5 if stack < 2 => {
                 self.regs[4 + stack] = after;
@@ -794,7 +803,7 @@ fn source_tags_and_return_stack() {
         (2, 0x110, 0x2000, false),
         (3, 0x2000, 0x110, false),
         (4, 0x2000, 0x110, false),
-        (7, 0x110, 0x140, true),
+        (7, 0x110, 0x100, true),
     ] {
         c.regs[3] = 0x100;
         c.tag(tag(id), false);
@@ -1219,4 +1228,27 @@ fn armed_channels_follow_stop_restore_and_completion() {
     b.service_dma(2);
     assert_eq!(b.dmac.armed, 0);
     assert_eq!(b.dmac.reg(0xe010, None), 0x202);
+}
+
+#[test]
+fn scratchpad_ports_use_aligned_local_offsets_and_main_ram_addresses() {
+    let mut dma = Dmac::default();
+    for base in [0xd000, 0xd400] {
+        dma.reg(base + 0x80, Some(0x8123c027));
+        dma.reg(base + 0x10, Some(0x8000010f));
+        assert_eq!(dma.reg(base + 0x80, None), 0x20);
+        assert_eq!(dma.reg(base + 0x10, None), 0x100);
+    }
+    // Other channels can select scratchpad with MADR bit 31.
+    assert_eq!(dma.reg(0x9010, Some(0x80000100)), 0x80000100);
+}
+
+#[test]
+fn source_end_tag_stays_at_tadr_while_madr_moves_to_the_payload() {
+    let mut channel = Channel::default();
+    channel.regs[3] = 0x120;
+    channel.tag(0x70000000, false);
+    assert!(channel.end);
+    assert_eq!(channel.regs[1], 0x130);
+    assert_eq!(channel.regs[3], 0x120);
 }

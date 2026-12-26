@@ -314,7 +314,7 @@ fn integer(cpu: &Cpu, code: u16, w: u32) -> Option<u64> {
         101 => a | b,
         102 => a ^ b,
         103 => !(a | b),
-        104 => u64::from(cpu.sa),
+        104 => u64::from(cpu.sa >> 3),
         106 => u64::from((a as i64) < b as i64),
         107 => u64::from(a < b),
         108 => (a as i64).checked_add(b as i64)? as u64,
@@ -344,7 +344,7 @@ fn special(cpu: &mut Cpu, w: u32, code: u16) -> Flow {
     match code {
         81 => cpu.hi = a,
         83 => cpu.lo = a,
-        105 => cpu.sa = a as u32 & 127,
+        105 => cpu.sa = (a as u32 & 15) * 8,
         112.. => {
             if trap(u32::from(code & 7), a, b).is_err() {
                 return Alone;
@@ -446,10 +446,9 @@ fn cop1(cpu: &mut Cpu, w: u32, pc: u32) -> Flow {
             }
         }
         0 => cpu.set(t(w), sx(cpu.fpr[d(w)])),
-        2 => cpu.set(t(w), sx(if d(w) == 0 { 0x2e00 } else { cpu.fcsr })),
+        2 => cpu.set(t(w), sx(cpu.read_fcr(d(w)))),
         4 => cpu.fpr[d(w)] = cpu.low(t(w)) as u32,
-        6 if d(w) == 31 => cpu.fcsr = cpu.low(t(w)) as u32,
-        6 => (),
+        6 => cpu.write_fcr(d(w), cpu.low(t(w)) as u32),
         8 => {
             let taken = (cpu.fcsr >> 23 & 1) as usize == t(w) & 1;
             return go(cpu, taken, t(w) & 2 != 0, w, pc);
@@ -476,11 +475,12 @@ fn vu0<B: EeBus>(bus: &mut B) -> Option<&mut Vu0> {
     bus.vu0().filter(|vu| !vu.running)
 }
 /// COP2 instructions that need nothing but VU0. VPU_STAT and the branch
-/// condition also report on VU1.
+/// condition report on VU1. CMSAR1 can also launch VU1.
 pub(crate) fn unshared(w: u32) -> bool {
     match w >> 21 & 31 {
-        2 => w >> 11 & 31 != 29,
-        1 | 5 | 6 | 16..=31 => true,
+        2 => !matches!(w >> 11 & 31, 29 | 31),
+        6 => w >> 11 & 31 != 31,
+        1 | 5 | 16..=31 => true,
         _ => false,
     }
 }
@@ -675,7 +675,13 @@ pub(crate) fn merged(op: u32, addr: u32, register: u64, memory: u64) -> u64 {
         }
         (true, false) => {
             let value = m >> k | b & !(mask >> k);
-            if n == 4 { sx(value as u32) } else { value }
+            // Only a complete LWR supplies the sign bit. A partial one
+            // leaves every byte above the merge untouched.
+            if n == 4 && k == 0 {
+                sx(value as u32)
+            } else {
+                value
+            }
         }
         (false, true) => m & !(mask >> k) | (b & mask) >> k,
         (false, false) => m & !(mask << k) | b << k,

@@ -69,6 +69,22 @@ fn portable_sqrt(x: f64) -> f64 {
 }
 
 impl crate::Cpu {
+    // CFC1 decodes the high selector bit. The implementation register
+    // is read-only. Rounding toward zero and flush mode are fixed.
+    #[inline]
+    pub(crate) fn read_fcr(&self, reg: usize) -> u32 {
+        if reg < 16 {
+            0x2e30
+        } else {
+            (self.fcsr & 0x0083c078) | 0x01000001
+        }
+    }
+    #[inline]
+    pub(crate) fn write_fcr(&mut self, reg: usize, value: u32) {
+        if reg >= 16 {
+            self.fcsr = (value & 0x0083c078) | 0x01000001;
+        }
+    }
     pub(crate) fn floating(&mut self, w: u32) -> Result<(), u8> {
         self.float_op(w, w & 63)
     }
@@ -78,10 +94,21 @@ impl crate::Cpu {
         let d = (w >> 6 & 31) as usize;
         let s = (w >> 11 & 31) as usize;
         let t = (w >> 16 & 31) as usize;
-        // MOV.S also copies packed integer fields between LWC1 and SWC1.
-        // Arithmetic conversion would flush small bit patterns to zero.
-        if op == 6 {
-            self.fpr[d] = self.fpr[s];
+        // These operations select or modify raw bits. Converting them
+        // for arithmetic would lose denormals and conflate signed zeros.
+        if matches!(op, 5..=7 | 40 | 41) {
+            let (x, y) = (self.fpr[s], self.fpr[t]);
+            let key = |v: u32| if v >> 31 != 0 { !v } else { v ^ 0x80000000 };
+            self.fpr[d] = match op {
+                5 => x & 0x7fffffff,
+                6 => x,
+                7 => x ^ 0x80000000,
+                _ if (key(x) < key(y)) == (op == 41) => x,
+                _ => y,
+            };
+            if op != 6 {
+                self.fcsr &= !0xc000;
+            }
             return Ok(());
         }
         let a = unpack(self.fpr[s]);
@@ -113,16 +140,12 @@ impl crate::Cpu {
                 }
                 sqrt(b)
             }
-            5 => a.abs(),
-            7 => -a,
             28 | 30 => acc + a * b,
             29 | 31 => acc - a * b,
             36 => {
                 self.fpr[d] = a as i32 as u32;
                 return Ok(());
             }
-            40 => a.max(b),
-            41 => a.min(b),
             48 | 50 | 52 | 54 => {
                 let yes = match op {
                     50 => a == b,
@@ -140,7 +163,9 @@ impl crate::Cpu {
         if result.abs() > unpack(0x7fffffff) {
             self.fcsr |= 0x8010
         }
-        if result != 0. && bits << 1 == 0 {
+        // DIV.S can flush a tiny quotient without raising the arithmetic
+        // unit's underflow cause or sticky flag.
+        if op != 3 && result != 0. && bits << 1 == 0 {
             self.fcsr |= 0x4008
         }
         if matches!(op, 24..=26 | 30 | 31) {

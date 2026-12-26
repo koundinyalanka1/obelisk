@@ -302,7 +302,12 @@ impl Board {
                     }
                 }
                 let value = *r;
-                if ix == 0 { self.vif_status(i) } else { value }
+                match (i, ix) {
+                    (_, 0) => self.vif_status(i),
+                    // VIF0 only exposes the low eight bits of NUM.
+                    (0, 6) => value & 255,
+                    _ => value,
+                }
             }
             0x4000..=0x5fff => {
                 if write.is_some() {
@@ -570,6 +575,13 @@ impl EeBus for Board {
     fn condition(&self) -> bool {
         self.dmac.condition()
     }
+    fn vu1_entry(&self) -> u16 {
+        self.vu1.entry()
+    }
+    fn start_vu1(&mut self, entry: u16) {
+        self.sync_vu1();
+        self.vu1.start_at_entry(entry);
+    }
     fn vu1_busy(&self) -> bool {
         self.vu1_running()
     }
@@ -759,5 +771,37 @@ fn decoded_pages_observe_live_stores_alignment_and_dma_guards() {
                 b.guards.clear();
             }
         }
+    }
+}
+
+#[test]
+fn cmsar1_writes_end_bursts_and_launch_the_second_micro_unit() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let mut cpu = Cpu::new(0);
+    let launch = 0x48c1f800; // CTC2 r1, CMSAR1
+    let read = 0x4842f800; // CFC2 r2, CMSAR1
+    cpu.gpr[1] = 0x10007;
+    assert!(b.store(0, 4, launch));
+    assert!(b.store(4, 4, read));
+    assert_eq!(cpu.run_plain_until_scalar(b, 2), 0);
+    cpu.step(b);
+    assert!(b.vu1_busy());
+    assert_eq!(b.vu1.pc, 7);
+    assert!(!b.vu0.running);
+    b.vu1.pc = 8;
+    cpu.step(b);
+    assert_eq!(cpu.gpr[2], 7);
+}
+
+#[test]
+fn unpack_num_exposes_the_ninth_bit_only_on_vif1() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for (n, addr, expected) in [(0, 0x10003860, 0), (1, 0x10003c60, 256)] {
+        b.vif_word(n, 0x62000000);
+        assert_eq!(b.load(addr, 4), Some(expected));
+        b.vif_word(n, 0);
+        assert_eq!(b.load(addr, 4), Some(252));
     }
 }

@@ -34,6 +34,12 @@ pub trait EeBus {
     fn vu0(&mut self) -> Option<&mut Vu0> {
         None
     }
+    /// CMSAR1 reads back the last entry written, independent of TPC.
+    fn vu1_entry(&self) -> u16 {
+        0
+    }
+    /// A CTC2 to CMSAR1 starts a microprogram directly, bypassing VIF1.
+    fn start_vu1(&mut self, _entry: u16) {}
     /// VBS1 in VPU_STAT, which is also the branch condition of COP2.
     fn vu1_busy(&self) -> bool {
         false

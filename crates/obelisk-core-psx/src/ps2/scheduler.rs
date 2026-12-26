@@ -380,12 +380,20 @@ impl Board {
                 elapsed >> shift
             };
             let value = t[0].wrapping_add(add);
-            if t[0] < t[2] && value >= t[2] {
+            // Equality is tested on the 16-bit counter. The transition
+            // from 0xffff to zero matches COMP=0 even with overflow
+            // interrupts disabled. A counter already at zero has no edge.
+            let compare = if t[2] == 0 {
+                value >= 65536
+            } else {
+                t[0] < t[2] && value >= t[2]
+            };
+            if compare {
                 if t[1] & 0x500 == 0x100 {
                     self.regs.stat |= 1 << (9 + n);
                     t[1] |= 1024
                 }
-                if t[1] & 64 != 0 {
+                if t[1] & 64 != 0 && t[2] != 0 {
                     t[0] = value % t[2];
                     continue;
                 }
@@ -1373,7 +1381,9 @@ fn dma_pointer_loads_retire_in_bursts_but_never_pop_a_fifo() {
     assert_eq!(cpu.run_plain_until_scalar(b, 3), 2);
     assert_eq!(cpu.pc, 8);
     assert_eq!(cpu.gpr[4] as u64, 0xffff_ffff_8000_1230);
-    assert_eq!(cpu.gpr[5] as u64, 0xffff_ffff_8000_2220);
+    // VIF1 can select scratchpad, but fromSPR only addresses the main bus.
+    assert_eq!(cpu.gpr[5] as u64, 0x2220);
+    assert_eq!(b.dmac.reg(0xd010, None), 0x2220);
     assert_eq!(b.dmac.reg(0x9030, None), 0x80001230);
 }
 
@@ -2248,5 +2258,68 @@ fn dma_cannot_exclude_an_interrupt_in_replaceable_vif_data() {
         let reach = b.reach(1, 2, b.vif[1].scan());
         assert_eq!(reach.grants, 2);
         assert_eq!(reach.quiet, quiet);
+    }
+}
+
+#[test]
+fn vif_replace_updates_only_unmasked_row_components() {
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for word in [
+        0x30000000, 11, 12, 13, 14,         // STROW
+        0x05000003, // STMOD replacement
+        0x20000000, 0x00005501, // STMASK: row for X, then all row
+        0x7c020000, 1, 2, 3, 4, 5, 6, 7, 8,
+    ] {
+        b.vif_word(1, word);
+    }
+    let expected = 4u128 << 96 | 3 << 64 | 2 << 32 | 11;
+    assert_eq!(b.vu1.quad(0), expected);
+    assert_eq!(b.vu1.quad(1), expected);
+}
+
+#[test]
+fn zero_compare_interrupts_on_wrap_and_needs_a_new_edge_to_retrigger() {
+    use cpu_r5900::EeBus;
+    let mut machine = Machine::new(None, 0).unwrap();
+    let b = &mut machine.board;
+    // An HBLANK alarm over the end of the counter first arms COMP=0
+    // with overflow IRQ disabled, then schedules the remaining lines.
+    let line = 1 << 12;
+    b.regs.timers[3] = [0xfffe, 0x183, 0, 0, 0];
+    b.advance_timers(1, true);
+    assert_eq!(b.regs.stat & line, 0);
+    b.advance_timers(1, false);
+    assert_eq!(b.regs.timers[3][0], 0xffff);
+    b.advance_timers(1, true);
+    assert_eq!(b.regs.stat & line, line);
+    assert_eq!(b.regs.timers[3], [0, 0x583, 0, 0, 0]);
+    // Acknowledging INTC alone leaves the compare flag set.
+    assert!(b.store(0x1000f000, 4, line.into()));
+    assert!(b.store(0x10001800, 4, 0xffff));
+    b.advance_timers(1, true);
+    assert_eq!(b.regs.stat & line, 0);
+    assert!(b.store(0x10001810, 4, 0x583));
+    assert!(b.store(0x10001820, 4, 2));
+    b.advance_timers(1, true);
+    assert_eq!(b.regs.stat & line, 0);
+    b.advance_timers(1, true);
+    assert_eq!(b.regs.stat & line, line);
+}
+
+#[test]
+fn zero_compare_and_overflow_can_latch_together_on_divided_clocks() {
+    let mut machine = Machine::new(None, 0).unwrap();
+    let b = &mut machine.board;
+    for (id, period) in [(0, 2), (1, 32), (2, 512)] {
+        // Zero-return must neither suppress overflow nor divide by zero.
+        b.regs.timers[0] = [0xffff, 0x3c0 | id, 0, 0, 0];
+        assert_eq!(b.timer_deadline(), period);
+        b.advance_timers(period - 1, false);
+        assert_eq!(b.regs.timers[0][1], 0x3c0 | id);
+        b.advance_timers(1, false);
+        assert_eq!(b.regs.timers[0], [0, 0xfc0 | id, 0, 0, 0]);
+        assert_eq!(b.regs.stat & 512, 512);
+        b.regs.stat &= !512;
     }
 }

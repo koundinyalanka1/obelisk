@@ -146,7 +146,7 @@ pub struct VuCore<const C: usize, const D: usize> {
     pub flags: Flags,
     pub running: bool,
     pub pc: u16,
-    cmsar0: u16,
+    cmsar: u16,
     pub top: u16,
     pub itop: u16,
     branch: Option<u16>,
@@ -183,7 +183,7 @@ impl<const C: usize, const D: usize> State for VuCore<C, D> {
         self.flags.state(s)?;
         self.running.state(s)?;
         self.pc.state(s)?;
-        self.cmsar0.state(s)?;
+        self.cmsar.state(s)?;
         self.top.state(s)?;
         self.itop.state(s)?;
         self.branch.state(s)?;
@@ -232,7 +232,7 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             flags: Flags::default(),
             running: false,
             pc: 0,
-            cmsar0: 0,
+            cmsar: 0,
             top: 0,
             itop: 0,
             branch: None,
@@ -261,6 +261,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     pub fn code_mut(&mut self) -> &mut [u8; C] {
         self.epoch += 1;
         &mut self.code
+    }
+    pub fn entry(&self) -> u16 {
+        self.cmsar
+    }
+    pub fn start_at_entry(&mut self, entry: u16) {
+        self.cmsar = entry;
+        self.start(entry & ((C / 8) - 1) as u16);
     }
     pub fn start(&mut self, pc: u16) {
         // A stopped microprogram has drained the flag pipeline.
@@ -294,7 +301,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             21 => self.i,
             22 => self.q,
             26 => self.pc as u32,
-            27 => self.cmsar0 as u32,
+            27 => self.cmsar as u32,
             29 => self.running as u32,
             _ => 0,
         }
@@ -309,7 +316,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             22 => self.q = v,
             // CTC2 to CMSAR0 only selects the entry point. VCALLMSR
             // launches it independently of the stopped micro PC (TPC).
-            27 => self.cmsar0 = v as u16,
+            27 => self.cmsar = v as u16,
             _ => (),
         }
     }
@@ -327,7 +334,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
     pub fn macro_op(&mut self, w: u32) -> Result<(), u8> {
         match w & 63 {
             0x38 => self.start((w >> 6 & 0x7fff) as u16),
-            0x39 => self.start(self.cmsar0),
+            0x39 => self.start(self.cmsar),
             0x30..=0x35 => {
                 self.lower(w & 0x1ffffff | 0x80000000, self.flags)?;
             }
