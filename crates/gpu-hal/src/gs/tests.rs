@@ -4077,3 +4077,49 @@ fn automatic_mip_levels_use_storage_blocks_and_respect_later_writes() {
         assert_eq!(gs.raster.as_ref().unwrap().regs[0x35], 77);
     }
 }
+
+#[test]
+fn feedback_between_gpu_draws_is_visible_to_a_later_texture_read_and_replay() {
+    let device = SoftGpu::new();
+    let mut backends: Vec<Box<dyn GsBackend>> = vec![Box::new(device.clone())];
+    for (name, make) in devices() {
+        eprintln!("feedback device {name}");
+        backends.push(Box::new(make()));
+    }
+    let expected = 0x8011_2233 + 4;
+    for backend in backends {
+        let mut gs = Reference::new().unwrap();
+        gs.attach_backend(backend);
+        gs.start_recording();
+        let work = packet::packets_of(|gs| {
+            sprite(gs, 4);
+            sprite(gs, 6);
+            sprite(gs, 8);
+        });
+        assert!(gs.enable_threaded());
+        gs.packet(&work);
+        gs.display[0] = 2;
+        gs.display[9] = 4 | 1 << 9;
+        gs.display[10] = 63 << 32 | 31 << 44;
+        gs.display[11] = (6 * 32) | (1 << 14) | (1 << 20);
+        gs.display[12] = 63 << 32;
+        assert!(gs.feedback_line(0));
+        copy_page(&mut gs, 6, 3);
+        let recorded = gs.take_recording().unwrap();
+        assert!(gs.checkpoint_vram());
+        let target = Surface {
+            base: 32 * 3,
+            width: 1,
+            format: 0,
+        };
+        assert_eq!(gs.read(target, 0, 0), expected);
+        assert_eq!(gs.read(target, 63, 0), expected);
+        assert_eq!(gs.read(target, 0, 1), expected + 2);
+        let mut replay = Reference::new().unwrap();
+        for (id, val) in recorded.ops {
+            replay.replay(id, val);
+        }
+        assert!(replay.debug_vram() == gs.debug_vram());
+    }
+    assert!(!device.lock().unwrap().batches.is_empty());
+}

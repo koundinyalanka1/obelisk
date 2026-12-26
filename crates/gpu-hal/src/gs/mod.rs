@@ -2,6 +2,7 @@
 //! framebuffer operations and CRTC all address a single swizzled 4 MiB RAM.
 mod batch;
 mod draw;
+mod feedback;
 mod footprint;
 mod lod;
 mod packet;
@@ -143,6 +144,7 @@ pub mod op {
     /// A completed field. The value is the bob flag.
     pub const SCANOUT: u16 = 0x103;
     pub const CSR: u16 = 0x104;
+    pub const FEEDBACK: u16 = 0x105;
     /// `DISPLAY + i` sets privileged display register image `i`.
     pub const DISPLAY: u16 = 0x110;
 }
@@ -470,6 +472,9 @@ impl Reference {
             op::RESET => self.reset(),
             op::CHECKPOINT => self.checkpoint(),
             op::CSR => self.csr = value,
+            op::FEEDBACK => {
+                self.feedback_line(value as u16);
+            }
             op::DISPLAY..0x120 => self.display[usize::from(op - op::DISPLAY)] = value,
             _ => (),
         }

@@ -151,12 +151,7 @@ impl Board {
         };
         if addr >> 16 == 0x1200 {
             return Some(match at & !15 {
-                0..=0xf0 => {
-                    if at & !15 == 0xd0 && w.is_some_and(|v| v & 1 != 0) {
-                        emu_common::probe::gap("GS-EXTWRITE", 1);
-                    }
-                    reg(&mut self.gs.display[id])
-                }
+                0..=0xf0 => reg(&mut self.gs.display[id]),
                 0x1000 => {
                     // ps2-debug: GS CSR accesses.
                     if super::debug_env("OBELISK_PS2_CSR") {
@@ -169,7 +164,12 @@ impl Board {
                     }
                     if let Some(value) = w {
                         self.gs.csr &= !(value as u64 & 31);
+                        if value & 0x300 != 0 {
+                            // FLUSH or RESET suspends the current write.
+                            self.regs.feedback_line = 0;
+                        }
                         if value & 512 != 0 {
+                            self.gs.display[13] = 0;
                             self.gif.reset(&mut self.gs);
                             self.gs.csr = 0x551b4000
                         }
@@ -861,4 +861,61 @@ fn unpack_num_exposes_the_ninth_bit_only_on_vif1() {
         b.vif_word(n, 0);
         assert_eq!(b.load(addr, 4), Some(252));
     }
+}
+
+#[test]
+fn feedback_write_uses_the_beam_with_no_host_scanout() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    m.board.regs.exit = true;
+    let mut left = m.begin_field();
+    let gs = 0x12000000;
+    let fb = gpu_hal::gs::Surface {
+        base: 32,
+        width: 1,
+        format: 0,
+    };
+    let b = &mut m.board;
+    b.io(gs + 0x1010, Some(0x6f00), 8);
+    b.io(gs + 0xb0, Some(32 | 1 << 14 | 1 << 20 | 1 << 22), 8);
+    b.io(gs + 0xc0, Some(40 << 12), 8);
+    b.io(gs + 0xe0, Some(0x56789a), 8);
+    b.io(gs + 0xd0, Some(1), 8);
+    assert!(m.run_budget(&mut left).is_none());
+    assert_eq!(m.board.gs.csr & 16, 0);
+    left = m.begin_field();
+    m.board.io(gs + 0xd0, Some(0), 8); // Complete the current field.
+    assert!(m.run_budget(&mut left).is_none());
+    assert_eq!(m.board.gs.csr & 16, 16);
+    assert_eq!(m.board.regs.stat & 1, 1);
+    assert_eq!(m.board.gs.read(fb, 0, 0), 0x56789a);
+    m.board.io(gs + 0x1000, Some(16), 8);
+    left = m.begin_field();
+    assert!(m.run_budget(&mut left).is_none());
+    assert_eq!(m.board.gs.csr & 16, 0);
+}
+
+#[test]
+fn feedback_resumes_the_pending_row_and_cancels_on_flush_or_reset() {
+    use emu_common::state::{State, Stream};
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let legacy = super::scheduler::snapshot(&mut m);
+    m.board.gs.display[13] = 1;
+    m.begin_field();
+    m.board.regs.feedback_line = 41;
+    // Stopping at the next field should not cancel this one.
+    m.board.io(0x120000d0, Some(0), 8);
+    let partial = super::scheduler::snapshot(&mut m);
+    m.board.io(0x12001000, Some(256), 8);
+    assert_eq!(m.board.regs.feedback_line, 0);
+    m.state(&mut Stream::Read(&partial)).unwrap();
+    assert_eq!(m.board.regs.feedback_line, 41);
+    assert_eq!(m.board.gs.display[13], 0);
+    m.state(&mut Stream::Read(&legacy)).unwrap();
+    assert_eq!(m.board.regs.feedback_line, 0);
+    m.board.io(0x120000d0, Some(1), 8);
+    m.begin_field();
+    m.board.io(0x12001000, Some(512), 8);
+    assert_eq!(m.board.regs.feedback_line, 0);
+    m.begin_field();
+    assert_eq!(m.board.regs.feedback_line, 0);
 }

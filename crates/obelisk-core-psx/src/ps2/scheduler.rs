@@ -11,6 +11,9 @@ pub(super) const IRQ_LATENCY: u32 = 8;
 
 impl Machine {
     pub fn begin_field(&mut self) -> u64 {
+        // EXTWRITE changes take effect on the next field. A CDVD resume
+        // continues the same line counter without relatching the command.
+        self.board.regs.feedback_line = (self.board.gs.display[13] & 1) as u16;
         let pal = self.board.regs.pal;
         // Keep one time base across SetGsCrt changes, including mid-session.
         let num = EE_HZ * if pal { 1200 } else { 1001 };
@@ -245,6 +248,9 @@ impl Machine {
             // A device request can predate the end of the grant, unlike the
             // timer events which define it.
             b.advance_devices(spent, hblank, self.credit & 1);
+            if hblank && b.regs.feedback_line != 0 {
+                b.feedback_hblank();
+            }
             for (n, wait) in b.regs.irq_wait.iter_mut().enumerate() {
                 if late >> n & 1 != 0 {
                     *wait += spent as u16;
@@ -329,6 +335,11 @@ impl Machine {
         wait.sync(&mut self.cpu);
         b.sync_iop();
         b.iop.sync_clocks();
+        if b.regs.feedback_line != 0 {
+            // The requested area did not fit in this field's beam model.
+            emu_common::probe::gap("GS-EXTWRITE-incomplete", b.gs.display[12] as u32 & 0x7fffff);
+            b.regs.feedback_line = 0;
+        }
         b.gs.csr ^= 1 << 13;
         b.gs.csr |= 8;
         b.sample_gs_irq();
@@ -338,6 +349,17 @@ impl Machine {
     }
 }
 impl Board {
+    #[cold]
+    fn feedback_hblank(&mut self) {
+        if self.gs.feedback_line(self.regs.feedback_line - 1) {
+            self.regs.feedback_line = 0;
+            self.gs.csr |= 16;
+            self.sample_gs_irq();
+        } else {
+            self.regs.feedback_line = self.regs.feedback_line.saturating_add(1);
+        }
+    }
+
     fn end_blank(&mut self) {
         self.iop.sync_clocks();
         self.iop

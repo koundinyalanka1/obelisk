@@ -224,6 +224,42 @@ needs a separate measurement.
   Robot Wars and Tenchu matched the prior path and lockstep in 21 field
   digests, the last picture and a state saved after 20 fields.
 
+### GS display feedback
+
+The PCRTC samples the merged output or the second display circuit into
+a 32-bit surface in local memory. The EE scheduler latches EXTWRITE at
+the start of a field and samples at the end of each selected line.
+The final line sets EDWINT in CSR. IMR and the normal GS interrupt edge
+detector determine whether the EE gets an interrupt. Stopping leaves
+the current field active. FLUSH cancels the in-progress transfer and RESET
+also clears the enable. A partial field retains its beam position across
+a disc request or state restore. Older states imply no active transfer.
+
+This is a scanline approximation of the GS User's Manual, sections 5.2
+and 5.3. It works without a host presentation. With EXTWRITE disabled
+there is no feedback transfer and no additional GPU synchronization.
+When enabled, software reads the pages needed by a row after earlier GIF
+commands, stages that row before an aliasing write, and marks the
+destination dirty for subsequent draws. Later rows can see intervening
+writes. The model uses studio-range YCbCr and rounded integer conversion.
+Verify exact conversion, field parity, beam origins and writes that race
+a scanline on hardware. The legacy packed display mode is unsupported.
+The probe reports invalid sources and rectangles that fail to complete.
+
+In the new test without host scanout, CSR bit 4 stayed clear before this
+change. The write, interrupt and acknowledgement now pass. Other tests
+cover distinct source and destination strides, interleave, color and
+alpha selection, aliasing, GS recording replay and mid-field state.
+With Vulkan validation on a software implementation at 64 and 256 lanes,
+two queued surfaces were a source and a target of the transfer. Another
+draw read the modified target as a texture. The result matched software
+replay across all of local memory. This is a correctness check only.
+
+From the same eight saved scenes, the previous build, this change and
+lockstep agreed in each scene on 41 field hashes for picture and sound,
+the state saved after 40 fields and the last picture. No scene requested
+display write-back. The directed tests supply the positive coverage.
+
 ### GS texture sampling
 
 The [TEX1 register description](https://psi-rockin.github.io/ps2tek/)

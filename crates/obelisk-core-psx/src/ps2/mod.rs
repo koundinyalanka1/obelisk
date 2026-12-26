@@ -251,6 +251,8 @@ struct Board {
 struct Registers {
     pal: bool,
     blank_ticks: u32,
+    // One-based HBLANK count while an EXTWRITE is active, zero otherwise.
+    feedback_line: u16,
     stat: u32,
     mask: u32,
     timers: [[u32; 5]; 4],
@@ -327,6 +329,7 @@ impl State for Machine {
             || b.iop.sio.taps.attached(0)
             || b.iop.sio.taps.attached(1)
             || b.iop.expansion != Default::default()
+            || b.regs.feedback_line != 0
         {
             b.iop.sio.taps.state(s)?;
         }
@@ -334,8 +337,14 @@ impl State for Machine {
         // an old snapshot over a powered interface.
         if s.reading() && s.remaining() == 0 {
             b.iop.expansion = Default::default();
-        } else if s.reading() || b.iop.expansion != Default::default() {
+        } else if s.reading() || b.iop.expansion != Default::default() || b.regs.feedback_line != 0
+        {
             b.iop.expansion.state(s)?;
+        }
+        if s.reading() && s.remaining() == 0 {
+            b.regs.feedback_line = 0;
+        } else if s.reading() || b.regs.feedback_line != 0 {
+            b.regs.feedback_line.state(s)?;
         }
         if b.regs
             .timers
@@ -343,6 +352,7 @@ impl State for Machine {
             .any(|t| t[0] > 65535 || t[2] > 65535 || t[4] >= 512)
             || b.regs.blank_ticks > EE_HZ as u32 / 50
             || b.regs.waiting > 32
+            || b.regs.feedback_line > 626
             || b.regs
                 .irq_wait
                 .iter()
