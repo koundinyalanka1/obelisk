@@ -745,6 +745,12 @@ impl Raster {
         if prim & 16 != 0 {
             if prim & 256 != 0 {
                 p.uv = core::array::from_fn(|i| f(&|v| v.uv[i] as f64) as u16);
+                // A UV draw with variable LOD still interpolates Q. Uniform
+                // draws have already been reduced to a fixed level.
+                let ctx = (prim >> 9) as usize & 1;
+                if self.regs[0x14 + ctx] & 1 == 0 && self.uses_lod(ctx) {
+                    p.stq[2] = (f(&|v| f32::from_bits(v.stq[2]) as f64) as f32).to_bits();
+                }
             } else {
                 p.stq = core::array::from_fn(|i| {
                     (f(&|v| f32::from_bits(v.stq[i]) as f64) as f32).to_bits()

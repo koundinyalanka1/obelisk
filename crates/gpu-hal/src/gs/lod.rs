@@ -31,10 +31,14 @@ impl Raster {
         let texture = Surface::texture(tex);
         let width = tex >> 26 & 15;
         let height = tex >> 30 & 15;
-        if !(5..=10).contains(&width)
-            || height != width
-            || !matches!(texture.format, 0..=2 | 10 | 19 | 20 | 27 | 36 | 44)
-        {
+        // GS User's Manual §3.4.11. A 1,024-square base texture at
+        // 32 bits already fills local memory, leaving no room for its mips.
+        let max_width = match texture.format {
+            0 | 1 | 27 | 36 | 44 => 9,
+            2 | 10 | 19 | 20 => 10,
+            _ => 0,
+        };
+        if !(5..=max_width).contains(&width) || height != width {
             // Do not guess a pitch for layouts outside this model.
             emu_common::probe::gap(
                 "GS-TEX1-MTBA-layout",
@@ -61,18 +65,15 @@ impl Raster {
     pub(super) fn uses_lod(&self, ctx: usize) -> bool {
         let t = self.regs[0x14 + ctx];
         let filter = t >> 6 & 7;
-        limit(t) != 0
-            || (t & 1 == 0
-                && filter <= 5
-                && self.prim() & 256 == 0
-                && (t & 32 != 0) != matches!(filter, 1 | 4 | 5))
+        limit(t) != 0 || (t & 1 == 0 && filter <= 5 && (t & 32 != 0) != matches!(filter, 1 | 4 | 5))
     }
 
     pub(super) fn choose(&self, ctx: usize, q: u32) -> Choice {
         let t = self.regs[0x14 + ctx];
         let bias = ((t >> 32) as i32) << 20 >> 20;
         let mut lod = bias as f32;
-        if t & 1 == 0 && self.prim() & 256 == 0 {
+        // LCM determines whether to use Q, independently of the UV/ST selector.
+        if t & 1 == 0 {
             let scale = 16 << (t >> 19 & 3);
             lod -= f32::from_bits(q).abs().log2() * scale as f32;
         }
@@ -108,22 +109,8 @@ impl Raster {
         if choice.fraction != 0 {
             return None;
         }
-        if self.prim() & 256 != 0 {
-            if choice.level != 0 {
-                // Keep interpolation before rounding. Only exact divisions
-                // at both sprite endpoints commute with the integer step.
-                let mask = (1 << choice.level) - 1;
-                if kind != 0
-                    && (kind != 6 || vertices.iter().any(|v| v.uv.iter().any(|u| u & mask != 0)))
-                {
-                    return None;
-                }
-                for vertex in vertices {
-                    vertex.uv = vertex.uv.map(|u| u >> choice.level);
-                }
-            }
-        } else if kind != 6 && self.regs[0x14 + ctx] & 1 == 0 {
-            for v in vertices {
+        if kind != 6 && self.regs[0x14 + ctx] & 1 == 0 {
+            for v in vertices.iter() {
                 let p = v.stq[2];
                 if (p ^ q) >> 31 != 0
                     || !f32::from_bits(p).is_finite()
@@ -131,6 +118,19 @@ impl Raster {
                 {
                     return None;
                 }
+            }
+        }
+        if self.prim() & 256 != 0 && choice.level != 0 {
+            // Keep interpolation before rounding. Only exact divisions
+            // at both sprite endpoints commute with the integer step.
+            let mask = (1 << choice.level) - 1;
+            if kind != 0
+                && (kind != 6 || vertices.iter().any(|v| v.uv.iter().any(|u| u & mask != 0)))
+            {
+                return None;
+            }
+            for vertex in vertices {
+                vertex.uv = vertex.uv.map(|u| u >> choice.level);
             }
         }
         Some(choice)

@@ -225,7 +225,7 @@ fn bilinear_and_display_circuits_use_distinct_strides() {
     gs.write(surface, 1, 0, 0xff0000);
     gs.reg(6, tex);
     gs.reg(0, 0x110);
-    gs.reg(0x14, 32);
+    gs.reg(0x14, 32 | 64); // Linear for either sign of LOD.
     gs.reg(3, 16 | (8 << 16));
     gs.reg(5, 0);
     let mut out = [0; 2];
@@ -678,7 +678,7 @@ fn last_bilinear_tap_can_alias_target_or_require_clamp() {
         let mut gs = Reference::new().unwrap();
         gs.enable_compute();
         gs.reg(0x40, 63 << 16 | 31 << 48);
-        gs.reg(0x14, 32);
+        gs.reg(0x14, 32 | 64); // Both MMAG and MMIN use the outer tap.
         gs.reg(0, 0x116);
         gs.reg(0x4c, target | 1 << 16);
         gs.reg(6, 1 << 14 | 6 << 26 | height << 30 | 3 << 34);
@@ -699,7 +699,7 @@ fn compute_rejects_feedback_and_wraps_out_of_bounds_texture_samples() {
     gs.enable_compute();
     gs.reg(0x40, 127 << 16 | 127 << 48);
     gs.reg(0x4c, 2 << 16);
-    gs.reg(0x14, 32);
+    gs.reg(0x14, 32 | 64); // Both MMAG and MMIN use the outer tap.
     gs.reg(0, 0x116);
     let tex = (2 << 14) | (7 << 26) | (6 << 30) | (1 << 35);
     let draw = |gs: &mut Reference, base: u64, bias: u64| {
@@ -4122,4 +4122,62 @@ fn feedback_between_gpu_draws_is_visible_to_a_later_texture_read_and_replay() {
         assert!(replay.debug_vram() == gs.debug_vram());
     }
     assert!(!device.lock().unwrap().batches.is_empty());
+}
+
+#[test]
+fn uv_coordinates_still_select_mip_levels_from_q() {
+    let mut gs = Reference::new().unwrap();
+    gs.reg(0, 0x110);
+    gs.reg(0x4c, 1 << 16);
+    let tex = 32 | 1 << 14 | 6 << 26 | 6 << 30 | 3 << 34;
+    gs.reg(6, tex);
+    gs.reg(0x34, 64 | 1 << 14);
+    gs.reg(0x14, 1 << 2 | 2 << 6);
+    let dst = Surface::frame(1 << 16);
+    gs.write(Surface::texture(tex), 4, 0, 0x80224466);
+    gs.write(Surface::texture(64 | 1 << 14), 2, 0, 0x80664422);
+    for (q, expected) in [(1.0f32, 0x80224466), (0.5, 0x80664422), (-0.5, 0x80664422)] {
+        gs.reg(1, u64::from(q.to_bits()) << 32);
+        gs.reg(3, 4 * 16);
+        gs.reg(5, 0);
+        assert_eq!(gs.read(dst, 0, 0), expected, "Q={q}");
+    }
+}
+
+#[test]
+fn uv_lod_interpolates_q_before_selecting_the_filter() {
+    let mut gs = Reference::new().unwrap();
+    gs.reg(0, 0x113);
+    gs.reg(0x14, 1 << 5); // dynamic LOD, magnification linear, reduction nearest.
+    let r = gs.raster.as_ref().unwrap();
+    let with_q = |q: f32| Vertex {
+        stq: [0, 0, q.to_bits()],
+        ..Vertex::default()
+    };
+    let mut v = [with_q(2.0), with_q(0.5), with_q(0.5)];
+    assert!(r.uses_lod(0));
+    assert!(r.uniform_lod(0, 3, &mut v).is_none());
+    let p = r.interpolate(v, 0.25, 0.25, 0);
+    assert_eq!(f32::from_bits(p.stq[2]), 1.25);
+    assert!(r.choose(0, p.stq[2]).linear);
+    v[0] = with_q(0.25);
+    assert!(!r.uniform_lod(0, 3, &mut v).unwrap().linear);
+    // Sprites use the second corner's Q even if the first has a different LOD.
+    v[0] = with_q(2.0);
+    assert!(!r.uniform_lod(0, 6, &mut v[..2]).unwrap().linear);
+}
+
+#[test]
+fn automatic_mip_addresses_respect_storage_limits() {
+    let mut gs = Reference::new().unwrap();
+    for fmt in [0, 1, 2, 19, 20, 27, 36, 44] {
+        gs.reg(0x14, 512);
+        gs.reg(0x34, 91);
+        gs.reg(6, 16 << 14 | fmt << 20 | 10 << 26 | 10 << 30);
+        assert_eq!(
+            gs.raster.as_ref().unwrap().regs[0x34] == 91,
+            !matches!(fmt, 2 | 19 | 20),
+            "format {fmt}"
+        );
+    }
 }

@@ -11,25 +11,31 @@ A state contains the timing history of the build that created it. A shared
 state can isolate a code change inside a scene but misses failures in boot,
 the movie transition and the first load.
 
-### Gameplay after firmware startup
+### Scene checks after firmware startup
 
 Eight independent boots with the default scheduler and CPU renderer
 used four regional firmware versions. This group includes expansion
 registers, with ROM0 and matching settings where available. It predates
 the optional module banks. The table lists observations from the first
-gameplay picture. For The Simpsons the read counter was sampled at
+scene picture. For The Simpsons the read counter was sampled at
 6,700, before the gameplay state at 6,960.
 
-| Scene | Gameplay field | Sector reads | Visible checkpoint |
+| Scene | Start field | Sector reads | Visible checkpoint |
 |---|---:|---:|---|
 | The Simpsons | 6,960 | 30,838 | Garden with both characters and HUD |
-| Robot Wars | 9,600 | 55,201 | Arena, robots and floor traps |
+| Robot Wars | 9,600 | 55,201 | Arena visible, picture stalled |
 | Vice City | 6,450 | 37,505 | Driving the Admiral |
 | San Andreas | 6,000 | 31,200 | Bicycle in the alley |
 | Dragon Ball Z | 10,350 | 22,344 | Fight and hit counter |
 | Fullmetal Alchemist 3 | 7,200 | 27,428 | Street encounter with both health bars |
 | Tenchu | 4,200 | 24,579 | Two-player split screen and countdown |
 | Naruto | 13,350 | 20,864 | Village and talk prompt |
+
+Robot Wars reached the arena and then stalled. In 180 fields there
+were zero changes across 179 picture transitions despite continuing
+PCM output. The other seven routes changed picture at least 89 times.
+The earlier active arena state still changed at each transition. A
+matching save or a visible arena alone cannot serve as a pass criterion.
 
 In each scene the optimized path and lockstep matched picture and
 PCM digests for 41 fields and the complete save after 40 fields.
@@ -340,9 +346,12 @@ display write-back. The directed tests supply the positive coverage.
 ### GS texture sampling
 
 The [TEX1 register description](https://psi-rockin.github.io/ps2tek/)
-distinguishes magnification from minification at LOD zero. STQ uses
-the absolute value of interpolated Q and the programmed scale and
-signed bias. Fixed LOD uses only the bias. The sampler handles all
+and the GS User's Manual TEX1 register table put zero on the
+minification side. The prose in §3.4.12 puts zero on the magnification
+side. Keep the register table interpretation pending a hardware test.
+When TEX1.LCM is clear, both STQ and UV use the absolute value of
+interpolated Q and the programmed scale and signed bias. A sprite
+uses its second vertex's Q. Fixed LOD uses only the bias. The sampler handles all
 six minification modes and up to six additional levels. It scales
 the coordinates and region limits for each level and mixes neighboring
 levels before applying the texture function.
@@ -365,12 +374,25 @@ This checks synchronization and shader output, without measuring
 mobile GPU speed.
 
 TEX0 can generate the first three addresses in MIPTBP1 for square
-color textures of side 32 through 1,024. This layout is inferred from
-the register description, storage blocks and transfers. Later explicit
+color textures starting at side 32. Full word and high byte layouts
+stop at 512. Halfword and packed indexed layouts extend to 1,024.
+The width limit follows storage requirements for the base and its
+chain. The pitches are inferred from the register description, storage
+blocks and transfers. Later explicit
 writes still take effect. The probe reports unsupported layouts, including
 a 16 by 16 indexed setup seen in Robot Wars. Exact LOD rounding, automatic
 layouts outside this subset, AA1 coverage and EXTBUF write-back still
 need hardware comparisons.
+
+A separate fixed UV check used eight gameplay states, including the
+two PAL boots with module banks and the stalled arena. All eight matched lockstep over 41
+fields and at the saved boundary after 40. Compared with the prior
+filter, all eight PCM digests and seven picture digests stayed unchanged
+at both 40 and 180 fields. Naruto first changed at field 13,353.
+The village remained visible with visibly sharper HUD elements and
+prompt. Mean absolute RGB channel changes on a 0 to 255 scale were
+1.503 at field 13,353, 1.357 at 13,390 and 1.523 at 13,529. Use a
+console comparison to check the exact filtering.
 
 With the same starting states and inputs as the arithmetic check, 40
 fields in each of eight scenes kept all eight PCM digests and sample
