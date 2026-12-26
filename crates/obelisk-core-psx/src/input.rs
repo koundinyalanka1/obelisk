@@ -202,9 +202,9 @@ pub(super) fn stick_byte(value: i16) -> u8 {
 
 /// The controllers to present this frame. Reads the frontend's input
 /// without holding any lock.
-pub(super) fn read(cb: Callbacks, ports: Ports, analog: bool) -> [Option<Input>; 2] {
-    let mut inputs = [None; 2];
-    for (port, (slot, device)) in inputs.iter_mut().zip(ports.0).enumerate() {
+pub(super) fn read(cb: Callbacks, ports: Ports, analog: bool, count: usize) -> [Option<Input>; 8] {
+    let mut inputs = [None; 8];
+    for (port, (slot, device)) in inputs.iter_mut().zip(ports.0).take(count).enumerate() {
         let Some(controller) = controller(device, analog) else {
             continue;
         };
@@ -247,6 +247,24 @@ pub(super) fn rumble_changes(told: Rumble, now: Rumble) -> [Option<(c_uint, u16)
 mod tests {
     use super::*;
     use obelisk_abi::raw::DEVICE_NONE;
+
+    #[test]
+    fn multitap_input_is_explicit_and_never_polled_for_ps1() {
+        let mut p = Ports::default();
+        let empty = read(Callbacks::default(), p, false, 8);
+        assert_eq!(empty.iter().flatten().count(), 2);
+        p.0[3] = DEVICE_JOYPAD;
+        p.0[7] = DUALSHOCK;
+        let ps1 = read(Callbacks::default(), p, false, 2);
+        assert_eq!(ps1, empty);
+        let ps2 = read(Callbacks::default(), p, true, 8);
+        assert_eq!(ps2.iter().flatten().count(), 4);
+        assert_eq!(ps2[3].unwrap().controller, Controller::Digital);
+        assert_eq!(
+            ps2[7].unwrap().controller,
+            Controller::DualShock { analog: true }
+        );
+    }
 
     #[test]
     fn devices_plug_controllers_by_base_type() {

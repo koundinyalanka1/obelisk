@@ -53,7 +53,7 @@ struct Guest {
     /// The picture size and rate the frontend last heard of.
     reported: Picture,
     /// The motors the frontend last heard of, per port.
-    rumbled: [Rumble; 2],
+    rumbled: [Rumble; 8],
 }
 
 impl Guest {
@@ -146,7 +146,7 @@ impl Session {
                 reported: machine.picture(),
                 machine,
                 output,
-                rumbled: [Rumble::default(); 2],
+                rumbled: [Rumble::default(); 8],
             }),
             generation: AtomicU64::new(0),
             running: AtomicBool::new(false),
@@ -242,7 +242,8 @@ impl Session {
         let mut work = trace::FieldWork::default();
         let mut staged = None;
         let mut unsupported_drive_command = None;
-        let inputs = input::read(cb, ports, self.analog);
+        let count = if self.ps2 { 8 } else { 2 };
+        let inputs = input::read(cb, ports, self.analog, count);
         let mut pcm = [[0i16; 2]; 1024];
         let (frame, picture, change, halt, audio_frames, rumble) = {
             let mut guest = self.guest();
@@ -252,7 +253,7 @@ impl Session {
             if !guest.output.ready() {
                 return;
             }
-            for (port, input) in inputs.into_iter().enumerate() {
+            for (port, input) in inputs.into_iter().take(count).enumerate() {
                 guest.machine.input(port, input);
             }
             if let Some(trace) = &guest.trace {
@@ -318,8 +319,8 @@ impl Session {
                 ..
             } = &mut *guest;
             // Told once, even if the frontend has no rumble.
-            let mut rumble = [[None; 2]; 2];
-            for (port, (changes, told)) in rumble.iter_mut().zip(rumbled).enumerate() {
+            let mut rumble = [[None; 2]; 8];
+            for (port, (changes, told)) in rumble.iter_mut().zip(rumbled).take(count).enumerate() {
                 let now = machine.rumble(port);
                 *changes = input::rumble_changes(*told, now);
                 *told = now;

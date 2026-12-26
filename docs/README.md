@@ -1493,6 +1493,8 @@ them. Keep captures outside the repository: they contain guest data.
 | `OBELISK_PS2_STICKS` | `FIELD:RXRYLXLY,...` in hex bytes. `1200:80808000,1240:80808080` holds the left stick up for 40 fields. |
 | `OBELISK_PS2_PAD2` | `FIELD:BUTTONS,...` for a second DualShock. `0:0` connects it idle. |
 | `OBELISK_PS2_STICKS2` | Second port stick script. Either second-port script connects that port. |
+| `OBELISK_PS2_PAD3` through `OBELISK_PS2_PAD8` | Optional extra DualShocks. Numbers 3–5 select the other sockets on connector 1 and 6–8 the other sockets on connector 2. Setting any extra script enables that connector's multitap. |
+| `OBELISK_PS2_STICKS3` through `OBELISK_PS2_STICKS8` | Analog scripts for the same sockets. Either a button or stick script connects the pad. Use absolute field numbers, including the first field after loading a state. |
 | `OBELISK_PS2_SAVE` | `FIELD:PATH` writes a raw machine snapshot before that field runs |
 | `OBELISK_PS2_LOAD` | `FIELD:PATH` resumes at the matching field with the same ROM and disc. Restate held buttons and sticks at the resume field. |
 | `OBELISK_PS2_EVERY` | `N:DIR` saves `fFIELD.state` and `fFIELD.png` at positive multiples of N after the first replay field. Use N greater than zero. |

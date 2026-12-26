@@ -18,6 +18,20 @@ fn identity(guest: &Guest, analog: bool, ports: Ports) -> [u8; 52] {
         result[40] = 1;
     }
     result[41] = u8::from(analog);
+    if matches!(&guest.machine, super::GuestMachine::Ps2(_)) {
+        // The reserved halfword fits six two-bit controller models. A
+        // two-pad session keeps the old identity, even across reloads.
+        let mut taps = 0u16;
+        for (n, &device) in ports.0[2..].iter().enumerate() {
+            let kind = match crate::input::controller(device, analog) {
+                None => 0,
+                Some(crate::ps1::Controller::Digital) => 1,
+                Some(crate::ps1::Controller::DualShock { .. }) => 2,
+            };
+            taps |= kind << (2 * n);
+        }
+        result[42..44].copy_from_slice(&taps.to_le_bytes());
+    }
     for (dst, port) in result[44..].as_chunks_mut::<4>().0.iter_mut().zip(ports.0) {
         *dst = port.to_le_bytes();
     }

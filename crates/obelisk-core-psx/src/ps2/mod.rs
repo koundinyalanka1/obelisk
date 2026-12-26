@@ -320,6 +320,11 @@ impl State for Machine {
         } else {
             b.iop.usb.state(s)?;
         }
+        if s.reading() && s.remaining() == 0 {
+            b.iop.sio.taps = Default::default();
+        } else if s.reading() || b.iop.sio.taps.attached(0) || b.iop.sio.taps.attached(1) {
+            b.iop.sio.taps.state(s)?;
+        }
         if b.regs
             .timers
             .iter()

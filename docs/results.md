@@ -298,6 +298,62 @@ differed from the older references at 40 and 180 fields. Multiple
 hardware changes separate those boots. Keep these results separate
 from the shared-state comparisons.
 
+### Multitap routing
+
+The two original ports keep their assignments. Sending a joypad or
+analog device to Libretro ports 2 through 4 connects extra pads to the
+first connector. Ports 5 through 7 do the same for the second. These
+indices are zero-based. The probe uses [one-based numbers](README.md#ps2-debug-build).
+The default input descriptors still expose two ports. PS1 polls two
+ports even if a frontend has configured more.
+
+SIO2 keeps a separate selected pad and memory-card socket on each
+connector. Commands 12h and 13h report the socket count. Commands 21h
+and 22h change the routing. Tests cover absent devices, invalid slots,
+selection across state reload, analog and digital input, and keeping a
+card selected when the pad changes. Only the first card on connector 1
+has backing storage.
+
+During a 40-field replay of The Simpsons, the guest queried both taps,
+selected all four sockets on each and received six distinct button
+masks on the extra pads. This tests the guest driver's poll sequence.
+Eight-player gameplay, hotplug during a match and comparison of all
+response bytes to physical multitaps remain open.
+
+A fresh boot with extra sockets disconnected reached the garden
+in The Simpsons with 30,838 reads at field 6,700. Full state bytes
+at fields 3,350, 6,700 and 6,960 matched the earlier cold run with
+the USB host and explicit mip levels. At 6,960 the player, the
+interaction marker and the radar were visible.
+
+### Extended replay checks
+
+With the extra pads disconnected, all eight games matched the previous
+build and lockstep for 41 fields of video and audio, the last picture
+and the state after 40 fields. The public hardware programs still
+matched 75 of 78 outputs.
+
+On the preceding USB build, all eight shared starts also agreed over
+180 fields in three modes. Lockstep, the ordinary scheduler and the
+optional VU1 worker produced the same picture and PCM digests, sample
+count, peak and nonzero count. A separate 40-field check on emulated
+AArch64 Linux agreed with x86-64 on the same measures. These tests
+used the software renderer.
+
+Against the older gameplay references all eight video hashes changed
+at both lengths. PCM differed in The Simpsons, Vice City and Naruto
+after 40 fields and also in Robot Wars and San Andreas after 180.
+These references span arithmetic, scheduling and texture changes.
+Internal agreement cannot determine the more accurate output.
+
+A seeded two-controller replay in Tenchu on the earlier USB build
+with explicit mipmaps matched lockstep for 241 fields, including
+231,360 stereo sample frames and the state at field 4,440. This tests
+varied input and reproducibility. It does not verify a complete match.
+An Android ARM64 library linked and an iOS ARM64 Rust check passed
+with the multitap code. Native iOS linking, GPU execution on a phone,
+thermal behavior, controller latency and audible continuity are untested.
+
 ### Retail replay checks on `6e88b4b`
 
 These are 180 consecutive fields each, with software drawing and other

@@ -7,7 +7,8 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **USB** has an [empty host controller](results.md#usb-host-timing). Transfers to attached devices, multitap, DEV9 and iLink remain incomplete. Check driver startup from firmware.
+> - **USB** has an [empty host controller](results.md#usb-host-timing). Transfers to attached devices, DEV9 and iLink remain incomplete.
+> - **Multitaps** can route [eight controllers](results.md#multitap-routing). Verify simultaneous play and additional card sockets on hardware.
 > - **Texture sampling** now includes explicit mip chains, part of automatic address generation and variable STQ filtering. [Retail and device dependency checks](results.md#gs-texture-sampling) cover the changes. Measure the cost of the remaining scalar blends before changing the draw record.
 > - **Earlier saved-scene speed on the reference host with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
 > - **Completed & unit-verified (Phases 0–2, Steps 1–4, most of Step 5):**
@@ -20,16 +21,16 @@
 >   - *EE chains (`Step 4`):* static tables hold one function per operation, and each function calls the next. This replaces the decode cache. Data pages, `COP0`, interrupts and VU0 programs are handled inside a burst.
 >   - *Longer windows and a GS thread (`Step 5`):* in five scenes the scheduler takes less than half as many turns per field as before. The `obelisk-gs` thread decodes the GIF packets, and builds and submits the GPU batches.
 > - **Next queued items (see [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps) for full end-to-end execution details):**
->   1. Keep the [power-on checks](results.md#power-on-and-hardware-checks) separate from saved gameplay. Recheck the movie skip after timing changes. Resolve the six hardware test differences and the cold-boot differences in Tenchu, San Andreas and Naruto before changing their replay references.
+>   1. Keep the [power-on checks](results.md#power-on-and-hardware-checks) separate from saved gameplay. Recheck the movie skip after timing changes. Resolve the three remaining hardware test differences. Keep older replay references visible and check cold boots and newer arithmetic and texture changes against hardware.
 >   2. Use the [VU1 rewind counters](results.md#vif1-transfers-and-vu1-rewinds) to locate the remaining conflicts. Measure host time separately. Prove cycle overlap, including rollback of earlier reads, before relaxing a guard.
->   3. VU1 on a thread of its own (Step 5). VU work takes `28–43%` of the emulation thread, and a simulation predicts `8–42%` more speed.
+>   3. Measure the [opt-in VU1 worker](results.md#vu1-worker) with GPU drawing. The simulated gain has yet to be demonstrated.
 >   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).
 >   5. A smaller draw kernel. It takes about `2.5 s` to compile at the first launch on the reference host.
 >   6. Physical Android Vulkan and iOS Metal runs, including first launch and sustained thermal qualification (Step 7). No phone GPU has run these kernels.
 
 ## 1. Overall Architecture & End-to-End Assessment
 
-Obelisk's PlayStation 2 implementation shares a single unified Libretro core (`obelisk_psx_libretro`), VFS/media layer, dual-console SPU/R3000A IOP foundation, and `gpu-hal` Vulkan v5 / RetroPal Metal V1–V2 presentation pipeline with PlayStation 1. All eight retail qualification titles currently boot through full BIOS/CDVD authentication into interactive gameplay with verified video, DualShock input, memory cards, and 48 kHz SPU2 stereo + reverb audio.
+Obelisk's PlayStation 2 implementation shares a single unified Libretro core (`obelisk_psx_libretro`), VFS/media layer, dual-console SPU/R3000A IOP foundation, and `gpu-hal` Vulkan v5 / RetroPal Metal V1–V2 presentation pipeline with PlayStation 1. The eight retail qualification routes have reached gameplay through firmware and disc boot. [Cold boots and saved replays](results.md#power-on-and-hardware-checks) cover different builds. They do not verify entire games, save compatibility, controller support in every mode or uninterrupted playback.
 
 The core hardware-oriented architecture is sound and does **not** require a JIT, runtime code generation, per-device workarounds, or per-title hacks. Reaching sustained native field cadence (`59.94 fields/s` NTSC / `50.00 fields/s` PAL) across general hardware—including mid-tier mobile phones under a 2.5–3.5 W thermal envelope—requires eliminating five structural bottlenecks that currently dominate active-frame host cost:
 

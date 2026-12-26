@@ -12,6 +12,7 @@ pub struct Probe<F: ReadAt> {
     pub audio_frames: u64,
     pub sticks: [u8; 4],
     pub second_pad: Option<(u16, [u8; 4])>,
+    pub extra_pads: [Option<(u16, [u8; 4])>; 6],
 }
 
 impl<F: ReadAt> Probe<F> {
@@ -54,6 +55,7 @@ impl<F: ReadAt> Probe<F> {
             audio_frames: 0,
             sticks: [128; 4],
             second_pad: None,
+            extra_pads: [None; 6],
         })
     }
 
@@ -73,14 +75,19 @@ impl<F: ReadAt> Probe<F> {
             buttons,
             self.sticks,
         );
-        match self.second_pad {
-            Some((buttons, axes)) => m.input(
-                1,
-                Some(Controller::DualShock { analog: true }),
-                buttons,
-                axes,
-            ),
-            None => m.input(1, None, 0, [128; 4]),
+        for (i, pad) in std::iter::once(self.second_pad)
+            .chain(self.extra_pads)
+            .enumerate()
+        {
+            match pad {
+                Some((buttons, axes)) => m.input(
+                    i + 1,
+                    Some(Controller::DualShock { analog: true }),
+                    buttons,
+                    axes,
+                ),
+                None => m.input(i + 1, None, 0, [128; 4]),
+            }
         }
         let mut left = m.begin_field();
         while let Some(request) = m.run_budget(&mut left) {

@@ -107,17 +107,18 @@ fn main() -> Result<(), String> {
         .map_err(|_| "Invalid field count")?;
     let script = pad::script(args.get(5))?;
     let sticks = stick_script(&env::var("OBELISK_PS2_STICKS").unwrap_or_default())?;
-    let (second_buttons, second_sticks) = {
-        let text = env::var("OBELISK_PS2_PAD2").ok();
-        let axes = env::var("OBELISK_PS2_STICKS2").ok();
+    let mut other_ports = Vec::new();
+    for number in 2..=8 {
+        let text = env::var(format!("OBELISK_PS2_PAD{number}")).ok();
+        let axes = env::var(format!("OBELISK_PS2_STICKS{number}")).ok();
         if text.is_some() || axes.is_some() {
-            probe.second_pad = Some((0, [128; 4]));
+            other_ports.push((
+                number,
+                pad::script(text.as_ref())?,
+                stick_script(axes.as_deref().unwrap_or_default())?,
+            ));
         }
-        (
-            pad::script(text.as_ref())?,
-            stick_script(axes.as_deref().unwrap_or_default())?,
-        )
-    };
+    }
     println!("ROM0 {:04} {:?}", probe.version, probe.region);
     let verify_gpu = env::var_os("OBELISK_PS2_VERIFY_GPU").is_some();
     let metal_mode = env::var_os("OBELISK_PS2_METAL");
@@ -250,20 +251,27 @@ fn main() -> Result<(), String> {
                 }
             }
         }
-        if let Some((mask, axes)) = &mut probe.second_pad {
-            for &(at, value) in &second_buttons {
+        for (number, keys, sticks) in &other_ports {
+            let slot = if *number == 2 {
+                &mut probe.second_pad
+            } else {
+                &mut probe.extra_pads[number - 3]
+            };
+            let (mask, axes) = slot.get_or_insert((0, [128; 4]));
+            for &(at, value) in keys {
                 if at == field {
                     *mask = value;
                 }
             }
-            for &(at, value) in &second_sticks {
+            for &(at, value) in sticks {
                 if at == field {
                     *axes = value;
                 }
             }
-            if let Some(cpu) = shadow_cpu.as_mut() {
-                cpu.second_pad = probe.second_pad;
-            }
+        }
+        if let Some(cpu) = shadow_cpu.as_mut() {
+            cpu.second_pad = probe.second_pad;
+            cpu.extra_pads = probe.extra_pads;
         }
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         let run_metal_scanout = |probe: &mut Probe<Local>,

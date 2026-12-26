@@ -1270,7 +1270,8 @@ mod diagnostic_tests {
             input: Some(input),
             ..Default::default()
         };
-        let ports = Ports([device_subclass(DEVICE_ANALOG, 1), DEVICE_JOYPAD]);
+        let mut ports = Ports::default();
+        ports.0[0] = device_subclass(DEVICE_ANALOG, 1);
         let token = session.generation();
         for motor in [1u8, 0, 1, 0] {
             unsafe { ram.add(0x118).write(motor) };

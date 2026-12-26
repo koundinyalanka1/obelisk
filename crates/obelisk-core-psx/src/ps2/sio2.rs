@@ -7,7 +7,65 @@ use emu_common::{PageRam, state_fields};
 pub(super) struct Sio2 {
     pub card: PageRam<CARD_SIZE>,
     state: Protocol,
+    pub(super) taps: Taps,
 }
+// The first two frontend ports are still the first sockets. The next
+// three belong to the first multitap, and the last three to the second.
+// A multitap is present only while at least one extra pad is attached.
+#[derive(Default)]
+pub(super) struct Taps {
+    pads: [Option<Pad>; 6],
+    pressure: [bool; 6],
+    buttons: [u16; 6],
+    pad: [u8; 2],
+    card: [u8; 2],
+}
+
+state_fields!(Taps, pads, pressure, buttons, pad, card;
+    |s| s.pad.iter().chain(&s.card).all(|&slot| slot < 4));
+
+impl Taps {
+    pub(super) fn attached(&self, port: usize) -> bool {
+        self.pads[3 * port..][..3].iter().any(Option::is_some)
+    }
+
+    // Command and response positions used by the public PS2SDK
+    // MTAPMAN driver. Controller and card routing latch independently.
+    fn exchange(&mut self, port: usize, data: &[u8], reply: &mut [u8]) -> bool {
+        let index = port & 1;
+        if !self.attached(index) {
+            return false;
+        }
+        match data {
+            [_, 0x12 | 0x13, ..] if data.len() >= 6 => {
+                reply[1..6].copy_from_slice(&[0x80, 0x5a, 4, 0, 0x5a]);
+            }
+            [_, cmd @ (0x21 | 0x22), slot, ..] if data.len() >= 7 => {
+                let selection = if *cmd == 0x21 {
+                    &mut self.pad
+                } else {
+                    &mut self.card
+                };
+                let answer = if *slot < 4 {
+                    selection[index] = *slot;
+                    *slot
+                } else {
+                    0x66
+                };
+                reply[1..7].copy_from_slice(&[0x80, 0x5a, 0, 0, answer, 0x5a]);
+            }
+            _ => {
+                emu_common::probe::gap(
+                    "SIO2-multitap-command",
+                    u32::from(data.get(1).copied().unwrap_or(0)),
+                );
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Default for Protocol {
     fn default() -> Self {
         Self {
@@ -64,32 +122,56 @@ impl Sio2 {
         let mut s = Self {
             card,
             state: Protocol::default(),
+            taps: Taps::default(),
         };
         s.reset();
         Some(s)
     }
     pub fn reset(&mut self) {
+        self.taps = Taps::default();
         self.state = Protocol {
             term: 0x55,
             ..Default::default()
         }
     }
     pub fn input(&mut self, port: usize, model: Option<Controller>, buttons: u16, sticks: [u8; 4]) {
-        let p = &mut self.state.pads[port];
+        let (p, pressure, pressed) = if port < 2 {
+            (
+                &mut self.state.pads[port],
+                &mut self.state.pressure[port],
+                &mut self.state.buttons[port],
+            )
+        } else {
+            let i = port - 2;
+            let Some(p) = self.taps.pads.get_mut(i) else {
+                return;
+            };
+            (p, &mut self.taps.pressure[i], &mut self.taps.buttons[i])
+        };
         if let Some(model) = model {
             if p.is_none_or(|p| !p.is(model)) {
                 *p = Some(Pad::new(model));
-                self.state.pressure[port] = false
+                *pressure = false;
             }
             p.as_mut().unwrap().set_input(buttons, sticks);
-            self.state.buttons[port] = buttons
-        } else {
-            *p = None
+            *pressed = buttons;
+        } else if p.take().is_some() && port >= 2 {
+            let physical = (port - 2) / 3;
+            *pressed = 0;
+            *pressure = false;
+            if !self.taps.attached(physical) {
+                self.taps.pad[physical] = 0;
+                self.taps.card[physical] = 0;
+            }
         }
     }
     pub fn rumble(&self, port: usize) -> Rumble {
-        self.state.pads[port]
-            .as_ref()
+        let pad = if port < 2 {
+            self.state.pads.get(port)
+        } else {
+            self.taps.pads.get(port - 2)
+        };
+        pad.and_then(Option::as_ref)
             .map(Pad::rumble)
             .unwrap_or_default()
     }
@@ -164,9 +246,25 @@ impl Sio2 {
                 if s.slot == 0 {
                     s.status = 0x1100;
                 }
+                let physical = port & 1;
+                let selected = self.taps.pad[physical] as usize;
+                let (pad, pressure, buttons) = if selected == 0 {
+                    (
+                        &mut s.pads[physical],
+                        &mut s.pressure[physical],
+                        s.buttons[physical],
+                    )
+                } else {
+                    let i = physical * 3 + selected - 1;
+                    (
+                        &mut self.taps.pads[i],
+                        &mut self.taps.pressure[i],
+                        self.taps.buttons[i],
+                    )
+                };
                 if s.tx[0] == 1
                     && port < 2
-                    && let Some(pad) = &mut s.pads[port]
+                    && let Some(pad) = pad
                 {
                     let cfg = pad.config();
                     pad.release();
@@ -181,26 +279,26 @@ impl Sio2 {
                             0x40 => reply[3..9].copy_from_slice(&[0, 0, 2, 0, 0, 0x5a]),
                             0x41 => reply[3..9].copy_from_slice(&[255, 255, 3, 0, 0, 0x5a]),
                             0x4f if n >= 6 => {
-                                s.pressure[port] = s.tx[5] & 3 != 0;
+                                *pressure = s.tx[5] & 3 != 0;
                                 reply[8] = 0x5a
                             }
                             _ => (),
                         }
                     }
-                    if !cfg && s.tx[1] == 0x42 && pad.analog() && s.pressure[port] {
+                    if !cfg && s.tx[1] == 0x42 && pad.analog() && *pressure {
                         reply[1] = 0x79;
                         for (j, bit) in [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9]
                             .into_iter()
                             .enumerate()
                         {
-                            reply[9 + j] = if s.buttons[port] & (1 << bit) != 0 {
-                                255
-                            } else {
-                                0
-                            }
+                            reply[9 + j] = if buttons & (1 << bit) != 0 { 255 } else { 0 }
                         }
                     }
-                } else if s.tx[0] == 0x81 && port & 1 == 0 {
+                } else if s.tx[0] == 0x21 {
+                    if !self.taps.exchange(port, &s.tx[..n], &mut reply) {
+                        s.status |= 0xc000 | (1 << (16 + s.slot));
+                    }
+                } else if s.tx[0] == 0x81 && physical == 0 && self.taps.card[0] == 0 {
                     // Ports 2/3 select the memory card sockets of pads 0/1.
                     card_command(self.card.as_mut_slice(), s, &mut reply[..m])
                 } else {
@@ -525,5 +623,92 @@ mod tests {
         assert_eq!(&spare[4..7], &ecc(&s.card.as_slice()[99 * 512..][..128]));
         assert_eq!(&spare[7..10], &[0x77, 0x7f, 0x7f]);
         assert_eq!(spare[4..21].iter().fold(0, |a, b| a ^ b), 0);
+    }
+}
+
+#[cfg(test)]
+mod multitap_tests {
+    use super::*;
+
+    fn exchange<const N: usize>(s: &mut Sio2, port: u32, data: [u8; N]) -> [u8; N] {
+        s.write(0x68, 0x3bc);
+        s.write(0, 0x40 | port | (N as u32) << 8 | (N as u32) << 18);
+        for b in data {
+            s.write(0x60, b.into());
+        }
+        assert!(s.write(0x68, 0x3bd));
+        core::array::from_fn(|_| s.read(0x64) as u8)
+    }
+
+    #[test]
+    fn multitap_opens_only_for_extra_controllers_and_routes_each_pad() {
+        let mut s = Sio2::new().unwrap();
+        let ports = [[0, 2, 3, 4], [1, 5, 6, 7]];
+        for port in 0..2 {
+            s.input(port, Some(Controller::Digital), 1 << (port + 8), [128; 4]);
+        }
+        let count = [0x21, 0x12, 0, 0, 0, 0];
+        let poll = [1, 0x42, 0, 0, 0];
+        assert_eq!(exchange(&mut s, 0, count), [255; 6]);
+        for port in 2..8 {
+            s.input(port, Some(Controller::Digital), 1 << (port + 8), [128; 4]);
+        }
+        for (port, inputs) in ports.into_iter().enumerate() {
+            let p = port as u32;
+            assert_eq!(exchange(&mut s, p, count)[3], 4);
+            for (i, input) in inputs.into_iter().enumerate() {
+                let select = [0x21, 0x21, i as u8, 0, 0, 0, 0];
+                assert_eq!(exchange(&mut s, p, select)[5], i as u8);
+                assert_eq!(exchange(&mut s, p, poll)[4], 255 ^ (1 << input));
+            }
+        }
+        s.input(4, None, 0, [128; 4]);
+        assert_eq!(exchange(&mut s, 0, poll), [255; 5]);
+        assert_ne!(s.read(0x6c) & 0x10000, 0);
+        assert_eq!(exchange(&mut s, 1, poll)[4], 0x7f);
+        for port in 2..5 {
+            s.input(port, None, 0, [128; 4]);
+        }
+        assert_eq!(exchange(&mut s, 0, count), [255; 6]);
+        assert_eq!(exchange(&mut s, 0, poll)[4], 0xfe);
+    }
+
+    #[test]
+    fn multitap_selection_and_analog_input_roundtrip() {
+        use emu_common::state::{State, Stream};
+        let mut first = Sio2::new().unwrap();
+        first.input(
+            7,
+            Some(Controller::DualShock { analog: true }),
+            0x4000,
+            [9, 8, 7, 6],
+        );
+        exchange(&mut first, 1, [0x21, 0x21, 3, 0, 0, 0, 0]);
+        let mut bytes = [0u8; 1024];
+        first.taps.state(&mut Stream::Write(&mut bytes)).unwrap();
+        let mut loaded = Sio2::new().unwrap();
+        loaded.taps.state(&mut Stream::Read(&bytes)).unwrap();
+        let poll = [1, 0x42, 0, 0, 0, 0, 0, 0, 0];
+        let result = exchange(&mut loaded, 1, poll);
+        assert_eq!(result, exchange(&mut first, 1, poll));
+        assert_eq!(&result[4..], &[0xbf, 9, 8, 7, 6]);
+        assert_eq!(exchange(&mut loaded, 1, [0x21, 0x21, 2, 0, 0, 0, 0])[5], 2);
+        assert_eq!(exchange(&mut loaded, 1, poll), [255; 9]);
+    }
+
+    #[test]
+    fn multitap_card_and_pad_selection_are_independent_and_invalid_slots_fail() {
+        let mut s = Sio2::new().unwrap();
+        s.input(2, Some(Controller::Digital), 0x10, [128; 4]);
+        let poll = [1, 0x42, 0, 0, 0];
+        assert_eq!(exchange(&mut s, 0, [0x21, 0x21, 1, 0, 0, 0, 0])[5], 1);
+        assert_eq!(exchange(&mut s, 2, [0x21, 0x13, 0, 0, 0, 0])[3], 4);
+        assert_eq!(exchange(&mut s, 2, [0x21, 0x22, 3, 0, 0, 0, 0])[5], 3);
+        assert_eq!(exchange(&mut s, 0, [0x21, 0x21, 4, 0, 0, 0, 0])[5], 0x66);
+        assert_eq!(exchange(&mut s, 0, poll)[3], 0xef);
+        let card = [0x81, 0x11, 0, 0];
+        assert_eq!(exchange(&mut s, 2, card), [255; 4]);
+        assert_eq!(exchange(&mut s, 2, [0x21, 0x22, 0, 0, 0, 0, 0])[5], 0);
+        assert_ne!(exchange(&mut s, 2, card), [255; 4]);
     }
 }

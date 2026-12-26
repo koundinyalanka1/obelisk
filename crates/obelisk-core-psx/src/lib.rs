@@ -46,14 +46,14 @@ struct Callbacks {
     input: InputState,
 }
 
-/// The device the frontend plugged into each PS1 controller port. Libretro
-/// assumes a joypad in every port until told otherwise.
+/// Two native controllers by default. PS2 frontends may explicitly
+/// attach six extra pads to the remaining sockets of two multitaps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Ports([c_uint; 2]);
+struct Ports([c_uint; 8]);
 
 impl Default for Ports {
     fn default() -> Self {
-        Self([DEVICE_JOYPAD; 2])
+        Self([DEVICE_JOYPAD, DEVICE_JOYPAD, 0, 0, 0, 0, 0, 0])
     }
 }
 
@@ -344,9 +344,9 @@ extern "C" fn retro_reset() {
     }
 }
 
-/// Takes effect at the next `retro_run`. A port beyond the second is
-/// ignored. A joypad plugs a digital pad, an analog device a DualShock, and
-/// anything else leaves the port empty.
+/// Takes effect at the next `retro_run`. PS1 uses only the first two
+/// ports. On PS2, ports 2 through 4 and 5 through 7 select extra pads
+/// on the first and second connector respectively.
 #[unsafe(no_mangle)]
 extern "C" fn retro_set_controller_port_device(port: c_uint, device: c_uint) {
     if let Some(slot) = runtime().ports.0.get_mut(port as usize) {
