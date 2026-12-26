@@ -8,7 +8,86 @@ use obelisk_media::{ReadAt, Region, Source};
 use std::ffi::{CStr, CString};
 
 const SIZE: usize = 4 << 20;
-pub(super) type Rom = PageRam<SIZE>;
+// The two optional module banks occupy separate expansion ROM windows.
+// PS2SDK addrom2 uses their uncached aliases 0xbe000000 and 0xbe400000.
+const BANK_SIZE: usize = 512 << 10;
+
+pub(super) struct Rom {
+    boot: PageRam<SIZE>,
+    banks: [Option<Box<[u8]>>; 2],
+}
+
+impl Rom {
+    pub(super) fn new() -> Option<Self> {
+        Some(Self {
+            boot: PageRam::new()?,
+            banks: [None, None],
+        })
+    }
+
+    pub(super) fn attach(&mut self, vfs: &impl Source, path: &CStr, active: impl Fn() -> bool) {
+        for (bank, extensions) in self
+            .banks
+            .iter_mut()
+            .zip([[b"ROM1", b"rom1"], [b"ROM2", b"rom2"]])
+        {
+            *bank = associated(vfs, path, extensions, &active, |file| {
+                let size = usize::try_from(file.byte_len()).ok()?;
+                if !(16..=BANK_SIZE).contains(&size) || !size.is_multiple_of(16) {
+                    return None;
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(size).ok()?;
+                data.resize(size, 0);
+                for (index, block) in data.chunks_mut(65536).enumerate() {
+                    if !active() {
+                        return None;
+                    }
+                    file.read_exact_at(index as u64 * 65536, block).ok()?;
+                }
+                Some(data.into_boxed_slice())
+            });
+        }
+    }
+
+    pub(super) fn read(&self, a: u32) -> Option<&[u8]> {
+        let index = match a {
+            0x1fc00000..=0x1fffffff => {
+                return Some(&self.boot.as_slice()[a as usize & (SIZE - 1)..]);
+            }
+            0x1e000000..=0x1e07ffff => 0,
+            0x1e400000..=0x1e47ffff => 1,
+            _ => return None,
+        };
+        let bytes = self.banks[index].as_deref()?;
+        let offset = a as usize & (BANK_SIZE - 1);
+        (offset < bytes.len()).then(|| &bytes[offset..])
+    }
+
+    pub(super) fn identity(&self) -> [u8; 20] {
+        let primary = emu_common::sha1(self.boot.as_slice());
+        if self.banks.iter().all(Option::is_none) {
+            return primary;
+        }
+        // Keep the original identifier without companions. Include each
+        // installed bank in slot order, without embedding it in a state.
+        let mut parts = [0; 62];
+        parts[..20].copy_from_slice(&primary);
+        for (slot, bank) in parts[20..]
+            .as_chunks_mut::<21>()
+            .0
+            .iter_mut()
+            .zip(&self.banks)
+        {
+            if let Some(data) = bank {
+                slot[0] = 1;
+                slot[1..].copy_from_slice(&emu_common::sha1(data));
+            }
+        }
+        emu_common::sha1(&parts)
+    }
+}
+
 pub(crate) struct Firmware {
     pub(super) rom: Rom,
     pub(super) region: Region,
@@ -55,14 +134,33 @@ pub(super) fn companion(
     path: &CStr,
     active: impl Fn() -> bool,
 ) -> Option<[u8; 1024]> {
+    associated(vfs, path, [b"NVM", b"nvm"], active, |file| {
+        let mut data = [0; 1024];
+        if file.byte_len() != 1024 {
+            return None;
+        }
+        file.read_exact_at(0, &mut data).ok()?;
+        Some(data)
+    })
+}
+
+// Require the same stem as ROM0, including in directories with several
+// BIOS versions. Never pair a generic file with an arbitrary console.
+fn associated<S: Source, T, const N: usize>(
+    vfs: &S,
+    path: &CStr,
+    extensions: [&[u8; N]; 2],
+    active: impl Fn() -> bool,
+    read: impl Fn(&mut S::File) -> Option<T>,
+) -> Option<T> {
     let mut bytes = path.to_bytes().to_vec();
     let dot = bytes.iter().rposition(|b| *b == b'.')?;
     if bytes[dot..].iter().any(|c| matches!(c, b'/' | b'\\')) {
         return None;
     }
     let suffix = dot + 1;
-    bytes.resize(suffix + 3, 0);
-    for ext in [b"NVM", b"nvm"] {
+    bytes.resize(suffix + N, 0);
+    for ext in extensions {
         if !active() {
             return None;
         }
@@ -70,8 +168,7 @@ pub(super) fn companion(
         let Ok(mut file) = vfs.open(&CString::new(bytes.as_slice()).ok()?) else {
             continue;
         };
-        let mut data = [0u8; 1024];
-        if file.byte_len() == 1024 && file.read_exact_at(0, &mut data).is_ok() {
+        if let Some(data) = read(&mut file) {
             return Some(data);
         }
     }
@@ -126,7 +223,7 @@ pub(crate) fn lookup(
         }
         let path = CString::new([dir.as_slice(), file.as_bytes()].concat()).unwrap();
         let Ok(mut f) = vfs.open(&path) else { continue };
-        let Some((rom, found, version)) = read_rom(&mut f, || probing(epoch)) else {
+        let Some((mut rom, found, version)) = read_rom(&mut f, || probing(epoch)) else {
             continue;
         };
         if region.is_some_and(|r| r != found)
@@ -134,6 +231,7 @@ pub(crate) fn lookup(
         {
             continue;
         }
+        rom.attach(&vfs, &path, || probing(epoch));
         let image = Firmware {
             settings: Settings::new(
                 found,
@@ -164,13 +262,13 @@ pub(super) fn read_rom(
         return None;
     }
     let mut rom = Rom::new()?;
-    for (i, dst) in rom.as_mut_slice().chunks_mut(65536).enumerate() {
+    for (i, dst) in rom.boot.as_mut_slice().chunks_mut(65536).enumerate() {
         if !active() {
             return None;
         }
         file.read_exact_at(i as u64 * 65536, dst).ok()?;
     }
-    let (region, version) = identify(rom.as_slice())?;
+    let (region, version) = identify(rom.boot.as_slice())?;
     Some((rom, region, version))
 }
 
@@ -229,6 +327,75 @@ fn identify(rom: &[u8]) -> Option<(Region, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Modules;
+    struct Module(u8, u64);
+    impl ReadAt for Module {
+        fn byte_len(&self) -> u64 {
+            self.1
+        }
+        fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> obelisk_media::MediaResult<()> {
+            assert!(offset + dst.len() as u64 <= self.1);
+            dst.fill(self.0 + (offset / 65536) as u8);
+            Ok(())
+        }
+    }
+    impl Source for Modules {
+        type File = Module;
+        fn open(&self, path: &CStr) -> obelisk_media::MediaResult<Module> {
+            Ok(match path.to_bytes() {
+                b"system.v2/unit.ROM1" => Module(0x12, BANK_SIZE as u64),
+                b"system.v2/unit.rom2" => Module(0x34, 32),
+                b"system.v2/invalid.ROM1" => Module(0, 129),
+                b"system.v2/invalid.ROM2" => Module(0, BANK_SIZE as u64 + 16),
+                b"system.v2/rom1.bin" => panic!("unpaired dump"),
+                _ => return Err(obelisk_media::MediaError::Io),
+            })
+        }
+    }
+
+    #[test]
+    fn module_banks_need_matching_stems_and_affect_state_identity() {
+        let mut rom = Rom::new().unwrap();
+        let base = rom.identity();
+        assert_eq!(base, emu_common::sha1(rom.boot.as_slice()));
+        rom.attach(&Modules, c"system.v2/invalid.bin", || true);
+        assert!(rom.banks.iter().all(Option::is_none));
+        rom.attach(&Modules, c"system.v2/unit.bin", || false);
+        assert!(rom.banks.iter().all(Option::is_none));
+        rom.attach(&Modules, c"system.v2/unit.bin", || true);
+        assert_eq!(rom.read(0x1e07ffff), Some(&[0x19][..]));
+        assert!(rom.read(0x1e080000).is_none());
+        assert_eq!(rom.read(0x1e40001f), Some(&[0x34][..]));
+        assert!(rom.read(0x1e400020).is_none());
+        let pair = rom.identity();
+        assert_ne!(base, pair);
+        rom.banks.swap(0, 1);
+        assert_ne!(pair, rom.identity());
+        rom.attach(&Modules, c"system.v2/unit", || true);
+        assert!(rom.banks.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn module_banks_are_shared_read_only_on_both_buses() {
+        use crate::ps2::{Machine, iop_bus::IopBus};
+        use cpu_r3000a::{Bus, Width};
+        use cpu_r5900::EeBus;
+        let mut machine = Machine::new(None, 0).unwrap();
+        let mut rom = Rom::new().unwrap();
+        rom.attach(&Modules, c"system.v2/unit.bin", || true);
+        let b = &mut machine.board;
+        b.rom = Some(rom);
+        assert_eq!(b.load(0x1e000000, 4), Some(0x12121212));
+        assert_eq!(b.load(0x1e400000, 2), Some(0x3434));
+        let _ = b.store(0x1e400000, 2, 0);
+        let mut bus = IopBus::<false>(&mut b.iop, b.rom.as_ref().unwrap());
+        assert_eq!(bus.fetch32(0xbe010000).unwrap(), 0x13131313);
+        assert_eq!(bus.read(0xbe400000, Width::Word).unwrap(), 0x34343434);
+        let _ = bus.write(0xbe400000, Width::Byte, 0);
+        assert_eq!(bus.read(0x9e400000, Width::Half).unwrap(), 0x3434);
+        assert_eq!(bus.read(0xbe400020, Width::Word).unwrap(), 0);
+    }
 
     #[test]
     fn romver_must_follow_the_directory_and_have_valid_padding() {

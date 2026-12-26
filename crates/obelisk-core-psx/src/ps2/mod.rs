@@ -422,9 +422,7 @@ impl Machine {
     }
     fn new(fw: Option<firmware::Firmware>, medium: impl Into<Medium>) -> Option<Box<Self>> {
         let region = fw.as_ref().map(|f| f.region);
-        let identity = fw
-            .as_ref()
-            .map_or([0; 20], |f| emu_common::sha1(f.rom.as_slice()));
+        let identity = fw.as_ref().map_or([0; 20], |f| f.rom.identity());
         let mut iop = Box::new(Iop::new(medium)?);
         if let Some(fw) = &fw {
             iop.cdvd.configure(fw.settings);

@@ -22,8 +22,9 @@ impl<F: ReadAt> Probe<F> {
         mut disc: Option<Disc<F>>,
     ) -> Result<Self, &'static str> {
         let mut file = source.open(path).map_err(|_| "Cannot open ROM0")?;
-        let (rom, region, version) =
+        let (mut rom, region, version) =
             firmware::read_rom(&mut file, || true).ok_or("Invalid 4 MiB ROM0 or ROMVER")?;
+        rom.attach(source, path, || true);
         let nvm = firmware::companion(source, path, || true);
         let fw = firmware::Firmware {
             rom,

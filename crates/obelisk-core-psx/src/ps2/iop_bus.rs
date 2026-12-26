@@ -708,7 +708,7 @@ impl<const UNDO: bool> IopBus<'_, UNDO> {
         match a {
             0..=0x7fffff => Some(&self.0.ram.as_slice()[a as usize & 0x1fffff..]),
             0x1f800000..=0x1f8003ff => Some(&self.0.scratch[a as usize & 1023..]),
-            0x1fc00000.. => Some(&self.1.as_slice()[a as usize & 0x3fffff..]),
+            0x1e000000..=0x1e47ffff | 0x1fc00000.. => self.1.read(a),
             _ => None,
         }
     }
@@ -747,6 +747,12 @@ impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
             return Ok(u32::from_le_bytes(v));
         }
         let phys = a & 0x1fffffff;
+        if matches!(phys, 0x1e000000..=0x1e07ffff | 0x1e400000..=0x1e47ffff) {
+            // Firmware scans for a ROM directory every 16 bytes. A
+            // missing bank is one observation, not thousands of devices.
+            emu_common::probe::gap("IOP-ROM-unbacked", phys & !0x7ffff);
+            return Ok(0);
+        }
         if (0x1f402000..=0x1f40203f).contains(&phys) {
             let mut v = [0; 4];
             for (i, dst) in v[..n].iter_mut().enumerate() {

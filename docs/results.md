@@ -11,6 +11,39 @@ A state contains the timing history of the build that created it. A shared
 state can isolate a code change inside a scene but misses failures in boot,
 the movie transition and the first load.
 
+### Gameplay after firmware startup
+
+Eight independent boots with the default scheduler and CPU renderer
+used four regional firmware versions. This group includes expansion
+registers, with ROM0 and matching settings where available. It predates
+the optional module banks. The table lists observations from the first
+gameplay picture. For The Simpsons the read counter was sampled at
+6,700, before the gameplay state at 6,960.
+
+| Scene | Gameplay field | Sector reads | Visible checkpoint |
+|---|---:|---:|---|
+| The Simpsons | 6,960 | 30,838 | Garden with both characters and HUD |
+| Robot Wars | 9,600 | 55,201 | Arena, robots and floor traps |
+| Vice City | 6,450 | 37,505 | Driving the Admiral |
+| San Andreas | 6,000 | 31,200 | Bicycle in the alley |
+| Dragon Ball Z | 10,350 | 22,344 | Fight and hit counter |
+| Fullmetal Alchemist 3 | 7,200 | 27,428 | Street encounter with both health bars |
+| Tenchu | 4,200 | 24,579 | Two-player split screen and countdown |
+| Naruto | 13,350 | 20,864 | Village and talk prompt |
+
+In each scene the optimized path and lockstep matched picture and
+PCM digests for 41 fields and the complete save after 40 fields.
+Over 180 fields, all eight video digests differed from the archived
+references. Three PCM digests agreed, for Dragon Ball Z, Fullmetal
+Alchemist 3 and Tenchu. The arithmetic, rendering and boot paths have
+changed since those references. Preserve both sets until the changes
+are checked against console output. Parallel execution makes these
+checks unsuitable for timing conclusions.
+
+A separate boot of The Simpsons with display feedback and the updated
+VU elementary functions reproduced the earlier states byte for byte
+at fields 3,350, 6,700 and 6,960. The three pictures also matched.
+
 ### VU1 worker
 
 The probe can predict sections of a VU1 program on a second thread.
@@ -195,8 +228,8 @@ arctangent and exponential is added before the final product. The
 unit-ratio arctangent uses the observed truncated value of π/4.
 
 A repeat of all 78 programs still matched 75. A separate power-on
-run of the EFU test gave the same 19 discrepancies. The 35 newly
-matching values cost no previous matches. Ten remaining differences
+run of the EFU test gave the same 19 discrepancies. All 154 previously
+matching values still agreed with the reference. Ten remaining differences
 involve the polynomials and nine involve roots, reciprocals or lengths.
 The polynomial and divider rounding and the latency of P remain
 incomplete. The probe reports each approximate EFU operation once.
@@ -231,6 +264,42 @@ needs a separate measurement.
   cycle cannot clear an edge from a later cycle. Separate replays of
   Robot Wars and Tenchu matched the prior path and lockstep in 21 field
   digests, the last picture and a state saved after 20 fields.
+
+### Firmware module banks
+
+The EE and IOP share the optional ROM1 and ROM2 contents at physical
+addresses `0x1e000000` and `0x1e400000`. These correspond to the
+uncached aliases used by PS2SDK addrom2. A firmware scan of an
+unpopulated window still reads zero on the IOP. The probe reports
+`IOP-ROM-unbacked` once per affected bank. EROM and electrical behavior
+past the last byte remain unverified. Tests cover both buses, writes to
+the read-only mapping, missing and malformed files, and state identity
+with different bank contents or positions.
+
+With the same PAL firmware, each of two cold boots previously reported
+2,048 unmapped IOP addresses during the firmware scan. With the matching
+banks attached, neither reported an unmapped IOP read or an unbacked bank.
+Vice City reached the driving scene with 37,505 sector reads at field
+6,450. San Andreas reached the bicycle with 31,200 at field 6,000.
+The sector counts matched the earlier boots at both the halfway and
+gameplay checkpoints. Installing different firmware components can
+change guest execution even when the starting picture agrees.
+
+With the modules attached, both games matched lockstep for 41 fields
+and the state after 40. Compared with the boots without modules, San
+Andreas retained both PCM digests. Its first picture change at field
+6,002 averaged 0.00002 per RGB channel on a 0 to 255 scale. Field
+6,179 matched exactly. Vice City changed both picture and PCM digests
+at 40 and 180 fields. Mean absolute RGB channel differences were
+0.021 at field 6,450 and 0.309 at 6,629. Both runs delivered 172,800
+stereo frames in 180 fields. These comparisons cannot select the
+correct waveform.
+
+A third Vice City boot kept the new code and presented only ROM0 and
+its settings. Its field 6,450 picture and full state matched the original
+boot without the modules byte for byte. The ROM1 scan emitted one
+missing-bank diagnostic. This isolates the observed difference to the
+attached firmware data.
 
 ### GS display feedback
 

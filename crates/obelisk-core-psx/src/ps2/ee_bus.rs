@@ -107,7 +107,7 @@ impl Board {
             0x11008000..=0x1100bfff => &self.vu1.code()[a & 16383..],
             0x1100c000..=0x1100ffff => &self.vu1.data[a & 16383..],
             0x1c000000..=0x1c1fffff => &self.iop.ram.as_slice()[a & 0x1fffff..],
-            0x1fc00000..=0x1fffffff => &self.rom.as_ref()?.as_slice()[a & 0x3fffff..],
+            0x1e000000..=0x1e47ffff | 0x1fc00000..=0x1fffffff => self.rom.as_ref()?.read(addr)?,
             _ => return None,
         })
     }

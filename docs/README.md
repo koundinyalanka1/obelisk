@@ -876,6 +876,19 @@ Without settings, the firmware may ask for language and time zone. Guest
 configuration changes survive reset within a session and are in save
 states. The original companion file stays read-only.
 
+If you have the matching module dumps, put them next to ROM0 with
+the same stem and extensions `.ROM1` and `.ROM2`. Lowercase extensions
+also work. Each file must be a multiple of 16 bytes, from 16 bytes to
+512 KiB. Both processors see the same read-only data. A generic file
+such as `rom1.bin` is never paired by directory order. File length
+alone cannot establish which console a module came from.
+
+Libretro state identity includes the contents and position of each
+attached bank. It stays unchanged when both banks are absent. The
+debug probe loads raw machine states without this check. After
+adding, replacing or removing a module, boot from power-on and
+generate new replay states.
+
 For a menu check, set **Console for no-content launch** to **ps2**,
 connect an analog DualShock on port 1 and start without content. North
 American 1.60 and European 2.00 reached Browser and System Configuration.
