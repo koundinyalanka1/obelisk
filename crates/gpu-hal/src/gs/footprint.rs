@@ -337,8 +337,11 @@ impl Raster {
             } else {
                 ((first + 15) >> 4, (last + 15) >> 4)
             };
-            let start = start.max(clip as i32 & 2047);
-            let end = end.min(((clip >> 16) as i32 & 2047) + 1);
+            // AA1 can reach across a page or scissor boundary even
+            // when the unexpanded primitive contains no sample.
+            let fringe = i32::from(self.aa1(kind));
+            let start = (start - fringe).max(clip as i32 & 2047);
+            let end = (end + fringe).min(((clip >> 16) as i32 & 2047) + 1);
             (start < end).then(|| (start as usize, end as usize - 1))
         };
         Some([span(|v| v.x, scissor)?, span(|v| v.y, scissor >> 32)?])

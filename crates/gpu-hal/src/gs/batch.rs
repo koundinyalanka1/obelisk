@@ -1143,7 +1143,8 @@ impl Raster {
         let draw = self.draw(kind, verts);
         let (fb, depth, z_write) = (draw.color, draw.depth.is_some(), draw.z_write);
         let target = |s: Surface| s.is_target() && s.width != 0;
-        if prim & 128 != 0 {
+        // GS User's Manual §3.6. AA1 has no effect on points and sprites.
+        if self.aa1(kind) {
             reject!(self, ANTIALIAS);
         }
         if !target(fb) || !draw.depth.is_none_or(target) {

@@ -3090,8 +3090,8 @@ fn gpu_backend_resolves_without_cpu_replay_and_syncs_only_demanded_pages() {
     assert_eq!(mock.lock().unwrap().batches.len(), 0);
 
     for gs in [&mut gpu, &mut cpu] {
-        // Force a single CPU fallback draw (AA1 enabled: bit 7 = 128) on page 0 ONLY.
-        gs.reg(0, 6 | 128);
+        // An AA1 line forces a scalar draw on page 0 only.
+        gs.reg(0, 1 | 128);
         gs.reg(1, 0x80abcdef);
         gs.reg(5, 16 | 16 << 16);
         gs.reg(5, 64 | 64 << 16);
@@ -3750,7 +3750,7 @@ fn random_work(
             draw.send(gs);
             if kind == 1 {
                 // The CPU has to draw this one, because of its AA1.
-                gs.reg(0, 6 | 128 | 1 << 9);
+                gs.reg(0, 1 | 128 | 1 << 9);
                 gs.reg(5, 0x8000 | 0x8000 << 16);
                 gs.reg(5, 0x8100 | 0x8100 << 16);
             }
@@ -4180,4 +4180,161 @@ fn automatic_mip_addresses_respect_storage_limits() {
             "format {fmt}"
         );
     }
+}
+
+#[test]
+fn aa1_ignores_points_and_sprites_but_keeps_lines_and_triangles_on_the_cpu() {
+    fn check(mut gpu: Reference, pending: impl FnOnce()) {
+        let mut cpu = Reference::new().unwrap();
+        for (gs, flag) in [(&mut gpu, 128), (&mut cpu, 0)] {
+            gs.reg(0x4c, 1 << 16);
+            gs.reg(0x40, 63 << 16 | 31 << 48);
+            gs.reg(0, flag);
+            gs.reg(1, 0x40112233);
+            gs.reg(5, 0);
+            // PRMODE supplies AA1 while PRIM still selects the primitive.
+            gs.reg(0x1a, 0);
+            gs.reg(0x1b, flag);
+            gs.reg(0, 6);
+            gs.reg(1, 0x80445566);
+            gs.reg(5, 16 | 16 << 16);
+            gs.reg(5, 64 | 64 << 16);
+        }
+        pending();
+        assert_eq!(gpu.raster.as_ref().unwrap().batch.records().len(), 2);
+        assert!(gpu.checkpoint_vram());
+        assert!(gpu.debug_vram() == cpu.debug_vram());
+        for kind in 1..=5 {
+            gpu.reg(0, kind);
+            gpu.reg(5, 0);
+            gpu.reg(5, 64);
+            if kind > 2 {
+                gpu.reg(5, 64 << 16);
+            }
+            assert!(gpu.raster.as_ref().unwrap().batch.records().is_empty());
+        }
+    }
+    let backend = SoftGpu::new();
+    let mut gpu = Reference::new().unwrap();
+    gpu.attach_backend(Box::new(std::sync::Arc::clone(&backend)));
+    check(gpu, || assert!(backend.lock().unwrap().batches.is_empty()));
+    for (device, make) in devices() {
+        eprintln!("Checking AA1 on {device}");
+        let mut gpu = Reference::new().unwrap();
+        gpu.attach_backend(Box::new(make()));
+        check(gpu, || {});
+    }
+}
+
+fn antialias_targets(gs: &mut Reference) -> (Surface, Surface) {
+    gs.reg(0x4c, 2 << 16);
+    gs.reg(0x4e, 8);
+    gs.reg(0x40, 127 << 16 | 63 << 48);
+    gs.reg(0x42, 0x44); // (Cs - Cd) * As + Cd
+    gs.reg(0x47, 0x50000); // Z >= destination
+    gs.reg(1, 0x80808080);
+    (
+        Surface::frame(2 << 16),
+        Surface {
+            base: 8 * 32,
+            width: 2,
+            format: 48,
+        },
+    )
+}
+
+#[test]
+fn aa1_lines_mix_both_minor_axis_samples_without_writing_depth() {
+    for vertical in [false, true] {
+        let mut gs = Reference::new().unwrap();
+        let (fb, z) = antialias_targets(&mut gs);
+        let xy = |a, b| if vertical { (b, a) } else { (a, b) };
+        let (x, y) = xy(2, 2);
+        gs.write(z, x, y, 99);
+        gs.reg(0, 1 | 128);
+        for i in [1, 4] {
+            let (x, y) = xy(i * 16, 24);
+            gs.reg(5, (x | y << 16) as u64 | 17 << 32);
+        }
+        assert_eq!(gs.read(fb, x, y), 0);
+        assert_eq!(gs.read(z, x, y), 99);
+        for (i, j) in [(1, 1), (1, 2), (2, 1), (3, 2)] {
+            let (x, y) = xy(i, j);
+            assert_eq!(gs.read(fb, x, y), 0x40404040);
+            assert_eq!(gs.read(z, x, y), 0);
+        }
+        let (x, y) = xy(4, 1);
+        assert_eq!(gs.read(fb, x, y), 0);
+    }
+}
+
+#[test]
+fn aa1_triangle_has_full_depth_inside_and_extrapolates_the_fringe() {
+    for reversed in [false, true] {
+        let mut gs = Reference::new().unwrap();
+        let (fb, z) = antialias_targets(&mut gs);
+        gs.reg(0, 3 | 8 | 128);
+        let mut vertices = [
+            (24, 16, 0x80808080),
+            (88, 16, 0x80c0c0c0),
+            (24, 80, 0x80808080),
+        ];
+        if reversed {
+            vertices.swap(1, 2);
+        }
+        for (x, y, c) in vertices {
+            gs.reg(1, c);
+            gs.reg(5, x | y << 16 | 17 << 32);
+        }
+        assert_eq!(gs.read(fb, 1, 2), 0x403c3c3c);
+        assert_eq!(gs.read(fb, 2, 2), 0x80888888);
+        assert_eq!(gs.read(fb, 0, 2), 0);
+        assert_eq!(gs.read(z, 1, 2), 0);
+        assert_eq!(gs.read(z, 2, 2), 17);
+    }
+}
+
+#[test]
+fn aa1_blended_alpha_is_preserved_and_coverage_precedes_the_alpha_test() {
+    let mut gs = Reference::new().unwrap();
+    let (fb, _) = antialias_targets(&mut gs);
+    gs.reg(0, 2 | 64 | 128);
+    gs.reg(1, 0x20808080);
+    gs.reg(5, 24 << 16);
+    gs.reg(5, 32 | 24 << 16);
+    assert_eq!(gs.read(fb, 1, 1), 0x20202020);
+    gs.reg(1, 0x80808080);
+    gs.reg(0x47, 0x409); // alpha == 64
+    gs.reg(5, 64 | 24 << 16);
+    assert_eq!(gs.read(fb, 2, 1), 0x40404040);
+    gs.reg(0x47, 0x809);
+    gs.reg(5, 96 | 24 << 16);
+    assert_eq!(gs.read(fb, 4, 1), 0);
+}
+
+#[test]
+fn aa1_fringe_crossing_a_page_blends_with_the_queued_destination() {
+    let mut cpu = Reference::new().unwrap();
+    let mut gpu = Reference::new().unwrap();
+    let device = SoftGpu::new();
+    gpu.attach_backend(Box::new(std::sync::Arc::clone(&device)));
+    let fb = Surface::frame(2 << 16);
+    for gs in [&mut gpu, &mut cpu] {
+        antialias_targets(gs);
+        gs.reg(0x47, 0);
+        gs.reg(0, 0);
+        gs.reg(1, 0x00404040);
+        gs.reg(5, (64 * 16) | 2 << 20);
+        gs.reg(0, 1 | 128);
+        gs.reg(1, 0x80808080);
+        // The center is outside the scissor. Only the widened sample lands inside.
+        gs.reg(0x40, 64 | 64 << 16 | 2 << 32 | 2 << 48);
+        for y in [1, 4] {
+            gs.reg(5, (63 * 16 + 8) | y << 20);
+        }
+        assert_eq!(gs.read(fb, 64, 2), 0x40606060);
+        assert_eq!(gs.read(fb, 63, 2), 0);
+    }
+    assert!(gpu.checkpoint_vram());
+    assert!(gpu.debug_vram() == cpu.debug_vram());
 }

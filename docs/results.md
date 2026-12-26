@@ -343,6 +343,48 @@ lockstep agreed in each scene on 41 field hashes for picture and sound,
 the state saved after 40 fields and the last picture. No scene requested
 display write-back. The directed tests supply the positive coverage.
 
+### GS edge coverage
+
+The GS User's Manual §3.6 and its supplement §2 describe how AA1
+widens lines and triangle edges. The scalar implementation samples
+both sides of a line with common interpolants and never writes its
+depth. A triangle keeps its interior and extrapolates attributes
+onto the fringe. Coverage replaces the source alpha unless blending
+was enabled with an alpha other than 128. Partial coverage suppresses
+depth writes. Depth comparisons, scissor, scan mask and the alpha
+test still apply.
+
+The model approximates subpixel precision and the intersection of
+edge ramps at corners. Check the exact handling of endpoints, very
+thin triangles, alpha rounding and out-of-range extrapolation on a
+console. Only the scalar path implements these edges. Point and sprite
+draws ignore AA1. The earlier backend declined both draws in the
+directed test. It now queues both. Both the primary primitive register
+and PRMODE are covered.
+
+Before coverage was implemented, tests of line depth and color,
+triangle fringes, and the alpha test all failed. All now pass, as does
+a test in which only the fringe enters the scissor across a page
+boundary and must blend with a prior queued write. Device checks used
+Vulkan validation with software rendering at 64 and 256 lanes.
+
+### Gameplay command replay
+
+The point and sprite change was also checked using four recorded
+gameplay fields from each route, before the new scalar edges. Replaying
+each stream through software Vulkan at 64 and 256 lanes matched the
+CPU renderer's final 4 MiB of GS memory without validation errors.
+All four input fields per scene matched the lockstep picture and PCM
+digests. No recorded gameplay draw exercised the missing line and
+triangle edge calculation. Firmware startup did request AA1 on line
+strips and triangle strips. The directed tests supply positive coverage.
+
+The stalled Robot Wars sample had just 72 entries. A second sample
+from the older moving state contained 3,572,777 entries, changed
+picture at every transition and also matched at both sizes. These
+comparisons check final memory for short streams. They cannot establish
+that a device presented every picture or sustained a field rate.
+
 ### GS texture sampling
 
 The [TEX1 register description](https://psi-rockin.github.io/ps2tek/)

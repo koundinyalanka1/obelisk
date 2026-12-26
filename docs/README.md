@@ -638,9 +638,16 @@ writes is cut into at most 16 bands of rows, each free of conflicts, that
 become records in guest order.
 
 A few draws need the order of their single pixels, for example a blur
-that samples its own target one pixel away. They stay on the CPU, like
-AA1 and STQ values that are not finite. The device then finishes the
-batch, and the CPU reads back only the pages that the draw uses.
+that samples its own target one pixel away. They stay on the CPU,
+as do nonfinite STQ values and AA1 lines and triangles. The device
+finishes conflicting draws before the CPU reads the affected pages.
+
+The [AA1 coverage model](../crates/gpu-hal/src/gs/draw/antialias.rs)
+widens edges by one pixel along the minor axis and applies coverage
+before the alpha test. An expanded edge can cross a framebuffer page
+or scissor boundary. The probe reports `GS-AA1-approximate` once per
+affected primitive type. Points and sprites ignore AA1, so the flag
+does not force them off the device.
 
 #### Exact interpolation
 

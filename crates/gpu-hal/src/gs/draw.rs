@@ -1,3 +1,5 @@
+mod antialias;
+
 use super::footprint::Pages;
 use super::{Raster, Surface, Vertex, channel, channels, expand};
 
@@ -12,11 +14,26 @@ pub(super) fn triangle_span(
     xs: std::ops::Range<i32>,
     y: i32,
 ) -> std::ops::Range<i32> {
+    clipped_span::<false>([a, b, c], area, xs, y)
+}
+
+fn clipped_span<const AA: bool>(
+    [a, b, c]: [Vertex; 3],
+    area: i64,
+    xs: std::ops::Range<i32>,
+    y: i32,
+) -> std::ops::Range<i32> {
     let mut lo = i64::from(xs.start);
     let mut hi = i64::from(xs.end);
     for (u, v) in [(b, c), (c, a), (a, b)] {
         let (u, v) = if area < 0 { (v, u) } else { (u, v) };
-        let bias = i64::from(v.y > u.y || v.y == u.y && v.x < u.x);
+        let bias = if AA {
+            // The outer edge has zero coverage. Clip even narrow, steep
+            // triangles to the widened span before interpolating.
+            1 - i64::from((v.y - u.y).abs().max((v.x - u.x).abs())) * 16
+        } else {
+            i64::from(v.y > u.y || v.y == u.y && v.x < u.x)
+        };
         let intercept = edge(u, v, 0, y * 16) - bias;
         let slope = i64::from(u.y - v.y) * 16;
         // intercept + slope * x >= 0. Keep the quotient wide until
@@ -295,6 +312,8 @@ impl Raster {
         let ctx = ((self.prim() >> 9) & 1) as usize;
         let mut vertices = [a, b, c];
         if kick
+            // A triangle's AA fringe can extrapolate Q past its vertices.
+            && !(self.aa1(kind) && kind >= 3)
             && self.prim() & 16 != 0
             && self.uses_lod(ctx)
             && let Some(filter) = self.uniform_lod(ctx, kind, &mut vertices[..want])
@@ -448,7 +467,7 @@ impl Raster {
         let (mut read, mut write) = (pages.texture, pages.color);
         read.insert(pages.high);
         let ctx = (self.prim() >> 9 & 1) as usize;
-        if draw.texture.is_some() && self.uses_lod(ctx) {
+        if draw.texture.is_some() && (self.uses_lod(ctx) || self.aa1(kind)) {
             read.insert(self.lod_pages(ctx));
         }
         if draw.z_write {
@@ -460,6 +479,15 @@ impl Raster {
     }
 
     pub(super) fn primitive(&mut self, kind: u64, [a, b, c]: [Vertex; 3]) {
+        if self.aa1(kind) {
+            emu_common::probe::gap("GS-AA1-approximate", kind as u32);
+            if kind <= 2 {
+                self.aa_line(a, b);
+            } else {
+                self.aa_triangle([a, b, c]);
+            }
+            return;
+        }
         match kind {
             0 => self.pixel(a.x >> 4, a.y >> 4, a),
             1 | 2 => {
@@ -1282,6 +1310,17 @@ impl Raster {
     // coordinates until both destination tests have passed. Points,
     // lines and sprites already have a vertex at this point.
     fn fragment(&mut self, x: usize, y: usize, z: u32, vertex: impl FnOnce(&Self) -> Vertex) {
+        self.shade(x, y, z, None, vertex);
+    }
+
+    fn shade(
+        &mut self,
+        x: usize,
+        y: usize,
+        z: u32,
+        coverage: Option<u8>,
+        vertex: impl FnOnce(&Self) -> Vertex,
+    ) {
         let prim = self.prim();
         let ctx = (prim >> 9) as usize & 1;
         let frame = self.regs[0x4c + ctx];
@@ -1311,7 +1350,12 @@ impl Raster {
         // even when FRAME enables every bit. Read before writing depth
         // in case the color and depth surfaces overlap.
         let rgb_only = test & 0x3001 == 0x3001;
-        let old = if rgb_only || prim & 64 != 0 || frame >> 32 != 0 || test & 0x4000 != 0 {
+        let old = if coverage.is_some()
+            || rgb_only
+            || prim & 64 != 0
+            || frame >> 32 != 0
+            || test & 0x4000 != 0
+        {
             self.read_at(addr)
         } else {
             0
@@ -1338,8 +1382,17 @@ impl Raster {
                 }
             })
         }
+        // Coverage replaces alpha after texture and fog, before the pixel
+        // tests. With ABE, translucent sources retain their own alpha.
+        if let Some(cov) = coverage
+            && (prim & 64 == 0 || src >> 24 == 128)
+        {
+            src = (src & 0xffffff) | (u32::from(cov) << 24);
+        }
         let mut mask = (frame >> 32) as u32;
-        let mut write_z = test & 65536 != 0 && zbuf >> 32 & 1 == 0;
+        let mut write_z = test & 65536 != 0
+            && zbuf >> 32 & 1 == 0
+            && coverage.is_none_or(|cov| cov == 128 && prim & 7 >= 3);
         if !alpha_pass(test, src) {
             match test >> 12 & 3 {
                 0 => return,
@@ -1374,7 +1427,7 @@ impl Raster {
         let ctx = (prim >> 9) as usize & 1;
         let fb = Surface::frame(self.regs[0x4c + ctx]);
         let dst = expand(old, fb);
-        if prim & 64 != 0
+        if (prim & 64 != 0 || self.aa1(prim & 7))
             && mask & 0xffffff != 0xffffff
             && (self.regs[0x49] & 1 == 0 || src >> 31 != 0)
         {
