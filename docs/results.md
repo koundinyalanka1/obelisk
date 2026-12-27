@@ -17,6 +17,138 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Portable VU arithmetic
+
+On targets without the NEON kernel, the interpreter called the
+general scalar packer for every vector add, subtract, multiply
+and multiply with accumulation or subtraction. It now calculates
+all four words with the same double precision expressions and
+builds the sign, zero and underflow bits while narrowing. It
+combines them using the write mask. Enabled words near or above
+the saturation boundary still select the general packer. For sums
+and differences, the 24-bit alignment cutoff is applied to the
+packed operands before conversion.
+
+The directed test compares every enabled result word and the
+combined MAC bits for five operations, sixteen masks and 8,192
+groups of inputs, including signed zeros, denormals and the
+extended exponent range. The old portable implementation failed
+the check that ordinary inputs take the fast path.
+A second test sweeps all 256 exponents and operand gaps on both
+sides of the cutoff in both operand orders. It compares enabled
+words and flags with the independent scalar alignment rule.
+
+#### VU flags on ARM64
+
+The NEON kernel shifts out the sign when classifying the high
+word of each result. It subtracts the mask for exact zero from
+the mask for all results that flush to zero. This leaves the
+underflow flag set for small nonzero values and clear for both
+signed zeros. The shifted saturation bound still sends enabled
+wide lanes through the scalar path.
+
+A standalone comparison exercised all 65,536 pairs of input
+exponents at all 16 masks and 131,072 further groups of random
+words. The two ARM64 implementations agreed on which groups
+needed fallback. For every other group, the enabled results and
+MAC bits matched each other and the scalar calculation. The
+five compiled test functions each contained four fewer ARM64
+instructions in the Linux, Android and iOS objects. These counts
+include branches and return paths.
+They do not measure cycles or field times.
+
+In the complete Linux ARM64 probes, each of the 80 compiled
+VU1 handlers for the five operations also shrank by four
+instructions. The comparison counts separate compiled instances
+for each source type and destination. It excludes outer products.
+
+With ARM64 user-mode emulation, all eight retail replays agreed
+with x86-64 lockstep on 41 video and PCM digests, the last picture
+and the saved machine after 40 fields. Check time on physical
+hardware.
+
+#### Arithmetic coverage and cost
+
+Over 40 fields per scene, an instrumented prototype counted
+212,464,254 VU1 operations in the five groups. Of these, 41,562
+used the general fallback. The count excludes outer products.
+
+An isolated comparison on x86-64 checked all enabled words and
+MAC flags for 100,000 groups of arbitrary input words and 4,096
+groups in a narrower range. Each timed pass through ordinary
+values repeated the second set 64 times.
+
+A first version compared exponents after widening. In an initial
+test it took longer than the old path in 28 of 40 subtraction
+timings. The final version compares exponents before conversion.
+The following comparison used all six orders of execution in
+one process. The first three numeric columns give median thread
+CPU nanoseconds per vector over 48 groups. Ratios are medians
+of paired times. The final column counts how often the revised
+kernel took less time than the previous one.
+
+| Operation | Previous | First | Final | Previous / final | First / final | Faster out of 48 |
+|---|---:|---:|---:|---:|---:|---:|
+| ADD | 22.40 | 13.31 | 10.07 | 2.34 | 1.33 | 48 |
+| SUB | 22.65 | 25.02 | 10.03 | 2.30 | 2.52 | 48 |
+| MUL | 21.17 | 8.06 | 7.83 | 2.72 | 1.00 | 48 |
+| MADD | 21.97 | 10.27 | 9.88 | 2.22 | 1.00 | 48 |
+| MSUB | 22.15 | 10.20 | 9.95 | 2.23 | 1.01 | 48 |
+
+The kernel timing omits instruction dispatch and register access.
+The ARM64 tests ran under emulation and checked the same result
+bits and flags. There is no corresponding timing result on ARM.
+
+#### Libretro callback comparison
+
+On the preceding revision, `657a0df`, a small Libretro frontend
+loaded a CHD and the matching firmware through read-only file
+callbacks. It supplied the corresponding NVM for every scene and
+the two extra ROM banks for both scenes that use them. Saving and
+reloading during startup reproduced the next picture and PCM.
+
+The frontend then loaded each of the eight gameplay states and
+supplied controller input through the Libretro API. Tenchu used
+both ports. All 320 fields matched the lockstep picture and stereo
+sample hashes. The serialized machine payload matched after 40
+fields in each scene. Restoring that payload and running one more
+field reproduced the picture and sound in all eight scenes.
+
+This comparison tests the software video and PCM callbacks. It
+does not cover continuous gameplay from firmware, presentation
+deadlines, speaker output or physical input latency.
+
+#### Field delivery with portable arithmetic
+
+The comparison uses `657a0df` as the baseline. In all eight
+retail scenes the two builds and lockstep agreed on 41 consecutive
+video and audio digests, the final picture and the full state
+after 40 fields. Both builds matched the same 76 of 78 hardware
+programs with identical remaining differences.
+
+Each row covers six alternating pairs of 40 fields with CPU
+drawing. The rates and P95 times are medians. Each late count
+covers 240 fields. Spread measures the fastest field rate
+relative to the slowest for each build.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.87 | 5.97 | 209.59 | 215.77 | 240 / 240 | 12.8 / 21.4 |
+| Robot Wars | 5.63 | 6.10 | 213.27 | 203.01 | 240 / 240 | 31.2 / 21.6 |
+| Vice City | 8.76 | 9.31 | 201.46 | 188.41 | 224 / 224 | 26.3 / 9.0 |
+| San Andreas | 8.73 | 9.44 | 277.97 | 228.25 | 125 / 126 | 14.9 / 24.6 |
+| Dragon Ball Z | 9.77 | 9.70 | 229.76 | 216.09 | 121 / 121 | 21.9 / 8.5 |
+| Fullmetal Alchemist 3 | 12.39 | 13.87 | 169.00 | 147.59 | 148 / 159 | 16.0 / 59.6 |
+| Tenchu | 10.53 | 11.12 | 119.09 | 114.59 | 240 / 240 | 36.2 / 20.6 |
+| Naruto | 16.48 | 18.12 | 142.29 | 126.84 | 121 / 123 | 23.9 / 42.4 |
+
+The new build had the higher rate in 33 of 48 pairs. The median
+paired change was +4.3%. Main thread CPU time including startup
+and state loading fell in 41 pairs. Late fields changed from
+1,459 to 1,473 out of 1,920. Rates varied by more than 3% in
+8 of 8 scenes. These short runs leave the effect of portable arithmetic
+on sustained throughput unresolved. The field budget remains open.
+
 ### Paired VU memory transfers
 
 A decoded VU line now issues two adjacent full LQ operations or

@@ -49,12 +49,9 @@ pub(super) fn add(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Results before the write mask and their MAC flags. Exponent 255 and
-/// overflow have no counterpart in the host format.
-#[cold]
-#[inline(never)]
-pub fn exact<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], mask: u8) -> ([u32; 4], u16) {
-    let values = core::array::from_fn(|l| {
+#[inline(always)]
+fn calculate<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4]) -> [f64; 4] {
+    core::array::from_fn(|l| {
         let (x, y, a) = (unpack(x[l]), unpack(y[l]), unpack(acc[l]));
         match F {
             ADD => add(x, y),
@@ -63,7 +60,15 @@ pub fn exact<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], mask: u8) -> 
             MADD => a + x * y,
             _ => a - x * y,
         }
-    });
+    })
+}
+
+/// Results before the write mask and their MAC flags. Exponent 255 and
+/// overflow have no counterpart in the host format.
+#[cold]
+#[inline(never)]
+pub fn exact<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], mask: u8) -> ([u32; 4], u16) {
+    let values = calculate::<F>(x, y, acc);
     let (bits, mac) = pack_scalar(values);
     (bits, mac & (u16::from(mask) * 0x1111))
 }
@@ -174,12 +179,15 @@ mod host {
         unsafe {
             let [a, b] = v.map(|v| vreinterpretq_u64_f64(v));
             let top = vuzp2q_u32(vreinterpretq_u32_u64(a), vreinterpretq_u32_u64(b));
-            let mag = vandq_u32(top, vdupq_n_u32(0x7fffffff));
+            // Shift out the sign and compare against the correspondingly
+            // shifted bounds. The lanes with magnitude zero are a subset
+            // of the flushed lanes. Subtracting their all-ones mask leaves
+            // just the nonzero lanes that underflowed.
+            let mag = vshlq_n_u32::<1>(top);
             let sign = vandq_u32(top, vdupq_n_u32(1 << 31));
-            let zero = vcltq_u32(mag, vdupq_n_u32(897 << 20));
-            // No finite result has a nonzero fraction below its top word only.
-            let under = vandq_u32(zero, vtstq_u32(mag, mag));
-            let wide = vcgeq_u32(mag, vdupq_n_u32(0x47ffffff));
+            let zero = vcltq_u32(mag, vdupq_n_u32(897 << 21));
+            let under = vsubq_u32(zero, vceqzq_u32(mag));
+            let wide = vcgeq_u32(mag, vdupq_n_u32(0x47ffffff << 1));
             let negative = vreinterpretq_u32_s32(vshrq_n_s32::<31>(vreinterpretq_s32_u32(top)));
             let raw = vsubq_u32(
                 vshrn_high_n_u64::<29>(vshrn_n_u64::<29>(a), b),
@@ -366,8 +374,53 @@ mod portable {
         v.map(|v| if v == 0 { 0 } else { u32::MAX })
     }
     #[inline(always)]
-    pub fn arithmetic<const F: u8>(_: Quad, _: Quad, _: Quad, _: Quad) -> Option<(Quad, u16)> {
-        None
+    pub fn arithmetic<const F: u8>(
+        x: Quad,
+        y: Quad,
+        acc: Quad,
+        weights: Quad,
+    ) -> Option<(Quad, u16)> {
+        let values = if matches!(F, ADD | SUB) {
+            // Apply the same exponent cutoff as add before unpacking.
+            // A discarded operand is paired with a nonzero value.
+            let lane = |i: usize| {
+                let (a, b) = (x[i], y[i]);
+                let (ea, eb) = (a & 0x7f800000, b & 0x7f800000);
+                let a = if ea + (24 << 23) < eb { 0 } else { a };
+                let b = if eb + (24 << 23) < ea { 0 } else { b };
+                if F == SUB {
+                    unpack(a) - unpack(b)
+                } else {
+                    unpack(a) + unpack(b)
+                }
+            };
+            [lane(0), lane(1), lane(2), lane(3)]
+        } else {
+            calculate::<F>(x, y, acc)
+        };
+        // Build one set of condition bits per lane before applying the
+        // caller's weights. Keep these word operations independent so
+        // the compiler can evaluate four at once.
+        let mut flags = [0; 4];
+        let lanes = core::array::from_fn(|i| {
+            let bits = values[i].to_bits();
+            let high = (bits >> 32) as u32;
+            let magnitude = high & 0x7fffffff;
+            let flush = magnitude < 897 << 20;
+            // All nonzero results lie within the normal f64 range.
+            // The top word also identifies the last bin containing the
+            // PS2 maximum. Let exact() resolve that bin and saturation.
+            let negative = (high as i32 >> 31) as u32;
+            let status = (u32::from(flush) * 0xf)
+                | (negative & 0xf0)
+                | (u32::from(flush & (magnitude != 0)) * 0xf00)
+                | (u32::from(magnitude >= 0x47ffffff) * 0xf000);
+            flags[i] = weights[i] & status;
+            let raw = ((bits >> 29) as u32).wrapping_sub(896 << 23);
+            (high & 0x80000000) | if flush { 0 } else { raw }
+        });
+        let mac = flags[0] | flags[1] | flags[2] | flags[3];
+        (mac & 0xf000 == 0).then_some((lanes, mac as u16))
     }
     #[inline(always)]
     pub fn extreme<const MIN: bool>(x: Quad, y: Quad) -> Quad {
@@ -512,7 +565,9 @@ fn portable_lanes_match_neon() {
         );
         let _ = portable::load(&x);
         portable::store(x, &mut [0; 4]);
-        assert!(portable::arithmetic::<ADD>(x, y, x, m).is_none());
+        if let Some(fast) = portable::arithmetic::<ADD>(x, y, x, WEIGHTS[15]) {
+            assert_eq!(fast, exact::<ADD>(x, y, x, 15));
+        }
     }
 }
 
@@ -533,5 +588,126 @@ fn vector_add_and_subtract_ignore_an_operand_beyond_alignment() {
         let mut result = [0; 4];
         store(bits, &mut result);
         assert_eq!((result, flags), (expected, 0x10));
+    }
+}
+#[test]
+fn four_lane_arithmetic_matches_exact_bits_and_flags() {
+    fn check<const F: u8>(x: [u32; 4], y: [u32; 4], a: [u32; 4], mask: u8) -> bool {
+        let weights = &WEIGHTS[usize::from(mask)];
+        let (bits, mac) = exact::<F>(x, y, a, mask);
+        if let Some((out, flags)) = arithmetic::<F>(load(&x), load(&y), load(&a), load(weights)) {
+            let mut actual = [0; 4];
+            store(out, &mut actual);
+            assert_eq!(flags, mac, "op {F} mask {mask:x}");
+            for lane in 0..4 {
+                if mask & (8 >> lane) != 0 {
+                    assert_eq!(actual[lane], bits[lane], "op {F} mask {mask:x} lane {lane}");
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+    let mut state = 0x98317ea1u32;
+    let mut input = || {
+        core::array::from_fn(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            match state & 15 {
+                0 => 0,
+                1 => 1 << 31,
+                2 => 1,
+                3 => 0x807fffff,
+                4 => 0x800000,
+                5 => 0x7fffffff,
+                6 => 0x7f800000,
+                7 => 0xffffffff,
+                _ => state,
+            }
+        })
+    };
+    for i in 0..8192 {
+        let (x, y, a) = (input(), input(), input());
+        let mask = (i & 15) as u8;
+        check::<ADD>(x, y, a, mask);
+        check::<SUB>(x, y, a, mask);
+        check::<MUL>(x, y, a, mask);
+        check::<MADD>(x, y, a, mask);
+        check::<MSUB>(x, y, a, mask);
+    }
+    let ordinary = [0x3f800000, 0x800000, 0x80000000, 0xbf800000];
+    for mask in 0..16 {
+        assert!(check::<MUL>(ordinary, ordinary, ordinary, mask));
+        assert!(check::<MSUB>(ordinary, ordinary, ordinary, mask));
+    }
+}
+
+#[test]
+fn portable_add_and_subtract_cover_the_exponent_cutoff_in_both_orders() {
+    fn compare<const F: u8>(a: [u32; 4], b: [u32; 4]) {
+        if let Some(result) = portable::arithmetic::<F>(a, b, [0; 4], WEIGHTS[15]) {
+            assert_eq!(result, exact::<F>(a, b, [0; 4], 15));
+        }
+    }
+    for x in 0..=255u32 {
+        for gap in [0, 1, 23, 24, 25, 26, 127, 255] {
+            let y = x.saturating_sub(gap);
+            let a = [
+                x << 23,
+                x << 23 | 0x80000000,
+                x << 23 | 0x7fffff,
+                x << 23 | 0x807fffff,
+            ];
+            let b = [
+                y << 23 | 0x807fffff,
+                y << 23 | 0x7fffff,
+                y << 23,
+                y << 23 | 0x80000000,
+            ];
+            compare::<ADD>(a, b);
+            compare::<ADD>(b, a);
+            compare::<SUB>(a, b);
+            compare::<SUB>(b, a);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+#[test]
+fn neon_pack_distinguishes_flushed_zero_underflow_and_saturation() {
+    fn check<const F: u8>(a: [u32; 4], b: [u32; 4], mask: u8) {
+        let operands = (load(&a), load(&b));
+        if let Some((result, mac)) = arithmetic::<F>(
+            operands.0,
+            operands.1,
+            load(&a),
+            load(&WEIGHTS[mask as usize]),
+        ) {
+            let (expected, flags) = exact::<F>(a, b, a, mask);
+            let mut actual = [0; 4];
+            store(result, &mut actual);
+            assert_eq!(mac, flags);
+            for i in 0..4 {
+                if mask & (8 >> i) != 0 {
+                    assert_eq!(actual[i], expected[i]);
+                }
+            }
+        }
+    }
+    for i in 0..=255 {
+        let x = i << 23;
+        for j in 0..=255 {
+            let y = j << 23;
+            let a = [x, x | 0x80000000, x | 0x7fffff, x | 0x807fffff];
+            let b = [y, y | 0x7fffff, y | 0x80000000, y | 0x807fffff];
+            let mask = ((i ^ j) & 15) as u8;
+            check::<ADD>(a, b, mask);
+            check::<SUB>(a, b, mask);
+            check::<MUL>(a, b, 15);
+            check::<MADD>(a, b, mask);
+            check::<MSUB>(a, b, mask);
+        }
     }
 }
