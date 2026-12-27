@@ -168,6 +168,21 @@ impl Dmac {
         true
     }
 
+    /// D_STAT acknowledges a completion with a one. Only STR can
+    /// arm an idle channel, and writing STR still ends the EE burst.
+    /// Only a pending, enabled completion could change the interrupt
+    /// line. Clearing an already clear bit on an idle channel is a no-op
+    /// even if enabled. BC0 sees the new latch on the next instruction.
+    pub(super) fn acknowledge_idle(&mut self, bits: u32) -> bool {
+        let pending = self.global[1] & (self.global[1] >> 16);
+        let forbidden = !0x3ff | u32::from(self.armed) | pending;
+        if bits & forbidden != 0 {
+            return false;
+        }
+        self.global[1] &= !bits;
+        true
+    }
+
     pub fn armed(&self, n: usize) -> bool {
         self.armed & 1 << n != 0
     }
@@ -1425,4 +1440,69 @@ fn vif_prediction_stops_at_mfifo_producer_across_wrap() {
     dmac.reg(0xd010, Some(0x120));
     dmac.preview_vif1(&ram, &scratch, &mut out);
     assert!(out.is_empty());
+}
+
+#[test]
+fn a_burst_can_acknowledge_masked_completions_on_idle_channels() {
+    use cpu_r5900::EeBus;
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    const STAT: u32 = 0x1000e010;
+    const SPR: u32 = 1 << 9;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xe020, Some(SPR));
+    for enabled in [true, false] {
+        b.dmac.reg(0xd420, Some(1));
+        b.dmac.reg(0xd400, Some(0x100));
+        assert!(b.dmac.armed(9));
+        assert!(!b.burst_store(STAT, SPR, 21));
+        b.service_dma(1);
+        assert!(!b.dmac.armed(9));
+        assert!(b.dmac.condition());
+        if enabled {
+            b.dmac.reg(0xe010, Some(SPR << 16));
+            assert!(b.dmac.irq());
+            assert!(!b.burst_store(STAT, SPR, 0));
+            assert!(b.dmac.irq());
+            b.dmac.reg(0xe010, Some(SPR << 16));
+        }
+        assert!(!b.dmac.irq());
+        b.dmac.reg(0x9000, Some(0x101));
+        // Mixing a live source with an idle one must be all or nothing.
+        for value in [SPR | 2, SPR | 0x4000, SPR | 0x8000, SPR | SPR << 16] {
+            assert!(!b.burst_store(STAT, value, 23));
+            assert_eq!(b.dmac.reg(0xe010, None), SPR);
+        }
+        b.lockstep = true;
+        assert!(!b.burst_store(STAT, SPR, 23));
+        b.lockstep = false;
+        assert!(b.burst_store(STAT, SPR, 23));
+        assert!(!b.dmac.condition());
+        assert_eq!(b.dmac.reg(0xe010, None), 0);
+        b.dmac.reg(0x9000, Some(0));
+    }
+}
+
+#[test]
+fn repeating_an_enabled_dma_clear_is_safe_only_until_the_next_start() {
+    use cpu_r5900::EeBus;
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    const STAT: u32 = 0x1000e010;
+    const SPR: u32 = 1 << 9;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xe010, Some(SPR << 16));
+    assert!(b.burst_store(STAT, SPR, 16));
+    assert_eq!(b.dmac.reg(0xe010, None), SPR << 16);
+    b.dmac.reg(0xd420, Some(1));
+    b.dmac.reg(0xd400, Some(0x100));
+    // The completion can have arrived in the time the EE ran ahead.
+    assert!(!b.burst_store(STAT, SPR, 16));
+    b.service_dma(1);
+    assert!(b.dmac.irq());
+    assert!(!b.burst_store(STAT, SPR | 1, 16));
+    assert!(b.dmac.irq());
+    b.dmac.reg(0xe010, Some(SPR));
+    assert!(b.burst_store(STAT, SPR, 16));
+    assert!(!b.dmac.irq());
 }

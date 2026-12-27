@@ -268,12 +268,18 @@ The last two columns give the video and audio digests.
 | Robot Wars | 55,268 | 179 | 172,800 | `246ea0b2a9df95e7` | `708893c56709eba2` |
 | Vice City | 37,502 | 178 | 172,800 | `c8443956494fbb01` | `ea300fa4aeb8daab` |
 | San Andreas | 31,200 | 89 | 172,800 | `4440033438f0fa78` | `d20788ee8d02741c` |
+| Dragon Ball Z | 22,344 | 89 | 144,144 | `3c8b2181aa9964a4` | `00e03532e742be80` |
+| Fullmetal Alchemist 3 | 27,428 | 89 | 144,144 | `eea5ea007dcea6cc` | `1e9aa27151e19def` |
+| Tenchu | 24,579 | 179 | 172,800 | `2db8f4d3cabf2c4c` | `92c6f13aee5fac75` |
 | Naruto | 20,864 | 90 | 172,800 | `36a877cfd54cc939` | `34b406dc0a652ed5` |
 
 The garden and village remained recognizable. In Vice City the car
 reached the storefront. In San Andreas the character ran along
-the alley past the bicycle. The two robots were
-in different positions at the arena checkpoint. Identical inputs
+the alley past the bicycle. Dragon Ball Z progressed from a seven-hit
+sequence to a knockdown. Fullmetal Alchemist 3 reached the street
+and a talk prompt. Tenchu kept both views active as the countdown
+advanced. The two robots were in different positions at the arena
+checkpoint. Identical inputs
 can produce different trajectories after a numerical correction.
 Compare against hardware before interpreting that change as better
 or worse. These concurrent runs do not measure a speedup.
@@ -686,6 +692,103 @@ varied input and reproducibility. It does not verify a complete match.
 An Android ARM64 library linked and an iOS ARM64 Rust check passed
 with the multitap code. Native iOS linking, GPU execution on a phone,
 thermal behavior, controller latency and audible continuity are untested.
+
+### DMA completion acknowledgements
+
+An EE burst may now acknowledge an idle channel in D_STAT when
+the completion is masked or already clear. An idle channel cannot
+complete again before another start. The new latch is visible to BC0
+immediately. A pending enabled source, an armed channel, an interrupt
+mask toggle or any bit outside the ten completion flags ends the
+burst. A mixed write stays intact for a scalar retry. These checks
+apply with the default scheduler.
+
+The tests use real DMA starts and completions, including a second
+acknowledgement after the interrupt has been cleared. A branch-likely
+test places a store at eleven offsets for each of two clock phases.
+It compares the condition, program counter and registers to lockstep
+for both branch outcomes.
+
+The grouped column counts the D_STAT writes that could stay inside
+a burst, out of all writes in a separate 12-field trace. In Vice City
+3,063 of these were redundant enabled clears. The other 156 involved
+only masked sources. In Robot Wars all 12 were redundant enabled
+clears. Neither the count nor the number of saved dispatches directly
+measures time.
+
+Alternating runs used the same starting states, inputs, CPU renderer
+and release features as the [multiplier comparison](#ee-multiplier-operand-order).
+The baseline was `b980a20`. Each pair ran 40 fields per build, at
+least twice and up to six pairs when rates varied more than 3%.
+Rates and P95 times are medians of the individual runs. Misses are
+the totals before and after across all pairs.
+
+| Scene | Grouped / writes | Pairs | Before Hz | After Hz | Before P95 ms | After P95 ms | Misses before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 9,934 / 9,958 | 6 | 6.32 | 5.84 | 189.96 | 221.86 | 240 / 240 |
+| Robot Wars | 12 / 588 | 6 | 6.00 | 5.91 | 214.50 | 215.43 | 240 / 240 |
+| Vice City | 3,219 / 6,306 | 6 | 9.24 | 9.13 | 174.66 | 178.60 | 228 / 228 |
+| San Andreas | 12 / 42 | 6 | 10.46 | 10.28 | 219.35 | 217.68 | 122 / 123 |
+| Dragon Ball Z | 6 / 18 | 2 | 10.75 | 10.11 | 210.07 | 224.81 | 40 / 41 |
+| Fullmetal Alchemist 3 | 0 / 24 | 6 | 14.01 | 13.81 | 156.32 | 157.97 | 125 / 127 |
+| Tenchu | 0 / 48 | 6 | 11.64 | 11.18 | 114.41 | 112.41 | 240 / 240 |
+| Naruto | 6 / 48 | 6 | 15.06 | 18.93 | 144.18 | 125.15 | 120 / 120 |
+
+There were 1,355 and 1,359 misses respectively in 1,760 fields per
+build. In seven scenes the spread within a build exceeded 3% after
+six pairs. The first two Dragon Ball Z pairs met the repeatability
+threshold but showed a lower rate.
+
+A separate six-pair check alternated which build ran first. The
+Simpsons measured 6.37 to 6.39 Hz with 240 misses in each build.
+Dragon Ball Z measured 10.61 to 10.12 Hz with 120 misses apiece.
+Median total process CPU time per field including startup, load
+and shutdown went from 256.42 to 254.99 ms and from 130.90 to
+141.58 ms respectively. Rate spreads ranged from 10.6% to 21.0%.
+The second Dragon Ball Z result still points down, despite only
+six grouped writes in its trace. The only function whose size
+changed was `burst_store`, which grew by 67 bytes. Some unrelated
+functions moved by 64 bytes.
+
+A diagnostic build kept code placement fixed. Switching the rule
+inside the same executable across six more pairs gave 10.15 to
+9.74 Hz in Dragon Ball Z and 5.70 to 6.27 Hz in The Simpsons. In
+Dragon Ball Z the P95 decreased from 236.59 to 229.35 ms and the
+miss count fell from 121 to 120 of 240. Rates varied by 18.8 to
+42.9% across these four series. Repeat with a device renderer.
+The measurements do not establish a speedup.
+
+A separate 40-field trace counted grants and EE instructions that
+ran individually. All four scenes kept the same VU1 work, DMA
+transfer counts and draw counts across the two paths.
+
+| Scene | Grants before | Grants after | Individual EE steps before | Individual EE steps after |
+|---|---:|---:|---:|---:|
+| The Simpsons | 1,856,040 | 1,800,277 | 176,240 | 143,313 |
+| Vice City | 642,430 | 619,426 | 116,050 | 104,463 |
+| Dragon Ball Z | 317,639 | 317,599 | 2,770 | 2,750 |
+| Robot Wars | 6,742,086 | 6,742,006 | 14,005 | 13,965 |
+
+In Dragon Ball Z, the only other counter that changed was deferred
+IOP work, down by three. Both executions drew 724,581 primitives.
+Counting the extra dispatches alone cannot explain a material
+difference in the observed rate.
+
+All eight 40- and 180-field video and PCM digests, stereo frame
+counts, nonzero counts and peaks agreed with the baseline. Optimized
+execution matched lockstep over 41 fields including the complete
+state after 40 in each scene.
+
+A separate boot of The Simpsons produced identical pictures and
+save states at fields 3,350, 6,700 and 6,960. The middle checkpoint
+had 30,838 sector reads. The garden replay agreed on both digests
+at 180 fields and changed picture on 164 of 179 transitions.
+An emulated AArch64 build also matched the x86-64 video and audio
+digests, sample counts, nonzero counts and peaks in all eight
+saved scenes over 40 fields. The Android library exported 25 Libretro
+functions and used 16 KiB segment alignment. The iOS target passed
+a Rust compile check. These checks do not exercise either mobile
+graphics backend.
 
 ### Longer IOP windows
 

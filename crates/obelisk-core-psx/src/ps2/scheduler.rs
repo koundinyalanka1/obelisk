@@ -2539,3 +2539,38 @@ fn longer_windows_group_only_unobservable_dma_writes() {
     assert!(!b.burst_store(0x1000d480, 0, 0));
     assert!(!b.dmac.condition());
 }
+
+#[test]
+fn a_dma_acknowledgement_preserves_the_completion_seen_by_bc0() {
+    for credit in 0..=1 {
+        let mut cleared = false;
+        let mut pending = false;
+        for delay in 0..=10 {
+            let run = |lockstep| {
+                let mut m = Machine::new(None, 0).unwrap();
+                m.board.lockstep = lockstep;
+                m.credit = credit;
+                let mut program = vec![0; delay];
+                // SW to D_STAT followed by BC0TL and an increment in its
+                // delay slot. A later completion must survive the clear.
+                program.push(0xac220000);
+                program.extend([0x41030001, 0x25080001].repeat(24));
+                interruptible(&mut m, &program, &[(1, 0x1000e010), (2, 256)]);
+                m.cpu.cop0.regs[11] = 5000;
+                let dma = &mut m.board.dmac;
+                dma.reg(0xe000, Some(3));
+                dma.reg(0xe020, Some(256));
+                dma.reg(0xd010, Some(0x4000));
+                dma.reg(0xd020, Some(3));
+                dma.reg(0xd000, Some(256));
+                m.run_budget(&mut 28);
+                (m.board.dmac.condition(), m.cpu.pc, m.cpu.gpr)
+            };
+            let scalar = run(true);
+            assert_eq!(run(false), scalar, "phase={credit}, delay={delay}");
+            cleared |= !scalar.0 && scalar.2[8] == 0;
+            pending |= scalar.0 && scalar.2[8] != 0;
+        }
+        assert!(cleared && pending);
+    }
+}
