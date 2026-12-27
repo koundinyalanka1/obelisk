@@ -17,6 +17,72 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### AA1 edges on the compute backend
+
+The antialiasing bit affects lines and triangles. A texture lookup
+on the fringe of a triangle can be outside every vertex coordinate.
+For instance, if U goes from 0 to 48 between X = 1.5 and X = 2.5,
+the half-covered sample at X = 3 needs texel 72 on the next page.
+The dependency check now covers the full texture range allowed by
+CLAMP for these triangles. It also keeps that range while splitting
+a draw into bands.
+
+The device evaluates coverage from the original edge equations.
+The regular triangle bin test would discard the fringe, so these
+triangles use the expanded bounds and test coverage in the draw
+kernel. A negative weight or an extrapolated first corner rules out
+the integer shortcut. The shader uses signed weights with the same
+rounding as the scalar path. Coverage enters the alpha test after
+texture and fog. A line or partially covered triangle sample can
+test depth but cannot overwrite it. Points and sprites ignore AA1.
+The two workgroup sizes and the draw record layout are unchanged.
+
+The old path queued zero of five eligible primitives in the new
+test. The device now accepts all five. Other tests exercise page
+crossings, coverage outside the scissor, alpha failures, depth,
+texture lookups with Q changing sign, and interpolation beyond
+the endpoints. The CPU path still handles variable texture filters,
+unsafe STQ ranges and unresolved page conflicts. The report
+`GS-AA1-approximate` still applies to both backends. Console
+measurements are needed for subpixel precision and corner behavior.
+
+#### Startup and gameplay checks
+
+A 129-field firmware startup on The Simpsons route contained
+1,026,360 graphics entries. Line and triangle strips using AA1
+appeared from field 46. Replaying these commands on an instrumented
+in-memory backend gave the following counts. Repeated copies of the
+same page count each time.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Draws | 144,127 | 144,127 |
+| Draws queued | 135,875 | 142,367 |
+| Draws rejected for AA1 | 6,492 | 0 |
+| Mid-field GPU resolves | 906 | 0 |
+| Readback synchronizations | 1,631 | 0 |
+| Pages copied back | 39,493 | 0 |
+
+The counts describe this particular startup. They exclude presentation
+waits. The eight gameplay streams had no AA1 reports. They cannot show
+how much faster an antialiased draw would be on a physical GPU.
+
+The [per-field replay test](README.md#replay-a-gs-capture) checked every displayed
+picture and every byte of the 4 MiB of GS memory against the CPU
+at both 64 and 256 lanes on software Vulkan. This covered the 129
+startup fields and eight gameplay fields per disc, for 193 fields
+at each size. The gameplay streams contained 22,825,416 entries.
+The source pictures and PCM matched lockstep for those 64 gameplay
+fields. No Vulkan validation errors were reported. A separate check
+of the final memory after the entire startup also passed at both
+sizes. Waiting after each scanout makes the per-field check unsuitable
+for benchmarking.
+
+The Android ARM64 library exported 25 Libretro entry points and
+its load segments had 16 KiB alignment. The iOS ARM64 Rust check
+passed. Shader translation produced Metal sources for both OS
+targets. Neither the Metal compiler nor a physical GPU was tested.
+
 ### Aligned VIF packet ends
 
 When the last bit of a non-interrupting UNPACK fills the last
@@ -85,6 +151,38 @@ deadlines and exceeded the 3% spread threshold. These measurements
 do not establish a gain in end-to-end speed. Compare completed GPU
 pictures with the same firmware, inputs and starting state.
 
+#### Timing the last quadword separately
+
+In a separate probe, VIF1 offered 444,219 final quadwords to the
+individual packet routine. This excludes transfers handled by the
+contiguous row copy. One in 17 of these inputs was sampled, for a
+total of 26,134. On identical copies of each decoder state, four
+word calls and one packet call agreed on registers, interrupt status,
+remaining input and vector memory.
+
+The following times use the calling thread's CPU clock. Each of 12
+pairs per scene alternated which routine ran first, using batches
+of at most 384 packets. Times are medians per final quadword.
+The estimate multiplies the median paired difference by the
+number of observed calls and divides by 40 fields.
+
+| Scene | Calls | Samples | Four words ns | One packet ns | Estimated saving ms per field |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons | 44,136 | 2,597 | 74.47 | 21.28 | 0.0589 |
+| Robot Wars | 28,218 | 1,660 | 106.35 | 17.74 | 0.0628 |
+| Vice City | 59,389 | 3,494 | 120.93 | 28.31 | 0.1358 |
+| San Andreas | 97,937 | 5,761 | 121.30 | 24.88 | 0.2360 |
+| Dragon Ball Z | 2,774 | 164 | 102.29 | 18.90 | 0.0058 |
+| Fullmetal Alchemist 3 | 86,042 | 5,062 | 118.51 | 23.25 | 0.2059 |
+| Tenchu | 31,994 | 1,882 | 142.97 | 39.09 | 0.0818 |
+| Naruto | 93,729 | 5,514 | 168.02 | 73.92 | 0.2160 |
+
+The packet routine used less CPU time in all 96 pairs. Every scene
+had more than 3% timing variation. These estimates omit DMA dispatch,
+contiguous copies, device work and waits. They explain why even a
+large difference inside this routine may be hard to detect in the
+[whole-field comparison](#field-timings-for-aligned-packet-ends).
+
 #### Checking aligned packet ends
 
 In all eight scenes, 41 consecutive picture and PCM digests, the
@@ -95,8 +193,8 @@ The 180-field runs produced 144,144 stereo sample pairs per NTSC
 scene and 172,800 per PAL scene. There were no irregular sample
 counts. Sample counts do not measure underruns at an audio device.
 
-The Simpsons also started from firmware on both builds. After
-skipping the movie the garden appeared at 30,838 reads. The
+The Simpsons and San Andreas also started from firmware on both builds. After
+the movie skip in The Simpsons the garden appeared at 30,838 reads. The
 original stall stopped at 29,609. The last checkpoint reached
 gameplay. Each comparison below uses the same field of `0ac3314`.
 
@@ -105,6 +203,13 @@ gameplay. Each comparison below uses the same field of `0ac3314`.
 | The Simpsons | 3,350 | 15,513 | match | match |
 | The Simpsons | 6,700 | 30,838 | match | match |
 | The Simpsons | 6,960 | 30,938 | match | match |
+| San Andreas | 6,000 | 31,200 | match | match |
+
+A separate Linux ARM64 run under instruction emulation agreed with
+the x86-64 results on picture, sound, sample count, nonzero samples
+and peak amplitude for 40 fields in each of the eight games. This
+checks the two instruction sets on common inputs. It cannot measure
+the performance of a mobile device.
 
 The optional VU1 worker matched the 40-field video and PCM checks
 in all eight scenes. The Android ARM64 library exported 25 Libretro
@@ -1348,7 +1453,8 @@ test still apply.
 The model approximates subpixel precision and the intersection of
 edge ramps at corners. Check the exact handling of endpoints, very
 thin triangles, alpha rounding and out-of-range extrapolation on a
-console. Only the scalar path implements these edges. Point and sprite
+console. At this stage only the scalar path implemented edges. The
+[device path](#aa1-edges-on-the-compute-backend) followed later. Point and sprite
 draws ignore AA1. The earlier backend declined both draws in the
 directed test. It now queues both. Both the primary primitive register
 and PRMODE are covered.

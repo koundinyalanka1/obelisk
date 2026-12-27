@@ -147,14 +147,14 @@ Wide ratio64(uvec2 n, uvec2 d) {
 }
 // Barycentric weights eb/den and ec/den with their exact numerators. The
 // rounded 53-bit weights are built only when a value needs the slow path.
-struct Weights { Wide b; Wide c; uvec2 eb; uvec2 ec; uvec2 den; vec3 f; bool ready; };
+struct Weights { Wide b; Wide c; uvec2 eb; uvec2 ec; uvec2 den; vec3 f; bool ready; bool fringe; };
 float wideFloat(uvec2 v) { return float(v.y)*4294967296.0+float(v.x); }
 Weights weightsOf(uvec2 eb, uvec2 ec, uvec2 den) {
     float scale=1.0/wideFloat(den);
-    return Weights(whole(0u),whole(0u),eb,ec,den,vec3(wideFloat(eb)*scale,wideFloat(ec)*scale,scale),false);
+    return Weights(whole(0u),whole(0u),eb,ec,den,vec3(wideFloat(eb)*scale,wideFloat(ec)*scale,scale),false,false);
 }
 Weights noWeights() {
-    return Weights(whole(0u),whole(0u),uvec2(0u),uvec2(0u),uvec2(1u,0u),vec3(0.0),true);
+    return Weights(whole(0u),whole(0u),uvec2(0u),uvec2(0u),uvec2(1u,0u),vec3(0.0),true,false);
 }
 void ready(inout Weights w) {
     if(w.ready) return;
@@ -272,7 +272,9 @@ Wide interpolateWide(Weights w,Wide a,Wide b,Wide c) {
 uint integerAt(inout Weights w,uint a,uint b,uint c) {
     if(a==b && a==c) return a;
     uint fast;
-    if(exactInteger(w,a,b,c,fast)) return fast;
+    // The integer shortcut assumes a convex combination. On the
+    // fringe use the signed weights from the original triangle.
+    if(!w.fringe && exactInteger(w,a,b,c,fast)) return fast;
     ready(w);
     Wide v=interpolateWide(w,whole(a),whole(b),whole(c));
     if(v.neg || v.e<0) return 0u;

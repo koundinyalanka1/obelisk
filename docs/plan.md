@@ -8,6 +8,7 @@
 >
 > **Checkpoint summary:**
 > - **Delivery** still misses the field budget. In [six alternating pairs per scene](results.md#field-timings-for-aligned-packet-ends) the new CPU runs missed 1,437 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
+> - **Antialiased lines and triangles** can use the [device kernel](results.md#aa1-edges-on-the-compute-backend). In 129 startup fields this removed 906 mid-field resolves. Check subpixel precision on a console and measure delivery on a physical GPU. The eight short gameplay samples did not request these edges.
 > - **Aligned VIF uploads** now [finish in the packet decoder](results.md#aligned-vif-packet-ends) when no interrupt can fire. Across eight scenes 96.5% of UNPACK words used this path. Profile the remaining partial and interrupting transfers before widening the rule.
 > - **VIF decoding** now covers [narrow vectors and row arithmetic](results.md#vif-row-arithmetic-and-narrow-vectors). Check actual GPU delivery on hardware.
 > - **VIF1 uploads** now [recover prediction length gradually](results.md#recovering-after-upload-conflicts). The eight short replays spent fewer cycles on failed predictions. Check the extra window starts in Tenchu and Fullmetal Alchemist 3 on hardware.
@@ -24,7 +25,6 @@
 > - **Expansion** now models [an empty DEV9 bay and local iLink accesses](results.md#expansion-interfaces). Verify PHY timing, bus resets and register behavior against a physical console before implementing transfers.
 > - **Multitaps** can route [eight controllers](results.md#multitap-routing). Verify simultaneous play and additional card sockets on hardware.
 > - **Display feedback** now [writes to GS local memory on selected scanlines](results.md#gs-display-feedback). Verify interlaced fields and conversion rounding against hardware.
-> - **Antialiasing** has [scalar edge coverage](results.md#gs-edge-coverage) for lines and triangles. Check edge precision on a console before extending the device kernel. Points and sprites can stay queued.
 > - **Texture sampling** now includes explicit mip chains, part of automatic address generation and variable filtering for both STQ and fixed UV coordinates. [Retail and device dependency checks](results.md#gs-texture-sampling) cover the changes. Measure the cost of the remaining scalar blends before changing the draw record.
 > - **Earlier saved-scene speed on the reference host with Metal:** seven of the eight scenes exceed full speed on average (`103–181%`), and *The Simpsons* reaches `48%`. Only *Tenchu* keeps its 95th percentile within the field budget. See the [Step 5 status](#step-5--post-gpu-scheduler-windowing-vif0--mfifo--conditional-ipu--spu2-simd) for what this means for phones.
 > - **Completed & unit-verified (Phases 0–2, Steps 1–4, most of Step 5):**
@@ -95,7 +95,7 @@ flowchart TD
     GIF --> GSBatch
     GSBatch -- "Ordered draws & HOST->LOCAL uploads" --> GPUHAL
     GPUHAL -- "gpu_unmirrored & needed_pages only" --> DemandSync --> GSSoft
-    GSBatch -- "Pixel-order feedback / AA1 / Output::Software" --> GSSoft
+    GSBatch -- "Pixel-order feedback / Output::Software" --> GSSoft
     GPUHAL --> Frontend
 ```
 
@@ -466,7 +466,7 @@ flowchart LR
 | Item | Result |
 | :--- | :--- |
 | 1. Primitives wider than `2,048` pixels | No work needed. No scene rejects one inside the scissor |
-| 2. `PRIM.AA1` | No work needed. No scene rejects a draw for it, so `AA1` stays a CPU fallback |
+| 2. `PRIM.AA1` | [Covered on the device](results.md#aa1-edges-on-the-compute-backend) for eligible lines and triangles. Check fringe texture dependencies and hardware rounding before narrowing the page range |
 | 3. Submissions without a wait | Done. A full batch goes to the device while the emulation thread goes on |
 | 4. Color and depth in registers | Color is done. Every draw still reads and writes depth in memory; change that only if phones need it |
 | 5. Exact interpolation on a fast path | Done |
@@ -583,7 +583,7 @@ The [hardware comparison](results.md#vu1-elementary-function-products) now match
 | VU1 leads that are taken back | VIF1 tests ready input and fill rows, skipping holes left by STCYCL. A conflict limits later speculation at the same instruction while channel 1 is armed. [Recovery](results.md#recovering-after-upload-conflicts) adds 32 cycles to the limit per full window. A separate [first-cycle PATH1 read](results.md#first-cycle-path1-reads) uses the original quadword. Confirm the net cost with GPU delivery |
 | VU1 on its own thread | [Experimental](results.md#vu1-worker). The probe can follow VIF1 transfers and run private copies through consecutive kicks. The live board checks each result and falls back without waiting. The [alternating software runs](results.md#alternating-worker-measurements) showed no reliable speedup. Keep it opt-in. Measure snapshot cost and late results with GPU rendering. The [earlier simulation](results.md#a-thread-for-vu1-simulated) estimated an upper bound, not a measured gain |
 | `DMAC` and `INTC` register writes | Partial. [D_STAT acknowledgements](results.md#dma-completion-acknowledgements) can stay in an EE burst for idle channels if the flag is masked or already clear. Pending enabled flags, mask changes and mixed writes still synchronize. With `ps2-long-windows`, idle setup includes channel control with STR clear, scratchpad addresses and the producer address outside ring mode. D_PCR can also retire in a burst. STR, live channels and the MFIFO producer pointer in ring mode still synchronize. An INTC acknowledgement can retire at the start of a grant if it only clears masked sources. Measure the remaining boundaries before widening either rule |
-| Interior `UNPACK` transfers | [Masks and packed triples](results.md#masked-and-three-component-vif-transfers) now use complete quadwords. The share of words decoded this way rose from 61.7% to 92.7% over the eight replays. [Narrow vectors and STMOD](results.md#vif-row-arithmetic-and-narrow-vectors) raised this to 94.2%. [Aligned ends](results.md#aligned-vif-packet-ends) raised the share to 96.5%. Lockstep now decodes even a single grant word by word. Keep IRQ and launch boundaries exact |
+| Interior `UNPACK` transfers | [Masks and packed triples](results.md#masked-and-three-component-vif-transfers) now use complete quadwords. The share of words decoded this way rose from 61.7% to 92.7% over the eight replays. [Narrow vectors and STMOD](results.md#vif-row-arithmetic-and-narrow-vectors) raised this to 94.2%. [Aligned ends](results.md#aligned-vif-packet-ends) raised the share to 96.5%. Lockstep now decodes even a single grant word by word. The [isolated decoder](results.md#timing-the-last-quadword-separately) saved an estimated 0.006–0.236 ms per field for final packets outside the row copy. Keep IRQ and launch boundaries exact |
 | Guarded `VIF0` / `MFIFO` windows | Open. They no longer limit many grants in these scenes |
 | `IPU` and `SPU2` kernels | Not needed so far. The IOP and `SPU2` take at most `2.3%` of the emulation thread |
 

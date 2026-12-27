@@ -336,6 +336,9 @@ impl Raster {
         if kick {
             self.activity.draws += 1;
         }
+        if kick && self.aa1(kind) {
+            emu_common::probe::gap("GS-AA1-approximate", kind as u32);
+        }
         if kick && self.defer(kind, [a, b, c]) {
             return;
         }
@@ -480,7 +483,6 @@ impl Raster {
 
     pub(super) fn primitive(&mut self, kind: u64, [a, b, c]: [Vertex; 3]) {
         if self.aa1(kind) {
-            emu_common::probe::gap("GS-AA1-approximate", kind as u32);
             if kind <= 2 {
                 self.aa_line(a, b);
             } else {

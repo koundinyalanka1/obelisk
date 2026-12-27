@@ -314,6 +314,7 @@ pub(super) struct Lookup {
 /// The state that decides which memory a draw uses.
 pub(super) struct Draw<'a> {
     pub kind: u64,
+    extrapolate: bool,
     pub vertices: &'a [Vertex],
     pub color: Surface,
     pub depth: Option<Surface>,
@@ -359,6 +360,7 @@ impl Raster {
         let number = |bits: &u32| f32::from_bits(*bits).is_finite();
         Draw {
             kind,
+            extrapolate: kind >= 3 && self.aa1(kind),
             vertices,
             color,
             depth: depth.then(|| Surface {
@@ -418,7 +420,10 @@ impl Draw<'_> {
     /// First and last texel coordinate on each axis before CLAMP, unless
     /// they have no useful limit.
     fn reach(&self, t: &Lookup, area: Area, exact: bool) -> Option<[(i32, i32); 2]> {
-        if !t.finite {
+        // AA1 triangles continue beyond their vertices. Even Q can
+        // change sign, so include every texel allowed by CLAMP. Keep
+        // the full range when testing for dependencies between bands.
+        if self.extrapolate || !t.finite {
             return None;
         }
         let fixed = if self.kind == 6 {
@@ -790,6 +795,7 @@ mod tests {
                 let [a, b, c] = vertices;
                 let draw = Draw {
                     kind: 3,
+                    extrapolate: false,
                     vertices: &vertices,
                     color: Surface::frame(0),
                     depth: None,

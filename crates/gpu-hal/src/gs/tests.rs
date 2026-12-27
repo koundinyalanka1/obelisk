@@ -3090,10 +3090,14 @@ fn gpu_backend_resolves_without_cpu_replay_and_syncs_only_demanded_pages() {
     assert_eq!(mock.lock().unwrap().batches.len(), 0);
 
     for gs in [&mut gpu, &mut cpu] {
-        // An AA1 line forces a scalar draw on page 0 only.
-        gs.reg(0, 1 | 128);
-        gs.reg(1, 0x80abcdef);
+        // A variable-filter AA1 triangle uses only page 0. Its fringe
+        // can extrapolate Q, so it must use the scalar texture path.
+        gs.reg(0x14, 32);
+        gs.reg(6, 1 << 14);
+        gs.reg(0, 3 | 16 | 128);
+        gs.reg(1, 0x3f800000_80abcdef);
         gs.reg(5, 16 | 16 << 16);
+        gs.reg(5, 64 | 16 << 16);
         gs.reg(5, 64 | 64 << 16);
     }
     // Resolved once on GPU, and copied back ONLY page 0 (leaving page 1 unmirrored on GPU!).
@@ -3224,6 +3228,53 @@ fn wide_coords_perspective_sprites_lines_tight_textures_and_gpu_uploads_defer_an
 fn recorded_case_matches_devices() {
     for (name, make) in devices() {
         recorded_case_matches(&name, &make);
+    }
+}
+
+/// Compare each completed picture as well as all GS memory. A later
+/// clear can otherwise hide a bad draw. Waiting for the picture after
+/// every field is intentional here and changes the cost of a replay.
+#[test]
+#[ignore = "needs OBELISK_GS_CASE, a private PS2 GS recording and a compute device"]
+fn recorded_scanouts_match_devices() {
+    use emu_common::state::{State, Stream};
+    let dir = std::env::var("OBELISK_GS_CASE").expect("set OBELISK_GS_CASE");
+    let case = Recording::read_from(&dir).unwrap();
+    let backends = devices();
+    assert!(!backends.is_empty(), "no GS device available for replay");
+    for (name, make) in backends {
+        let mut cpu = Reference::new().unwrap();
+        let mut gpu = Reference::new().unwrap();
+        for gs in [&mut cpu, &mut gpu] {
+            gs.state(&mut Stream::Read(&case.state)).unwrap();
+        }
+        let device = make();
+        gpu.attach_backend(Box::new(std::sync::Arc::clone(&device)));
+        let mut fields = 0;
+        for &(op, value) in &case.ops {
+            if op != op::SCANOUT {
+                cpu.replay(op, value);
+                gpu.replay(op, value);
+                continue;
+            }
+            let mut dev = device.lock().unwrap();
+            assert!(dev.stage(&mut gpu));
+            let bob = value != 0;
+            start_picture(&mut *dev, &gpu, bob);
+            let picture = dev.picture();
+            let (width, height) = cpu.size();
+            assert_eq!(picture.len(), width * height);
+            let mut expected = vec![0; picture.len()];
+            cpu.scanout(&mut expected, bob);
+            assert!(picture == expected, "scanout {fields} on {name}");
+            assert!(
+                dev.memory() == cpu.debug_vram(),
+                "memory at scanout {fields} on {name}"
+            );
+            fields += 1;
+        }
+        assert!(fields > 0, "recording contains no scanout");
+        eprintln!("{fields} pictures and memory snapshots match on {name}");
     }
 }
 
@@ -3749,7 +3800,7 @@ fn random_work(
         for gs in pair {
             draw.send(gs);
             if kind == 1 {
-                // The CPU has to draw this one, because of its AA1.
+                // Blend a line over earlier work on the second context.
                 gs.reg(0, 1 | 128 | 1 << 9);
                 gs.reg(5, 0x8000 | 0x8000 << 16);
                 gs.reg(5, 0x8100 | 0x8100 << 16);
@@ -4183,7 +4234,7 @@ fn automatic_mip_addresses_respect_storage_limits() {
 }
 
 #[test]
-fn aa1_ignores_points_and_sprites_but_keeps_lines_and_triangles_on_the_cpu() {
+fn aa1_ignores_points_and_sprites_and_queues_untextured_edges() {
     fn check(mut gpu: Reference, pending: impl FnOnce()) {
         let mut cpu = Reference::new().unwrap();
         for (gs, flag) in [(&mut gpu, 128), (&mut cpu, 0)] {
@@ -4204,15 +4255,21 @@ fn aa1_ignores_points_and_sprites_but_keeps_lines_and_triangles_on_the_cpu() {
         assert_eq!(gpu.raster.as_ref().unwrap().batch.records().len(), 2);
         assert!(gpu.checkpoint_vram());
         assert!(gpu.debug_vram() == cpu.debug_vram());
-        for kind in 1..=5 {
-            gpu.reg(0, kind);
-            gpu.reg(5, 0);
-            gpu.reg(5, 64);
-            if kind > 2 {
-                gpu.reg(5, 64 << 16);
+        for gs in [&mut gpu, &mut cpu] {
+            gs.reg(0x1b, 128);
+            gs.reg(0x42, 0x44);
+            for kind in 1..=5 {
+                gs.reg(0, kind);
+                gs.reg(5, 8);
+                gs.reg(5, 64);
+                if kind > 2 {
+                    gs.reg(5, 64 << 16 | 8);
+                }
             }
-            assert!(gpu.raster.as_ref().unwrap().batch.records().is_empty());
         }
+        assert_eq!(gpu.raster.as_ref().unwrap().batch.records().len(), 5);
+        assert!(gpu.checkpoint_vram());
+        assert!(gpu.debug_vram() == cpu.debug_vram());
     }
     let backend = SoftGpu::new();
     let mut gpu = Reference::new().unwrap();
@@ -4310,6 +4367,85 @@ fn aa1_blended_alpha_is_preserved_and_coverage_precedes_the_alpha_test() {
     gs.reg(0x47, 0x809);
     gs.reg(5, 96 | 24 << 16);
     assert_eq!(gs.read(fb, 4, 1), 0);
+}
+
+#[test]
+fn aa1_extrapolated_texture_reaches_a_page_beyond_all_three_corners() {
+    let mut gs = Reference::new().unwrap();
+    gs.reg(6, 2 << 14 | 7 << 26 | 5 << 30);
+    // U runs from texel 0 to 48 between X=1.5 and X=2.5. The
+    // half-covered pixel at (3,2) needs texel 72 on the next page.
+    let v = |x, y, u| Vertex {
+        x,
+        y,
+        uv: [u, 0],
+        ..Vertex::default()
+    };
+    let vertices = [v(24, 32, 0), v(40, 32, 48 * 16), v(24, 48, 0)];
+    for flag in [0, 128] {
+        gs.reg(0, 3 | 16 | 256 | flag);
+        let draw = gs.raster.as_ref().unwrap().draw(3, &vertices);
+        for exact in [false, true] {
+            let pages = draw.footprint([(1, 3), (2, 3)], exact).pages();
+            assert_eq!(pages.texture.0[0] & 2 != 0, flag != 0);
+        }
+    }
+}
+
+#[test]
+fn aa1_queues_signed_interpolation_and_preserves_depth_on_the_fringe() {
+    fn draw(gs: &mut Reference) {
+        gradient_scene(gs, 0, 0, 19, false);
+        gs.reg(0x47, 0x30000);
+        let mut next = random(0x84e2_a1fd_6137_04ba);
+        for i in 0..96 {
+            // Short edges in both directions. A subpixel offset makes
+            // the fringe cover samples outside the interpolation domain.
+            let x = 16 * (6 + next() % 44);
+            let y = 16 * (6 + next() % 44);
+            let mut vertices = [(x + 5, y + 4), (x + 3, y + 90), (x + 112, y + 8)];
+            if i % 2 == 0 {
+                vertices.swap(0, 1);
+            }
+            let line = i % 3 == 0;
+            let flags = [8, 8 | 16, 16 | 256, 32 | 64, 16 | 32 | 8, 16 | 256 | 64 | 8][i / 2 % 6];
+            gs.reg(0, (if line { 1 } else { 3 }) | 128 | flags);
+            for (j, (x, y)) in vertices
+                .into_iter()
+                .take(if line { 2 } else { 3 })
+                .enumerate()
+            {
+                // Include a Q sign change and UV underflow. At some
+                // corners the interpolated color exceeds a byte.
+                let q = [0.125f32, -0.5, 2.0][j];
+                let st = [0.0f32, 0.25, 1.0][j].to_bits() as u64;
+                let u = [0, 1600, 112][j];
+                let c = [0x8000ff00, 0x80ff0000, 0x408080ff][j];
+                gs.reg(1, c | u64::from(q.to_bits()) << 32);
+                gs.reg(2, st | st << 32);
+                gs.reg(3, u | (1600 - u) << 16);
+                gs.reg(10, (next() & 255) << 56);
+                gs.reg(5, x | y << 16 | next() << 32);
+            }
+        }
+    }
+    let mut scalar = Reference::new().unwrap();
+    draw(&mut scalar);
+    let mut check = |mut gpu: Reference| {
+        draw(&mut gpu);
+        assert!(gpu.raster.as_ref().unwrap().batch.records().len() >= 96);
+        assert!(gpu.checkpoint_vram());
+        assert!(gpu.debug_vram() == scalar.debug_vram());
+    };
+    let mut gpu = Reference::new().unwrap();
+    gpu.attach_backend(Box::new(SoftGpu::new()));
+    check(gpu);
+    for (name, make) in devices() {
+        eprintln!("AA1 edge interpolation on {name}");
+        let mut gpu = Reference::new().unwrap();
+        gpu.attach_backend(Box::new(make()));
+        check(gpu);
+    }
 }
 
 #[test]

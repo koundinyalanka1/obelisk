@@ -688,7 +688,7 @@ become records in guest order.
 
 A few draws need the order of their single pixels, for example a blur
 that samples its own target one pixel away. They stay on the CPU,
-as do nonfinite STQ values and AA1 lines and triangles. The device
+as do draws with nonfinite STQ values. The device
 finishes conflicting draws before the CPU reads the affected pages.
 
 The [AA1 coverage model](../crates/gpu-hal/src/gs/draw/antialias.rs)
@@ -697,6 +697,15 @@ before the alpha test. An expanded edge can cross a framebuffer page
 or scissor boundary. The probe reports `GS-AA1-approximate` once per
 affected primitive type. Points and sprites ignore AA1, so the flag
 does not force them off the device.
+
+Eligible lines and triangles use the same coverage rules in the
+[draw kernel](../crates/gpu-hal/shaders/ps2_gs_draw.comp). The
+kernel tests the expanded bounds and keeps the sign of each
+interpolation weight on the fringe. A triangle can sample beyond
+all its vertices or even cross Q = 0. For these triangles the
+dependency test keeps the full texture range allowed by CLAMP,
+including when it tests individual bands. The CPU still handles
+unresolved feedback and unsupported texture modes.
 
 #### Exact interpolation
 
@@ -1582,13 +1591,15 @@ that overlap. Rebuild without `ps2-metrics` for throughput comparisons.
 
 ### Replay a GS capture
 
-`OBELISK_PS2_GPU_RECORD` saves the GS input of a probe run. Two ignored
+`OBELISK_PS2_GPU_RECORD` saves the GS input of a probe run. Three ignored
 tests in [gs/tests.rs](../crates/gpu-hal/src/gs/tests.rs) replay such
 a directory without the guest, firmware or disc.
 
 ```sh
 OBELISK_GS_CASE="$work/case" cargo test --release -p gpu-hal \
   --features reference --lib recorded_case_matches_devices -- --ignored --nocapture
+OBELISK_GS_CASE="$work/case" cargo test --release --locked -p gpu-hal \
+  --features reference --lib recorded_scanouts_match_devices -- --ignored --nocapture
 OBELISK_GS_CASE="$work/case" OBELISK_GS_REPEAT=5 cargo test --release \
   -p gpu-hal --features reference --lib recorded_case_gpu_time -- --ignored --nocapture
 ```
@@ -1599,6 +1610,11 @@ recorded scanout, as the probe does. If the final GS memory differs, it
 bisects to the first entry with a different result. It then prints that
 draw's records, registers, vertices and changed words. A race can pass
 once, so `OBELISK_GS_REPEAT` reruns the whole GPU replay.
+
+`recorded_scanouts_match_devices` compares each visible picture and
+all 4 MiB of GS memory against the CPU at every recorded scanout.
+It catches transient differences even when the final memory matches.
+This waits for the GPU each time. Use it for correctness checks only.
 
 The devices are Metal on macOS and, with the `vulkan` feature, every
 Vulkan device behind the loader that `OBELISK_VULKAN_LIBRARY` names. The
