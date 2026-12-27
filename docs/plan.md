@@ -7,7 +7,8 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **Delivery** still misses the field budget. In [six alternating pairs per scene](results.md#field-timings-for-aligned-packet-ends) the new CPU runs missed 1,437 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
+> - **Delivery** still misses the field budget. In [six rounds per scene](results.md#field-delivery-with-full-quadword-transfers) CPU runs missed 1,437 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
+> - **VU memory** now [decodes full quadword transfers separately](results.md#full-quadword-transfers-in-vu-microcode). About 73% of sampled VU1 quadword transfers used all four lanes. The isolated measurements were mixed. Compare on hardware.
 > - **DMA setup** now [uses EE bursts with the 128-tick IOP limit](results.md#idle-dma-setup-with-the-standard-iop-limit). All remaining interrupt clears in the sample affected enabled requests. Keep those boundaries precise.
 > - **Antialiased lines and triangles** can use the [device kernel](results.md#aa1-edges-on-the-compute-backend). In 129 startup fields this removed 906 mid-field resolves. Check subpixel precision on a console and measure delivery on a physical GPU. The eight short gameplay samples did not request these edges.
 > - **Aligned VIF uploads** now [finish in the packet decoder](results.md#aligned-vif-packet-ends) when no interrupt can fire. Across eight scenes 96.5% of UNPACK words used this path. Profile the remaining partial and interrupting transfers before widening the rule.

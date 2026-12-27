@@ -517,3 +517,52 @@ fn efu_coefficient_order_and_alignment_match_observed_words() {
         assert_eq!(super::efu::evaluate(op, input, 0), output, "{op:x}");
     }
 }
+
+#[test]
+fn quadword_masks_survive_paired_reads_and_rewinds() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    // LQ/SQ, LQI/SQI and LQD/SQD. VI1 wraps on a pre-decrement
+    // or a negative offset. The upper ADD reads the old VF2.
+    for (lq, sq) in [
+        (0x7ffu32, 0x02000000),
+        (0x8000037c, 0x8000037d),
+        (0x8000037e, 0x8000037f),
+    ] {
+        for mask in 0..16 {
+            for upper in [0x2ffu64, 0x01e010e8] {
+                let load = lq | mask << 21 | 2 << 16 | 1 << 11;
+                let save = sq | mask << 21 | 1 << 16 | 2 << 11;
+                let mut fast = Vu0::default();
+                fast.vf[2] = [1.0f32.to_bits(), 2.0f32.to_bits(), 0x80000000, u32::MAX];
+                for (i, byte) in fast.data.iter_mut().enumerate() {
+                    *byte = i as u8;
+                }
+                let code = [
+                    upper << 32 | u64::from(load),
+                    0x2ff_00000000 | u64::from(save),
+                    NOP | END,
+                    NOP,
+                ];
+                for (dst, word) in fast.code_mut().as_chunks_mut::<8>().0.iter_mut().zip(code) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+                fast.start(0);
+                let mut slow = Vu0::default();
+                *slow.code_mut() = *fast.code();
+                slow.data = fast.data;
+                slow.restore(fast.registers());
+                let before = fast.image();
+                fast.mark();
+                let (n, event) = fast.run_cached(&mut cache, 16);
+                assert_eq!(event, Ok(None));
+                assert!(!fast.running);
+                for _ in 0..n {
+                    assert_eq!(slow.step_scalar(), Ok(None));
+                }
+                assert!(fast.image() == slow.image(), "{load:#x}, upper {upper:#x}");
+                fast.rewind(&mut cache, 0);
+                assert!(fast.image() == before, "rewind {save:#x}");
+            }
+        }
+    }
+}

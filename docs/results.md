@@ -17,6 +17,178 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Full quadword transfers in VU microcode
+
+A load with all four lanes enabled replaces the destination register.
+It can skip the previous register value and the mask lookup. A full
+store likewise skips the masked merge. The first store to an address
+inside a prediction still records the original quadword. VIF1 and
+PATH1 can depend on that record. Both halves of a pair still see the
+old registers, including when a load is held until its partner finishes.
+
+The decoder selects the transfer once for LQ, SQ and their increment
+and decrement forms. A directed test checks every lane mask in the
+three addressing modes, with and without a paired register read. It
+compares a complete run to single stepping and then rewinds to the
+original state. All 84 CPU tests passed on x86-64. All 85 passed on
+emulated ARM64, including the additional NEON comparison.
+
+#### Transfer counts
+
+This instrumented run counts the cached VU1 load and store operations
+that executed in 40 fields. Work replayed after a prediction failed
+is included. The table excludes integer transfers and register moves.
+
+| Scene | Quadword transfers | All four lanes | Share |
+|---|---:|---:|---:|
+| The Simpsons | 46,353,427 | 37,991,788 | 81.96% |
+| Robot Wars | 8,764,875 | 7,079,489 | 80.77% |
+| Vice City | 19,055,945 | 13,863,417 | 72.75% |
+| San Andreas | 16,777,388 | 8,038,257 | 47.91% |
+| Dragon Ball Z | 15,043,692 | 15,043,692 | 100.00% |
+| Fullmetal Alchemist 3 | 28,380,109 | 20,848,853 | 73.46% |
+| Tenchu | 18,593,119 | 13,747,245 | 73.94% |
+| Naruto | 10,699,961 | 3,524,032 | 32.93% |
+
+Across the eight samples, 120,136,773 of 163,668,516 transfers had
+the full mask. Removing a merge does not remove a memory dependency
+between the guest processors or save a guest cycle.
+
+#### Repeating the same VU1 intervals
+
+A separate instrumented binary copied the live VU1 state before
+a run up to the next kick. It sampled one in 71 calls with a budget
+of at least 64 cycles, retaining those that also ran for at least 64.
+The original and new decoders used separate warm caches in the
+same process. The warm runs agreed on cycle count, event, registers,
+touched quadwords and data memory in 9,544 intervals covering
+7,550,211 cycles.
+
+The probe then repeated each interval in 12 pairs with alternating
+order. The calling thread's CPU time excludes copying the starting
+state and comparing the results. Each pair sums the intervals of
+one scene. Times are medians per guest cycle. The last column gives
+the median of the paired percentage changes, with a negative value
+meaning less time.
+
+| Scene | Intervals | Cycles | Before ns | After ns | Faster pairs of 12 | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 2,328 | 2,592,738 | 16.38 | 16.68 | 4 | +0.89% |
+| Robot Wars | 790 | 1,103,223 | 29.85 | 29.80 | 6 | -0.96% |
+| Vice City | 574 | 442,190 | 39.43 | 38.49 | 7 | -1.69% |
+| San Andreas | 520 | 704,354 | 31.94 | 32.25 | 5 | +3.12% |
+| Dragon Ball Z | 991 | 492,028 | 16.58 | 16.07 | 10 | -3.59% |
+| Fullmetal Alchemist 3 | 2,741 | 926,060 | 24.52 | 23.98 | 7 | -1.34% |
+| Tenchu | 1,032 | 630,248 | 34.49 | 33.15 | 7 | -2.75% |
+| Naruto | 568 | 659,370 | 27.42 | 27.44 | 6 | -0.32% |
+
+The new path took less time in 52 of 96 pairs. All scenes exceeded
+3% spread. In The Simpsons the paired median went up by 0.89%.
+In San Andreas it went up by 3.12% although the full replay rate
+rose. The measurements do not isolate a consistent effect on speed.
+The execution cost of consecutive loads and stores needs separate
+measurement.
+
+#### Field delivery with full quadword transfers
+
+These runs used the same [six rounds per scene](#field-delivery-with-grouped-setup).
+Both builds include grouped DMA setup. The only change between the
+columns is the vector transfer path. Rates and P95 times are medians.
+The two late counts each cover 240 fields.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.95 | 5.76 | 213.99 | 221.09 | 240 / 240 | 10.9 / 22.4 |
+| Robot Wars | 5.80 | 6.11 | 228.13 | 212.30 | 240 / 240 | 38.1 / 9.7 |
+| Vice City | 9.59 | 9.40 | 183.27 | 182.37 | 222 / 222 | 11.5 / 15.4 |
+| San Andreas | 9.13 | 9.68 | 266.40 | 245.80 | 121 / 121 | 6.7 / 6.4 |
+| Dragon Ball Z | 9.53 | 9.31 | 227.15 | 233.49 | 121 / 120 | 14.0 / 19.6 |
+| Fullmetal Alchemist 3 | 15.43 | 15.58 | 126.97 | 120.07 | 128 / 134 | 37.8 / 33.0 |
+| Tenchu | 11.37 | 10.79 | 119.74 | 118.25 | 240 / 240 | 55.1 / 23.9 |
+| Naruto | 17.89 | 17.85 | 134.60 | 128.04 | 121 / 120 | 6.5 / 28.2 |
+
+The new build was faster in 26 of 48 paired comparisons. Late
+fields changed from 1,433 to 1,437 out of 1,920. All scenes
+exceeded 3% variation. The main thread used less CPU time in
+26 of 48 pairs, including process startup and state loading.
+These results do not establish a repeatable change in delivery.
+Measure the same scenes with completed GPU pictures before
+drawing conclusions about a physical device.
+
+#### Replaying complete transfers
+
+In each of the eight games, starting from the same saved gameplay
+state, the new decoder, the preceding build and lockstep produced
+the same 41 picture and PCM hashes, final picture and state after
+40 fields. The public suite matched 76 of 78 programs. The two
+remaining differences were unchanged.
+
+#### Adjacent vector transfers
+
+A second pass counted possible pairs within each decoded line of VU1
+operations over the same 40 fields per scene. The scan took two
+neighboring full-width transfers of one kind with a common address
+register, then resumed after the pair. It skipped loads that require
+a deferred write or lose their result to the upper instruction.
+It counted increment and decrement forms together.
+
+The scan found 11,631,076 pairs in 676,702,476 dispatched operations.
+Even eliminating one dispatch for every pair would save 1.72% of
+these dispatches. The share ranged from 0.15% in San Andreas to 4.65%
+in Dragon Ball Z. That is an upper bound for this pairing rule.
+It does not predict a percentage change in field time. Keep the
+original instruction order and measure other sources of cost first.
+
+#### Power-on checks and longer input sequences
+
+The AA1 build (`b761e81`) passed fresh boots in The Simpsons,
+Robot Wars, Vice City, San Andreas, Dragon Ball Z, Tenchu and Naruto.
+All 10 complete state and picture comparisons matched `0ac3314`.
+
+Grouped DMA setup (`9d5187b`) passed fresh boots in The Simpsons
+and San Andreas.
+All 4 complete state and picture comparisons matched `0ac3314`.
+
+The full-width vector transfer build passed fresh boots in The Simpsons.
+All 3 complete state and picture comparisons matched `0ac3314`.
+
+A boot counts here only after both the 40- and 180-field replays
+matched the reference picture and PCM hashes. A separate 41-field
+comparison checked every field in lockstep. The following numbers
+are from the 180-field CPU replays after starting from firmware
+on the AA1 build. The count in the third column is how often the
+displayed image changed between consecutive fields.
+
+| Scene | Start | Changes of 179 | Stereo frames | Video | PCM |
+|---|---:|---:|---:|---|---|
+| The Simpsons | 6,960 | 164 | 144,144 | `2e53aa41a82d3200` | `8f1d22c2a5092c78` |
+| Robot Wars | 9,600 | 179 | 172,800 | `246ea0b2a9df95e7` | `708893c56709eba2` |
+| Vice City | 6,450 | 178 | 172,800 | `c8443956494fbb01` | `ea300fa4aeb8daab` |
+| San Andreas | 6,000 | 89 | 172,800 | `4440033438f0fa78` | `d20788ee8d02741c` |
+| Dragon Ball Z | 10,350 | 89 | 144,144 | `3c8b2181aa9964a4` | `00e03532e742be80` |
+| Tenchu | 4,200 | 179 | 172,800 | `2db8f4d3cabf2c4c` | `92c6f13aee5fac75` |
+| Naruto | 13,350 | 90 | 172,800 | `36a877cfd54cc939` | `34b406dc0a652ed5` |
+
+The Simpsons passed the skipped movie with 30,838 sector reads at
+field 6,700 and reached the garden with 30,938 at field 6,960.
+No replay above had an irregular audio sample count. This checks
+sample production. Playback underruns require a separate measurement.
+
+On the aligned VIF build (`7c7cdfd`), a two-controller input sequence
+with seed 1107 ran for 601 fields in each game. Every field matched
+the previous build and lockstep for picture and PCM. The complete
+states after 600 fields agreed with lockstep. All eight runs kept
+the expected sample cadence. Some runs paused during other tests,
+so the wall times do not measure sustained delivery.
+
+With full-width transfers enabled, emulated ARM64 Linux and x86-64
+produced the same video, PCM, sample counts, peaks and nonzero counts
+over all eight 40-field scenes.
+
+The Android ARM64 library exported 25 Libretro functions and had
+16 KiB segment alignment. The iOS ARM64 Rust check passed. Native
+Metal execution, linking on iOS and phone performance remain untested.
+
 ### Idle DMA setup with the standard IOP limit
 
 A scratchpad transfer often begins with several register writes.

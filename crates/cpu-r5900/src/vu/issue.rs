@@ -797,9 +797,21 @@ fn lower_op<const C: usize, const D: usize>(w: u32, defer: bool) -> Option<(Op<C
             }
         };
     }
+    // Select the full-width transfer once at decode. A full LQ has
+    // no dependency on the old target. The upper half can still
+    // need that register, so keep the usual deferred writeback.
+    macro_rules! quad {
+        ($mode:literal, $load:expr) => {
+            match ($load, args.mask == 15) {
+                (true, true) => vector!(lq, $mode, true),
+                (true, false) => vector!(lq, $mode, false),
+                (false, true) => op!(sq::<C, D, $mode, true>),
+                (false, false) => op!(sq::<C, D, $mode, false>),
+            }
+        };
+    }
     let run: Op<C, D> = match op {
-        0 => vector!(lq, 0),
-        1 => op!(sq::<C, D, 0>),
+        0 | 1 => quad!(0, op == 0),
         4 | 5 => {
             if op == 5 {
                 op!(isw::<C, D>)
@@ -873,10 +885,8 @@ fn lower_op<const C: usize, const D: usize>(w: u32, defer: bool) -> Option<(Op<C
                 0x31 => vector!(give, ROTATE),
                 0x3d => vector!(give, INTEGER),
                 0x64 => vector!(give, P),
-                0x34 => vector!(lq, 1),
-                0x36 => vector!(lq, 2),
-                0x35 => op!(sq::<C, D, 1>),
-                0x37 => op!(sq::<C, D, 2>),
+                0x34 | 0x35 => quad!(1, sub == 0x34),
+                0x36 | 0x37 => quad!(2, sub == 0x36),
                 0x38..=0x3a => {
                     args.s = args.s << 2 | fs as u8;
                     args.t = args.t << 2 | ft as u8;
@@ -1019,14 +1029,18 @@ fn divide<const C: usize, const D: usize>(
 }
 
 #[inline(always)]
-fn result<const C: usize, const D: usize, const DEFER: bool>(
+fn result<const C: usize, const D: usize, const DEFER: bool, const FULL: bool>(
     v: &mut VuCore<C, D>,
     r: Args,
     value: Quad,
 ) {
     let to = &mut v.vf[usize::from(r.t & 31)];
-    let mask = load(&MASKS[usize::from(r.mask & 15)]);
-    let value = select(mask, value, load(to));
+    let value = if FULL {
+        value
+    } else {
+        let mask = load(&MASKS[usize::from(r.mask & 15)]);
+        select(mask, value, load(to))
+    };
     store(value, if DEFER { &mut v.late } else { to });
 }
 const MOVE: u8 = 0;
@@ -1044,7 +1058,7 @@ fn give<const C: usize, const D: usize, const KIND: u8, const DEFER: bool>(
         INTEGER => splat(v.vi[usize::from(r.s & 15)] as i16 as u32),
         _ => splat(v.p),
     };
-    result::<C, D, DEFER>(v, r, value)
+    result::<C, D, DEFER, false>(v, r, value)
 }
 
 // Modes 1 and 2 increment after, or decrement before the access.
@@ -1070,33 +1084,46 @@ fn address<const C: usize, const D: usize, const MODE: u8>(
     usize::from(at) % (D / 16)
 }
 #[inline(always)]
-fn lq<const C: usize, const D: usize, const MODE: u8, const DEFER: bool>(
+fn lq<const C: usize, const D: usize, const MODE: u8, const FULL: bool, const DEFER: bool>(
     v: &mut VuCore<C, D>,
     r: Args,
 ) {
     let at = address::<C, D, MODE>(v, r.s, r.imm);
     v.log::<false>(at);
     let value = load_bytes(&v.data.as_chunks::<16>().0[at]);
-    result::<C, D, DEFER>(v, r, value)
+    result::<C, D, DEFER, FULL>(v, r, value)
 }
 #[inline(always)]
-fn write<const C: usize, const D: usize>(v: &mut VuCore<C, D>, at: usize, mask: u8, value: Quad) {
+fn write<const C: usize, const D: usize, const FULL: bool>(
+    v: &mut VuCore<C, D>,
+    at: usize,
+    mask: u8,
+    value: Quad,
+) {
+    // The first store since a mark always preserves the original quadword.
     v.log::<true>(at);
     let to = &mut v.data.as_chunks_mut::<16>().0[at];
-    let mask = load(&MASKS[usize::from(mask & 15)]);
-    store_bytes(select(mask, value, load_bytes(to)), to);
+    if FULL {
+        store_bytes(value, to);
+    } else {
+        let mask = load(&MASKS[usize::from(mask & 15)]);
+        store_bytes(select(mask, value, load_bytes(to)), to);
+    }
 }
 #[inline(always)]
-fn sq<const C: usize, const D: usize, const MODE: u8>(v: &mut VuCore<C, D>, r: Args) {
+fn sq<const C: usize, const D: usize, const MODE: u8, const FULL: bool>(
+    v: &mut VuCore<C, D>,
+    r: Args,
+) {
     let at = address::<C, D, MODE>(v, r.t, r.imm);
     let value = load(&v.vf[usize::from(r.s & 31)]);
-    write(v, at, r.mask, value);
+    write::<C, D, FULL>(v, at, r.mask, value);
 }
 #[inline(always)]
 fn isw<const C: usize, const D: usize>(v: &mut VuCore<C, D>, r: Args) {
     let at = address::<C, D, 0>(v, r.s, r.imm);
     let value = splat(v.vi[usize::from(r.t & 15)].into());
-    write(v, at, r.mask, value);
+    write::<C, D, false>(v, at, r.mask, value);
 }
 #[inline(always)]
 fn ilw<const C: usize, const D: usize>(v: &mut VuCore<C, D>, r: Args) {

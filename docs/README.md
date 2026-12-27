@@ -264,6 +264,10 @@ normally runs microcode loaded through VIF1.
   its last act and hands it the MAC flags in a register. STATUS is worked out
   from these when something reads it. Stalls and empty pairs only add to the
   cycle count.
+* The decoder chooses full or masked quadword transfers for LQ, SQ
+  and their increment and decrement forms. A full transfer skips the
+  lane merge. A store still logs the original value on first use after
+  a mark. The paired upper operation still reads the old register.
 * Before a line, the VU checks whether older results are still pending,
   whether the divider is done and whether the grant covers the whole line.
   Otherwise it issues single pairs. These and the lines leave the same state,
