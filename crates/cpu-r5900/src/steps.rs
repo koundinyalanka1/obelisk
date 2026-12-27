@@ -434,7 +434,7 @@ fn system(cpu: &mut Cpu, w: u32) -> Flow {
     if w >> 21 & 31 != 0 || w & 0x7ff != 0 || matches!(d(w), 9 | 13 | 25) {
         return Alone;
     }
-    cpu.set(t(w), sx(cpu.cop0.regs[d(w)]));
+    cpu.set(t(w), sx(cpu.cop0.read_reg(d(w))));
     Next
 }
 #[inline(always)]

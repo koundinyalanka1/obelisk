@@ -321,7 +321,7 @@ fn main() -> Result<(), String> {
                         picture = take_picture(metal, &mut stats.pixels)?;
                     }
                     stats.time(timer.elapsed(), rate);
-                    stats.sound(count);
+                    stats.sound(count, rate);
                     if picture != 0 {
                         stats.picture(picture);
                     }
@@ -559,6 +559,13 @@ struct Benchmark {
     audible: usize,
     peak: u16,
     late: usize,
+    late_run: usize,
+    longest_late: usize,
+    min_samples: usize,
+    max_samples: usize,
+    irregular: usize,
+    silent: usize,
+    longest_silence: usize,
     budget: f64,
 }
 
@@ -578,6 +585,13 @@ impl Benchmark {
             audible: 0,
             peak: 0,
             late: 0,
+            late_run: 0,
+            longest_late: 0,
+            min_samples: usize::MAX,
+            max_samples: 0,
+            irregular: 0,
+            silent: 0,
+            longest_silence: 0,
             budget: 0.0,
         }
     }
@@ -590,12 +604,18 @@ impl Benchmark {
         rate: f64,
     ) -> (u64, u64) {
         self.time(elapsed, rate);
-        (self.picture(pixels), self.sound(samples))
+        (self.picture(pixels), self.sound(samples, rate))
     }
     fn time(&mut self, elapsed: std::time::Duration, rate: f64) {
         let ms = elapsed.as_secs_f64() * 1000.;
         self.milliseconds.push(ms);
-        self.late += usize::from(ms > 1000. / rate);
+        if ms > 1000. / rate {
+            self.late += 1;
+            self.late_run += 1;
+            self.longest_late = self.longest_late.max(self.late_run);
+        } else {
+            self.late_run = 0;
+        }
         self.budget += 1000. / rate;
     }
     fn mix(hash: u64, x: u32) -> u64 {
@@ -619,14 +639,27 @@ impl Benchmark {
         }
         frame
     }
-    fn sound(&mut self, samples: usize) -> u64 {
+    fn sound(&mut self, samples: usize, rate: f64) -> u64 {
+        // A whole number of stereo frames has to cover a fractional
+        // field. Silent samples still count toward this duration.
+        let nominal = 48_000. / rate;
+        self.irregular +=
+            usize::from(!(nominal.floor()..=nominal.ceil()).contains(&(samples as f64)));
+        self.min_samples = self.min_samples.min(samples);
+        self.max_samples = self.max_samples.max(samples);
         self.samples += samples;
         let mut stereo = 0u64;
         for &[l, r] in &self.audio[..samples] {
             let pair = l as u16 as u32 | (r as u32) << 16;
             self.audio_hash = Self::mix(self.audio_hash, pair);
             stereo = Self::mix(stereo, pair);
-            self.audible += usize::from(l != 0 || r != 0);
+            if pair == 0 {
+                self.silent += 1;
+                self.longest_silence = self.longest_silence.max(self.silent);
+            } else {
+                self.audible += 1;
+                self.silent = 0;
+            }
             self.peak = self.peak.max(l.unsigned_abs()).max(r.unsigned_abs());
         }
         stereo
@@ -644,6 +677,16 @@ impl Benchmark {
             n - 1,
             self.changes,
             self.longest_repeat
+        );
+        println!(
+            "delivery p99_ms={:.2} max_ms={:.2} longest_late={} pcm_min={} pcm_max={} irregular_fields={} longest_silence={}",
+            percentile(99),
+            self.milliseconds[n - 1],
+            self.longest_late,
+            self.min_samples,
+            self.max_samples,
+            self.irregular,
+            self.longest_silence
         );
         println!(
             "bench fields={n} fields/s={:.2} speed={:.1}% p50_ms={:.2} p95_ms={:.2} late={} audio_frames={} nonzero={} peak={} video={:016x} audio={:016x}",
@@ -704,4 +747,28 @@ fn repeated_scanouts_exclude_the_first_observation() {
         stats.record(std::time::Duration::ZERO, 1, 0, 50.);
     }
     assert_eq!((stats.changes, stats.longest_repeat), (2, 2));
+}
+
+#[cfg(test)]
+#[test]
+fn deadlines_and_pcm_accounting_span_fields_and_rate_changes() {
+    use std::time::Duration;
+    let mut stats = Benchmark::new();
+    // Two consecutive NTSC misses. A nonzero right channel ends silence.
+    stats.audio[797] = [0, 1];
+    stats.record(Duration::from_millis(17), 0, 800, 60_000. / 1001.);
+    stats.audio[797] = [0, 0];
+    stats.audio[5] = [1, 0];
+    stats.audio[800] = [0, -1];
+    stats.record(Duration::from_millis(17), 0, 801, 60_000. / 1001.);
+    assert_eq!(stats.longest_silence, 797);
+    assert_eq!((stats.audible, stats.silent), (3, 0));
+    stats.audio.fill([0, 0]);
+    // Exactly on the PAL deadline. A silent buffer is still a full buffer.
+    stats.record(Duration::from_millis(20), 0, 960, 50.);
+    assert_eq!(stats.irregular, 0);
+    stats.record(Duration::from_millis(21), 0, 959, 50.);
+    assert_eq!((stats.late, stats.longest_late), (3, 2));
+    assert_eq!((stats.min_samples, stats.max_samples), (800, 960));
+    assert_eq!((stats.irregular, stats.longest_silence), (1, 1919));
 }

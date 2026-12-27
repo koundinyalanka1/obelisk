@@ -1360,6 +1360,9 @@ Keep individual passes to detect thermal drift or a slow outlier.
 | `fields/s` | Guest fields divided by measured host time. PS2 headless timing includes board work, reads, mixing and software scanout. |
 | `speed` | Guest duration divided by measured host duration, expressed as a percentage |
 | `p50_ms`, `p95_ms`, `late` | Median, 95th percentile and count exceeding the active guest field budget |
+| `delivery p99_ms`, `max_ms`, `longest_late` | 99th percentile, slowest field and longest sequence of missed deadlines. With queued Metal these are submission intervals including any backpressure. Run without queuing to wait for each picture. |
+| `pcm_min`, `pcm_max`, `irregular_fields` | Smallest and largest stereo buffer in frames and the number of fields outside the two adjacent integers around 48,000 divided by the active field rate. |
+| `longest_silence` | Longest sequence of zero stereo frames, including runs spanning field boundaries. A game can produce silence intentionally. |
 | `audio_frames`, `nonzero`, `peak` | Stereo pairs produced, pairs with at least one nonzero sample and largest absolute sample |
 | `video`, `audio` | Fingerprints over the run. Compare the same field range and inputs. |
 | `scanout` | Adjacent changes and repeats. Forty fields have 39 transitions. |
@@ -1404,8 +1407,22 @@ The standalone release probe with `reference` prints a `ps2-gap` line to
 standard error the first time it encounters each instrumented operation
 and identifier. It distinguishes reads from writes and includes reports
 from graphics workers. Coverage includes unhandled bus accesses and
-selected disc, controller, image, VIF and GS operations. Other branches
-still return defaults silently. A clean log cannot establish compatibility.
+selected disc, controller, image, VIF and GS operations. The EE reports
+reserved COP0 and COP2 accesses, debug registers that alias a single
+word, unimplemented vector control and unsupported performance events
+selected by a control write. Event numbers are specific to each counter.
+A saved state can skip the original control write. Other branches still
+return defaults silently. A clean log cannot establish compatibility.
+
+Use the synthetic dual-processor reset test with a release probe
+built with `reference`. It verifies the reporting of repeated operations,
+both access directions, disabled counters and the no-event selector.
+Append `--lockstep` to check a build with `reference,ps2-debug` in
+single-step mode.
+
+```sh
+python3 tests/bench-suite/check_ps2_gaps.py target/release/examples/ps2_bringup
+```
 
 For hardware comparisons, use a separate checkout of
 [ps2autotests](https://github.com/unknownbrackets/ps2autotests) at

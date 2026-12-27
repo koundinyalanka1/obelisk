@@ -1,6 +1,42 @@
 use crate::steps::merged;
 use crate::{Cpu, EeBus, sx};
 
+impl crate::Cop0 {
+    // EE Core User's Manual, table 3-1. The debug register bank
+    // currently aliases one word. Keep it distinct from the reserved
+    // indices, even when the stored value happens to be correct.
+    #[inline]
+    fn note_access(reg: usize, write: bool) {
+        if matches!(reg, 7 | 17..=22 | 24 | 26..=27 | 31) {
+            let kind = if write {
+                "EE-COP0-write"
+            } else {
+                "EE-COP0-read"
+            };
+            emu_common::probe::gap(kind, reg as u32);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_reg(&self, reg: usize) -> u32 {
+        Self::note_access(reg, false);
+        self.regs[reg]
+    }
+}
+
+// PCR0 and PCR1 have different event tables. Only processor cycles
+// are counted. Selector 16 means no event. Observe MTPS outside tick().
+fn note_counters(pccr: u32) {
+    if pccr >> 31 != 0 {
+        for (kind, control) in [("EE-PCR0-event", pccr), ("EE-PCR1-event", pccr >> 10)] {
+            let event = control >> 5 & 31;
+            if control & 0x1e != 0 && !matches!(event, 1 | 16) {
+                emu_common::probe::gap(kind, event);
+            }
+        }
+    }
+}
+
 impl Cpu {
     fn branch(&mut self, take: bool, likely: bool, w: u32, pc: u32) {
         if !take && likely {
@@ -163,14 +199,16 @@ impl Cpu {
                     self.write(rt, sx(self.cop0.pcr[(w >> 1 & 1) as usize]))
                 }
                 4 if rd == 25 && w & 1 != 0 => self.cop0.pcr[(w >> 1 & 1) as usize] = y,
-                0 => self.write(rt, sx(self.cop0.regs[rd])),
+                0 => self.write(rt, sx(self.cop0.read_reg(rd))),
                 4 => {
+                    crate::Cop0::note_access(rd, true);
                     let r = &mut self.cop0.regs;
                     match rd {
                         15 => (),
                         25 => {
                             if w & 0x7ff == 0 {
                                 r[25] = y & 0x800f_fbfe;
+                                note_counters(r[25]);
                             }
                         }
                         13 => r[13] = (r[13] & !0x300) | (y & 0x300),

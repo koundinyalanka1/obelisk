@@ -17,6 +17,45 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Field delivery and EE registers
+
+All eight saved scenes produced 40 fields with the same picture
+and audio digests, stereo frame counts, nonzero counts and peak
+amplitudes with the new probe counters enabled. Each NTSC field
+produced 800 or 801 stereo frames and each PAL field produced
+960. No run contained more than one consecutive zero stereo frame.
+These are samples produced by the emulator. A late field can still
+leave the host audio device without data. The [delivery counters](README.md#read-the-numbers)
+also report the slowest field and the longest sequence of misses.
+
+A second check loaded **all eight states from fresh boots of
+`b980a20`** with the updated scheduler and probe. Every 40- and
+180-field video and PCM digest agreed with its cold reference.
+Each replay also matched lockstep on 41 pictures and audio buffers
+and all save bytes after 40 fields. Over the eight 180-field replays
+the core produced 1,296,432 stereo frames. No field had an irregular
+buffer length. The longest consecutive silence was two stereo frames.
+The CPU renderer missed 1,191 of 1,440 deadlines in concurrent runs
+that also included compilation and tests. Use the isolated alternating
+measurements for scheduler comparisons. A repeat of the public suite
+still matched 76 of 78 programs with identical differences.
+
+In a cold run of a separate arithmetic program, firmware accessed
+the unimplemented FBRST and the simplified COP0 debug register.
+Repeated reads of reserved indices 19 and 24 each produced one
+report. The arithmetic program printed the same results as before.
+In 40 gameplay fields Vice City selected event 6 of PCR1. The EE
+Core User's Manual, table 7-1, identifies it as a data-cache miss.
+The core counts processor cycles but has no miss model. The other
+seven saved replays made no new unsupported counter selections.
+A selection alone does not establish whether a program uses the count.
+
+The synthetic test failed on the old probe, which reported none
+of the ten accesses and events. One early implementation reported
+event 16, which means no event. The corrected version passed in
+release with and without debug support and in lockstep. The CPU
+and vector register behavior is unchanged.
+
 ### Scene checks after firmware startup
 
 Eight independent boots with the default scheduler and CPU renderer

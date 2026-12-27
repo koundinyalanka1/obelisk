@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **Deadlines and sound** have [separate probe counters](results.md#field-delivery-and-ee-registers). Check queue backpressure, picture readiness and actual audio underruns separately on hardware. Trace the use of the data-cache miss counter before implementing cache events.
 > - **EE multiplication** now [distinguishes the two operand orders](results.md#ee-multiplier-operand-order). The comparison matches 76 of 78 public test outputs. Collect more low-bit products and nonzero accumulator results on hardware before extending this inference to other units.
 > - **GIF arbitration** now allows [PATH1 and DIRECT to interrupt PATH3 image uploads](results.md#intermittent-image-uploads). Compare simultaneous requests and pause counters on hardware. Check progress across the movie and arena transitions on every new boot.
 > - **Firmware** maps [optional ROM1 and ROM2](results.md#firmware-module-banks) into both processors. Test additional regions and verify reads past the installed modules on hardware.

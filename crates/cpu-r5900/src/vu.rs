@@ -314,6 +314,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             26 => self.pc as u32,
             27 => self.cmsar as u32,
             29 => self.running as u32,
+            // VU User's Manual, control register map. FBRST is
+            // unimplemented. The other holes are reserved. CMSAR1
+            // is routed by the EE bus and never gets here.
+            19 | 23..=25 | 28 | 30 => {
+                emu_common::probe::gap("EE-COP2-read", r as u32);
+                0
+            }
             _ => 0,
         }
     }
@@ -328,6 +335,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             // CTC2 to CMSAR0 only selects the entry point. VCALLMSR
             // launches it independently of the stopped micro PC (TPC).
             27 => self.cmsar = v as u16,
+            19 | 23..=25 | 28 | 30 => emu_common::probe::gap("EE-COP2-write", r as u32),
             _ => (),
         }
     }
