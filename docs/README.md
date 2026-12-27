@@ -462,6 +462,22 @@ transfer with VU1 at the original clock phase.
 | PATH2 | VIF1 DIRECT | A pending transfer must honor packet ownership and VIF waits. |
 | PATH3 | GIF DMA | The 16-quadword FIFO can accept data while delivery is masked. Unmasking must preserve packet order. |
 
+The [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs) keeps one packet
+active through its end marker, with one exception. In intermittent mode
+a PATH3 image transfer can yield to PATH1 or DIRECT each time it delivers
+eight payload quadwords. DIRECTHL waits. The scheduler tests PATH1
+before the next FIFO drain. It tests DIRECT in the DMA grant immediately
+after the drain, including the grant that finished the eighth quadword.
+A PATH3 mask applies to the next block. An interrupted packet can still
+resume through its end marker.
+
+On interruption the GIF saves the image tag and remaining count. The
+[worker](../crates/gpu-hal/src/gs/worker.rs) receives an ordered change
+of parser state at a buffer boundary. It can resume image data at the
+original transfer cursor without an extra guest word or a host wait
+for rasterization. Saves made before the first interruption keep the
+previous encoding. Use the new core to load saves with a suspended image.
+
 The [GS](../crates/gpu-hal/src/gs/mod.rs) maps textures, color, depth,
 palettes and transfers into the same 4 MiB of memory. The
 [address calculation](../crates/gpu-hal/src/gs/swizzle.rs) returns a

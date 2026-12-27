@@ -409,6 +409,9 @@ impl Vif {
         }
     }
 
+    pub fn direct_blocked(&self, gif: &Gif) -> bool {
+        self.direct() && !gif.direct_ready(self.code >> 24 & 127 == 0x51)
+    }
     pub fn direct(&self) -> bool {
         self.left != 0 && matches!(self.code >> 24 & 127, 0x50 | 0x51)
     }

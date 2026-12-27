@@ -11,6 +11,12 @@ A state contains the timing history of the build that created it. A shared
 state can isolate a code change inside a scene but misses failures in boot,
 the movie transition and the first load.
 
+The [intermittent image upload check](#intermittent-image-uploads)
+tracks a later correction to the stalled arena seen below. It checks
+whether the picture continues to change as well as comparing lockstep
+output. The earlier runs remain here to distinguish the two failures
+that a saved scene could hide.
+
 ### Scene checks after firmware startup
 
 Eight independent boots with the default scheduler and CPU renderer
@@ -342,6 +348,90 @@ From the same eight saved scenes, the previous build, this change and
 lockstep agreed in each scene on 41 field hashes for picture and sound,
 the state saved after 40 fields and the last picture. No scene requested
 display write-back. The directed tests supply the positive coverage.
+
+### Intermittent image uploads
+
+A firmware boot of Robot Wars on `84ee147` stalled in the arena with
+55,201 sector reads and zero picture changes over 180 fields despite
+regular audio. The saved gameplay check still agreed with lockstep.
+On an earlier build a trace from field 9,000 matched lockstep for
+all 560 overlapping picture and PCM hashes. Both stopped updating
+the picture after field 9,485.
+
+The first corrupt packet appeared at field 9,421. During a 4,096-quadword
+PATH3 image upload a PATH1 kick requested a packet containing 58 loops
+of three registers. VU1 reused that address while the kick waited.
+The delayed read interpreted replacement data as a tag for 23,890
+registers. The core then reported writes to unused GS registers.
+
+The EE User's Manual §7.1.3 gives the arbitration interval in
+intermittent transfer mode as eight **quadwords** of image payload.
+PATH1 and DIRECT can interrupt at a slice boundary. DIRECTHL cannot.
+Tests cover continuous transfers, partial packets, two interruptions
+of one upload, saving and restoring inside an interruption, and the
+actual 48 pairs of pixels read back afterwards with the worker both
+enabled and disabled.
+
+In the first implementation, grouping the final drain of a slice
+skipped an eligible DIRECT grant. All 181 picture and audio hashes
+agreed, but the state at field 9,600 differed in 45 bytes. A directed
+test left one quadword outstanding on DMA channel 1. Keeping that grant
+available to VIF1 cleared the word on time. From field 9,420 through
+9,600 inclusive the corrected probe matched lockstep for each picture,
+each PCM block, the final picture file and all 42,029,022 saved bytes.
+It reached 55,268 sector reads and changed picture on all 180
+transitions. This replay starts from a common pre-failure state.
+
+The mask is a separate requirement. MSKPATH3 and M3R apply to the
+next block. Blocking the interrupted packet on a newly asserted mask
+left a two-player Tenchu replay with seven changes in 179 transitions.
+The longest run of repeated pictures was 53 fields. Keeping the
+current packet eligible until its end marker restored 179 changes
+with the same 172,800 stereo frames and PCM digest. The invalid VIF
+command and GS register diagnostics from the stalled run disappeared.
+Tests set each mask during IMAGE, interrupt with PATH1, then check
+that the rest of the packet drains and the next one stays queued.
+
+Using the two-player state from field 4,200, the corrected paths
+agreed through 4,380 on all 181 field hashes, the final picture and
+all 42,029,055 bytes of state. The first 180 fields produced video
+`bbc6b11d6efb1198` and PCM `92c6f13aee5fac75`. The picture differs
+from the original reference and still shows the two views. Lockstep
+checks the scheduler against the same hardware model. Confirming
+the new rendering requires an independent hardware comparison.
+
+A separate firmware boot of Tenchu reached the split screen at field
+4,200 with 24,579 sector reads. The timer advanced from 5:58 to 5:54.
+All 179 picture transitions changed and the 180-field digests were
+`68dbb14c7dd15c6a` for video and `92c6f13aee5fac75` for audio.
+The new boot produced different pictures from the older save above.
+
+At field 4,800 a new firmware boot of Robot Wars had the same picture
+as before the fix but different CPU and memory contents. The new state
+included a 20-byte record for the interrupted 4,096-quadword image,
+with 376 quadwords left at the last interruption. From that state
+through field 4,980 the optimized scheduler and lockstep agreed on
+all 181 pictures and PCM blocks and all 42,029,027 bytes of the final
+state. All 180 picture transitions changed.
+
+The independent boot reached the arena with 55,268 sector reads
+at field 9,600. No unknown GS register or VIF command was reported.
+The first 41 fields and the state at 9,640 matched lockstep. Over
+180 fields, 179 of 179 picture transitions changed and the mixer
+returned 172,800 stereo frames. The new digests are `ca56849f2a03fccf`
+for video and `0ca7460a394fdd6d` for PCM. Both differ from the
+historical reference. The earlier frozen arena also produced the full
+audio sample count.
+
+The Simpsons reproduced 30,838 sector reads at field 6,700 and the
+garden at 6,960 from firmware. The picture files and all saved bytes
+at fields 3,350, 6,700 and 6,960 matched the earlier successful boot.
+Lockstep agreed for 41 more fields including the starting field and
+on the state at field 7,000.
+
+The pause registers preserve the last interruption count and the
+original image tag across a restart. Physical checks of simultaneous
+requests and transitions between modes remain open.
 
 ### GS edge coverage
 

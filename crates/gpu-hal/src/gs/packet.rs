@@ -77,6 +77,20 @@ impl Packet {
     }
 }
 
+impl super::Reference {
+    /// Resume an interrupted IMAGE transfer at its original pixel cursor.
+    /// No new GIF tag, PRIM write or transfer setup reaches the GS.
+    pub fn resume_image(&mut self, tag: Tag, left: u32) {
+        debug_assert!(tag.mode() >= 2 && left > 0 && left < tag.size());
+        self.restart_packet(Packet {
+            tag,
+            left,
+            index: 0,
+            q: 0x3f80_0000,
+        });
+    }
+}
+
 impl Raster {
     /// Carry out quadwords of GIF packets, which may start and end anywhere.
     pub(super) fn unpack(&mut self, mut quads: &[Quad]) {

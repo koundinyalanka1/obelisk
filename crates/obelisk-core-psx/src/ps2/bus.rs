@@ -605,6 +605,13 @@ impl Board {
     /// refilling its FIFO, while everything else on the bus stands still.
     fn path3_run(&self, limit: u32) -> u32 {
         let (words, image) = self.gif.words(3);
+        // A kick issued within a grouped transfer must get the next
+        // slice. At a boundary let the ordinary bus grant arbitrate.
+        let words = if self.kick.is_some() || self.vu1_running() || self.vif[1].direct() {
+            self.gif.path3_limit(words, self.vif[1].direct())
+        } else {
+            words
+        };
         let n = limit.min(words).min(self.dmac.path3_words());
         // Register writes can signal the EE from any quadword.
         if n < 2

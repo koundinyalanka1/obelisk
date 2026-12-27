@@ -1821,6 +1821,91 @@ fn a_waiting_direct_packet_enters_where_an_image_packet_ends() {
 }
 
 #[test]
+fn intermittent_path3_only_yields_to_regular_direct_from_the_ee_fifo() {
+    use cpu_r5900::EeBus;
+
+    for high in [false, true] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.gif.mode = 4;
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8010));
+        for _ in 0..16 {
+            assert!(b.gif.enqueue(0));
+        }
+        let command = if high { 0x51000001u128 } else { 0x50000001 };
+        assert!(b.store(0x10005000, 16, command << 96));
+        assert!(b.store(0x10005000, 16, 0x8000));
+        assert!(b.vif[1].pending());
+        b.advance(16, false, 0);
+        assert_eq!(b.vif[1].pending(), high);
+        assert_eq!(b.gif.status() & 32 != 0, !high);
+        b.advance(16, false, 0);
+        assert!(!b.vif[1].pending());
+        assert_eq!(b.gif.queued(), 0);
+        assert!(b.gif.ready(1));
+    }
+}
+
+#[test]
+fn intermittent_image_releases_direct_dma_on_the_eighth_grant() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.gif.mode = 4;
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8020));
+        assert!(b.gif.enqueue(0));
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0xa020, Some(31));
+        b.dmac.reg(0xa000, Some(257));
+        b.vif_word(1, 0x50000001);
+        assert!(b.store(0x800, 16, 0x8000));
+        b.dmac.reg(0x9010, Some(0x800));
+        b.dmac.reg(0x9020, Some(1));
+        b.dmac.reg(0x9000, Some(257));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    b.advance(16, false, 0);
+    assert_eq!(b.dmac.reg(0x9020, None), 0);
+    assert_eq!(b.gif.paused_image(), (24, 0x8020));
+    assert_ne!(b.gif.status() & 32, 0);
+    windows_match_lockstep(setup, 16, 0);
+    windows_match_lockstep(setup, 64, 0);
+}
+
+#[test]
+fn intermittent_path3_admits_a_pending_kick_between_dma_grants() {
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.gif.mode = 4;
+        b.kick = Some(0);
+        b.vu1.data[..16].copy_from_slice(&(14u128 << 64 | 1 << 60 | 0x8001).to_le_bytes());
+        b.vu1.data[16..32].copy_from_slice(&(0x61u128 << 64).to_le_bytes());
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8020));
+        assert!(b.gif.enqueue(0));
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0xa020, Some(31));
+        b.dmac.reg(0xa000, Some(257));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    b.advance(16, false, 0);
+    assert_eq!(b.kick, Some(0));
+    assert_eq!(b.gs.csr & 2, 0);
+    b.advance(1, false, 0);
+    assert_eq!(b.kick, Some(1));
+    assert_eq!(b.gif.paused_image(), (24, 0x8020));
+    b.advance(1, false, 1);
+    assert_eq!(b.kick, None);
+    assert_ne!(b.gs.csr & 2, 0);
+    for ticks in [17, 18, 64] {
+        windows_match_lockstep(setup, ticks, 0);
+    }
+}
+
+#[test]
 fn path3_image_grants_match_single_grants_beside_other_channels() {
     let base = |m: &mut Machine| {
         let b = &mut m.board;

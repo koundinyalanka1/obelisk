@@ -289,6 +289,8 @@ impl Board {
                 self.gif.mode
             }
             0x3020 => self.gif.status(),
+            0x3090 if self.gif.stopped && w.is_none() => self.gif.paused_image().0,
+            0x30a0 if self.gif.stopped && w.is_none() => self.gif.paused_image().1,
             0x3800..=0x3fff => {
                 let i = at as usize >> 10 & 1;
                 let ix = at as usize >> 4 & 63;
@@ -333,7 +335,7 @@ impl Board {
                         let port = at as usize >> 12 & 1;
                         let word = (v >> (32 * i)) as u32;
                         let vif = &mut self.vif[port];
-                        if vif.stalled() || vif.pending() {
+                        if vif.stalled() || vif.pending() || vif.direct_blocked(&self.gif) {
                             if !vif.enqueue(port, word) {
                                 emu_common::probe::gap("VIF-FIFO-full", port as u32);
                             }

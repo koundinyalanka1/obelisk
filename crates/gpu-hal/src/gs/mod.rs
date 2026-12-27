@@ -401,7 +401,7 @@ impl Reference {
     }
     /// The GIF loses the rest of its packet.
     pub fn drop_packet(&mut self) {
-        self.settled().packet = Default::default();
+        self.restart_packet(Default::default());
     }
     /// Save or restore how far the current packet has been unpacked. Return
     /// its tag, and how many registers or quadwords of it are left.

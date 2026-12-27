@@ -1,6 +1,6 @@
 //! GIF packets in order, for the rasterizer on a thread of its own. Only
 //! that thread or the caller owns the rasterizer at any instant.
-use super::{Quad, Raster, Reference};
+use super::{Quad, Raster, Reference, packet::Packet};
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
@@ -19,7 +19,7 @@ type Quads = Vec<Quad>;
 #[derive(Default)]
 struct Queue {
     free: Vec<Quads>,
-    work: VecDeque<Quads>,
+    work: VecDeque<(Option<Packet>, Quads)>,
     raster: Option<Box<Raster>>,
     stopped: bool,
 }
@@ -41,12 +41,12 @@ impl Shared {
             if q.stopped {
                 return;
             }
-            let mut quads = q.work.pop_front().unwrap();
+            let (restart, mut quads) = q.work.pop_front().unwrap();
             let mut raster = q.raster.take().unwrap();
             drop(q);
             #[cfg(feature = "ps2-metrics")]
             let start = std::time::Instant::now();
-            raster.execute(&mut quads);
+            raster.execute(restart, &mut quads);
             #[cfg(feature = "ps2-metrics")]
             {
                 raster.activity.worker_ns += start.elapsed().as_nanos() as u64;
@@ -80,11 +80,15 @@ impl Shared {
 pub(super) struct Worker {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    restart: Option<Packet>,
     pending: Quads,
 }
 
 impl Raster {
-    fn execute(&mut self, quads: &mut Quads) {
+    fn execute(&mut self, restart: Option<Packet>, quads: &mut Quads) {
+        if let Some(packet) = restart {
+            self.packet = packet;
+        }
         self.unpack(quads);
         quads.clear();
     }
@@ -119,6 +123,7 @@ impl Worker {
         Some(Self {
             shared,
             thread: Some(thread),
+            restart: None,
             pending,
         })
     }
@@ -163,7 +168,20 @@ impl Reference {
         }
     }
 
-    /// Queue the full buffer. Wait for another one only when the worker has
+    /// Split the stream at a parser change. The worker applies that change
+    /// in order, without synchronizing the rasterizer with the producer.
+    pub(super) fn restart_packet(&mut self, packet: Packet) {
+        if let Some(worker) = &self.worker {
+            if !worker.pending.is_empty() {
+                self.hand_over();
+            }
+            self.worker.as_mut().unwrap().restart = Some(packet);
+        } else {
+            self.raster.as_mut().unwrap().packet = packet;
+        }
+    }
+
+    /// Queue the current buffer. Wait for another one only when the worker has
     /// fallen behind.
     #[cold]
     #[inline(never)]
@@ -181,8 +199,10 @@ impl Reference {
             q.raster = self.raster.take();
         }
         let next = q.free.pop().unwrap();
-        q.work
-            .push_back(std::mem::replace(&mut worker.pending, next));
+        q.work.push_back((
+            worker.restart.take(),
+            std::mem::replace(&mut worker.pending, next),
+        ));
         worker.shared.work.notify_one();
     }
 
@@ -202,7 +222,10 @@ impl Reference {
             // Short lists and the final partial block need no round trip.
             #[cfg(feature = "ps2-metrics")]
             let start = std::time::Instant::now();
-            self.raster.as_mut().unwrap().execute(&mut worker.pending);
+            self.raster
+                .as_mut()
+                .unwrap()
+                .execute(worker.restart.take(), &mut worker.pending);
             #[cfg(feature = "ps2-metrics")]
             {
                 self.raster.as_mut().unwrap().activity.tail_ns += start.elapsed().as_nanos() as u64;

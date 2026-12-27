@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **GIF arbitration** now allows [PATH1 and DIRECT to interrupt PATH3 image uploads](results.md#intermittent-image-uploads). Compare simultaneous requests and pause counters on hardware. Check progress across the movie and arena transitions on every new boot.
 > - **Firmware** maps [optional ROM1 and ROM2](results.md#firmware-module-banks) into both processors. Test additional regions and verify reads past the installed modules on hardware.
 > - **USB** has an [empty host controller](results.md#usb-host-timing). Attached devices and transfer lists remain open.
 > - **Expansion** now models [an empty DEV9 bay and local iLink accesses](results.md#expansion-interfaces). Verify PHY timing, bus resets and register behavior against a physical console before implementing transfers.

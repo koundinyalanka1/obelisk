@@ -1,4 +1,4 @@
-//! One in-flight GIF packet owns the GS input until its EOP tag completes.
+//! GIF arbitration, including interruptible PATH3 image uploads.
 use emu_common::state::{InvalidState, Result, State, Stream};
 use gpu_hal::gs::{Quad, Reference, Tag};
 
@@ -25,6 +25,11 @@ pub(super) struct Gif {
     tag: Tag,
     /// Registers, or quadwords of image data.
     left: u32,
+    // PATH3 can yield only inside IMAGE. Packed register indexing and
+    // Q never need to be suspended. Keep the last count after a restart.
+    image: Tag,
+    remaining: u32,
+    interrupted: bool,
 }
 
 impl Gif {
@@ -33,9 +38,29 @@ impl Gif {
         self.mode.state(s)?;
         self.mask.state(s)?;
         self.stopped.state(s)?;
-        self.path.state(s)?;
+        // Preserve the old encoding before the first interruption. Two
+        // unused path bits identify the optional saved image and its owner.
+        let mut flags =
+            self.path | u8::from(self.remaining != 0) << 6 | u8::from(self.interrupted) << 7;
+        flags.state(s)?;
+        self.path = flags & 63;
+        self.interrupted = flags & 128 != 0;
+        if flags & 64 != 0 {
+            self.image.state(s)?;
+            self.remaining.state(s)?;
+            if self.image.mode() < 2
+                || self.remaining == 0
+                || self.remaining >= self.image.size()
+                || !(self.image.size() - self.remaining).is_multiple_of(8)
+            {
+                return Err(InvalidState);
+            }
+        } else {
+            self.remaining = 0;
+            self.image = Tag::default();
+        }
         (self.tag, self.left) = gs.packet_state(s)?;
-        if self.path > 3 {
+        if self.path > 3 || self.interrupted && (self.path == 3 || self.remaining == 0) {
             return Err(InvalidState);
         }
         Ok(())
@@ -49,6 +74,7 @@ impl Gif {
         self.mode & 5
             | u32::from(self.mask) << 1
             | u32::from(self.stopped) << 3
+            | u32::from(self.interrupted) << 5
             | u32::from(self.fifo.len != 0 && self.path != 3) << 6
             | (self.path as u32) << 10
             | u32::from(self.fifo.len) << 24
@@ -87,11 +113,18 @@ impl Gif {
             self.left
         }
     }
+    /// MSKPATH3 and M3R take effect at the next data block. Even
+    /// after giving up a slice, the current packet can resume to EOP.
+    fn path3_allowed(&self) -> bool {
+        self.interrupted || (!self.mask && self.mode & 1 == 0)
+    }
+
     pub fn flush_pending(&self, all: bool) -> bool {
-        // Masked data in the FIFO cannot request PATH3 until unmasked.
-        // An in-flight packet retains ownership through its EOP.
         matches!(self.path, 1 | 2)
-            || all && (self.path == 3 || self.fifo.len != 0 && !self.mask && self.mode & 1 == 0)
+            || all
+                && (self.path == 3
+                    || self.interrupted
+                    || self.fifo.len != 0 && self.path3_allowed())
     }
     pub fn drain_one(&mut self, gs: &mut Reference) {
         if self.can_drain() {
@@ -133,10 +166,47 @@ impl Gif {
         self.fifo.head = ((first + count) & 15) as u8;
         self.fifo.len = queued as u8;
     }
+    /// EE User's Manual §7.1.3. Only a PATH3 IMAGE stream in IMT
+    /// mode can yield, after each eight payload quadwords.
+    fn slice(&self) -> Option<u32> {
+        if self.path != 3 || self.mode & 4 == 0 || self.tag.mode() < 2 || self.left == 0 {
+            return None;
+        }
+        let used = self.tag.size().saturating_sub(self.left);
+        Some(if used == 0 {
+            8
+        } else {
+            used.wrapping_neg() & 7
+        })
+    }
+
+    pub fn path3_limit(&self, words: u32, direct: bool) -> u32 {
+        // The FIFO drains before VIF1 gets its DMA grant. DIRECT may
+        // therefore become eligible on the very grant that finishes
+        // the slice. PATH1 instead reads before the next FIFO drain.
+        self.slice()
+            .map_or(words, |n| words.min(n.saturating_sub(u32::from(direct))))
+    }
+
+    /// DIRECTHL must wait for the image, unlike DIRECT.
+    pub fn direct_ready(&self, high: bool) -> bool {
+        self.ready(2) && !(high && (self.path == 3 || self.interrupted))
+    }
+
+    pub fn paused_image(&self) -> (u32, u32) {
+        let tag = if self.path == 3 && self.tag.mode() >= 2 {
+            self.tag
+        } else {
+            self.image
+        };
+        (self.remaining, tag.0 as u32 & 0xffff)
+    }
+
     pub fn ready(&self, path: u8) -> bool {
         !self.stopped
             && (self.path == path
-                || self.path == 0 && (path != 3 || !self.mask && self.mode & 1 == 0))
+                || (matches!(path, 1 | 2) && self.slice() == Some(0))
+                || self.path == 0 && (path != 3 || self.path3_allowed()))
     }
     /// Returns true at the end of the packet, including zero-loop EOP tags.
     pub fn push(&mut self, gs: &mut Reference, path: u8, word: u128) -> bool {
@@ -158,6 +228,23 @@ impl Gif {
         self.send(gs, path, quads, true)
     }
     fn send(&mut self, gs: &mut Reference, path: u8, quads: &[Quad], stop: bool) -> (usize, bool) {
+        if quads.is_empty() || !self.ready(path) {
+            return (0, false);
+        }
+        if self.path == 3 && path != 3 {
+            self.image = self.tag;
+            self.remaining = self.left;
+            self.interrupted = true;
+            self.path = 0;
+            self.left = 0;
+            gs.drop_packet();
+        } else if path == 3 && self.interrupted {
+            self.interrupted = false;
+            self.tag = self.image;
+            self.left = self.remaining;
+            self.path = 3;
+            gs.resume_image(self.tag, self.left);
+        }
         let (mut n, mut ended, mut signals) = (0, false, false);
         while n < quads.len() && self.ready(path) && !(stop && (ended || signals)) {
             let count;
@@ -395,5 +482,137 @@ mod tests {
         assert!(!gif.stream(&mut gs, 2, empty.as_flattened()));
         let there = gs.packet_state(&mut Stream::Write(&mut [0; 64])).unwrap();
         assert_eq!(there, (Tag(0x8000), 0));
+    }
+}
+
+#[cfg(test)]
+mod intermittent_tests {
+    use super::*;
+
+    #[test]
+    fn intermittent_image_yields_at_eight_quadwords_and_resumes_after_a_saved_interrupt() {
+        let mut g = Gif {
+            mode: 4,
+            ..Default::default()
+        };
+        let mut gs = Reference::new().unwrap();
+        let image = (2 << 58) | 0x8012;
+        assert!(!g.push(&mut gs, 3, image));
+        for n in 0..8 {
+            assert!(!g.ready(1));
+            assert!(!g.push(&mut gs, 3, n));
+        }
+        assert!(g.ready(1));
+        assert!(g.ready(2));
+        let ad = (14 << 64) | (1 << 60) | 0x8001;
+        assert!(!g.push(&mut gs, 1, ad));
+        assert!(!g.ready(3));
+        assert_ne!(g.status() & 32, 0);
+        let mut buf = [0; 128];
+        g.state(&mut gs, &mut Stream::Write(&mut buf)).unwrap();
+        g.reset(&mut gs);
+        assert_eq!(g.status() & 32, 0);
+        g.state(&mut gs, &mut Stream::Read(&buf)).unwrap();
+        assert!(g.push(&mut gs, 1, (0x61 << 64) | 1));
+        assert_ne!(gs.csr & 2, 0);
+        assert!(g.ready(3));
+        for i in 0..10 {
+            assert_eq!(g.push(&mut gs, 3, 0x8000), i == 9);
+            assert_eq!(g.status() & 32, 0);
+        }
+        assert!(g.ready(1));
+    }
+
+    #[test]
+    fn intermittent_direct_interrupts_preserve_the_upload_cursor() {
+        for threaded in [false, true] {
+            check_cursor(threaded);
+        }
+    }
+
+    fn check_cursor(threaded: bool) {
+        let mut g = Gif {
+            mode: 4,
+            ..Default::default()
+        };
+        let mut gs = Reference::new().unwrap();
+        assert!(!threaded || gs.enable_threaded());
+        gs.reg(0x50, 1 << 16 | 1 << 48);
+        gs.reg(0x51, 0);
+        gs.reg(0x52, 32 | 3 << 32);
+        gs.reg(0x53, 0);
+        assert!(!g.push(&mut gs, 3, (2 << 58) | 0x8018));
+        for n in 0u128..24 {
+            if n != 0 && n % 8 == 0 {
+                assert!(g.direct_ready(false));
+                assert!(!g.direct_ready(true));
+                assert!(g.push(&mut gs, 2, 0x8000));
+                assert_ne!(g.status() & 32, 0);
+                assert!(!g.direct_ready(true));
+                assert_eq!(g.paused_image(), (24 - n as u32, 0x8018));
+            } else {
+                assert!(!g.direct_ready(false));
+            }
+            let word = (2 * n + 1) | (2 * n + 2) << 64;
+            assert_eq!(g.push(&mut gs, 3, word), n == 23);
+        }
+        assert!(g.direct_ready(true));
+        gs.reg(0x53, 1);
+        for expected in 1..=48 {
+            assert_eq!(gs.download(), expected);
+        }
+    }
+
+    #[test]
+    fn a_new_path3_mask_leaves_the_current_packet_free_to_resume() {
+        let mut gs = Reference::new().unwrap();
+        for from_vif in [false, true] {
+            let mut g = Gif {
+                mode: 4,
+                ..Default::default()
+            };
+            // The current packet has an IMAGE and an empty EOP tag.
+            assert!(!g.push(&mut gs, 3, (2 << 58) | 9));
+            for _ in 0..8 {
+                assert!(!g.push(&mut gs, 3, 0));
+            }
+            if from_vif {
+                g.mask = true;
+            } else {
+                g.mode |= 1;
+            }
+            assert!(g.ready(1));
+            assert!(g.push(&mut gs, 1, 0x8000));
+            assert!(g.enqueue(0));
+            assert!(g.enqueue(0x8000));
+            assert!(g.enqueue(0x8000));
+            assert!(g.flush_pending(true));
+            assert!(!g.flush_pending(false));
+            g.drain_one(&mut gs);
+            assert_eq!(g.status() & 32, 0);
+            g.drain_one(&mut gs);
+            assert!(!g.flush_pending(true));
+            g.drain_one(&mut gs);
+            assert_eq!(g.queued(), 1);
+            assert!(!g.ready(3));
+        }
+    }
+
+    #[test]
+    fn continuous_image_and_non_image_data_keep_path_three() {
+        let mut g = Gif::default();
+        let mut gs = Reference::new().unwrap();
+        for (mode, tag) in [
+            (0, (2 << 58) | 0x8010),
+            (4, (15 << 64) | (1 << 60) | 0x8010),
+        ] {
+            g.mode = mode;
+            assert!(!g.push(&mut gs, 3, tag));
+            for i in 0..16 {
+                assert!(!g.ready(1));
+                assert!(!g.ready(2));
+                assert_eq!(g.push(&mut gs, 3, 0), i == 15);
+            }
+        }
     }
 }

@@ -473,7 +473,7 @@ impl Board {
         } else {
             self.vu1_running()
         };
-        self.vif[n].waiting(running, &self.gif) || self.vif[n].direct() && !self.gif.ready(2)
+        self.vif[n].waiting(running, &self.gif) || self.vif[n].direct_blocked(&self.gif)
     }
     /// Only regular EE-to-VIF data can enter the queue while the
     /// decoder is stalled. Keep tags, reverse reads and MFIFO drains
