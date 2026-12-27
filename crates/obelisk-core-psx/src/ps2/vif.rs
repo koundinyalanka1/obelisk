@@ -69,6 +69,28 @@ fn unpack_shape(code: u32) -> (usize, usize, usize) {
     let bits = if size == 4 { 16 } else { n * size };
     (n, size, bits)
 }
+fn half_words(word: u64, unsigned: bool) -> [u32; 4] {
+    let half = [
+        word as u16,
+        (word >> 16) as u16,
+        (word >> 32) as u16,
+        (word >> 48) as u16,
+    ];
+    if unsigned {
+        half.map(u32::from)
+    } else {
+        half.map(|x| x as i16 as u32)
+    }
+}
+
+fn vector_bytes(lanes: [u32; 4]) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    for (dst, lane) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
+        *dst = lane.to_le_bytes();
+    }
+    bytes
+}
+
 /// The rows of an UNPACK, or the instructions of an MPG.
 fn number(code: u32) -> u32 {
     ((code >> 16 & 255).wrapping_sub(1) & 255) + 1
@@ -310,13 +332,63 @@ impl Vif {
             self.update_num();
             return;
         }
+        if self.copy_rows(v, data) {
+            self.update_num();
+            return;
+        }
         for &quad in data.as_chunks().0 {
             self.payload(v, gif, gs, u128::from_le_bytes(quad));
         }
     }
 
+    // For contiguous V4-32 the vector memory layout is the source byte
+    // stream, including any prefix carried across the previous DMA tag.
+    // The caller has already limited the run to the safe packet interior.
+    fn copy_rows<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        data: &[u8],
+    ) -> bool {
+        if self.code >> 24 & 127 != 0x6c || self.regs[5] & 3 != 0 {
+            return false;
+        }
+        let (cl, wl) = cycle_lengths(self.regs[4]);
+        if cl != wl
+            || self.cycle >= wl
+            || data.len() < 32
+            || data.len() > D
+            || !data.len().is_multiple_of(16)
+            || !self.bits.is_multiple_of(32)
+            || self.packed >> self.bits != 0
+        {
+            return false;
+        }
+        let prefix = self.bits / 8;
+        let at = self.addr * 16 % D;
+        if prefix != 0 {
+            v.data[at..at + prefix].copy_from_slice(&self.packed.to_le_bytes()[..prefix]);
+            let mut tail = [0; 16];
+            tail[..prefix].copy_from_slice(&data[data.len() - prefix..]);
+            self.packed = u128::from_le_bytes(tail);
+        }
+        // At most one wrap, since the run fits in vector memory.
+        let src = &data[..data.len() - prefix];
+        let (end, start) = src.split_at(src.len().min(D - at - prefix));
+        v.data[at + prefix..][..end.len()].copy_from_slice(end);
+        v.data[..start.len()].copy_from_slice(start);
+        let rows = data.len() / 16;
+        self.addr += rows;
+        self.left -= rows as u32;
+        self.cycle = (self.cycle + rows) % wl;
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.unpack_counts[1] += data.len() as u64 / 4;
+        }
+        true
+    }
+
     // Consume a complete interior quadword, retaining the exact bit
-    // residue. No row update, fill, mask, IRQ or command boundary may
+    // residue. No row update, fill, IRQ or command boundary may
     // occur here. CL > WL still advances the destination across gaps.
     fn unpack_packet<const C: usize, const D: usize>(
         &mut self,
@@ -324,15 +396,38 @@ impl Vif {
         data: u128,
     ) -> bool {
         let op = self.code >> 24;
-        if op & 16 != 0 || self.regs[5] & 3 != 0 {
+        if self.regs[5] & 3 != 0 {
             return false;
         }
         let (cl, wl) = cycle_lengths(self.regs[4]);
         let (_, _, need) = unpack_shape(self.code);
-        if self.bits >= need || !matches!(op & 15, 4 | 5 | 8 | 12..=15) {
+        if self.bits >= need || !matches!(op & 15, 4 | 5 | 8..=10 | 12..=15) {
             return false;
         }
+        #[cfg(feature = "ps2-metrics")]
+        {
+            self.unpack_counts[1] += 4;
+        }
         let unsigned = self.code & 0x4000 != 0;
+        // An unmasked V4-32 or V4-16 payload always produces exactly
+        // one or two rows. A partial first row leaves the same number
+        // of bits for the next packet. Keep the mask loop off this path.
+        if matches!(op & 31, 12 | 13) {
+            let rows = self.packed | (data << self.bits);
+            self.packed = data.checked_shr(128 - self.bits as u32).unwrap_or(0);
+            let mut emit = |bytes: [u8; 16]| {
+                let at = self.addr * 16 % D;
+                v.data[at..at + 16].copy_from_slice(&bytes);
+                self.advance_unpack(cl, wl);
+            };
+            if op & 31 == 12 {
+                emit(rows.to_le_bytes());
+            } else {
+                emit(vector_bytes(half_words(rows as u64, unsigned)));
+                emit(vector_bytes(half_words((rows >> 64) as u64, unsigned)));
+            }
+            return true;
+        }
         let mut used = 0;
         while 128 - used + self.bits >= need {
             let f = self.packed | ((data >> used) << self.bits);
@@ -346,26 +441,21 @@ impl Vif {
                 4 => (u128::from(xy) | u128::from(xy) << 64).to_le_bytes(),
                 kind => {
                     let lanes: [u32; 4] = match kind {
-                        5 | 13 => {
-                            let word = if kind == 5 {
-                                (xy as u32 as u64) * 0x100000001
-                            } else {
-                                xy
+                        5 | 9 | 13 => {
+                            // Like unpack(), expose padding in W only from the
+                            // word that finished Z. Never look into the next word.
+                            let word = match kind {
+                                5 => (xy as u32 as u64) * 0x100000001,
+                                9 if used % 32 == 0 => xy & 0x0000_ffff_ffff_ffff,
+                                _ => xy,
                             };
-                            let half = [
-                                word as u16,
-                                (word >> 16) as u16,
-                                (word >> 32) as u16,
-                                (word >> 48) as u16,
-                            ];
-                            if unsigned {
-                                half.map(u32::from)
-                            } else {
-                                half.map(|x| x as i16 as u32)
-                            }
+                            half_words(word, unsigned)
                         }
-                        14 => {
-                            let bytes = (xy as u32).to_le_bytes();
+                        10 | 14 => {
+                            let mut bytes = (xy as u32).to_le_bytes();
+                            if kind == 10 && used % 32 == 0 {
+                                bytes[3] = 0;
+                            }
                             if unsigned {
                                 bytes.map(u32::from)
                             } else {
@@ -379,23 +469,33 @@ impl Vif {
                             (xy as u32 >> 15 & 1) << 7,
                         ],
                     };
-                    let mut bytes = [0; 16];
-                    for (dst, lane) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
-                        *dst = lane.to_le_bytes();
-                    }
-                    bytes
+                    vector_bytes(lanes)
                 }
             };
             let at = self.addr * 16 % D;
-            v.data[at..at + 16].copy_from_slice(&bytes);
+            let dest = &mut v.data[at..at + 16];
+            let index = self.cycle.min(3);
+            let mask = if op & 16 != 0 {
+                (self.regs[7] >> (8 * index)) as u8
+            } else {
+                0
+            };
+            if mask == 0 {
+                dest.copy_from_slice(&bytes);
+            } else {
+                for (lane, dst) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *dst = match (mask >> (2 * lane)) & 3 {
+                        0 => bytes.as_chunks::<4>().0[lane],
+                        1 => self.regs[16 + lane].to_le_bytes(),
+                        2 => self.regs[20 + index].to_le_bytes(),
+                        _ => continue,
+                    };
+                }
+            }
             self.advance_unpack(cl, wl);
         }
         self.bits = 128 - used;
         self.packed = data.checked_shr(used as u32).unwrap_or(0);
-        #[cfg(feature = "ps2-metrics")]
-        {
-            self.unpack_counts[1] += 4;
-        }
         true
     }
 
@@ -779,6 +879,87 @@ fn unpack_handles_widths_masks_stride_and_fill() {
     }
     assert_eq!(vu.quad(0), 0xffffffff_00000009_00000002_00000009);
     assert_eq!(vu.quad(1), 0x00000004_00000003_00000002_00000001);
+}
+
+#[test]
+fn contiguous_v4_rows_wrap_and_keep_the_word_prefix() {
+    for prefix in 0..4 {
+        for cycle in [0, 0x0101, 0x0303, 0x0700] {
+            let mut packet = Vif {
+                code: 0xec00_0000,
+                addr: 1021,
+                left: 23,
+                ..Vif::default()
+            };
+            packet.regs[4] = cycle;
+            let mut fast = cpu_r5900::Vu1::default();
+            for i in 0..prefix {
+                packet.unpack(&mut fast, 0xf0e0d0a0 + i);
+            }
+            let mut scalar = packet.clone();
+            let mut slow = cpu_r5900::Vu1::default();
+            for n in [2, 5, 9] {
+                let bytes: Vec<_> = (0..n * 16).map(|i| (i * 37 + n) as u8).collect();
+                assert!(packet.payload_grants() >= n);
+                assert!(packet.copy_rows(&mut fast, &bytes));
+                for &word in bytes.as_chunks().0 {
+                    scalar.unpack(&mut slow, u32::from_le_bytes(word));
+                }
+                assert!(fast.data == slow.data);
+                let cursor = |v: &Vif| (v.addr, v.cycle, v.left, v.bits, v.packed);
+                assert_eq!(cursor(&packet), cursor(&scalar));
+            }
+            packet.regs[4] = 0x0203;
+            assert!(!packet.copy_rows(&mut fast, &[1; 32]));
+        }
+    }
+}
+
+#[test]
+fn unpack_packets_preserve_mask_sources_and_v3_padding_at_word_boundaries() {
+    // Retain the previous lane, select row/column or write input. Rotate the
+    // selectors with the cycle and wrap the destination through quadword 0.
+    for op in [
+        0x74, 0x75, 0x78, 0x7c, 0x7d, 0x7e, 0x7f, 0x6c, 0x6d, 0x69, 0x79, 0x6a, 0x7a,
+    ] {
+        for unsigned in [0, 0x4000] {
+            for prefix in 0..4 {
+                let mut packet = Vif {
+                    code: (op << 24) | unsigned,
+                    left: 128,
+                    addr: 1022,
+                    ..Vif::default()
+                };
+                packet.regs[4] = 0x0406;
+                packet.regs[7] = 0x39_4e_93_e4;
+                packet.regs[16..24].copy_from_slice(&[11, 12, 13, 14, 21, 22, 23, 24]);
+                let mut fast = cpu_r5900::Vu1::default();
+                fast.data.fill(0xa5);
+                let mut slow = cpu_r5900::Vu1::default();
+                slow.data.fill(0xa5);
+                let mut scalar = packet.clone();
+                for i in 0..prefix {
+                    packet.unpack(&mut fast, 0xd2bb_ab91 + i);
+                    scalar.unpack(&mut slow, 0xd2bb_ab91 + i);
+                }
+                for i in 0..6 {
+                    let data = 0x9d8283af_90fedc88_1122ba6f_f1c9dd83u128 + i;
+                    assert!(packet.payload_grants() > 0);
+                    assert!(packet.unpack_packet(&mut fast, data), "op={op:#x}");
+                    for j in 0..4 {
+                        scalar.unpack(&mut slow, (data >> (j * 32)) as u32);
+                    }
+                    assert!(
+                        fast.data == slow.data,
+                        "op={op:#x} prefix={prefix} quad={i}"
+                    );
+                    let cursor = |v: &Vif| (v.addr, v.cycle, v.left, v.bits, v.packed);
+                    assert_eq!(cursor(&packet), cursor(&scalar));
+                    assert_eq!(packet.regs, scalar.regs);
+                }
+            }
+        }
+    }
 }
 
 #[test]

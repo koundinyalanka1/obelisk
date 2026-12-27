@@ -441,10 +441,17 @@ and finally the filtered image.
 
 [VIF0 and VIF1](../crates/obelisk-core-psx/src/ps2/vif.rs) unpack data,
 upload vector code and launch microprograms. A wait can suspend a transfer
-between words. The unmasked packet path expands V4-32, V3-32, V2-32,
-V4-16, V2-16, V4-8 and V4-5. It carries partial vectors into the next
-quadword and advances the destination across STCYCL gaps. Row updates,
-masks, fill and the terminating word use the word decoder. VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
+between words. With STMOD zero, the packet path expands complete interior
+quadwords for masked and unmasked V2-32, V2-16, V3-32, V3-16, V3-8,
+V4-32, V4-16, V4-8 and V4-5. It carries partial vectors into the next
+quadword and advances the destination across STCYCL gaps. The mask
+selects input, row, column or the previous destination per component.
+For unmasked V4-32 with no stride the receiver can copy several
+rows in one go, even across the end of vector memory. It first uses
+any carried input bytes and retains the same number from the tail.
+The DMA and VU checks still limit how much input is safe to consume.
+Fill cycles, nonzero STMOD and the final word use the word decoder.
+VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
 The three input paths converge on one GS command stream.
 
 A launch (MSCAL, MSCALF or MSCNT) waits only for a program that is

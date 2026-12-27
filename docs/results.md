@@ -17,6 +17,104 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Masked and three-component VIF transfers
+
+The packet decoder now handles masked vectors and the 8- and 16-bit
+three-component formats. A mask can keep a component or select a row
+or column even when the preceding vector spanned two transfers. The
+fourth component of a triple follows the word decoder's convention.
+Only bits remaining in the word containing Z are available. At a word
+boundary W is zero. The fourth component remains undefined by the
+format. This change preserves the existing behavior.
+
+A directed test first failed because the previous implementation
+declined the first masked packet. It checks signed and unsigned input
+at four starting positions across six successive quadwords. Each
+transfer has to leave the same vector memory, registers, destination,
+cycle and residual bits as four calls to the word decoder. Separate
+tests exercise stalls, interrupts, fill and row updates.
+
+Counts below cover 40 gameplay fields per scene. The same states,
+firmware and controller routes were used with `63a214d` and the changed
+decoder. Both processed 97,835,013 input words. Counts agree by VIF,
+format, mode and fill setting. The quadword path absorbed 30,328,056
+words previously handled one at a time. The total on the word path
+fell from 37,486,765 to 7,158,709. All counted transfers used VIF1.
+
+| Scene | Total words | Single words before | Single words after | Moved into packets |
+|---|---:|---:|---:|---:|
+| The Simpsons | 21,531,233 | 17,043,281 | 959,729 | 16,083,552 |
+| Fullmetal Alchemist 3 | 9,745,241 | 4,019,877 | 2,131,213 | 1,888,664 |
+| Tenchu | 22,745,400 | 10,020,280 | 758,040 | 9,262,240 |
+| Naruto | 6,569,959 | 3,872,451 | 1,721,147 | 2,151,304 |
+| Dragon Ball Z | 10,118,252 | 571,172 | 571,172 | 0 |
+| Robot Wars | 14,968,400 | 239,936 | 239,936 | 0 |
+| Vice City | 6,743,904 | 1,173,196 | 324,976 | 848,220 |
+| San Andreas | 5,412,624 | 546,572 | 452,496 | 94,076 |
+
+In The Simpsons, masked V3-32 alone accounted for 9,081,608 of
+the moved words. V3-16 and V3-8 together accounted for 7,166,720
+in Tenchu. The two unchanged scenes used only V4-32. Across the
+eight scenes, 1,509,764 single words were still inside packets.
+The rest included headers sharing a transfer with data and the final
+words that can raise an interrupt. These counts measure decoder work.
+They do not predict the change in field time.
+
+The first mask loop added work to the unmasked V4 path. On a sample
+of transfers from each scene, both of the V4-32-only cases took about
+1.5 times the earlier decoder time. Two changes address that cost.
+
+* Unmasked V4-32 and V4-16 always emit one and two rows respectively
+  per quadword, including when the first row had already started.
+* Inside a DMA run that passed the existing hazard checks, unmasked
+  V4-32 with CL equal to WL can copy contiguous rows. The copy preserves
+  a partial row at both ends and splits at the end of vector memory.
+  A directed test compares four prefix sizes, four cycle settings and
+  three successive runs with single words. A stride disables the copy.
+
+Across 320 fields the copy covered 8,470,000 quadwords in 452,673
+runs. A separate instrumented replay sampled every 139th run or
+individual payload up to 16,384 samples per scene. In 80,260 samples
+the old and new decoders left the same vector memory, registers,
+address, cycle, count and pending bits. Each pair below replays the
+same inputs through both decoders in one process, alternating the
+order. The ratio is the median of old over new thread CPU time.
+
+| Scene | Quadwords copied | Runs | Sampled operations | Ratio | Faster pairs out of 8 |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons | 117,403 | 33,879 | 16,384 | 2.10 | 8 |
+| Fullmetal Alchemist 3 | 427,287 | 82,462 | 11,673 | 1.56 | 8 |
+| Tenchu | 2,216,928 | 46,740 | 16,384 | 2.21 | 8 |
+| Naruto | 99,204 | 8,765 | 10,023 | 1.33 | 8 |
+| Dragon Ball Z | 2,295,978 | 185,131 | 1,986 | 3.20 | 8 |
+| Robot Wars | 3,231,478 | 79,684 | 3,816 | 4.37 | 8 |
+| Vice City | 30,341 | 5,468 | 11,366 | 1.22 | 8 |
+| San Andreas | 51,381 | 10,544 | 8,628 | 1.04 | 5 |
+
+Both V4-32-only cases favored the copy in all eight repeats. The
+San Andreas result is inconclusive. At least one implementation
+varied by more than 3% in each scene. These measurements isolate
+decoding on samples while other work was running. They exclude the
+rest of each field and cannot establish a sustained field rate.
+
+After the contiguous copy was added, all eight scenes agreed with
+`63a214d` and lockstep for every picture and PCM buffer over 41 fields
+and the full state after 40. Lockstep can use the packet decoder for a
+single DMA grant, so the tests against single words are also necessary.
+Both replay lengths (40 and 180 fields) matched the cold reference
+digests. The longer runs produced 1,296,432 stereo frames with no
+irregular buffers. The public hardware suite retained the same 76
+matches and two differences. The full check had 3,199 test passes
+across configurations, 44 ignored and five core conformance passes.
+
+Two fresh boots with the completed decoder also matched the cold
+references from `b980a20`. The Simpsons reached 30,838 reads at field
+6,700 after skipping the movie and reached the garden. The snapshots
+at 3,350, 6,700 and 6,960 were byte identical. In Tenchu the second
+controller joined during startup. The states at 2,100 and 4,200 were
+identical, including all 42,029,055 bytes of the later state. Both
+gameplay pictures matched the reference files.
+
 ### Field delivery and EE registers
 
 All eight saved scenes produced 40 fields with the same picture
@@ -3138,10 +3236,10 @@ flag handling. Exponent 255 takes the extended-range path. Arithmetic
 retains wide intermediates and leaves the caller's FPCR unchanged.
 
 [Both VIF channels](../crates/obelisk-core-psx/src/ps2/vif.rs) can
-expand unmasked interior quadwords for V2-32, V2-16, V3-32, V4-32,
-V4-16, V4-8 and V4-5. The loop accounts for CL/WL gaps and retains
-unused bits. Masked writes, fill cycles, mode effects and packet ends
-still use word handling. No 3–5× speedup has been established.
+expand [masked and unmasked data](#masked-and-three-component-vif-transfers)
+from complete quadwords. The loop accounts for CL/WL gaps and retains
+unused bits. Fill cycles, nonzero STMOD and packet ends still use word
+handling. No 3–5× field speedup has been established.
 
 #### 6. Sound, movies and disc access
 
