@@ -341,7 +341,7 @@ impl Board {
             return ticks;
         }
         let spr = self.dmac.spr_burst();
-        self.issued = self.run_bus(ticks, self.phase, true, |b| spr && !b.dmac.spr_burst());
+        self.issued = self.run_bus(ticks, self.phase, &[], |b| spr && !b.dmac.spr_burst());
         self.issued
     }
 
@@ -369,11 +369,7 @@ impl Board {
         if !self.busy {
             return ticks;
         }
-        // PATH3 and VIF1 move these registers with every quadword.
-        let coarse = !samples.iter().any(|&(p, _)| {
-            matches!(p, 0x10003020 | 0x12001000 | 0x10009010..=0x1000903f | 0x1000a000..=0x1000a0ff)
-        });
-        self.issued = self.run_bus(ticks, self.phase, coarse, |b| {
+        self.issued = self.run_bus(ticks, self.phase, samples, |b| {
             b.raised != [None; 2]
                 || b.dma_writes & pages != 0
                 || samples.iter().any(|&(p, v)| b.wait_word(p) != Some(v))
@@ -703,25 +699,53 @@ impl Board {
     }
 
     /// Advance every device by `ticks` cycles, or up to the end of the bus
-    /// grant after which `stop` holds. `coarse` allows it to miss PATH3.
+    /// grant after which `stop` holds. A polling EE can observe device
+    /// changes even when the corresponding interrupt is masked.
     fn run_bus(
         &mut self,
         ticks: u32,
         phase: u32,
-        coarse: bool,
+        samples: &[(u32, u32)],
         stop: impl Fn(&Self) -> bool,
     ) -> u32 {
         let mut t = 0;
+        // An INTC_STAT read sees the VU0 bit on the stop cycle.
+        // INTC_MASK gates the interrupt line, not the status latch.
+        let mut watch_vu0 = self.regs.mask & 64 != 0;
+        let mut coarse = true;
+        for &(p, _) in samples {
+            match p {
+                0x1000f000 => watch_vu0 = true,
+                // PATH3 and VIF1 move these registers with every quadword.
+                0x10003020 | 0x12001000 | 0x10009010..=0x1000903f | 0x1000a000..=0x1000a0ff => {
+                    coarse = false
+                }
+                _ => {}
+            }
+        }
         let mut idle = self.bus_idle();
         while t < ticks {
             let left = ticks - t;
-            // VU0 can interrupt on any cycle, but does not report it.
-            let watched = self.vu0.running && self.regs.mask & 64 != 0;
+            let watched = self.vu0.running && watch_vu0;
             let bus = if watched { 1 } else { 2 - ((phase + t) & 1) };
             let bulk = left > 2 && bus == 2 && !self.lockstep();
             let mut grants = 0;
             let mut vif = false;
-            let (used, event) = if bulk && idle {
+            let (used, event) = if watched
+                && idle
+                && self.vu0_done == 0
+                && !self.vu1_running()
+                && self.kick.is_none()
+                && !self.ipu.irq
+                && self.gs_irq() == self.regs.gs_asserted
+                && !self.lockstep()
+            {
+                // VU0 is the only unit that can advance. Its return
+                // count is exact even if a D/T stop or fault intervenes.
+                let n = self.clock_vu0(left);
+                self.horizon = self.horizon.saturating_sub(n);
+                (n, false)
+            } else if bulk && idle {
                 self.run_units(left)
             } else {
                 if bulk && coarse {
@@ -788,7 +812,7 @@ impl Board {
             self.issued = 0;
         } else if self.busy || self.active() {
             // A scalar operation may just have started a device.
-            self.run_bus(ticks, phase, true, |_| false);
+            self.run_bus(ticks, phase, &[], |_| false);
         } else {
             self.vu0_done = 0;
             self.settle();
@@ -1056,4 +1080,67 @@ fn fbrst_changes_cancel_a_predicted_debug_stop_before_it_retires() {
     assert_eq!(b.run_units(6), (3, true));
     assert_eq!((b.vu1_control(29), b.vu1.vi[1]), (0, 1));
     assert_eq!(b.regs.stat & 0x80, 0);
+}
+
+#[test]
+fn vu0_wait_retires_at_the_stop_with_or_without_other_bus_users() {
+    for mode in 0..5 {
+        for masked in [false, true] {
+            let mut m = super::Machine::new(None, 0).unwrap();
+            let b = &mut m.board;
+            b.regs.mask = if masked { 0 } else { 64 };
+            b.lines = 3;
+            b.horizon = 45;
+            b.busy = true;
+            let pairs = b.vu0.code_mut().as_chunks_mut::<8>().0;
+            pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+            pairs[10][..4].copy_from_slice(&0x7e000000u32.to_le_bytes());
+            b.vu0.start(0);
+            match mode {
+                1 => {
+                    b.vu1
+                        .code_mut()
+                        .as_chunks_mut::<8>()
+                        .0
+                        .fill(0x000002ff_8000033cu64.to_le_bytes());
+                    b.vu1.start(0);
+                }
+                2 => {
+                    // One A+D word from a pending kick, consumed before the fault.
+                    assert!(!b.gif.push(&mut b.gs, 1, 14u128 << 64 | 1 << 60 | 0x8001));
+                    b.kick = Some(0);
+                    b.vu1.data[..16].copy_from_slice(
+                        &(0x62u128 << 64 | 0xffffffffu128 << 32 | 47).to_le_bytes(),
+                    );
+                }
+                3 => {
+                    b.dmac.reg(0xe000, Some(1));
+                    b.dmac.reg(0x8020, Some(4));
+                    b.dmac.reg(0x8000, Some(0x101));
+                }
+                4 => {
+                    // EE macro instructions have already consumed the first three clocks.
+                    b.vu0_done = b.clock_vu0(3);
+                }
+                _ => {}
+            }
+            let status = [(0x1000f000, b.regs.stat)];
+            let ticks = b.wait_devices(45, 0, if masked { &status } else { &[] });
+            assert_eq!(ticks, 11, "mode {mode} masked {masked}");
+            assert_eq!(b.horizon, 34);
+            assert_eq!(b.regs.stat & 64, 64);
+            assert_eq!(b.raised[0], (!masked).then_some(11));
+            if mode == 1 {
+                b.sync_vu1();
+                assert_eq!(b.vu1.pc, 11);
+            }
+            if mode == 2 {
+                assert_eq!(b.gs.siglbl >> 32, 47);
+                assert_eq!(b.kick, None);
+            }
+            if mode == 3 {
+                assert!(!b.dmac.armed(0));
+            }
+        }
+    }
 }

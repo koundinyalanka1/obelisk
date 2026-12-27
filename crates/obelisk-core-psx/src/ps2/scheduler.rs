@@ -941,12 +941,7 @@ fn interrupts_reach_the_ee_on_their_actual_cycle() {
                 }
             }
             b.gs.imr = [0x7f00, 0x7f00, 0x7c00, 0x7d00, 0x7e00][random.below(5)];
-            // An error of VU0 shows late in a loop that polls INTC_STAT.
-            let faults = if round % 6 == 5 {
-                0
-            } else {
-                random.below(3) * 20
-            };
+            let faults = random.below(3) * 20;
             for _ in 0..faults {
                 // VU0 stops at a reserved instruction and can interrupt.
                 let at = 8 * random.below(512);
@@ -2687,6 +2682,48 @@ fn a_priority_change_releases_the_scratchpad_on_the_next_bus_grant() {
                     "phase={credit}, count={count}, mode={mode}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_poll_sees_a_masked_vu0_break_at_the_issue_cycle() {
+    for (kind, enable) in [(0, 0), (1 << 28, 4), (1 << 27, 8)] {
+        for (length, credit) in (5..29).flat_map(|n| [(n, 0), (n, 1)]) {
+            let run = |lockstep| {
+                let mut m = Machine::new(None, 0).unwrap();
+                m.board.lockstep = lockstep;
+                m.credit = credit;
+                let program = [
+                    0x4a000038, // VCALLMS
+                    0x8d2a0000, // LW r10, INTC_STAT
+                    0x314a0040, // ANDI r10, 64
+                    0x1140fffd, // BEQZ r10, back to LW
+                    0, 0x400b4800, // MFC0 r11, Count
+                    0x1000ffff, 0,
+                ];
+                interruptible(&mut m, &program, &[(9, 0x1000f000)]);
+                m.cpu.cop0.regs[11] = 5000;
+                m.board.regs.mask = 0;
+                m.board.vu0.set_control(28, enable);
+                let pairs = m.board.vu0.code_mut().as_chunks_mut::<8>().0;
+                pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+                if kind == 0 {
+                    pairs[length][..4].copy_from_slice(&0x7e000000u32.to_le_bytes());
+                } else {
+                    pairs[length][4..].copy_from_slice(&(0x2ffu32 | kind).to_le_bytes());
+                }
+                m.run_budget(&mut 80);
+                assert_eq!(m.cpu.gpr[20], 0);
+                (m.cpu.pc, m.cpu.gpr[10], m.cpu.gpr[11], m.board.regs.stat)
+            };
+            let scalar = run(true);
+            assert_eq!(scalar.1, 64);
+            assert_eq!(
+                run(false),
+                scalar,
+                "kind {kind:x}, after {length}, phase {credit}"
+            );
         }
     }
 }

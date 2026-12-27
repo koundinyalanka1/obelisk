@@ -17,6 +17,80 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Polling masked vector interrupts
+
+INTC_MASK gates the interrupt request to the EE. INTC_STAT still
+records a VU0 stop even when that request is masked. A loop that
+polled the status register used to skip the rest of a device grant
+before noticing the flag. In the smallest failing case it was
+still waiting after 80 cycles. Single stepping had already left
+the loop and read 13 from Count.
+
+The board now tracks whether the EE samples INTC_STAT during its
+wait. A VU0 stop can then end the wait on any cycle. If VU0 is
+the only active unit, it can run directly to its stop or the
+deadline. A pending IPU request, a graphics interrupt edge,
+a running VU1, a graphics kick, prior execution of VU0 by the
+EE or a busy bus keeps individual cycles.
+The interrupt controller still applies the mask and its normal
+delivery delay.
+
+One test compares the two bus phases and 24 fault positions for
+a reserved instruction and enabled D and T stops. Another checks
+the clock, status and interrupt in ten cases, including concurrent
+VIF0 DMA, a pending graphics transfer and a running VU1. The
+random scheduler test now allows VU0 faults during status polls.
+
+#### Firmware polling test
+
+A PS2SDK program started VU0 with its interrupt masked and counted
+reads of INTC_STAT in a seven-instruction loop. A timeout after
+512 iterations kept it bounded. In four independent firmware boots
+the interrupt flag and stop reason were always correct. Only the
+earlier optimized run observed the flag late. The table gives poll
+counts at each zero-based index in the microprogram.
+
+| Pair | Earlier D | Earlier T | New D | New T | Lockstep, both builds and bits |
+|---:|---:|---:|---:|---:|---:|
+| 34 | 16 | 18 | 6 | 6 | 6 |
+| 80 | 58 | 58 | 12 | 12 | 12 |
+| 145 | 23 | 23 | 22 | 22 | 22 |
+| 239 | 42 | 96 | 35 | 35 | 35 |
+
+These counts test the scheduling difference within the core.
+Actual hardware may issue the loop at a different rate.
+
+#### Field delivery with status polling
+
+The comparison uses `6d5c651` as the baseline. In all eight
+retail scenes the two builds and lockstep agreed on 41 consecutive
+video and audio digests, the final picture and the full state
+after 40 fields. Both builds matched the same 76 of 78 hardware
+programs with identical remaining differences.
+
+Each row covers six alternating pairs of 40 fields with CPU
+drawing. The rates and P95 times are medians. Each late count
+covers 240 fields. Spread measures the fastest field rate
+relative to the slowest for each build.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.08 | 5.17 | 260.17 | 261.71 | 240 / 240 | 38.0 / 50.8 |
+| Robot Wars | 5.71 | 5.29 | 233.05 | 246.32 | 240 / 240 | 25.8 / 9.6 |
+| Vice City | 8.53 | 8.57 | 206.62 | 195.81 | 222 / 222 | 23.7 / 20.3 |
+| San Andreas | 8.37 | 8.30 | 274.20 | 271.29 | 125 / 125 | 11.9 / 18.3 |
+| Dragon Ball Z | 7.99 | 8.56 | 323.52 | 261.81 | 123 / 121 | 48.7 / 31.4 |
+| Fullmetal Alchemist 3 | 11.92 | 11.59 | 172.98 | 182.16 | 180 / 179 | 84.1 / 53.9 |
+| Tenchu | 9.89 | 10.37 | 136.26 | 128.01 | 240 / 240 | 95.8 / 28.9 |
+| Naruto | 14.46 | 14.68 | 163.18 | 150.31 | 121 / 122 | 35.1 / 58.0 |
+
+The new build had the higher rate in 22 of 48 pairs. The median
+paired change was -0.6%. Main thread CPU time including startup
+and state loading fell in 24 pairs. Late fields changed from
+1,491 to 1,489 out of 1,920. Rates varied by more than 3% in
+8 of 8 scenes. These short runs leave the effect of INTC_STAT
+on sustained throughput unresolved. The field budget remains open.
+
 ### Vector unit stops and resets
 
 Each of the eight firmware boots accessed COP2 control 28. The old
@@ -76,6 +150,18 @@ independent boots. These checks compare the implementation to the
 documented behavior. A console measurement remains open, including
 the priority of simultaneous D, T and E requests, reset during a
 transfer, and the exact status of an interrupted graphics kick.
+
+#### Additional vector control checks
+
+With vector control implemented, all eight 40-field replays
+under ARM64 emulation matched the video, audio, stereo sample
+counts and peaks of the cold references. On a separate run from
+firmware, The Simpsons reached 30,838 sector reads at field 6,700.
+The Simpsons, San Andreas and Fullmetal Alchemist 3 each matched
+their initial picture and state, the first 41 lockstep fields
+and the 40-field and 180-field replays. No field produced an
+unexpected number of samples. A sample count does not measure
+playback continuity on a physical output.
 
 #### Field delivery with vector control
 
@@ -2964,8 +3050,8 @@ the wait for the pages of the blur.
 
 * At this point every write to a DMAC or INTC register ended a burst, up to 5,400 times
   per field in The Simpsons. See the later [DMA setup results](#idle-dma-setup-with-the-standard-iop-limit).
-* A program that polls INTC_STAT sees an error of VU0 late if it has masked
-  that interrupt.
+* Masked VU0 errors appeared late to programs polling INTC_STAT.
+  [The scheduler now observes them at retirement](#polling-masked-vector-interrupts).
 * The D and T bits of VU programs had no effect. [Vector unit control](#vector-unit-stops-and-resets) now implements them.
 * On 32-bit Arm the functions of a chain nest, up to 256 deep. No device with
   such a processor has run them.
