@@ -274,9 +274,13 @@ normally runs microcode loaded through VIF1.
   removes every line that contains it.
 * While a DMA channel, VU0, VU1 or a PATH1 kick is active, every bus
   grant runs through one exact bus loop. VU1 executes up to its next
-  XGKICK or end at once and keeps an undo log: the registers, and the old
-  contents of each quadword that it stores to. A VIF1 or PATH1 access to
-  VU1 memory that does not commute with those cycles takes them back.
+  XGKICK or end at once. Its undo log keeps the registers and the original
+  contents of each quadword it overwrites. PATH1 reads before VU1 writes on
+  the same cycle. If the very first read of a new window hits a quadword
+  overwritten in that window, PATH1 can take the original from the log.
+  After any elapsed cycle an earlier store may already be visible. A
+  conflicting read then rewinds VU1 and retries in order. VIF1 still
+  checks loads and stores before committing an upload.
 * The EE runs ahead of the devices only as far as nothing it can observe
   changes. DMA source and destination quadwords are guarded, and a DMA
   register read after the first grant of the window ends the burst. An
@@ -1522,6 +1526,7 @@ data and mix audio. The frontend trace uses 120-field windows and reports
 | `probes`, `hits`, `wait_ticks` | Loop detection attempts, grants with a skip and EE ticks advanced. One proof can serve multiple grants. |
 | `vu`, `stalls` | VU0 and VU1 cycles and time blocked on graphics kicks in guest cycles |
 | `dma`, `grouped` | Service counts by channel and the subset served in groups. Do not add the arrays. |
+| `path1_reads` | PATH1 quadwords read from the undo log, rewinds forced by later reads, guest cycles replayed on those rewinds and speculative cycles discarded. Uncontested reads are excluded. |
 | `vif_rewinds` | VIF1 writes that force a VU1 rewind, guest cycles re-executed to recover the current state, then discarded cycles ahead of that state. Includes neither PATH1 nor snapshot synchronization. |
 | `unpack` | Scalar and bulk VIF input words, each 32 bits |
 | `wait_vu_cycles`, `concurrent_unpack` | VU1 cycles issued inside verified EE waits and VIF1 quadwords grouped while VU1 runs |

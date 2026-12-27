@@ -38,6 +38,8 @@ pub struct FieldMetrics {
     pub concurrent_unpack: u64,
     /// VIF1 conflicts, cycles replayed on rewind and speculative cycles discarded.
     pub vif_rewinds: [u64; 3],
+    /// PATH1 reads served from the mark, rewinds, replayed and discarded cycles.
+    pub path1_reads: [u64; 4],
     /// DMA snapshots, accepted runs and cycles, misses, stale results.
     pub vu_worker: [u64; 5],
     pub probes: u64,

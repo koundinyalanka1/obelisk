@@ -2313,7 +2313,7 @@ fn validated_wait_follows_live_branches_and_stops_at_the_event() {
 #[test]
 fn path1_yield_preserves_in_flight_vif1_uploads() {
     use cpu_r5900::EeBus;
-    let run = |single: bool| {
+    let run = |single: bool, start: u16| {
         let mut m = Machine::new(None, 0).unwrap();
         let b = &mut m.board;
         b.lockstep = single;
@@ -2321,7 +2321,7 @@ fn path1_yield_preserves_in_flight_vif1_uploads() {
         // eight VU cycles never touch the VIF destination, but a lead
         // taken after the conflict can run past the end of that window.
         assert!(!b.gif.push(&mut b.gs, 1, 2u128 << 64 | 1 << 60 | 0x8010));
-        b.kick = Some(0);
+        b.kick = Some(start);
         let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
         pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
         pairs[2] = 0x000002ff_03e00800u64.to_le_bytes(); // SQ vf1, 0(vi0)
@@ -2342,8 +2342,12 @@ fn path1_yield_preserves_in_flight_vif1_uploads() {
         assert_eq!(b.vu1.quad(64), 42);
         b.vu1.vf[2][0]
     };
-    assert_eq!(run(true), 42);
-    assert_eq!(run(false), 42);
+    // Starting at the last row forces a read before the conflict.
+    // The second read can no longer take data from the initial mark.
+    for start in [0, 1023] {
+        assert_eq!(run(true, start), 42);
+        assert_eq!(run(false, start), 42);
+    }
 }
 
 // The scratchpad channel can write the memory that VIF1 is about to read.

@@ -514,6 +514,13 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         }
         &quads[start..end]
     }
+    /// Original contents of a quadword overwritten since the current mark.
+    pub fn overwritten_quad(&self, n: u16) -> Option<&[u8; 16]> {
+        self.undo.saved.as_ref()?;
+        let at = usize::from(n) % (D / 16);
+        (self.undo.used[1][at / 64] >> (at % 64) & 1 != 0)
+            .then(|| &self.old.as_chunks::<16>().0[at])
+    }
     /// Whether the marked run loaded or stored any of `len` quadwords. The
     /// interval can wrap around the end of the memory.
     pub fn touched(&self, start: usize, len: usize) -> bool {

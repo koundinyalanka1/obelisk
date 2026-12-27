@@ -394,7 +394,22 @@ impl Board {
             && n < limit
         {
             let left = (limit - n) as usize;
-            let quads = self.vu1.quads(pos, left, self.lead.left != 0);
+            let mut quads = self.vu1.quads(pos, left, self.lead.left != 0);
+            // PATH1 reads before the VU1 store on the same cycle. At
+            // the mark the undo log still gives the exact input. Even
+            // one cycle later an intervening store could be visible.
+            if quads.is_empty()
+                && n == 0
+                && self.lead.left != 0
+                && self.lead.left == self.lead.total
+                && let Some(saved) = self.vu1.overwritten_quad(pos)
+            {
+                quads = std::slice::from_ref(saved);
+                #[cfg(feature = "ps2-metrics")]
+                {
+                    self.metrics.path1_reads[0] += 1;
+                }
+            }
             if quads.is_empty() {
                 break;
             }
@@ -530,6 +545,13 @@ impl Board {
                         // VIF1 checked only the old lead. Retire the grants
                         // through this cycle before a new lead can load rows
                         // that the grouped transfer still has to write.
+                        #[cfg(feature = "ps2-metrics")]
+                        {
+                            self.metrics.path1_reads[1] += 1;
+                            self.metrics.path1_reads[2] +=
+                                u64::from(self.lead.total - self.lead.left);
+                            self.metrics.path1_reads[3] += u64::from(self.lead.left);
+                        }
                         self.yield_vu1();
                         self.step_units();
                         event = true;
@@ -808,6 +830,46 @@ impl Board {
             }
         }
     }
+}
+
+#[test]
+fn path1_at_the_mark_reads_the_first_saved_value_without_a_rewind() {
+    let mut machine = super::Machine::new(None, 0).unwrap();
+    let b = &mut machine.board;
+    let label = |n| [n, u32::MAX, 0x62, 0];
+    // A+D LABEL, followed by two stores to this very quadword. The
+    // first store must not destroy PATH1's input. Nor may the second
+    // store replace the original kept for a later rewind.
+    assert!(!b.gif.push(&mut b.gs, 1, 14u128 << 64 | 1 << 60 | 0x8001));
+    b.kick = Some(0);
+    b.vu1.data[..16].copy_from_slice(label(11).map(u32::to_le_bytes).as_flattened());
+    b.vu1.vf[1] = label(22);
+    b.vu1.vf[2] = label(33);
+    let pairs = b.vu1.code_mut().as_chunks_mut::<8>().0;
+    pairs.fill(0x000002ff_8000033cu64.to_le_bytes());
+    pairs[0] = 0x000002ff_03e00800u64.to_le_bytes(); // SQ vf1, 0(vi0)
+    pairs[1] = 0x000002ff_03e01000u64.to_le_bytes(); // SQ vf2, 0(vi0)
+    b.vu1.start(0);
+    b.horizon = 8;
+    b.busy = true;
+    b.lead_vu1(0, true);
+    assert_eq!(b.vu1.quad(0) as u32, 33);
+    assert_eq!(b.run_units(1), (1, true));
+    assert!(b.kick.is_none());
+    assert_eq!(b.gs.siglbl >> 32, 11);
+    assert_eq!(b.lead.left, 7);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.path1_reads, [1, 0, 0, 0]);
+    // A later read must see the store from cycle one, not the value
+    // from the mark or the still speculative store from cycle two.
+    assert!(!b.gif.push(&mut b.gs, 1, 14u128 << 64 | 1 << 60 | 0x8001));
+    b.kick = Some(0);
+    assert_eq!(b.run_units(1), (1, true));
+    assert_eq!(b.gs.siglbl >> 32, 22);
+    assert_eq!(b.vu1.quad(0) as u32, 33);
+    assert_eq!(b.lead.left, 0);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.path1_reads, [1, 1, 1, 7]);
 }
 
 #[test]

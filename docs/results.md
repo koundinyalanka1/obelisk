@@ -17,6 +17,63 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### First-cycle PATH1 reads
+
+The graphics interface takes a quadword from VU1 memory before the
+microinstruction of the same cycle writes it. A speculative run keeps
+the value from before the first store to each row. If PATH1 hits that
+row at the very start of the run, the saved quadword is exactly what
+it needs. Even a second read in the same call can be too late. It
+still goes through the overlap check.
+
+A directed test overwrites one row twice. The first read sees 11 and
+leaves seven of eight cycles in the window. The old code discarded the
+whole window. The next read sees 22 through a rewind, then the second
+store leaves 33. A separate test starts a packet at the last row and
+crosses the wrap into a conflicting row during an upload.
+
+Independent counters on identical 40-field replays compared `d558348`
+with this change. All 47,975 PATH1 rewinds occurred before any of the
+predicted cycles had retired. The other six scenes had no PATH1 rewinds
+in either run. All eight matched their video and audio digests.
+
+| Scene | Earlier PATH1 rewinds | Now | Earlier cycles discarded | Now |
+|---|---:|---:|---:|---:|
+| The Simpsons | 42,184 | 0 | 15,495,821 | 0 |
+| Dragon Ball Z | 5,791 | 0 | 1,866,476 | 0 |
+
+A separate profiling run counted 72,986 reads from the log in
+The Simpsons and 7,292 in Dragon Ball Z. More reads hit the log than
+previously forced a rewind because keeping a window changes where
+later windows begin. None of these eight short runs needed the fallback
+for a later read. The directed test above exercises that fallback.
+
+The sum of cycles in VU1 windows fell from 562,130,327 to 544,816,005.
+The old path also executed one single cycle outside those windows per
+rewind. Including those cycles gives a reduction of 17,362,297 executions.
+VIF1 caused the same 6,168 rewinds, 586,948 replayed cycles and 6,326,975
+discarded cycles in both builds. The guest clock is unchanged. The
+[`ps2-metrics` counters](README.md#measure-a-gameplay-replay) separate
+the two sources of rewinds.
+
+All eight games matched the previous build and single grants in
+41 individual video and PCM digests, the final picture and the full
+state saved after 40 fields. The 40- and 180-field replays matched
+the earlier cold-start digests, sample counts and peaks. No field
+returned an unexpected sample count. San Andreas still produced a
+run of two silent fields. A separate 40-field replay with the
+optional VU1 worker matched all eight pairs of digests. Without a
+frontend these checks cannot detect an audio device underrun.
+
+Fresh firmware boots matched the earlier pictures and complete
+states in The Simpsons at fields 3,350, 6,700 and 6,960 and in
+two-player Tenchu at 4,200. The movie skip reached the garden
+with 30,838 sector reads at 6,700. The public hardware suite
+still matched 76 of 78 programs with identical differences.
+The Android ARM64 library exported 25 Libretro entry points and
+used 16 KiB segment alignment. The iOS ARM64 Rust check passed.
+Neither check measures device speed.
+
 ### VIF and controller field measurements
 
 A single series compared the previous implementation (`63a214d`),
