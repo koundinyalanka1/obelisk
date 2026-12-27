@@ -167,22 +167,59 @@ impl<F: ReadAt> Probe<F> {
         Ok((w * h, count, rate))
     }
 
-    pub fn save_state(&mut self, path: &str) {
+    /// The first card uses the same data-only layout as frontend save RAM.
+    /// Its persistent bytes are independent of the machine snapshot.
+    pub fn card(&self) -> &[u8] {
+        self.guest.board.iop.sio.card.as_slice()
+    }
+
+    pub fn card_mut(&mut self) -> &mut [u8] {
+        self.guest.board.iop.sio.card.as_mut_slice()
+    }
+
+    // A raw frontend save remains independent of save RAM. In a private
+    // probe recording, preserve the exact card seen by the guest's cached
+    // filesystem at this boundary, including any in-flight transfers.
+    const CARD_TAG: &[u8] = b"PS2CARD1";
+
+    pub fn save_state(&mut self, path: &str, paired: bool) -> std::io::Result<()> {
         use emu_common::state::{State, Stream};
+        use std::io::Write;
         let mut buf = vec![0u8; 64 << 20];
         let total = buf.len();
         let mut s = Stream::Write(&mut buf);
         self.guest.state(&mut s).unwrap();
         let used = total - s.remaining();
-        let mut out = (self.sectors).to_le_bytes().to_vec();
-        out.extend_from_slice(&self.audio_frames.to_le_bytes());
-        out.extend_from_slice(&buf[..used]);
-        std::fs::write(path, out).unwrap();
+        let mut options = std::fs::File::options();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .create_new(paired);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        if paired {
+            file.write_all(Self::CARD_TAG)?;
+            file.write_all(&(used as u64).to_le_bytes())?;
+        }
+        file.write_all(&self.sectors.to_le_bytes())?;
+        file.write_all(&self.audio_frames.to_le_bytes())?;
+        file.write_all(&buf[..used])?;
+        if paired {
+            file.write_all(self.card())?;
+            file.sync_all()?;
+        }
+        Ok(())
     }
 
-    pub fn load_state(&mut self, path: &str) {
+    /// Returns whether the snapshot contains its own memory card.
+    pub fn load_state(&mut self, path: &str) -> Result<bool, &'static str> {
         use emu_common::state::{State, Stream};
-        let mut data = std::fs::read(path).unwrap();
+        let mut data = std::fs::read(path).map_err(|_| "Cannot read PS2 state")?;
+        if data.len() < 16 {
+            return Err("Missing PS2 state header");
+        }
         // Snapshots taken before the IPU rewrite end with its old 1529-byte state.
         if std::env::var_os("OBELISK_PS2_OLDIPU").is_some() {
             let mut fresh = vec![0u8; 1 << 16];
@@ -190,7 +227,11 @@ impl<F: ReadAt> Probe<F> {
             let mut s = Stream::Write(&mut fresh);
             super::ipu::Ipu::default().state(&mut s).unwrap();
             let used = total - s.remaining();
-            data.truncate(data.len() - 1529);
+            let len = data
+                .len()
+                .checked_sub(1529)
+                .ok_or("Missing old IPU state")?;
+            data.truncate(len);
             data.extend_from_slice(&fresh[..used]);
         }
         if std::env::var_os("OBELISK_PS2_NOWAIT").is_some() {
@@ -211,10 +252,31 @@ impl<F: ReadAt> Probe<F> {
             let used = total - s.remaining();
             data.extend_from_slice(&buf[..used]);
         }
+        // The machine uses the end of its stream to identify optional
+        // device records. Keep the card outside that stream.
+        let (data, card) = if data.starts_with(Self::CARD_TAG) {
+            let used = u64::from_le_bytes(data[8..16].try_into().unwrap());
+            let payload = &data[16..];
+            let len = payload.len().checked_sub(self.card().len());
+            let Some(len) = len.filter(|&n| n >= 16 && (n - 16) as u64 == used) else {
+                return Err("Invalid paired PS2 snapshot length");
+            };
+            let (machine, card) = payload.split_at(len);
+            (machine, Some(card))
+        } else {
+            (&data[..], None)
+        };
         self.sectors = u64::from_le_bytes(data[..8].try_into().unwrap());
         self.audio_frames = u64::from_le_bytes(data[8..16].try_into().unwrap());
         let mut s = Stream::Read(&data[16..]);
-        self.guest.state(&mut s).unwrap();
+        self.guest.state(&mut s).map_err(|_| "Invalid PS2 state")?;
+        if s.remaining() != 0 {
+            return Err("Unexpected data at end of PS2 state");
+        }
+        if let Some(bytes) = card {
+            self.card_mut().copy_from_slice(bytes);
+        }
+        Ok(card.is_some())
     }
 }
 

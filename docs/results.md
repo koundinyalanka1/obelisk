@@ -40,6 +40,17 @@ that also included compilation and tests. Use the isolated alternating
 measurements for scheduler comparisons. A repeat of the public suite
 still matched 76 of 78 programs with identical differences.
 
+The ARM64 Linux probe under emulation reproduced the 40-field
+video and PCM hashes of all eight cold references on `0471e68`.
+In a separate check of four fields per scene, the graphics streams
+contained 11,398,082 entries in total. Both 64 and 256 draw lanes
+on software Vulkan reproduced the CPU renderer's final 4 MiB of
+graphics memory in each scene, with no validation errors. The
+source runs also matched the lockstep picture and PCM digests.
+An Android ARM64 library linked with 25 Libretro exports and
+16 KiB load alignment. The iOS ARM64 Rust check passed. These
+checks do not measure native performance, display or playback.
+
 In a cold run of a separate arithmetic program, firmware accessed
 the unimplemented FBRST and the simplified COP0 debug register.
 Repeated reads of reserved indices 19 and 24 each produced one
@@ -986,8 +997,46 @@ A separate PS2SDK program booted from a generated disc and loaded
 the firmware's SIO2MAN, MCMAN and MCSERV modules. It detected a
 formatted PS2 card, created a file, wrote 2,048 patterned bytes,
 closed and reopened the file and compared every byte successfully.
-The test used the first slot. It does not cover persistence across
-frontend restarts or saving and loading a particular game's progress.
+The test used the first slot.
+
+Two later boots ran a separate reader with the previous raw card.
+Each read back the same 2,048 bytes. A control run with an empty,
+formatted card failed to open the file. The two exported images
+changed by two bytes per boot. A counter next to the disc identifier
+and its backup both advanced from 1 to 2 to 3. Comparing the entire
+image across firmware boots would have rejected these valid writes.
+
+Tenchu booted with the writer's card and reached two-player gameplay
+at field 4,200. The picture differed from a boot with an empty card.
+Starting with the same card, normal and lockstep execution agreed
+on all 40 pictures and PCM buffers and the complete output card.
+In a 180-field run, both views remained active, the timer advanced
+from 5:58 to 5:54 and all 179 picture transitions changed. The guest
+produced 172,800 stereo frames and made no further card changes.
+Another boot of the independent reader recovered all 2,048 bytes.
+
+An early probe allowed a snapshot taken with an empty card to load
+with a different card. An in-game save then replaced an existing file
+in a disposable test image. The firmware had already seen the old
+directory. The [probe](README.md#keep-a-memory-card-between-runs)
+now keeps the card with its snapshot when recording with a card
+option. Mixing raw card input with a snapshot is an error.
+
+Both release configurations and the debug build passed the
+[card import and snapshot test](../tests/bench-suite/check_ps2_cards.py).
+An intermediate format placed card data after the device records
+without a length. The decoder interpreted the card as an optional
+device and rejected the recording. A length in the header now marks
+the boundary. The checks also reject truncated data and overwriting
+an existing card, restore periodic snapshots, and carry the correct
+card through a second generation of snapshots. The default unpaired
+snapshot format and frontend save RAM layout are unchanged.
+
+The new probe replayed all eight existing unpaired scenes. The
+40-field and 180-field picture and sound hashes matched their
+power-on references. All 41 per-field comparisons and the complete
+state after field 40 matched lockstep in each scene. These replay
+checks are separate from the firmware and card tests above.
 
 The guest assigned IOP descriptor 2 to the file. Both console probes
 previously treated that number as standard error. The new regression

@@ -1,12 +1,13 @@
 # PlayStation 2 Optimization Plan: Sustained 60 FPS Across Devices
 
-> **Proposal & Checkpoint Status (2026-12-26).** Read the
+> **Proposal & Checkpoint Status (2026-12-27).** Read the
 > [implementation review and test results](results.md) for the actual
 > execution paths, correctness constraints and measured costs. The projected
 > multipliers below are hypotheses. When a replay exposes a regression,
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **Memory cards** can [persist across probe boots](results.md#memory-card-file-round-trip). Confirm in-game saves and loads after full restarts, including saves near a full card. Keep independent backups for each run.
 > - **Deadlines and sound** have [separate probe counters](results.md#field-delivery-and-ee-registers). Check queue backpressure, picture readiness and actual audio underruns separately on hardware. Trace the use of the data-cache miss counter before implementing cache events.
 > - **EE multiplication** now [distinguishes the two operand orders](results.md#ee-multiplier-operand-order). The comparison matches 76 of 78 public test outputs. Collect more low-bit products and nonzero accumulator results on hardware before extending this inference to other units.
 > - **GIF arbitration** now allows [PATH1 and DIRECT to interrupt PATH3 image uploads](results.md#intermittent-image-uploads). Compare simultaneous requests and pause counters on hardware. Check progress across the movie and arena transitions on every new boot.
@@ -28,7 +29,7 @@
 >   - *EE chains (`Step 4`):* static tables hold one function per operation, and each function calls the next. This replaces the decode cache. Data pages, `COP0`, interrupts and VU0 programs are handled inside a burst.
 >   - *Longer windows and a GS thread (`Step 5`):* in five scenes the scheduler takes less than half as many turns per field as before. The `obelisk-gs` thread decodes the GIF packets, and builds and submits the GPU batches.
 > - **Next queued items (see [Section 5](#5-detailed-end-to-end-next-steps-from-current-checkpoint-to-mid-tier-mobile-60-fps) for full end-to-end execution details):**
->   1. Keep the [power-on checks](results.md#power-on-and-hardware-checks) separate from saved gameplay. Recheck the movie skip after timing changes. Resolve the three remaining hardware test differences. Keep older replay references visible and check cold boots and newer arithmetic and texture changes against hardware.
+>   1. Keep the [power-on checks](results.md#power-on-and-hardware-checks) separate from saved gameplay. Recheck the movie skip after timing changes. Resolve the two remaining hardware test differences. Keep older replay references visible and check cold boots and newer arithmetic and texture changes against hardware.
 >   2. Use the [VU1 rewind counters](results.md#vif1-transfers-and-vu1-rewinds) to locate the remaining conflicts. Measure host time separately. Prove cycle overlap, including rollback of earlier reads, before relaxing a guard.
 >   3. Measure the [opt-in VU1 worker](results.md#vu1-worker) with GPU drawing. The simulated gain has yet to be demonstrated.
 >   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).

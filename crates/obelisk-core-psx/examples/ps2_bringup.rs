@@ -175,16 +175,55 @@ fn main() -> Result<(), String> {
     if !use_metal && env::var_os("OBELISK_PS2_GPU_CASE").is_some() {
         probe.enable_compute();
     }
+    // Never swap the card underneath live guest filesystem caches.
+    let card_in = env::var_os("OBELISK_PS2_CARD_IN");
+    let card_out = env::var_os("OBELISK_PS2_CARD_OUT");
+    let mut paired = card_in.is_some() || card_out.is_some();
+    if let Some(path) = card_in {
+        if env::var_os("OBELISK_PS2_LOAD").is_some() {
+            return Err(
+                "Use OBELISK_PS2_CARD_IN only at power-on. A snapshot must use its own card."
+                    .into(),
+            );
+        }
+        let mut file = File::open(path).map_err(|e| format!("Cannot open card: {e}"))?;
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        if bytes != probe.card().len() as u64 {
+            return Err(format!(
+                "Expected an 8 MiB data-only card, got {bytes} bytes"
+            ));
+        }
+        file.read_exact(probe.card_mut())
+            .map_err(|e| format!("Cannot read card: {e}"))?;
+        if let Some(cpu) = shadow_cpu.as_mut() {
+            cpu.card_mut().copy_from_slice(probe.card());
+        }
+    }
+    if card_out
+        .as_ref()
+        .is_some_and(|p| std::path::Path::new(p).exists())
+    {
+        return Err("Card output already exists. Choose a new path.".into());
+    }
     let mut buttons = 0;
     let mut prev_sectors = 0;
-    let first = env::var("OBELISK_PS2_LOAD").map_or(0, |spec| {
-        let (at, path) = spec.split_once(':').unwrap();
-        probe.load_state(path);
-        if let Some(cpu) = shadow_cpu.as_mut() {
-            cpu.load_state(path);
+    let first = if let Ok(spec) = env::var("OBELISK_PS2_LOAD") {
+        let (at, path) = spec.split_once(':').ok_or("Expected FIELD:STATE")?;
+        paired = probe.load_state(path)?;
+        if !paired && card_out.is_some() {
+            return Err(
+                "Cannot export a card from an unpaired snapshot. Boot with a card first.".into(),
+            );
         }
-        at.parse().unwrap()
-    });
+        if let Some(cpu) = shadow_cpu.as_mut()
+            && (cpu.load_state(path)? != paired || cpu.card() != probe.card())
+        {
+            return Err("CPU and GPU snapshots have different cards".into());
+        }
+        at.parse().map_err(|_| "Invalid starting field")?
+    } else {
+        0
+    };
     // Capture the reference GS input from the resume point (ps2-debug).
     #[cfg(feature = "ps2-debug")]
     let record_dir = env::var("OBELISK_PS2_GPU_RECORD").ok();
@@ -223,7 +262,9 @@ fn main() -> Result<(), String> {
             && field % n == 0
         {
             std::fs::create_dir_all(dir).unwrap();
-            probe.save_state(&format!("{dir}/f{field}.state"));
+            probe
+                .save_state(&format!("{dir}/f{field}.state"), paired)
+                .map_err(|e| format!("Cannot write state: {e}"))?;
             let (w, h, pixels) = probe.frame();
             let visible = pixels.iter().filter(|&&p| p & 0xffffff != 0).count();
             std::fs::write(format!("{dir}/f{field}.png"), png::png(w, h, &pixels)).unwrap();
@@ -236,7 +277,9 @@ fn main() -> Result<(), String> {
         if let Some((at, path)) = save.as_deref().and_then(|s| s.split_once(':'))
             && at.parse::<u32>().ok() == Some(field)
         {
-            probe.save_state(path);
+            probe
+                .save_state(path, paired)
+                .map_err(|e| format!("Cannot write state: {e}"))?;
         }
         for &(at, mask) in &script {
             if at == field {
@@ -476,6 +519,27 @@ fn main() -> Result<(), String> {
     );
     if let Some(file) = args.get(4).filter(|p| *p != "-" && *p != "--trace") {
         std::fs::write(file, png::png(w, h, &pixels)).map_err(|e| e.to_string())?;
+    }
+    if let Some(path) = card_out {
+        use std::io::Write;
+        if shadow_cpu
+            .as_ref()
+            .is_some_and(|cpu| cpu.card() != probe.card())
+        {
+            return Err("CPU and GPU runs produced different cards".into());
+        }
+        // Never truncate an existing card, including one created after
+        // the preflight check. Keep the output private on shared hosts.
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options
+            .open(path)
+            .map_err(|e| format!("Cannot create card: {e}"))?;
+        file.write_all(probe.card())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("Cannot finish writing card: {e}"))?;
     }
     Ok(())
 }

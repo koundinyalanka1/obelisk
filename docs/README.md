@@ -1328,6 +1328,40 @@ including transitions and sound. Save a second boundary to check machine
 state. To save immediately before field 1,240, run through 1,241 and
 exclude the extra field from the timing comparison.
 
+#### Keep a memory card between runs
+
+Use separate input and output files in a private directory. The first
+command starts with an empty, formatted card. The second starts from
+firmware with the previous card. It can use a different disc.
+
+```sh
+OBELISK_PS2_CARD_OUT="$work/first.bin" "$probe" "$ps2_rom" "$disc" 1201 -
+OBELISK_PS2_CARD_IN="$work/first.bin" OBELISK_PS2_CARD_OUT="$work/second.bin" \
+  OBELISK_PS2_SAVE="1200:$work/at1200.state" "$probe" "$ps2_rom" "$disc" 1201 -
+OBELISK_PS2_LOAD="1200:$work/at1200.state" OBELISK_PS2_CARD_OUT="$work/replay.bin" \
+  "$probe" "$ps2_rom" "$disc" 1201 -
+cmp "$work/second.bin" "$work/replay.bin"
+python3 tests/bench-suite/check_ps2_cards.py "$probe"
+```
+
+Each card holds exactly 8 MiB of data, as in frontend save RAM.
+Images that interleave spare bytes with each page are incompatible.
+Finish any in-game save before ending the run. The output contains
+the card after the last field. Check the exit status before using it.
+
+With either card option, `SAVE` and `EVERY` include the card **at the
+snapshot field**. Loading that snapshot restores its copy of the
+card, even if a later field changed the original. Subsequent snapshots
+keep this pairing. Use new output paths for paired states and cards.
+
+Firmware can cache a directory and an allocation table in guest RAM.
+Substituting a different card when resuming can overwrite another
+file. The probe rejects `CARD_IN` with `LOAD`. Unpaired snapshots
+still work for ordinary replays but cannot export a card. To start
+a recording that can export a card, boot with a card option set.
+Keep all snapshots and card data outside the repository. These
+options affect the probe only. Libretro manages save RAM separately.
+
 ### Compare release binaries
 
 After the logs and saves agree, use [bench_ps2.py](../tests/bench-suite/bench_ps2.py)
@@ -1551,6 +1585,8 @@ them. Keep captures outside the repository: they contain guest data.
 | `OBELISK_PS2_STICKS2` | Second port stick script. Either second-port script connects that port. |
 | `OBELISK_PS2_PAD3` through `OBELISK_PS2_PAD8` | Optional extra DualShocks. Numbers 3–5 select the other sockets on connector 1 and 6–8 the other sockets on connector 2. Setting any extra script enables that connector's multitap. |
 | `OBELISK_PS2_STICKS3` through `OBELISK_PS2_STICKS8` | Analog scripts for the same sockets. Either a button or stick script connects the pad. Use absolute field numbers, including the first field after loading a state. |
+| `OBELISK_PS2_CARD_IN` | Import 8 MiB of data for the first memory card at power-on |
+| `OBELISK_PS2_CARD_OUT` | Export the first card after the final field. Fails if the path already exists |
 | `OBELISK_PS2_SAVE` | `FIELD:PATH` writes a raw machine snapshot before that field runs |
 | `OBELISK_PS2_LOAD` | `FIELD:PATH` resumes at the matching field with the same ROM and disc. Restate held buttons and sticks at the resume field. |
 | `OBELISK_PS2_EVERY` | `N:DIR` saves `fFIELD.state` and `fFIELD.png` at positive multiples of N after the first replay field. Use N greater than zero. |
