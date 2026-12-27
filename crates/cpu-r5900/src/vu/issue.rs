@@ -476,6 +476,11 @@ impl<const C: usize, const D: usize> Pair<C, D> {
         if hi & (1 << 29) != 0 {
             kind |= INTERLOCK;
         }
+        // A cached line must not issue past a D or T stop. Check
+        // the live DE/TE bits on issue, even after a cache hit.
+        if hi & (3 << 27) != 0 {
+            kind |= SLOW;
+        }
         let lanes = [access.read, access.write];
         let mut entry = Self {
             upper: |_, _, _, mac| mac,

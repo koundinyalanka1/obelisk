@@ -251,6 +251,11 @@ normally runs microcode loaded through VIF1.
 * An upper and lower instruction issue together. A pending vector write
   blocks dependent components for three cycles. A simultaneous upper write
   wins across the destination register. Lower flag tests see delayed results.
+* The EE controls both units through FBRST. DE and TE enable stops
+  on D and T instruction bits. A force break also stops the unit.
+  VPU_STAT distinguishes these stops from ordinary completion.
+  A stopped unit can restart through the EE or return to idle on
+  reset. A VIF launch waits. A write to CMSAR1 during Run is ignored.
 * Each pair of instruction words is decoded once, into a function and its
   operands for each half. The caches have one entry per address: 512 for VU0
   and 2,048 for VU1. A paired lower VF result stays temporary until the upper

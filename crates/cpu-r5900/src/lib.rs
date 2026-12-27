@@ -40,6 +40,11 @@ pub trait EeBus {
     }
     /// A CTC2 to CMSAR1 starts a microprogram directly, bypassing VIF1.
     fn start_vu1(&mut self, _entry: u16) {}
+    /// VU1's byte of the shared FBRST or VPU_STAT register.
+    fn vu1_control(&self, register: usize) -> u32 {
+        u32::from(register == 29 && self.vu1_busy())
+    }
+    fn write_vu1_fbrst(&mut self, _value: u32) {}
     /// VBS1 in VPU_STAT, which is also the branch condition of COP2.
     fn vu1_busy(&self) -> bool {
         false

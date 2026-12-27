@@ -1329,11 +1329,11 @@ fn macro_control_writes_preserve_current_flags_and_read_the_rng_mantissa() {
     cpu.write(1, u64::MAX);
     let ctc = |rd: u32| 0x48c1_0000 | rd << 11;
     let cfc = |rd: u32| 0x4842_0000 | rd << 11;
-    cpu.cop2(&mut vu, false, ctc(16)).unwrap();
-    cpu.cop2(&mut vu, false, cfc(16)).unwrap();
+    cpu.cop2(&mut vu, 0, ctc(16)).unwrap();
+    cpu.cop2(&mut vu, 0, cfc(16)).unwrap();
     assert_eq!(cpu.gpr[2], 0xfd3);
-    cpu.cop2(&mut vu, false, ctc(20)).unwrap();
-    cpu.cop2(&mut vu, false, cfc(20)).unwrap();
+    cpu.cop2(&mut vu, 0, ctc(20)).unwrap();
+    cpu.cop2(&mut vu, 0, cfc(20)).unwrap();
     assert_eq!(cpu.gpr[2], 0x7fffff);
     assert_eq!(vu.control(20), 0x3fffffff);
 }

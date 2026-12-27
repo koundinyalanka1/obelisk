@@ -113,12 +113,11 @@ impl Board {
     }
     pub fn vif_word(&mut self, n: usize, w: u32) {
         let asserted = self.vif[n].irq;
+        let running = self.vif_waits_for_unit(n);
         if n == 0 {
-            let running = self.vu0.running;
             self.vif[0].word(&mut self.vu0, running, &mut self.gif, &mut self.gs, w)
         } else {
             self.claim_vu1(32);
-            let running = self.vu1_running();
             self.vif[1].word(&mut self.vu1, running, &mut self.gif, &mut self.gs, w)
         }
         self.raise_vif(n, asserted);
@@ -129,12 +128,7 @@ impl Board {
         }
     }
     fn vif_status(&self, n: usize) -> u32 {
-        let running = if n == 0 {
-            self.vu0.running
-        } else {
-            self.vu1_running()
-        };
-        self.vif[n].status(running, &self.gif)
+        self.vif[n].status(self.vif_waits_for_unit(n), &self.gif)
     }
     fn io(&mut self, addr: u32, write: Option<u128>, n: usize) -> Option<u128> {
         let v = write.unwrap_or(0);
@@ -628,8 +622,23 @@ impl EeBus for Board {
         self.vu1.entry()
     }
     fn start_vu1(&mut self, entry: u16) {
+        // The EE may restart a stopped VU1. A write during Run
+        // changes neither the execution address nor CMSAR1.
+        if !self.vu1_running() {
+            self.vu1.start_at_entry(entry);
+        }
+    }
+    fn vu1_control(&self, register: usize) -> u32 {
+        if register == 29 && self.vu1_running() {
+            // Do not reveal a halt beyond the current guest cycle.
+            1
+        } else {
+            self.vu1.control(register)
+        }
+    }
+    fn write_vu1_fbrst(&mut self, value: u32) {
         self.sync_vu1();
-        self.vu1.start_at_entry(entry);
+        self.vu1.set_control(28, value);
     }
     fn vu1_busy(&self) -> bool {
         self.vu1_running()
@@ -910,4 +919,69 @@ fn feedback_resumes_the_pending_row_and_cancels_on_flush_or_reset() {
     assert_eq!(m.board.regs.feedback_line, 0);
     m.begin_field();
     assert_eq!(m.board.regs.feedback_line, 0);
+}
+
+#[test]
+fn fbrst_reads_the_enables_of_both_units_and_resets_them_independently() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let mut cpu = Cpu::new(0);
+    let write = 0x48c1e000; // CTC2 r1, FBRST
+    let read = 0x4842e000; // CFC2 r2, FBRST
+    let status = 0x4843e800; // CFC2 r3, VPU-STAT
+    let launch = 0x48c4f800; // CTC2 r4, CMSAR1
+    for (i, word) in [
+        write, read, status, launch, status, launch, write, read, status,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(b.store(4 * i as u32, 4, word));
+    }
+    cpu.gpr[1] = 0x0508;
+    assert_eq!(cpu.run_plain_until_scalar(b, 2), 0);
+    cpu.step(b);
+    assert_eq!(cpu.run_plain_until_scalar(b, 2), 0);
+    cpu.step(b);
+    cpu.step(b);
+    assert_eq!((cpu.gpr[2], cpu.gpr[3]), (0x0408, 0x0800));
+    cpu.gpr[4] = 7;
+    cpu.step(b);
+    cpu.step(b);
+    assert_eq!(cpu.gpr[3], 0x0100);
+    cpu.gpr[4] = 9;
+    cpu.step(b); // Already running
+    assert_eq!((b.vu1.entry(), b.vu1.pc), (7, 7));
+    cpu.gpr[1] = 0x0e09;
+    cpu.step(b);
+    cpu.step(b);
+    cpu.step(b);
+    assert_eq!((cpu.gpr[2], cpu.gpr[3]), (8, 8));
+    assert_eq!(b.regs.stat & 0xc0, 0);
+}
+
+#[test]
+fn fbrst_holds_a_vif_launch_until_an_ee_restart_or_reset() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    for n in 0..2 {
+        let mut cpu = Cpu::new(0);
+        assert!(b.store(0, 4, 0x48c1e000));
+        cpu.gpr[1] = 1 << (8 * n);
+        cpu.step(b);
+        b.vif_word(n, 0x14000007);
+        assert!(b.vif_blocked(n));
+        assert!(b.vif[n].launching());
+        assert!(!b.service_vif());
+        cpu.pc = 0;
+        cpu.gpr[1] = 2 << (8 * n);
+        cpu.step(b);
+        assert!(b.service_vif());
+        assert!(!b.vif[n].launching());
+        if n == 0 {
+            assert_eq!(b.vu0.pc, 7);
+        } else {
+            assert_eq!(b.vu1.pc, 7);
+        }
+    }
 }

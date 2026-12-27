@@ -830,14 +830,16 @@ fn chains_take_every_plain_instruction() {
             end => alone.push((w, end)),
         }
     }
-    // COP0 with other effects or a value that changes, VPU_STAT, branches
+    // COP0 with other effects or a changing value, FBRST, VPU_STAT, branches
     // on VU1, CMSAR1, the two VU0 launches, and what is no macro instruction at all.
     alone.retain(|&(w, end)| {
         let (rs, rd, f) = (w >> 21 & 31, w >> 11 & 31, w & 63);
         let known = match w >> 26 {
             16 if rs == 0 => matches!(rd, 9 | 13 | 25),
             16 => matches!(f, 1 | 2 | 6 | 8 | 0x18 | 0x39),
-            18 if rs < 16 => rs == 8 || rs == 2 && rd == 29 || matches!(rs, 2 | 6) && rd == 31,
+            18 if rs < 16 => {
+                rs == 8 || rs == 2 && rd == 29 || matches!(rs, 2 | 6) && matches!(rd, 28 | 31)
+            }
             18 if launches(w) => return end != End::Ask,
             18 => w & 0x7ff == 0x2bf,
             _ => false,

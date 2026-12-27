@@ -16,7 +16,8 @@ def program():
         0x40883800, 0x40093800,  # MTC0 / MFC0 register 7
         0x48c89800, 0x48499800,  # CTC2 / CFC2 register 19
         0x48c8c000, 0x4849c000,  # CTC2 / CFC2 register 24
-        0x48c0e000, 0x4849e000,  # FBRST
+        0x48c8c800, 0x4849c800,  # CTC2 / CFC2 register 25
+        0x48c0e000, 0x4849e000,  # FBRST is implemented
         0x48c80800, 0x48490800,  # VI01 is implemented
         0x3c088000, 0x35080024, 0x4088c800,  # enabled processor cycles
         0x3c088000, 0x35080204, 0x4088c800,  # enabled no-event selector
@@ -50,7 +51,7 @@ def check(probe, lockstep):
     actual = sorted(line for line in result.stderr.splitlines()
                     if line.startswith(("ps2-gap EE-COP", "ps2-gap EE-PCR", "ps2-gap SIO2-pad")))
     expected = [f"ps2-gap EE-COP{cop}-{op} {reg:#010x}" for op in ("read", "write")
-                for cop, reg in ((0, 7), (2, 19), (2, 24), (2, 28))]
+                for cop, reg in ((0, 7), (2, 19), (2, 24), (2, 25))]
     expected += ["ps2-gap EE-PCR0-event 0x00000003", "ps2-gap EE-PCR1-event 0x00000009"]
     expected += ["ps2-gap SIO2-pad-command 0x000000ee", "ps2-gap SIO2-pad-command 0x00000049"]
     if actual != sorted(expected):

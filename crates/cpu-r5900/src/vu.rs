@@ -118,6 +118,8 @@ registers!(
     r: u32,
     flags: Flags,
     running: bool,
+    break_enable: u8,
+    stopped: u8,
     pc: u16,
     branch: Option<u16>,
     end: bool,
@@ -148,6 +150,10 @@ pub struct VuCore<const C: usize, const D: usize> {
     pub r: u32,
     pub flags: Flags,
     pub running: bool,
+    // FBRST.DE/TE in bits 2..3 of this unit's byte. A branch can
+    // already have a stop reason while its delay pair is still due.
+    break_enable: u8,
+    stopped: u8,
     pub pc: u16,
     cmsar: u16,
     pub top: u16,
@@ -189,13 +195,25 @@ impl<const C: usize, const D: usize> State for VuCore<C, D> {
         self.p.state(s)?;
         self.r.state(s)?;
         self.flags.state(s)?;
-        self.running.state(s)?;
+        // Extend the old 0/1 run byte. With debugging disabled a
+        // normal idle or running unit still has the old encoding.
+        let mut run = u8::from(self.running) | self.stopped | self.break_enable << 2;
+        run.state(s)?;
+        self.running = run & 1 != 0;
+        self.stopped = run & 14;
+        self.break_enable = (run >> 2) & 12;
+        if run >= 64 || !matches!(self.stopped, 0 | 2 | 4 | 8) {
+            return Err(InvalidState);
+        }
         self.pc.state(s)?;
         self.cmsar.state(s)?;
         self.top.state(s)?;
         self.itop.state(s)?;
         self.branch.state(s)?;
         self.end.state(s)?;
+        if self.running && self.stopped != 0 && (!self.end || self.stopped == 8) {
+            return Err(InvalidState);
+        }
         self.division.state(s)?;
         if self.running {
             // The stream always runs oldest first, including mid-stall
@@ -239,6 +257,8 @@ impl<const C: usize, const D: usize> Default for VuCore<C, D> {
             r: ZERO[3],
             flags: Flags::default(),
             running: false,
+            break_enable: 0,
+            stopped: 0,
             pc: 0,
             cmsar: 0,
             top: 0,
@@ -288,6 +308,7 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         self.m_bit = false;
         self.pc = pc;
         self.running = true;
+        self.stopped = 0;
         self.end = false;
         self.branch = None;
     }
@@ -302,6 +323,40 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             self.vf[r] = core::array::from_fn(|j| (v >> (32 * j)) as u32)
         }
     }
+    /// From the VIF, both Run and Stop block a new microprogram.
+    pub fn blocks_vif(&self) -> bool {
+        self.running || self.stopped != 0
+    }
+
+    /// D and T stops request an interrupt. Force Break does not.
+    pub fn debug_halted(&self) -> bool {
+        !self.running && matches!(self.stopped, 2 | 4)
+    }
+
+    // VU User's Manual sections 1.3 and 7.3.1. RS and FB are strobes.
+    // RS wins when both are written, including an all-ones CTC2.
+    fn write_fbrst(&mut self, value: u32) {
+        self.break_enable = value as u8 & 12;
+        let reset = value & 2 != 0;
+        if reset {
+            self.flags = Flags::default();
+            self.break_enable = 0;
+            self.stopped = 0;
+        } else if value & 1 != 0 {
+            if !self.running && self.stopped != 0 {
+                return;
+            }
+            self.stopped = 8;
+        } else {
+            return;
+        }
+        self.running = false;
+        self.branch = None;
+        self.end = false;
+        self.division = None;
+        self.m_bit = false;
+    }
+
     pub fn control(&self, r: usize) -> u32 {
         match r {
             0..=15 => self.vi[r] as u32,
@@ -313,11 +368,11 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             22 => self.q,
             26 => self.pc as u32,
             27 => self.cmsar as u32,
-            29 => self.running as u32,
-            // VU User's Manual, control register map. FBRST is
-            // unimplemented. The other holes are reserved. CMSAR1
-            // is routed by the EE bus and never gets here.
-            19 | 23..=25 | 28 | 30 => {
+            28 => self.break_enable.into(),
+            29 if self.running => 1,
+            29 => self.stopped.into(),
+            // Reserved. CMSAR1 is routed by the EE bus.
+            19 | 23..=25 | 30 => {
                 emu_common::probe::gap("EE-COP2-read", r as u32);
                 0
             }
@@ -335,7 +390,8 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             // CTC2 to CMSAR0 only selects the entry point. VCALLMSR
             // launches it independently of the stopped micro PC (TPC).
             27 => self.cmsar = v as u16,
-            19 | 23..=25 | 28 | 30 => emu_common::probe::gap("EE-COP2-write", r as u32),
+            28 => self.write_fbrst(v),
+            19 | 23..=25 | 30 => emu_common::probe::gap("EE-COP2-write", r as u32),
             _ => (),
         }
     }
@@ -887,6 +943,26 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         self.pc %= (C / 8) as u16;
         self.running = !self.end;
         self.end = hi & (1 << 30) != 0;
+        if self.running && self.break_enable != 0 {
+            let reason = if hi & (1 << 28) != 0 && self.break_enable & 4 != 0 {
+                2 // D
+            } else if hi & (1 << 27) != 0 && self.break_enable & 8 != 0 {
+                4 // T
+            } else {
+                0
+            };
+            if reason != 0 {
+                self.stopped = reason;
+                // Only a branch gets a delay pair, taken or not. An
+                // immediate with the same low word is not a branch.
+                self.end = hi >> 31 == 0
+                    && matches!(
+                        lo >> 25,
+                        0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c..=0x2f
+                    );
+                self.running = self.end;
+            }
+        }
         Ok(kick)
     }
 }

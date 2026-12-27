@@ -219,7 +219,7 @@ impl Cpu {
                             waited = bus.vu0_wait(w, budget - elapsed);
                         }
                         elapsed + waited < budget
-                            && bus.vu0().is_some_and(|vu| self.cop2(vu, false, w).is_ok())
+                            && bus.vu0().is_some_and(|vu| self.cop2(vu, 0, w).is_ok())
                     }
                     _ => false,
                 }

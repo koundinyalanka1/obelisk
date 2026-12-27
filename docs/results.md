@@ -17,6 +17,99 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Vector unit stops and resets
+
+Each of the eight firmware boots accessed COP2 control 28. The old
+core reported both directions as missing. A write had no effect on
+either unit. In the new core an EE access to FBRST ends the current
+burst. Before a write, VU1 returns to the board's clock. The two
+bytes control VU0 and VU1 independently.
+
+The VU User's Manual sections 1.3 and 7.3.1 distinguish a debugger
+stop from a return to idle. A stopped unit accepts an EE restart
+but holds up a waiting VIF program. A force break from Ready or
+Run sets the force-break status. Another force break while stopped
+leaves the reason unchanged. Reset clears the stop reason, enables
+and flags without erasing vector data or program memory. The reset
+strobe takes priority over a simultaneous break. An all-ones write
+reads back zero in the public transfer test.
+
+An enabled D or T instruction breaks after its own effects. A branch
+executes its delay pair first, including a conditional branch that
+falls through. TPC holds the next instruction address. The board
+raises the interrupt at retirement. A predicted stop stays invisible
+until then. The cached decoder sends pairs marked D or T through the
+same issue check as a single step. The save format reuses spare bits
+in the run byte for the enables and reason, including the interval
+between a branch and its delay pair. An ordinary program with the
+enables clear still uses the original encoding.
+
+Tests for force break, cached issue and a save during a branch all
+failed before the change. The board tests check both units through
+EE instructions, a pending VIF launch, a simultaneous interrupt
+from both units and a predicted halt. The release diagnostic test
+still issues FBRST reads and writes and expects no gap for them.
+It also expects each read and write to reserved control 25 to be
+reported once.
+
+#### Vector control program
+
+A separate PS2SDK program booted through firmware. It issued each
+enable independently to each unit. A six-pair program wrote the
+one-based pair number to VI1, with a stop bit on the second pair.
+One variant replaced that pair's lower instruction with a branch
+to address four. The table gives zero-based instruction addresses.
+Only VU0 provided the TPC and VI1 columns. VPU_STAT shows just the
+run and stop bits for the selected unit.
+
+| Case | Previous VU0 TPC / VI1 | New VU0 TPC / VI1 | New VU0 status | New VU1 status |
+|---|---:|---:|---:|---:|
+| D disabled | 6 / 6 | 6 / 6 | `0000` | `0000` |
+| D enabled | 6 / 6 | 2 / 2 | `0002` | `0200` |
+| T enabled | 6 / 6 | 2 / 2 | `0004` | `0400` |
+| T on branch | 6 / 6 | 4 / 3 | `0004` | `0400` |
+
+The old core reported zero status in all eight cases. Force break
+on both units gave `0808` on the new core. Resetting only VU1 left
+`0008`. The new core and lockstep produced identical output after
+independent boots. These checks compare the implementation to the
+documented behavior. A console measurement remains open, including
+the priority of simultaneous D, T and E requests, reset during a
+transfer, and the exact status of an interrupted graphics kick.
+
+#### Field delivery with vector control
+
+The comparison uses `24c2077` as the baseline. In all eight
+retail scenes the two builds and lockstep agreed on 41 consecutive
+video and audio digests, the final picture and the full state
+after 40 fields. Both builds matched the same 76 of 78 hardware
+programs with identical remaining differences.
+On the new build, the standalone vector program also
+produced identical results in both modes after separate boots.
+
+Each row covers six alternating pairs of 40 fields with CPU
+drawing. The rates and P95 times are medians. Each late count
+covers 240 fields. Spread measures the fastest field rate
+relative to the slowest for each build.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.78 | 5.96 | 210.34 | 221.68 | 240 / 240 | 13.7 / 24.2 |
+| Robot Wars | 5.49 | 5.38 | 227.52 | 260.51 | 240 / 240 | 19.7 / 33.4 |
+| Vice City | 9.43 | 8.88 | 183.59 | 199.40 | 222 / 223 | 9.8 / 8.7 |
+| San Andreas | 9.02 | 9.36 | 267.49 | 253.62 | 123 / 124 | 25.4 / 20.9 |
+| Dragon Ball Z | 9.91 | 9.76 | 228.32 | 231.44 | 123 / 122 | 24.7 / 14.5 |
+| Fullmetal Alchemist 3 | 12.45 | 15.45 | 158.64 | 127.03 | 141 / 142 | 40.0 / 68.7 |
+| Tenchu | 10.33 | 11.11 | 120.12 | 115.02 | 240 / 240 | 15.6 / 33.3 |
+| Naruto | 15.66 | 16.12 | 142.68 | 142.10 | 120 / 120 | 39.8 / 31.6 |
+
+The new build had the higher rate in 29 of 48 pairs. The median
+paired change was +1.8%. Main thread CPU time including startup
+and state loading fell in 30 pairs. Late fields changed from
+1,449 to 1,451 out of 1,920. Rates varied by more than 3% in
+all eight scenes. These short runs leave the effect of FBRST
+on sustained throughput unresolved. The field budget remains open.
+
 ### DMA priority and chain tags
 
 The EE User's Manual §5.3.3 and the D_PCR register description
@@ -1360,7 +1453,7 @@ An Android ARM64 library linked with 25 Libretro exports and
 checks do not measure native performance, display or playback.
 
 In a cold run of a separate arithmetic program, firmware accessed
-the unimplemented FBRST and the simplified COP0 debug register.
+FBRST and the simplified COP0 debug register. [FBRST support](#vector-unit-stops-and-resets) came later.
 Repeated reads of reserved indices 19 and 24 each produced one
 report. The arithmetic program printed the same results as before.
 In 40 gameplay fields Vice City selected event 6 of PCR1. The EE
@@ -2869,11 +2962,11 @@ the wait for the pages of the blur.
 
 ### Open points
 
-* Every write to a DMAC or INTC register still ends a burst, up to 5,400 times
-  per field in The Simpsons.
+* At this point every write to a DMAC or INTC register ended a burst, up to 5,400 times
+  per field in The Simpsons. See the later [DMA setup results](#idle-dma-setup-with-the-standard-iop-limit).
 * A program that polls INTC_STAT sees an error of VU0 late if it has masked
   that interrupt.
-* The D and T bits of VU programs have no effect.
+* The D and T bits of VU programs had no effect. [Vector unit control](#vector-unit-stops-and-resets) now implements them.
 * On 32-bit Arm the functions of a chain nest, up to 256 deep. No device with
   such a processor has run them.
 * No phone has run this code.

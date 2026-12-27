@@ -527,13 +527,16 @@ impl Channel {
     }
 }
 impl Board {
-    pub(super) fn vif_blocked(&self, n: usize) -> bool {
-        let running = if n == 0 {
-            self.vu0.running
+    pub(super) fn vif_waits_for_unit(&self, n: usize) -> bool {
+        if n == 0 {
+            self.vu0.blocks_vif()
         } else {
-            self.vu1_running()
-        };
-        self.vif[n].waiting(running, &self.gif) || self.vif[n].direct_blocked(&self.gif)
+            self.vu1_running() || self.vu1.blocks_vif()
+        }
+    }
+    pub(super) fn vif_blocked(&self, n: usize) -> bool {
+        self.vif[n].waiting(self.vif_waits_for_unit(n), &self.gif)
+            || self.vif[n].direct_blocked(&self.gif)
     }
     /// Only regular EE-to-VIF data can enter the queue while the
     /// decoder is stalled. Keep tags, reverse reads and MFIFO drains

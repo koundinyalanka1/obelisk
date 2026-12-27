@@ -254,12 +254,19 @@ impl Cpu {
                 if bus.vu0().is_none() {
                     return Err(11);
                 }
-                let busy = bus.vu1_busy();
                 match (rs, rd) {
-                    (8, _) => self.branch(busy == (rt & 1 != 0), rt & 2 != 0, w, pc),
+                    (8, _) => self.branch(bus.vu1_busy() == (rt & 1 != 0), rt & 2 != 0, w, pc),
                     (2, 31) => self.write(rt, u64::from(bus.vu1_entry())),
                     (6, 31) => bus.start_vu1(y as u16),
-                    _ => self.cop2(bus.vu0().ok_or(11)?, busy, w)?,
+                    (6, 28) => {
+                        bus.write_vu1_fbrst(y >> 8);
+                        bus.vu0().ok_or(11)?.set_control(28, y);
+                    }
+                    (2, 28 | 29) => {
+                        let other = bus.vu1_control(rd) << 8;
+                        self.cop2(bus.vu0().ok_or(11)?, other, w)?;
+                    }
+                    _ => self.cop2(bus.vu0().ok_or(11)?, 0, w)?,
                 }
             }
             28 => self.mmi(w)?,
@@ -272,14 +279,13 @@ impl Cpu {
         Ok(())
     }
 
-    // `busy` tells whether VU1 runs. Only a scalar step can know it.
-    pub(crate) fn cop2(&mut self, vu: &mut crate::Vu0, busy: bool, w: u32) -> Result<(), u8> {
+    // Only a scalar step can sample the VU1 byte of a shared control.
+    pub(crate) fn cop2(&mut self, vu: &mut crate::Vu0, other: u32, w: u32) -> Result<(), u8> {
         let rt = (w >> 16 & 31) as usize;
         let rd = (w >> 11 & 31) as usize;
         match w >> 21 & 31 {
             1 => self.gpr[rt] = vu.vector(rd),
             2 => {
-                let other = if rd == 29 { u32::from(busy) << 8 } else { 0 };
                 // The random number generator keeps an implicit exponent
                 // internally. CFC2 exposes only its 23-bit shift register.
                 let mask = if rd == 20 { 0x007f_ffff } else { u32::MAX };

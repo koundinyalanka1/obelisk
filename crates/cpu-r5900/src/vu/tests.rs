@@ -566,3 +566,82 @@ fn quadword_masks_survive_paired_reads_and_rewinds() {
         }
     }
 }
+
+#[test]
+fn fbrst_force_break_and_reset_have_different_restart_rules() {
+    let mut v = Vu0::default();
+    v.code_mut()[..8].copy_from_slice(&NOP.to_le_bytes());
+    v.vi[1] = 42;
+    v.set_control(18, 0xfeed);
+    v.start(0);
+    v.step_scalar().unwrap();
+    v.set_control(28, 0xd);
+    assert!(!v.running);
+    assert_eq!((v.control(28), v.control(29), v.pc), (12, 8, 1));
+    // Force break leaves memory and register contents observable.
+    let mut restored = Vu0::default();
+    restored.state(&mut Stream::Read(&v.image())).unwrap();
+    assert_eq!((restored.control(28), restored.control(29)), (12, 8));
+    restored.set_control(28, 0);
+    assert_eq!(restored.control(29), 8);
+    restored.start_at_entry(0);
+    assert_eq!(restored.control(29), 1);
+    restored.set_control(28, 0xffff);
+    assert_eq!((restored.control(28), restored.control(29)), (0, 0));
+    assert_eq!(restored.control(18), 0);
+    assert_eq!(restored.vi[1], 42);
+    assert_eq!(&restored.code()[..8], &NOP.to_le_bytes());
+}
+
+#[test]
+fn fbrst_debug_stops_after_the_issued_pair_even_with_a_warm_cache() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    for (bit, enable, status) in [(60, 4, 2), (59, 8, 4)] {
+        let mut v = Vu0::default();
+        let add = 0x2ff_10010801;
+        let pairs = [NOP, add | 1u64 << bit, add, NOP | END, NOP];
+        v.code_mut()[..40].copy_from_slice(pairs.map(u64::to_le_bytes).as_flattened());
+        v.set_control(28, 12 ^ enable);
+        v.start(0);
+        assert_eq!(v.run_cached(&mut cache, 9), (5, Ok(None)));
+        assert_eq!(v.vi[1], 2);
+        v.set_control(28, enable);
+        v.start(0);
+        v.mark();
+        assert_eq!(v.run_cached(&mut cache, 9), (2, Ok(None)));
+        assert_eq!((v.control(29), v.pc, v.vi[1]), (status, 2, 3));
+        v.rewind(&mut cache, 1);
+        assert_eq!((v.control(29), v.pc, v.vi[1]), (1, 1, 2));
+        v.step_scalar().unwrap();
+        assert_eq!((v.control(29), v.pc, v.vi[1]), (status, 2, 3));
+    }
+}
+
+#[test]
+fn fbrst_branch_break_preserves_the_delay_pair_across_a_save() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    // B +3, and IBNE vi0,vi0,+3 (not taken).
+    for (op, resume) in [(0x40000003u64, 4), (0x52000003, 2)] {
+        let mut v = Vu0::default();
+        let code = [
+            (1 << 59) | 0x2ff_00000000 | op,
+            0x2ff_10010007,
+            NOP | END,
+            NOP,
+            NOP | END,
+            NOP,
+        ];
+        v.code_mut()[..48].copy_from_slice(code.map(u64::to_le_bytes).as_flattened());
+        v.set_control(28, 8);
+        v.start(0);
+        v.step_scalar().unwrap();
+        assert_eq!(v.control(29), 1);
+        let mut saved = Vu0::default();
+        saved.state(&mut Stream::Read(&v.image())).unwrap();
+        assert_eq!(saved.run_cached(&mut cache, 8), (1, Ok(None)));
+        assert_eq!((saved.control(29), saved.pc, saved.vi[1]), (4, resume, 7));
+        saved.start(saved.pc);
+        assert_eq!(saved.run_cached(&mut cache, 8), (2, Ok(None)));
+        assert_eq!(saved.control(29), 0);
+    }
+}

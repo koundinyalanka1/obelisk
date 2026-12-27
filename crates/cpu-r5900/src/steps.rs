@@ -474,12 +474,12 @@ fn vu0<B: EeBus>(bus: &mut B) -> Option<&mut Vu0> {
     }
     bus.vu0().filter(|vu| !vu.running)
 }
-/// COP2 instructions that need nothing but VU0. VPU_STAT and the branch
-/// condition report on VU1. CMSAR1 can also launch VU1.
+/// COP2 instructions that need only VU0. FBRST controls both units.
+/// VPU_STAT, the branch condition and CMSAR1 also depend on VU1.
 pub(crate) fn unshared(w: u32) -> bool {
     match w >> 21 & 31 {
-        2 => !matches!(w >> 11 & 31, 29 | 31),
-        6 => w >> 11 & 31 != 31,
+        2 => !matches!(w >> 11 & 31, 28 | 29 | 31),
+        6 => !matches!(w >> 11 & 31, 28 | 31),
         1 | 5 | 16..=31 => true,
         _ => false,
     }
@@ -489,7 +489,7 @@ fn cop2<B: EeBus>(cpu: &mut Cpu, bus: &mut B, w: u32) -> Flow {
     let Some(vu) = vu0(bus) else {
         return Ask;
     };
-    if !unshared(w) || cpu.cop2(vu, false, w).is_err() {
+    if !unshared(w) || cpu.cop2(vu, 0, w).is_err() {
         return Alone;
     }
     cpu.gpr[0] = 0;

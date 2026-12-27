@@ -354,7 +354,7 @@ impl Board {
             {
                 self.metrics.vu[0] += u64::from(n);
             }
-            if result.is_err() {
+            if result.is_err() || self.vu0.debug_halted() {
                 self.vu0.running = false;
                 self.regs.stat |= 1 << 6;
             }
@@ -800,6 +800,11 @@ impl Board {
     }
 
     fn finish_vu1_step(&mut self, result: Result<Option<u16>, u8>) {
+        // A predicted halt belongs to its retirement cycle. The same
+        // pair can both issue an XGKICK and interrupt the EE.
+        if self.vu1.debug_halted() {
+            self.regs.stat |= 1 << 7;
+        }
         match result {
             Ok(Some(addr)) => {
                 #[cfg(feature = "ps2-debug")]
@@ -996,4 +1001,59 @@ fn an_early_upload_keeps_a_useful_window_and_recovers_to_the_limit() {
     lead.total = LEAD_LIMIT;
     lead.retire();
     assert_eq!(lead.window(5, true), LEAD_LIMIT);
+}
+
+#[test]
+fn fbrst_interrupts_on_retirement_and_never_on_a_prediction() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let code = [
+        0x2ff_8000033cu64,
+        0x080002ff_10010007,
+        0x400002ff_10010001,
+        0x2ff_8000033c,
+    ];
+    let words = code.map(u64::to_le_bytes);
+    b.vu1.code_mut()[..32].copy_from_slice(words.as_flattened());
+    b.vu0.code_mut()[..32].copy_from_slice(words.as_flattened());
+    b.vu0.set_control(28, 8);
+    b.vu1.set_control(28, 8);
+    b.vu0.start(0);
+    b.vu1.start(0);
+    b.lead_vu1(8, true);
+    assert_eq!(b.regs.stat & 0xc0, 0);
+    assert_eq!(b.lead.left, 2);
+    assert_eq!(b.run_units(1), (1, false));
+    assert_eq!(b.regs.stat & 0xc0, 0);
+    assert_eq!(b.run_units(7), (1, true));
+    assert_eq!(b.regs.stat & 0xc0, 0xc0);
+    assert_eq!((b.vu0.vi[1], b.vu1.vi[1]), (7, 7));
+    b.regs.stat &= !0xc0;
+    b.run_units(4);
+    assert_eq!(b.regs.stat & 0xc0, 0);
+}
+
+#[test]
+fn fbrst_changes_cancel_a_predicted_debug_stop_before_it_retires() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // T on the second pair, followed by E and its delay pair.
+    let code = [
+        0x2ff_8000033cu64,
+        0x080002ff_10010007,
+        0x400002ff_10010001,
+        0x2ff_8000033c,
+    ];
+    b.vu1.code_mut()[..32].copy_from_slice(code.map(u64::to_le_bytes).as_flattened());
+    b.write_vu1_fbrst(8);
+    b.start_vu1(0);
+    b.lead_vu1(8, true);
+    assert!(b.vu1.debug_halted());
+    assert_eq!(b.vu1_control(29), 1);
+    assert_eq!(b.run_units(1), (1, false));
+    b.write_vu1_fbrst(0);
+    assert_eq!((b.vu1.pc, b.vu1.vi[1]), (1, 0));
+    assert_eq!(b.run_units(6), (3, true));
+    assert_eq!((b.vu1_control(29), b.vu1.vi[1]), (0, 1));
+    assert_eq!(b.regs.stat & 0x80, 0);
 }
