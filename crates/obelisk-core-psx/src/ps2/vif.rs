@@ -388,46 +388,84 @@ impl Vif {
     }
 
     // Consume a complete interior quadword, retaining the exact bit
-    // residue. No row update, fill, IRQ or command boundary may
-    // occur here. CL > WL still advances the destination across gaps.
+    // residue. The grant excludes fill cycles, IRQs and command
+    // boundaries. CL > WL still advances the destination across gaps.
     fn unpack_packet<const C: usize, const D: usize>(
         &mut self,
         v: &mut VuCore<C, D>,
         data: u128,
     ) -> bool {
         let op = self.code >> 24;
-        if self.regs[5] & 3 != 0 {
-            return false;
-        }
+        let mode = self.regs[5] & 3;
         let (cl, wl) = cycle_lengths(self.regs[4]);
         let (_, _, need) = unpack_shape(self.code);
-        if self.bits >= need || !matches!(op & 15, 4 | 5 | 8..=10 | 12..=15) {
+        if self.bits >= need || matches!(op & 15, 3 | 7 | 11) {
             return false;
         }
         #[cfg(feature = "ps2-metrics")]
         {
             self.unpack_counts[1] += 4;
         }
-        let unsigned = self.code & 0x4000 != 0;
-        // An unmasked V4-32 or V4-16 payload always produces exactly
-        // one or two rows. A partial first row leaves the same number
-        // of bits for the next packet. Keep the mask loop off this path.
-        if matches!(op & 31, 12 | 13) {
-            let rows = self.packed | (data << self.bits);
-            self.packed = data.checked_shr(128 - self.bits as u32).unwrap_or(0);
-            let mut emit = |bytes: [u8; 16]| {
-                let at = self.addr * 16 % D;
-                v.data[at..at + 16].copy_from_slice(&bytes);
-                self.advance_unpack(cl, wl);
-            };
-            if op & 31 == 12 {
-                emit(rows.to_le_bytes());
+        if mode == 0 && matches!(op & 31, 12 | 13) {
+            // Unmasked V4-32 or V4-16 produces one or two rows. Any
+            // prefix leaves the same number of bits for the next packet.
+            let rows = if self.bits == 0 {
+                data | std::mem::take(&mut self.packed)
             } else {
-                emit(vector_bytes(half_words(rows as u64, unsigned)));
-                emit(vector_bytes(half_words((rows >> 64) as u64, unsigned)));
+                let rows = self.packed | (data << self.bits);
+                self.packed = data >> (128 - self.bits);
+                rows
+            };
+            let unsigned = self.code & 0x4000 != 0;
+            if op & 31 == 12 {
+                self.emit_vector(v, rows.to_le_bytes(), cl, wl);
+            } else {
+                self.emit_vector(v, vector_bytes(half_words(rows as u64, unsigned)), cl, wl);
+                self.emit_vector(
+                    v,
+                    vector_bytes(half_words((rows >> 64) as u64, unsigned)),
+                    cl,
+                    wl,
+                );
             }
             return true;
         }
+        // Packed V4-5 ignores STMOD.
+        let mode = if op & 15 == 15 { 0 } else { mode };
+        // Select once per packet. Plain vectors need no mask or
+        // read-modify-write checks in the inner loop.
+        if mode == 0 && op & 16 == 0 {
+            self.packet_rows::<false, C, D>(v, data, need, (cl, wl), mode);
+        } else {
+            self.packet_rows::<true, C, D>(v, data, need, (cl, wl), mode);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn emit_vector<const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        bytes: [u8; 16],
+        cl: usize,
+        wl: usize,
+    ) {
+        let at = self.addr * 16 % D;
+        v.data[at..at + 16].copy_from_slice(&bytes);
+        self.advance_unpack(cl, wl);
+    }
+
+    #[inline(never)]
+    fn packet_rows<const SELECT: bool, const C: usize, const D: usize>(
+        &mut self,
+        v: &mut VuCore<C, D>,
+        data: u128,
+        need: usize,
+        (cl, wl): (usize, usize),
+        mode: u32,
+    ) {
+        let op = self.code >> 24;
+        let unsigned = self.code & 0x4000 != 0;
         let mut used = 0;
         while 128 - used + self.bits >= need {
             let f = self.packed | ((data >> used) << self.bits);
@@ -441,21 +479,26 @@ impl Vif {
                 4 => (u128::from(xy) | u128::from(xy) << 64).to_le_bytes(),
                 kind => {
                     let lanes: [u32; 4] = match kind {
-                        5 | 9 | 13 => {
+                        0 => [xy as u32; 4],
+                        1 | 5 | 9 | 13 => {
                             // Like unpack(), expose padding in W only from the
                             // word that finished Z. Never look into the next word.
                             let word = match kind {
-                                5 => (xy as u32 as u64) * 0x100000001,
+                                1 => u64::from(xy as u16) * 0x0001_0001_0001_0001,
+                                5 => u64::from(xy as u32) * 0x0000_0001_0000_0001,
                                 9 if used % 32 == 0 => xy & 0x0000_ffff_ffff_ffff,
                                 _ => xy,
                             };
                             half_words(word, unsigned)
                         }
-                        10 | 14 => {
-                            let mut bytes = (xy as u32).to_le_bytes();
-                            if kind == 10 && used % 32 == 0 {
-                                bytes[3] = 0;
-                            }
+                        2 | 6 | 10 | 14 => {
+                            let [x, y, z, w] = (xy as u32).to_le_bytes();
+                            let bytes = match kind {
+                                2 => [x; 4],
+                                6 => [x, y, x, y],
+                                10 if used % 32 == 0 => [x, y, z, 0],
+                                _ => [x, y, z, w],
+                            };
                             if unsigned {
                                 bytes.map(u32::from)
                             } else {
@@ -480,12 +523,39 @@ impl Vif {
             } else {
                 0
             };
-            if mask == 0 {
+            if !SELECT || (mask == 0 && mode == 0) {
                 dest.copy_from_slice(&bytes);
+            } else if mode == 0 && mask & 15 == 0 {
+                // X and Y come directly from the input. Z and W can
+                // independently use input, ROW, COL or be protected.
+                dest[..8].copy_from_slice(&bytes[..8]);
+                for lane in 2..4 {
+                    let src = match (mask >> (2 * lane)) & 3 {
+                        0 => bytes.as_chunks::<4>().0[lane],
+                        1 => self.regs[16 + lane].to_le_bytes(),
+                        2 => self.regs[20 + index].to_le_bytes(),
+                        _ => continue,
+                    };
+                    dest.as_chunks_mut::<4>().0[lane] = src;
+                }
             } else {
+                // Only input lanes can update ROW. The next vector in
+                // this same quadword must see those writes.
                 for (lane, dst) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     *dst = match (mask >> (2 * lane)) & 3 {
-                        0 => bytes.as_chunks::<4>().0[lane],
+                        0 => {
+                            let input = u32::from_le_bytes(bytes.as_chunks::<4>().0[lane]);
+                            let row = &mut self.regs[16 + lane];
+                            let value = if mode == 1 || mode == 2 {
+                                row.wrapping_add(input)
+                            } else {
+                                input
+                            };
+                            if mode >= 2 {
+                                *row = value;
+                            }
+                            value.to_le_bytes()
+                        }
                         1 => self.regs[16 + lane].to_le_bytes(),
                         2 => self.regs[20 + index].to_le_bytes(),
                         _ => continue,
@@ -496,7 +566,6 @@ impl Vif {
         }
         self.bits = 128 - used;
         self.packed = data.checked_shr(used as u32).unwrap_or(0);
-        true
     }
 
     fn advance_unpack(&mut self, cl: usize, wl: usize) {
@@ -963,6 +1032,67 @@ fn unpack_packets_preserve_mask_sources_and_v3_padding_at_word_boundaries() {
 }
 
 #[test]
+fn packet_offsets_and_row_updates_only_affect_data_lanes() {
+    // Four different selectors per row, then a full row of data.
+    // Cross the end of memory and reuse ROW in the next write cycle.
+    for op in 0x60..=0x7f {
+        if matches!(op & 15, 3 | 7 | 11) {
+            continue;
+        }
+        // With X and Y from the input, exercise all 16 pairs of
+        // selectors for Z and W as well.
+        for (mode, mask) in (0..4).map(|m| (m, 0x00_4e_93_e4)).chain([
+            (0, 0x30_20_10_00),
+            (0, 0x70_60_50_40),
+            (0, 0xb0_a0_90_80),
+            (0, 0xf0_e0_d0_c0),
+        ]) {
+            for unsigned in [0, 0x4000] {
+                let mut packet = Vif {
+                    code: (op << 24) | unsigned,
+                    left: 128,
+                    addr: 1023,
+                    ..Vif::default()
+                };
+                packet.regs[4] = 0x0405;
+                packet.regs[5] = mode;
+                packet.regs[7] = mask;
+                packet.regs[16..24].copy_from_slice(&[
+                    u32::MAX,
+                    0x8000_0000,
+                    0x7fff_ffff,
+                    0xffff_ffec,
+                    31,
+                    32,
+                    33,
+                    34,
+                ]);
+                let mut fast = cpu_r5900::Vu1::default();
+                fast.data.fill(0x83);
+                let mut slow = cpu_r5900::Vu1::default();
+                slow.data.fill(0x83);
+                let mut scalar = packet.clone();
+                for i in 0..6 {
+                    let data = 0x8081_ff03_9234_0005_7fff_ffff_0080_4001u128 + i;
+                    assert!(packet.payload_grants() > 0);
+                    assert!(
+                        packet.unpack_packet(&mut fast, data),
+                        "op={op:#x} mode={mode}"
+                    );
+                    for j in 0..4 {
+                        scalar.unpack(&mut slow, (data >> (j * 32)) as u32);
+                    }
+                    assert!(fast.data == slow.data, "op={op:#x} mode={mode} packet={i}");
+                    assert_eq!(packet.regs, scalar.regs);
+                    let cursor = |v: &Vif| (v.addr, v.cycle, v.left, v.bits, v.packed);
+                    assert_eq!(cursor(&packet), cursor(&scalar));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn payload_grants_match_single_words_through_partial_packets() {
     use emu_common::state::{State, Stream};
     let mut gif = Gif::default();
@@ -970,7 +1100,7 @@ fn payload_grants_match_single_words_through_partial_packets() {
     // V3 data may be split across quadwords. Exercise all widths,
     // masking, row updates, strided writes and wrapping MPG uploads.
     for op in (0x60..=0x7f).chain([0x4a]) {
-        for (mode, flag) in [(2, 0), (0, 0), (0, 0x4000)] {
+        for (mode, flag) in [(1, 0), (2, 0), (3, 0x4000), (0, 0), (0, 0x4000)] {
             for prefix in 0..4 {
                 let mut a = Vif::default();
                 let mut b = Vif::default();

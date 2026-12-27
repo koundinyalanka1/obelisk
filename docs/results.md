@@ -17,6 +17,194 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### VIF row arithmetic and narrow vectors
+
+The vector interfaces now unpack complete interior quadwords for
+S-32, S-16, S-8 and V2-8 and apply the existing STMOD rules to input
+lanes. For example, in difference mode the second vector must add
+to the first vector's result even if both arrive in the same transfer.
+An input selected from ROW or COL and a write-protected lane leave
+ROW unchanged. Packed V4-5 still ignores arithmetic. The word decoder
+continues to handle fill cycles, short payloads and packet ends.
+
+The new test first failed at S-32 because the packet path declined it.
+It compares every defined format against four single-word steps at a
+time, including signed expansion, overflow, masks, a destination wrap
+and gaps between cycles. It checks vector memory, the full register
+file and the exact remaining input after each packet. A separate test
+checks partial prefixes, serialized state and the final interrupt.
+
+Over eight 40-field gameplay scenes, 1,509,764 more of the 97,835,013
+words used the packet path. The number left for individual decoding
+fell from 7,158,709 to 5,648,945. Of the moved words, 1,150,836 used
+additive offsets and 358,928 were narrow formats in ordinary mode.
+Counts of grants, DMA transfers, VU cycles and VU1 rewinds were
+unchanged. The traces had no examples of difference mode or replacing
+ROW with the data. Those cases rely on the differential tests.
+
+#### Packet timings
+
+A separate probe sampled every 79th single-quadword call, starting
+with the first, up to 16,384 per scene. Contiguous multi-row copies
+were outside the sample. Both decoders ran on the same 103,822
+samples and agreed on memory, registers and input state. Twelve
+paired measurements per scene ran at least 400,000 decodes per side,
+alternating order and measuring thread CPU time. The two times
+are medians in nanoseconds per quadword. The ratio is the median of
+the paired earlier times divided by the new times. Wins count pairs
+with less CPU time in the new decoder.
+
+| Scene | Words moved | Samples | Earlier ns | Now ns | Ratio | Wins of 12 |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 169,176 | 16,384 | 22.09 | 21.63 | 1.081 | 9 |
+| Robot Wars | 0 | 5,705 | 8.36 | 7.42 | 1.122 | 10 |
+| Vice City | 0 | 16,384 | 20.35 | 18.40 | 1.098 | 11 |
+| San Andreas | 0 | 15,047 | 16.57 | 14.76 | 1.120 | 12 |
+| Dragon Ball Z | 0 | 1,150 | 6.58 | 6.15 | 1.062 | 10 |
+| Fullmetal Alchemist 3 | 255,348 | 16,384 | 31.96 | 25.11 | 1.223 | 12 |
+| Tenchu | 0 | 16,384 | 24.49 | 21.28 | 1.135 | 12 |
+| Naruto | 1,085,240 | 16,384 | 42.41 | 31.20 | 1.352 | 11 |
+
+The first version checked row arithmetic inside the ordinary loop.
+It lost all 12 pairs in Robot Wars and 11 in Dragon Ball Z, which
+only sent unmasked V4-32. In a later three-loop version the compiler
+emitted an extra function call for that write. The current code keeps
+the write inline, avoids shifting by a variable amount on aligned
+input and separates plain packets from masks and arithmetic. When
+X and Y are unmodified, it writes them together and selects only Z
+and W individually. The combined change won 87 of 96 pairs. The
+timing spread exceeded 3% even after repetition. These ratios describe
+the isolated decoder and do not predict whole-field speed.
+
+#### Whole-field timings for the packet decoder
+
+The release probes used `3440a0f` and the new decoder with the
+Linux CPU renderer. Each scene used the same saved state, firmware and
+controller input for six pairs of 40 fields, reversing the order on
+each pair. The other probes and builds were idle. Rates and P95 times
+are medians of the six runs. Spread is the fastest rate divided by
+the slowest minus one, in percent for the new decoder. Late counts
+are totals out of 240 fields for each build and scene.
+
+| Scene | Earlier Hz | Now Hz | Earlier P95 ms | Now P95 ms | Earlier late | Now late | Spread % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.81 | 5.82 | 218.63 | 217.39 | 240 | 240 | 26.07 |
+| Robot Wars | 5.64 | 6.29 | 222.18 | 221.12 | 240 | 240 | 19.03 |
+| Vice City | 8.88 | 9.16 | 204.82 | 181.63 | 223 | 224 | 16.26 |
+| San Andreas | 9.45 | 9.74 | 258.70 | 229.01 | 125 | 121 | 16.99 |
+| Dragon Ball Z | 9.53 | 9.41 | 240.33 | 235.05 | 121 | 120 | 23.20 |
+| Fullmetal Alchemist 3 | 13.40 | 13.53 | 164.35 | 162.18 | 131 | 135 | 20.74 |
+| Tenchu | 11.50 | 11.71 | 115.94 | 114.78 | 240 | 240 | 24.36 |
+| Naruto | 16.33 | 15.01 | 150.56 | 158.91 | 121 | 121 | 25.99 |
+
+All 96 runs matched the current picture and audio references, sample
+counts, nonzero counts and peaks for their scenes. **Both builds
+missed 1,441 of 1,920 deadlines**. Every group varied by more than
+3%, even after repeating the measurements. No whole-field speedup
+or slowdown is established. Naruto had the largest apparent loss
+despite the largest increase in the share of packet decoding.
+
+In a separate 40-field profiling run on the new build, Naruto had
+20 fields with no draws or unpacked words and 20 with both. Their
+respective median times were 6.54 and 102.14 ms. The graphics worker
+spent a median of 77.44 ms on execution in the drawing fields. Those
+fields had a median of 54,774 words newly handled as packets. Dragon
+Ball Z also had 20 drawing fields and 20 without draws. Its medians
+were 200.76 and 5.84 ms, with 190.82 ms spent by the graphics worker
+in drawing fields. No words changed path in that scene. Worker and
+guest execution overlap. These times cannot be added or subtracted
+to deduce decoder cost. Compare the same alternating fields on a GPU
+and check picture completion before changing the schedule.
+
+#### Checking packets from power-on
+
+Starting from firmware, the new decoder and `3440a0f` gave identical
+pictures and complete states at the following checkpoints.
+
+| Scene | Field | Sector reads |
+|---|---:|---:|
+| The Simpsons | 3,350 | 15,513 |
+| The Simpsons | 6,700 | 30,838 |
+| The Simpsons | 6,960 | 30,938 |
+| Naruto | 6,675 | 16,012 |
+| Naruto | 13,350 | 20,864 |
+
+The garden was visible after the movie skip at 6,700. Naruto reached
+the village with an interaction prompt at 13,350. An initial comparison
+against an older archive from `b980a20` failed on state bytes even
+though the five pictures matched. That archive predates several
+changes, including the [pad correction](#controller-mask-queries-and-command-boundaries).
+Both fresh gameplay starts gave the same video and PCM digests as
+the archived starts over 40 and 180 fields.
+
+In all eight scenes the 41 per-field video and PCM digests, the last
+picture and the full state after 40 fields agreed with both `3440a0f`
+and lockstep. The 40- and 180-field runs matched the current private
+references. The optional VU1 worker and a separate emulated ARM64
+Linux build matched at 40 fields.
+
+Comparing controller input with idle pads over the same 40 fields
+changed 31 to 38 pictures per scene. Each input variant also matched
+lockstep. In Tenchu either pad alone first changed the picture at
+4,207. At 4,239 only the corresponding character moved relative to
+the idle run, on the left for the first pad and on the right for the
+second. Driving both pads moved both characters.
+
+A longer run used seed 1107 with randomized inputs on both pads from
+each saved gameplay start. All 4,808 fields (601 per game) agreed
+with the previous build and lockstep on picture and PCM. Every state
+saved after 600 fields matched lockstep byte for byte. In total the
+eight runs produced 4,328,640 stereo frames. Each field returned 800
+or 801 at NTSC rates and 960 at PAL rates. The longest sequence of
+zero stereo frames was two, about 42 microseconds at 48 kHz. These
+counts cannot detect a speaker underrun. The longest sequences of
+unchanged pictures spanned ten transitions in Robot Wars and seven
+in Fullmetal Alchemist 3.
+
+A separate check ran the same executable with
+`OBELISK_PS2_SERIAL=1` to execute graphics on the emulation thread.
+In all eight scenes, it matched the graphics worker and lockstep for
+41 video and PCM hashes, the last picture and the state after 40 fields.
+Test this option with the same GPU and queue settings on each side.
+It controls who processes the commands. Collecting the current picture
+or queuing it for later is a separate choice. Leave the optional VU1
+worker disabled on both sides.
+
+Eight fields of graphics commands per scene gave 22,825,416 entries.
+Replaying them on software Vulkan at both 64 and 256 lanes produced
+the same final 4 MiB of graphics memory as the CPU in all 16 checks.
+Validation reported no errors. The Android ARM64 library exported
+25 Libretro functions with 16 KiB load segment alignment. The iOS
+ARM64 Rust check passed. These checks provide no device timings.
+
+The public suite matched 76 of 78 programs. The differences remain
+15 of 208 elementary function lines and two reserved VU0 controls.
+An additional PS2SDK program used DMA to send masked signed V2-16
+data through VIF1. All 64 result vectors across four STMOD modes
+matched an independent integer calculation. Nine VU1 elementary
+operations on 56 inputs also gave identical outputs on the previous
+build, the new decoder and lockstep. These last comparisons need
+independent console observations to assess accuracy.
+
+A second PS2SDK program varied the value written, the prior VI1
+value, both destination seeds and the spacing before two consecutive
+reads of the reserved VU0 indices 19 and 24. Each of the three runs
+reported each missing read and write once. All 16 VI1 control cases
+returned the low 16 bits. All 64 reserved cases read zero in the core.
+The public test instead sees `00002e30` and `00000c0c` in its one
+sequence. The manual identifies both slots as reserved. Repeating
+the controlled cases on a console would help distinguish retained
+data from a value supplied by the unit.
+
+A separate calculation tested signed digit recurrence in place of
+rounding roots and reciprocals with a guard bit. It used a normalized
+significand, one digit per step and a threshold of three quarters for
+each sign. On 96 magnitudes across six instructions, using the public
+ESADD results as inputs to isolate the later operations, it matched
+two more reciprocal length lines but lost a previously correct
+reciprocal sum. These are two scaled versions of the same length.
+Without more evidence the interpreter still uses the guard bit.
+
 ### Recovering after upload conflicts
 
 During an upload the vector interface (VIF1) can overwrite a row that
@@ -128,8 +316,8 @@ The iOS ARM64 Rust check passed. Neither test measures device speed.
 The private two-pad replay with seed 1107 matched lockstep on all
 4,808 fields of picture and PCM (601 per scene). Each state saved
 after 600 fields matched byte for byte. All fields carried 800 or
-801 stereo samples at NTSC rates or 960 at PAL rates. The longest
-run of silent fields was two. Robot Wars repeated a picture across
+801 stereo frames at NTSC rates or 960 at PAL rates. The longest
+silence was two stereo frames. Robot Wars repeated a picture across
 ten successive transitions and Fullmetal Alchemist 3 across seven.
 These counts describe emulator output. Speaker underruns and
 presentation latency require frontend measurements.
@@ -268,7 +456,7 @@ All eight games matched the previous build and single grants in
 state saved after 40 fields. The 40- and 180-field replays matched
 the earlier cold-start digests, sample counts and peaks. No field
 returned an unexpected sample count. San Andreas still produced a
-run of two silent fields. A separate 40-field replay with the
+run of two silent stereo frames. A separate 40-field replay with the
 optional VU1 worker matched all eight pairs of digests. Without a
 frontend these checks cannot detect an audio device underrun.
 
@@ -3592,8 +3780,9 @@ retains wide intermediates and leaves the caller's FPCR unchanged.
 [Both VIF channels](../crates/obelisk-core-psx/src/ps2/vif.rs) can
 expand [masked and unmasked data](#masked-and-three-component-vif-transfers)
 from complete quadwords. The loop accounts for CL/WL gaps and retains
-unused bits. Fill cycles, nonzero STMOD and packet ends still use word
-handling. No 3–5× field speedup has been established.
+unused bits. [Row arithmetic](#vif-row-arithmetic-and-narrow-vectors)
+can also run inside a packet. Fill cycles and packet ends still use
+word handling. No 3–5× field speedup has been established.
 
 #### 6. Sound, movies and disc access
 
