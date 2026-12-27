@@ -288,6 +288,14 @@ normally runs microcode loaded through VIF1.
   After any elapsed cycle an earlier store may already be visible. A
   conflicting read then rewinds VU1 and retries in order. VIF1 still
   checks loads and stores before committing an upload.
+* VIF1 upload conflicts shorten optional predictions that start at
+  the same microprogram address while DMA channel 1 is armed. The
+  [per-address limit](results.md#recovering-after-upload-conflicts)
+  starts at 2,048 cycles. A conflict sets it to the next power of
+  two above the elapsed prefix, clamped to 256–2,048. Each run
+  that reaches this limit without a rewind adds 32 up to the ceiling.
+  This history is separate from the immediate yield penalty and is
+  excluded from snapshots.
 * The EE runs ahead of the devices only as far as nothing it can observe
   changes. DMA source and destination quadwords are guarded, and a DMA
   register read after the first grant of the window ends the burst. An

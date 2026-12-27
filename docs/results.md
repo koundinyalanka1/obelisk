@@ -17,6 +17,134 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Recovering after upload conflicts
+
+During an upload the vector interface (VIF1) can overwrite a row that
+the vector processor (VU1) read or wrote during speculative execution.
+To see how often the access was already in the past, a profiling build
+copied VU1 immediately after each rewind, before accepting the write.
+It replayed the unused portion of the old prediction on the copy, one
+cycle at a time. Each step checked the same row span, including skips
+and fills. The copy never supplied a result to the guest.
+
+Over the same eight 40-field replays, 6,164 of 6,168 conflicts had
+another access to the upload span in that prediction. None occurred
+within its first four remaining cycles. There were 79 in cycles 5
+through 32 and 6,085 later. Only four conflicts, all in Vice City,
+touched the span exclusively in the past. These still need the old
+values if VU1 rewinds again. There is little to gain from relaxing
+the memory checks here.
+
+The board instead predicts less work at an instruction that has
+recently encountered a conflict. The affected address retains a limit
+while channel 1 is armed. After an early conflict its minimum is 256
+cycles. A completed run that reaches the limit adds 32 cycles, up
+to 2,048. The short-term yield penalty still applies separately. The
+scheduler can grant fewer cycles and outstanding work already due
+takes precedence. The limit never changes guest time or state data.
+
+A fixed 256-cycle ceiling whenever the channel was armed reduced
+repeated work to 52,008 cycles but added 976,442 windows, including
+166,939 in Robot Wars where the replays had no VIF1 conflicts.
+A smaller recovery step of eight cycles with a 256-cycle minimum
+left 755,575 repeated cycles and added 9,047 windows in the five
+affected scenes. In Fullmetal Alchemist 3 alone it added 5,782.
+The selected step of 32 reduced that overhead to 1,064 extra windows
+in that scene. These counts measure the cost of starting shorter runs
+separately from work discarded during rewinds.
+
+| Scene | Earlier repeated cycles | Now | Change in window count |
+|---|---:|---:|---:|
+| The Simpsons | 823,160 | 162,336 | +104 |
+| Vice City | 4,156,843 | 1,067,327 | −4,206 |
+| San Andreas | 1,003,520 | 191,200 | +536 |
+| Tenchu | 825,040 | 310,740 | +4,777 |
+| Fullmetal Alchemist 3 | 105,360 | 98,535 | +1,064 |
+
+The other three scenes had no VIF1 rewinds. The row counts above
+come from instrumented experiments. For each replay, repeated cycles
+are the sum of cycles re-executed before the conflicting write and
+those discarded after it. This is distinct from elapsed time.
+
+The replay counters in a separate metrics build confirmed the total.
+VIF1 rewinds fell from 6,168 to 3,182. Replaying the useful prefix cost
+434,174 cycles instead of 586,948. Discarded work fell from 6,326,975
+cycles to 1,395,964. Together these dropped from 6,913,923 to 1,830,138
+cycles (73.5% less) at the cost of 2,275 additional windows. PATH1
+still used the undo log 80,278 times with no rewinds.
+
+#### Alternating upload measurements
+
+Release builds of `50fa3e8` and the new recovery rule ran six pairs of
+40 fields per scene. Each successive pair reversed the running order.
+The Linux CPU renderer, firmware, saved start and inputs were the
+same, with builds and other probes idle. The rates and P95 times are
+medians of the six runs per build. Missed deadlines are totals out of
+240 per build per scene. Spread is the fastest rate divided by the
+slowest, minus one, in percent for the new rule.
+
+| Scene | Earlier Hz | Now Hz | Earlier P95 ms | Now P95 ms | Earlier late | Now late | Spread % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 6.51 | 5.92 | 202.42 | 208.38 | 240 | 240 | 19.05 |
+| Robot Wars | 5.92 | 5.94 | 225.02 | 213.02 | 240 | 240 | 10.64 |
+| Vice City | 9.20 | 9.39 | 193.60 | 186.02 | 222 | 223 | 10.21 |
+| San Andreas | 9.57 | 9.38 | 244.52 | 251.94 | 120 | 122 | 16.28 |
+| Dragon Ball Z | 9.64 | 9.75 | 232.77 | 221.83 | 120 | 120 | 10.25 |
+| Fullmetal Alchemist 3 | 13.78 | 14.89 | 155.98 | 139.23 | 130 | 133 | 18.76 |
+| Tenchu | 12.05 | 10.97 | 111.46 | 116.76 | 240 | 240 | 25.85 |
+| Naruto | 17.44 | 16.43 | 127.62 | 142.30 | 121 | 120 | 16.20 |
+
+All 96 timed runs matched their scene on picture and audio digests,
+sample count, nonzero count and peak. Deadline misses changed from
+1,433 to **1,438 out of 1,920**. All sixteen rate spreads exceeded
+3%. The direction of the timing change remains uncertain in every
+scene. In particular, both Tenchu and The Simpsons had lower median
+rates despite less replayed computation. Investigate window setup,
+processor time per field and completed GPU pictures on the target
+hardware. No scene met the deadline requirement here.
+
+#### Checking the recovery rule
+
+In each of the eight scenes, all 41 fields of picture and PCM, the
+final picture and the state saved after 40 fields matched the previous
+build and lockstep. Both 40- and 180-field replays matched their
+current private references. The optional VU1 worker and a separate
+emulated ARM64 Linux run also matched at 40 fields.
+
+Fresh boots compared the three changes starting at `d558348` with
+that build. The Simpsons matched pictures and complete states at
+fields 3,350, 6,700 and 6,960 with 15,513, 30,838 and 30,938 sector
+reads. The garden was visible at 6,700. The two-pad Tenchu route
+matched at 4,200 with 24,579 reads and split-screen play visible.
+
+The public programs still matched 76 of 78, including 193 of 208
+result lines in the failing elementary function program. The other
+failure concerns reserved VU0 controls 19 and 24. The Android ARM64
+library exported 25 Libretro functions with 16 KiB segment alignment.
+The iOS ARM64 Rust check passed. Neither test measures device speed.
+
+#### Two-controller stress and earlier pad replies
+
+The private two-pad replay with seed 1107 matched lockstep on all
+4,808 fields of picture and PCM (601 per scene). Each state saved
+after 600 fields matched byte for byte. All fields carried 800 or
+801 stereo samples at NTSC rates or 960 at PAL rates. The longest
+run of silent fields was two. Robot Wars repeated a picture across
+ten successive transitions and Fullmetal Alchemist 3 across seven.
+These counts describe emulator output. Speaker underruns and
+presentation latency require frontend measurements.
+
+Seven scenes also matched the earlier `0471e68` stress run. In Vice
+City the first picture difference occurred at field 6,468 and the
+first PCM difference at 6,798. Repeating the same input from the
+same state matched the earlier run for all 601 fields at `c00d7e8`.
+Starting with the [controller fix](#controller-mask-queries-and-command-boundaries)
+in `d558348`, all 601 fields matched the current run. In the first
+25 fields the only different pad reply was on the second port at
+6,464. Query 41h now returns a zero mask in digital mode. Both
+pictures at 6,468 showed the car on the street. The usual short
+route did not expose this change.
+
 ### PATH1 and arithmetic field measurements
 
 Three release probes used the CPU renderer on Linux. Base is `d558348`,

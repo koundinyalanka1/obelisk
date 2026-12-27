@@ -10,6 +10,10 @@ pub(super) const BURST_LIMIT: u32 = 256;
 const STRETCH_LIMIT: u32 = 1024;
 // Most microprograms kick or end sooner.
 pub(super) const LEAD_LIMIT: u32 = 2048;
+// Per-instruction history only. The board horizon, current yield
+// penalty and an already due grant still bound the actual run.
+const UPLOAD_FLOOR: u32 = 256;
+const UPLOAD_RECOVERY: u16 = 32;
 
 /// VU1 executes up to its next kick or its end at once. An access to its
 /// memory that does not commute with those cycles takes them back.
@@ -54,9 +58,11 @@ impl Lead {
     fn upload_conflict(&mut self) {
         if let Some(pc) = self.upload_pc {
             // Aim for the next power of two beyond the useful prefix.
-            // A short minimum amortizes the register snapshot.
+            // Keep enough work to amortize the register snapshot.
             let useful = self.total - self.left;
-            let target = (useful.min(LEAD_LIMIT - 1) + 1).next_power_of_two().max(32);
+            let target = (useful.min(LEAD_LIMIT - 1) + 1)
+                .next_power_of_two()
+                .max(UPLOAD_FLOOR);
             self.upload_limit[pc] = target as u16;
         }
     }
@@ -65,7 +71,9 @@ impl Lead {
         if let Some(pc) = self.upload_pc {
             let cap = &mut self.upload_limit[pc];
             if u32::from(*cap) <= self.total {
-                *cap = (*cap * 2).min(LEAD_LIMIT as u16);
+                // Doubling after even a few successes forgets a conflict
+                // before the next DMA packet reaches the same rows.
+                *cap = (*cap + UPLOAD_RECOVERY).min(LEAD_LIMIT as u16);
             }
         }
         self.limit = (2 * self.limit).min(LEAD_LIMIT);
@@ -956,16 +964,36 @@ fn a_vif_conflict_shortens_only_the_matching_dma_window() {
     let mut lead = Lead::default();
     assert_eq!(lead.window(7, true), LEAD_LIMIT);
     lead.total = 1024;
-    lead.left = 964;
+    lead.left = 724; // 300 useful cycles, round up to 512
     lead.upload_conflict();
     assert_eq!(lead.window(7, false), LEAD_LIMIT);
     assert_eq!(lead.window(8, true), LEAD_LIMIT);
-    assert_eq!(lead.window(7 + 2048, true), 64);
+    assert_eq!(lead.window(7 + 2048, true), 512);
     lead.left = 0;
     lead.total = 12;
     lead.retire();
-    assert_eq!(lead.window(7, true), 64);
-    lead.total = 64;
+    assert_eq!(lead.window(7, true), 512);
+    lead.total = 512;
     lead.retire();
-    assert_eq!(lead.window(7, true), 128);
+    assert_eq!(lead.window(7, true), 544);
+}
+
+#[test]
+fn an_early_upload_keeps_a_useful_window_and_recovers_to_the_limit() {
+    let mut lead = Lead::default();
+    lead.window(5, true);
+    lead.total = LEAD_LIMIT;
+    lead.left = LEAD_LIMIT - 2;
+    lead.upload_conflict();
+    assert_eq!(lead.window(5, true), 256);
+    lead.left = 0;
+    for expected in (256..LEAD_LIMIT).step_by(32) {
+        assert_eq!(lead.window(5, true), expected);
+        lead.total = expected;
+        lead.retire();
+    }
+    assert_eq!(lead.window(5, true), LEAD_LIMIT);
+    lead.total = LEAD_LIMIT;
+    lead.retire();
+    assert_eq!(lead.window(5, true), LEAD_LIMIT);
 }
