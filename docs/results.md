@@ -17,6 +17,132 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Aligned VIF packet ends
+
+When the last bit of a non-interrupting UNPACK fills the last
+quadword, both vector interfaces can consume that quadword in the
+packet decoder. Count only the input still needed after subtracting
+bits carried across tags. A partial tail or an interrupting command
+still finishes one word at a time. A fill cycle can produce a row
+without consuming input, so it stays on the word path. No change
+was made to MPG, DIRECT or the time of a DMA grant.
+
+Previously, lockstep could use the same packet decoder for a single
+grant. It now feeds both vector interfaces individual words for that
+case too. A new test first observed four eligible grants instead of
+five. Another test wraps vector memory and puts an interrupting MARK
+in the following grant. The MARK and interrupt must stay invisible
+until then. The differential test compares data, microcode, registers
+and buffered input across partial prefixes, with and without the
+interrupt flag.
+
+#### Work per scene
+
+Each row counts input words over 40 gameplay fields. The last two
+columns count words handled individually, before and after the change.
+The baseline is `0ac3314`.
+
+| Scene | UNPACK words | Individual before | Individual after |
+|---|---:|---:|---:|
+| The Simpsons | 21,531,233 | 790,553 | 561,405 |
+| Robot Wars | 14,968,400 | 239,936 | 127,064 |
+| Vice City | 6,743,904 | 324,976 | 80,476 |
+| San Andreas | 5,412,624 | 452,496 | 824 |
+| Dragon Ball Z | 10,118,252 | 571,172 | 436,176 |
+| Fullmetal Alchemist 3 | 9,745,241 | 1,875,865 | 1,420,965 |
+| Tenchu | 22,745,400 | 758,040 | 603,480 |
+| Naruto | 6,569,959 | 635,907 | 229,975 |
+
+Of 97,835,013 words, 2,188,580 more used the packet path. Its share
+rose from 94.2% to 96.5%. The number handled individually fell from
+5,648,945 to 3,460,365. This is a 38.7% reduction in that work.
+Counts of DMA grants, VU cycles and PATH1 reads stayed the same,
+as did the 3,182 VIF1 rewinds and 1,395,964 cycles discarded.
+Measure the complete field separately to see the effect on delivery.
+
+#### Field timings for aligned packet ends
+
+Both builds used the CPU renderer, the GS worker and the default
+scheduler. Six pairs per scene alternated their order with other
+local builds and emulator runs paused. Each replay covered 40 fields
+from the same state with the same input. Rates and P95 times are
+medians. Late counts are out of 240 fields per build. Spread is the
+fastest rate divided by the slowest, minus one, expressed in percent.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 4.63 | 5.21 | 310.32 | 276.58 | 240 / 240 | 23.0 / 72.4 |
+| Robot Wars | 5.93 | 5.57 | 220.87 | 239.15 | 240 / 240 | 116.4 / 49.1 |
+| Vice City | 7.71 | 7.65 | 241.44 | 239.35 | 225 / 224 | 32.7 / 87.8 |
+| San Andreas | 9.03 | 9.84 | 256.14 | 231.72 | 121 / 123 | 25.9 / 15.6 |
+| Dragon Ball Z | 10.01 | 9.57 | 227.16 | 233.21 | 121 / 122 | 17.8 / 22.9 |
+| Fullmetal Alchemist 3 | 15.59 | 14.58 | 139.22 | 152.55 | 130 / 128 | 32.9 / 22.2 |
+| Tenchu | 11.36 | 11.88 | 109.83 | 110.72 | 240 / 240 | 23.1 / 29.9 |
+| Naruto | 19.35 | 19.48 | 115.44 | 110.29 | 120 / 120 | 30.7 / 27.1 |
+
+Both builds missed 1,437 of 1,920 deadlines. Every scene missed
+deadlines and exceeded the 3% spread threshold. These measurements
+do not establish a gain in end-to-end speed. Compare completed GPU
+pictures with the same firmware, inputs and starting state.
+
+#### Checking aligned packet ends
+
+In all eight scenes, 41 consecutive picture and PCM digests, the
+state after 40 fields and the final picture were identical across
+the previous build, the new decoder and word-by-word lockstep.
+The 40- and 180-field replays matched the earlier cold references.
+The 180-field runs produced 144,144 stereo sample pairs per NTSC
+scene and 172,800 per PAL scene. There were no irregular sample
+counts. Sample counts do not measure underruns at an audio device.
+
+The Simpsons also started from firmware on both builds. After
+skipping the movie the garden appeared at 30,838 reads. The
+original stall stopped at 29,609. The last checkpoint reached
+gameplay. Each comparison below uses the same field of `0ac3314`.
+
+| Scene | Field | Sector reads | Picture | State bytes |
+|---|---:|---:|---|---|
+| The Simpsons | 3,350 | 15,513 | match | match |
+| The Simpsons | 6,700 | 30,838 | match | match |
+| The Simpsons | 6,960 | 30,938 | match | match |
+
+The optional VU1 worker matched the 40-field video and PCM checks
+in all eight scenes. The Android ARM64 library exported 25 Libretro
+functions with 16 KiB load alignment. The iOS ARM64 Rust check passed.
+Neither build check measures a physical device.
+
+The public suite still matched 76 of 78 programs. The same two
+programs differed on reserved VU0 control reads and on 15 of 208
+VU1 elementary function results.
+
+#### Processing GS commands on another thread
+
+With `0ac3314`, the same binary processed GIF packets inline and on
+the GS thread. Both used the CPU renderer. The following comparison
+alternated the order in 40-field pairs. Rates and P95 times are
+medians. The two late counts have a denominator of 40 times the pair
+count. The last column requires both rate spreads to be at most 3%.
+
+| Scene | Pairs | Inline Hz | Thread Hz | Inline P95 ms | Thread P95 ms | Late inline / thread | Faster on thread | Stable |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| The Simpsons | 6 | 4.43 | 6.00 | 253.58 | 216.85 | 240 / 240 | 6 | no |
+| Robot Wars | 6 | 4.18 | 5.96 | 278.58 | 219.72 | 240 / 240 | 6 | no |
+| Vice City | 2 | 7.83 | 9.78 | 224.63 | 179.58 | 74 / 74 | 2 | yes |
+| San Andreas | 6 | 7.59 | 8.77 | 311.67 | 256.67 | 127 / 126 | 5 | no |
+| Dragon Ball Z | 6 | 7.67 | 8.52 | 285.03 | 274.73 | 122 / 128 | 6 | no |
+| Fullmetal Alchemist 3 | 6 | 10.31 | 13.49 | 193.42 | 158.26 | 135 / 134 | 6 | no |
+| Tenchu | 6 | 8.22 | 11.06 | 150.22 | 114.85 | 240 / 240 | 6 | no |
+| Naruto | 6 | 12.30 | 17.61 | 172.65 | 136.70 | 120 / 120 | 6 | no |
+
+The thread gave a higher rate in 43 of 44 pairs. Inline missed
+1,298 of 1,760 deadlines and threaded missed 1,302. Only Vice City
+was within the spread threshold. The Dragon Ball Z series resumed
+after an interruption with its five completed pairs preserved.
+Each scene matched lockstep on 41 field digests, the final picture
+and the state after 40. CPU drawing overlaps with emulation here.
+Repeat the comparison with GPU drawing and completed scanout before
+deciding whether to change the default.
+
 ### VIF row arithmetic and narrow vectors
 
 The vector interfaces now unpack complete interior quadwords for
@@ -24,8 +150,8 @@ S-32, S-16, S-8 and V2-8 and apply the existing STMOD rules to input
 lanes. For example, in difference mode the second vector must add
 to the first vector's result even if both arrive in the same transfer.
 An input selected from ROW or COL and a write-protected lane leave
-ROW unchanged. Packed V4-5 still ignores arithmetic. The word decoder
-continues to handle fill cycles, short payloads and packet ends.
+ROW unchanged. Packed V4-5 still ignores arithmetic. At this stage the word decoder
+handled fill cycles, short payloads and packet ends.
 
 The new test first failed at S-32 because the packet path declined it.
 It compares every defined format against four single-word steps at a

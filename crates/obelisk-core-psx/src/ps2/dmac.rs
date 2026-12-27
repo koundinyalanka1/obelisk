@@ -822,7 +822,13 @@ impl Board {
                                 self.gs.download() as u128 | (self.gs.download() as u128) << 64;
                             self.dma_write(a, value);
                         }
-                        0 | 1 if ch.lane == 0 && self.vif[n].payload_grants() != 0 => {
+                        // Keep lockstep independent of the packet decoder even
+                        // for one grant. It must see each word and IRQ edge.
+                        0 | 1
+                            if ch.lane == 0
+                                && !self.lockstep()
+                                && self.vif[n].payload_grants() != 0 =>
+                        {
                             if n == 0 {
                                 self.vif[0].payload(&mut self.vu0, &mut self.gif, &mut self.gs, v);
                             } else {

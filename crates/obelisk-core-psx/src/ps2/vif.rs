@@ -189,8 +189,8 @@ impl Vif {
         self.addr += 4;
     }
 
-    // Whole quadwords strictly inside an MPG, DIRECT or UNPACK packet. In
-    // fill mode a row can be produced without consuming any source bits.
+    // Only whole quadwords belonging to this command. In fill mode
+    // a row can be produced without consuming any source bits.
     pub fn payload_grants(&self) -> u32 {
         let op = self.code >> 24 & 127;
         if self.left == 0 || self.regs[0] & (1 << 10) != 0 {
@@ -207,8 +207,11 @@ impl Vif {
             return 0;
         }
         let (_, _, need) = unpack_shape(self.code);
-        // Leave at least one bit for the word that can raise VIS.
-        (self.left * need as u32).saturating_sub(self.bits as u32 + 1) / 128
+        // An exact end is safe unless the command can signal VIS.
+        // Reserve one bit for an interrupting command so its final
+        // word retires through complete() and the board sees the edge.
+        let reserve = self.code >> 31;
+        (self.left * need as u32).saturating_sub(self.bits as u32 + reserve) / 128
     }
 
     /// An interrupt command waits for the EE to cancel the stall.
@@ -292,8 +295,8 @@ impl Vif {
         }
     }
 
-    // The packet continues after this quadword, so no new command,
-    // interrupt or launch can occur between its four words.
+    // No new command, interrupt or launch can occur in this quadword.
+    // A non-interrupting UNPACK may finish on its last bit.
     pub fn payload<const C: usize, const D: usize>(
         &mut self,
         v: &mut VuCore<C, D>,
@@ -343,7 +346,7 @@ impl Vif {
 
     // For contiguous V4-32 the vector memory layout is the source byte
     // stream, including any prefix carried across the previous DMA tag.
-    // The caller has already limited the run to the safe packet interior.
+    // The caller has already limited the run to the available payload.
     fn copy_rows<const C: usize, const D: usize>(
         &mut self,
         v: &mut VuCore<C, D>,
@@ -1093,13 +1096,48 @@ fn packet_offsets_and_row_updates_only_affect_data_lanes() {
 }
 
 #[test]
+fn unpack_final_grant_stops_at_the_next_command() {
+    // Five V4-32 rows finish on the last bit, with no interrupt.
+    let mut v = Vif {
+        code: 0x6c05_0000,
+        left: 5,
+        ..Vif::default()
+    };
+    assert_eq!(v.payload_grants(), 5);
+    // Keep the last grant separate when it can signal VIS.
+    v.code |= 1 << 31;
+    assert_eq!(v.payload_grants(), 4);
+    v.code &= !(1 << 31);
+    v.bits = 32;
+    assert_eq!(v.payload_grants(), 4); // next opcode in the last word
+    v.bits = 0;
+    v.regs[4] = 0x0201;
+    assert_eq!(v.payload_grants(), 0); // fill
+    v.regs[4] = 0x0102;
+    v.regs[0] = 1 << 10;
+    assert_eq!(v.payload_grants(), 0); // stalled
+    v.regs[0] = 0;
+    // Two V3-32 rows with two words already buffered leave exactly
+    // four input words. Three V3-8 rows would fit in a single quadword
+    // with space for another command.
+    v.code = 0x6802_0000;
+    v.left = 2;
+    v.bits = 64;
+    assert_eq!(v.payload_grants(), 1);
+    v.code = 0x6a03_0000;
+    v.left = 3;
+    v.bits = 0;
+    assert_eq!(v.payload_grants(), 0);
+}
+
+#[test]
 fn payload_grants_match_single_words_through_partial_packets() {
     use emu_common::state::{State, Stream};
     let mut gif = Gif::default();
     let mut gs = Reference::new().unwrap();
     // V3 data may be split across quadwords. Exercise all widths,
     // masking, row updates, strided writes and wrapping MPG uploads.
-    for op in (0x60..=0x7f).chain([0x4a]) {
+    for op in (0x60..=0x7f).chain(0xe0..=0xff).chain([0xca]) {
         for (mode, flag) in [(1, 0), (2, 0), (3, 0x4000), (0, 0), (0, 0x4000)] {
             for prefix in 0..4 {
                 let mut a = Vif::default();
@@ -1110,7 +1148,7 @@ fn payload_grants_match_single_words_through_partial_packets() {
                     v.regs[4] = 0x0203;
                     v.regs[5] = mode;
                     v.regs[7] = 0xe41b00e4;
-                    v.word(vu, false, &mut gif, &mut gs, op << 24 | 0x808007ff | flag);
+                    v.word(vu, false, &mut gif, &mut gs, op << 24 | 0x008007ff | flag);
                     for i in 0..prefix {
                         v.word(vu, false, &mut gif, &mut gs, 0xabcdef00 + i);
                     }
@@ -1133,14 +1171,21 @@ fn payload_grants_match_single_words_through_partial_packets() {
                 };
                 assert_eq!(snapshot(&mut a), snapshot(&mut b));
                 assert!(va.data == vb.data && va.code() == vb.code());
-                // The last partial or full quadword must retire normally.
+                // Only a partial or interrupting tail still needs
+                // individual words. Never eat the following MARK.
                 for _ in 0..4 {
-                    if a.irq {
+                    if a.left == 0 {
                         break;
                     }
                     a.word(&mut va, false, &mut gif, &mut gs, 0);
                 }
-                assert!(a.irq);
+                assert_eq!(a.left, 0);
+                assert_eq!(a.irq, op & 0x80 != 0);
+                if !a.irq {
+                    a.word(&mut va, false, &mut gif, &mut gs, 0x8700_4567);
+                    assert_eq!(a.regs[3], 0x4567);
+                    assert!(a.irq);
+                }
             }
         }
     }

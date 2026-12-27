@@ -2048,6 +2048,40 @@ fn vif_payload_grants_guard_ee_observations_and_reach_completion() {
 }
 
 #[test]
+fn aligned_unpack_ends_before_interrupting_mark_in_the_next_grant() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x9010, Some(0x80));
+        b.dmac.reg(0x9020, Some(5));
+        b.dmac.reg(0x9000, Some(257));
+        b.vif_word(1, 0x6c04_03ff); // V4-32, crossing the data memory wrap
+        for i in 0..4 {
+            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1)));
+        }
+        assert!(b.store(0xc0, 16, 0x8700_1234));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    b.advance(8, false, 0);
+    assert_eq!(b.vu1.quad(1023), 1);
+    assert_eq!(b.vu1.quad(2), 4);
+    assert_eq!(b.vif[1].regs[6], 0);
+    assert_eq!(b.dmac.reg(0x9020, None), 1);
+    assert_eq!(b.regs.stat & 32, 0);
+    b.advance(2, false, 0);
+    assert_eq!(b.vif[1].regs[3], 0x1234);
+    assert_ne!(b.regs.stat & 32, 0);
+    for credit in [0, 1] {
+        for ticks in 7..=11 {
+            windows_match_lockstep(setup, ticks, credit);
+        }
+    }
+}
+
+#[test]
 fn vif_mfifo_grants_preserve_the_producer_and_tag_address() {
     use cpu_r5900::EeBus;
     let setup = |m: &mut Machine| {

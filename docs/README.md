@@ -473,7 +473,10 @@ and no stride the receiver can copy several rows at once, even across
 the end of vector memory. It first uses any carried input bytes and
 retains the same number from the tail.
 The DMA and VU checks still limit how much input is safe to consume.
-Fill cycles and packet ends use the word decoder.
+A non-interrupting UNPACK may finish on the last bit of a whole
+quadword. Fill cycles, partial tails and interrupting ends use the
+word decoder. Lockstep feeds VIF one word at a time even when only a
+single DMA grant is available.
 VIF1 can send DIRECT data to the [GIF](../crates/obelisk-core-psx/src/ps2/gif.rs).
 The three input paths converge on one GS command stream.
 
