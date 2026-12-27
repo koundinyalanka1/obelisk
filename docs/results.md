@@ -212,6 +212,72 @@ the runner instructions. At that point the mismatches were the EE
 floating-point branch delay, multiply/divide and square-root programs,
 VU0 control transfers, the VU addition program and the EFU program.
 
+### EE multiplier operand order
+
+The [public test runner](README.md#ps2-compatibility-checks) matched
+**76 of 78** programs after the change, up from 75. This includes 53
+of 55 EE programs and all 23 IOP programs. The remaining differences
+are the reserved register reads in `cpu/vu0_macro/transfer` and the
+19 result lines in `vu/lower/efu`. A separate run from power-on also
+matched `cpu/ee_fpu/muldiv`. The earlier results below are preserved.
+
+For `MUL.S`, multiplying `3f800000` by `3fffffff` produces `3ffffffe`
+on the console. Reversing the operands gives `3fffffff`. A symmetric
+multiply followed by truncation gave the latter both times. The EE Core
+User's Manual describes a Booth multiplier with a Wallace tree. The
+[interpreter](../crates/cpu-r5900/src/float.rs) approximates a lost
+correction in its low partial product. When the low Booth digit of Ft
+is negative and the exact nonzero result is on a 24-bit boundary, the
+model takes the preceding magnitude. It uses the same product for
+MUL, MULA, MADD, MADDA, MSUB and MSUBA. The VUs are unchanged.
+
+This reduction rule is inferred. In a separate test program varying
+operand order, low bits and signs, 10 of 64 products differed between
+the two emulator builds, each by one bit of precision. Eight of the
+64 multiply-add results with an accumulator of −1 differed. That
+program needs independent console measurements. The public comparison
+alone cannot settle cancellation or the handling of other partial
+products.
+
+With the same eight starting states used for `ca9b4ee`, all eight
+180-field video digests changed. Four PCM digests changed, in The
+Simpsons, Robot Wars and both GTA scenes. The sample counts and
+numbers of changing pictures stayed the same. For each scene the
+updated optimized path and updated lockstep path matched for 41
+fields of picture and PCM hashes and the complete state after
+40 fields. These are checks of a hardware change. The same differences
+would disqualify a scheduling optimization.
+
+On field 180 of those same replays, Robot Wars differed at 300,130
+of 327,680 pixels. The robots moved differently during a collision.
+The last pictures in Naruto, Fullmetal Alchemist 3, Dragon Ball Z
+and Tenchu differed at 0, 3, 30 and 36 pixels, respectively. A final
+picture can agree even if earlier pictures differed. An emulated
+AArch64 run matched the x86-64 picture and audio digests, sample
+counts and peaks in all eight scenes over the first 40 fields.
+This checks the two instruction paths, without measuring phone speed.
+
+The following replays used a fresh boot with the multiplier change.
+The read count for The Simpsons is from field 6,700. The first
+field of gameplay is 6,960. Each row covers 180 gameplay fields.
+The last two columns give the video and audio digests.
+
+| Scene | Sector reads | Picture changes out of 179 | Stereo frames | Video | PCM |
+|---|---:|---:|---:|---|---|
+| The Simpsons | 30,838 | 164 | 144,144 | `2e53aa41a82d3200` | `8f1d22c2a5092c78` |
+| Robot Wars | 55,268 | 179 | 172,800 | `246ea0b2a9df95e7` | `708893c56709eba2` |
+| Vice City | 37,502 | 178 | 172,800 | `c8443956494fbb01` | `ea300fa4aeb8daab` |
+| San Andreas | 31,200 | 89 | 172,800 | `4440033438f0fa78` | `d20788ee8d02741c` |
+| Naruto | 20,864 | 90 | 172,800 | `36a877cfd54cc939` | `34b406dc0a652ed5` |
+
+The garden and village remained recognizable. In Vice City the car
+reached the storefront. In San Andreas the character ran along
+the alley past the bicycle. The two robots were
+in different positions at the arena checkpoint. Identical inputs
+can produce different trajectories after a numerical correction.
+Compare against hardware before interpreting that change as better
+or worse. These concurrent runs do not measure a speedup.
+
 ### Arithmetic and control transfers
 
 A fresh comparison with the same firmware and startup method matched
@@ -222,7 +288,7 @@ branch comparison distinguishes ordinary and likely COP1 branches.
 The VU addition example no longer loses a bit when subtracting a term
 outside the alignment window.
 
-| Still different | Evidence |
+| Different before the multiplier change | Evidence |
 |---|---|
 | `cpu/ee_fpu/muldiv` | The tested divisions agree. Some products and accumulations differ by a low bit |
 | `cpu/vu0_macro/transfer` | Reads of reserved registers 19 and 24 |

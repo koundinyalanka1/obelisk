@@ -1413,3 +1413,52 @@ fn ordinary_cop1_branches_replace_an_earlier_redirect_in_a_delay_slot() {
         }
     }
 }
+
+#[test]
+fn ee_multiply_preserves_the_order_of_the_multiplicand_and_multiplier() {
+    // Pairs from the hardware output of cpu/ee_fpu/muldiv. Check
+    // multiply, both signs of accumulation and both destinations.
+    for (s, t, product) in [
+        (0x3f800000, 0x3fffffff, 0x3ffffffe),
+        (0x3fffffff, 0x3f800000, 0x3fffffff),
+        (0x3f800000, 0x7fffffff, 0x7ffffffe),
+        (0x3f800000, 0xffffffff, 0xfffffffe),
+        (0x3f800000, 0x7f800001, 0x7f800001),
+        (0x3fffffff, 0x3fffffff, 0x407ffffe),
+        (0x40400000, 0x40400000, 0x41100000),
+    ] {
+        for op in [2, 26, 28, 29, 30, 31] {
+            let mut cpu = Cpu::new(0);
+            cpu.fpr[1] = s;
+            cpu.fpr[2] = t;
+            cpu.floating(0x460208c0 | op).unwrap();
+            let sign = if matches!(op, 29 | 31) { 1 << 31 } else { 0 };
+            let result = if matches!(op, 26 | 30 | 31) {
+                cpu.acc
+            } else {
+                cpu.fpr[3]
+            };
+            assert_eq!(result, product ^ sign, "op={op}, fs={s:08x}, ft={t:08x}");
+        }
+    }
+}
+
+#[test]
+fn ee_multiplier_correction_preserves_sign_flush_and_saturation() {
+    for sign in [0, 1 << 31] {
+        for (x, y, expected) in [
+            (0, 0x3fffffff, 0),
+            (0x007fffff, 0x3fffffff, 0),
+            (0x3f800000, 0x007fffff, 0),
+            (0x00800000, 0x00ffffff, 0),
+            (0x3f800000, 0x3fffffff, 0x3ffffffe),
+            (0x40000000, 0x7fffffff, 0x7fffffff),
+        ] {
+            let mut cpu = Cpu::new(0);
+            cpu.fpr[1] = x ^ sign;
+            cpu.fpr[2] = y;
+            cpu.floating(0x460208c2).unwrap();
+            assert_eq!(cpu.fpr[3], expected ^ sign);
+        }
+    }
+}

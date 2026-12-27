@@ -23,6 +23,19 @@ pub fn pack(v: f64) -> u32 {
         raw.min(0x7fffffff) as u32
     }
 }
+// COP1 recodes Ft, not Fs. Model a discarded low Booth correction:
+// a low pair of 10 or 11 selects a negative partial product. Its
+// two's-complement +1 can carry into the retained bits only if the
+// exact product lands on a 24-bit boundary. Keep the sign independent
+// of recoding. This is an approximation of the multiplier reduction.
+#[inline]
+fn multiply(a: f64, b: f64, ft: u32) -> f64 {
+    let product = (a * b).to_bits();
+    let unit = 1 << 29;
+    let borrow = ft & 2 != 0 && product << 1 != 0 && product & (unit - 1) == 0;
+    f64::from_bits(product - u64::from(borrow) * unit)
+}
+
 // DIV.S and SQRT.S retain the guard bit when narrowing to 24 bits.
 // Keep the extended exponent range and signed flush-to-zero of pack().
 // No halfway cases arise for a quotient or root of 24-bit operands.
@@ -137,7 +150,7 @@ impl crate::Cpu {
         let result = match op {
             0 | 24 => a + b,
             1 | 25 => a - b,
-            2 | 26 => a * b,
+            2 | 26 => multiply(a, b, self.fpr[t]),
             3 | 22 => {
                 let div = if op == 22 {
                     unpack(divider(sqrt(b)))
@@ -171,8 +184,8 @@ impl crate::Cpu {
                 }
                 sqrt(b)
             }
-            28 | 30 => acc + a * b,
-            29 | 31 => acc - a * b,
+            28 | 30 => acc + multiply(a, b, self.fpr[t]),
+            29 | 31 => acc - multiply(a, b, self.fpr[t]),
             36 => {
                 self.fpr[d] = a as i32 as u32;
                 return Ok(());
