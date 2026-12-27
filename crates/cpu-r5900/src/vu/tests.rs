@@ -645,3 +645,49 @@ fn fbrst_branch_break_preserves_the_delay_pair_across_a_save() {
         assert_eq!(saved.control(29), 0);
     }
 }
+
+#[test]
+fn consecutive_full_transfers_keep_order_and_partial_rewinds() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    for store in [false, true] {
+        for (offset, second) in [(0x7ff, 0), (1, 0x400), (0x3ff, 0x7ff), (0, 1)] {
+            for vf in [1, 2, 31] {
+                let word = |base: u64, reg: u64, imm: u64| {
+                    let (s, t) = if store { (reg, base) } else { (base, reg) };
+                    0x2ff_01e00000 | (u64::from(store) << 25) | t << 16 | s << 11 | imm
+                };
+                for cut in 0..=2 {
+                    let mut v = Vu0::default();
+                    let pairs = v.code_mut().as_chunks_mut::<8>().0;
+                    pairs[0] = word(3, 1, offset).to_le_bytes();
+                    pairs[1] = word(4, vf, second).to_le_bytes();
+                    pairs[2] = (NOP | END).to_le_bytes();
+                    v.vi[4] = u16::MAX;
+                    v.vf[1] = [45; 4];
+                    v.vf[2] = [19; 4];
+                    v.vf[31] = [73; 4];
+                    for (i, bytes) in v.data.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                        bytes.copy_from_slice(&((i + 100) as u128).to_le_bytes());
+                    }
+                    v.start(0);
+                    let mut single = Vu0::default();
+                    *single.code_mut() = *v.code();
+                    single.data = v.data;
+                    single.restore(v.registers());
+                    v.mark();
+                    assert_eq!(v.run_cached(&mut cache, 2), (2, Ok(None)));
+                    for _ in 0..cut {
+                        assert_eq!(single.step_scalar(), Ok(None));
+                    }
+                    let prefix = single.image();
+                    for _ in cut..2 {
+                        assert_eq!(single.step_scalar(), Ok(None));
+                    }
+                    assert!(v.image() == single.image());
+                    v.rewind(&mut cache, cut);
+                    assert!(v.image() == prefix);
+                }
+            }
+        }
+    }
+}

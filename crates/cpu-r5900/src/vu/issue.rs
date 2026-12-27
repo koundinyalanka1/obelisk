@@ -53,6 +53,8 @@ const SETS_MAC: u32 = 1 << 14;
 const SETS_CLIP: u32 = 1 << 15;
 /// Reads or replaces STATUS, which only lines keep in their way.
 const STATUS: u32 = 1 << 16;
+/// An unmasked LQ with a live destination, or an unmasked SQ.
+const FULL_TRANSFER: u32 = 1 << 17;
 
 /// What a pair does once it issues.
 #[derive(Clone, Copy)]
@@ -241,6 +243,7 @@ impl<const C: usize, const D: usize, const N: usize> PairCache<C, D, N> {
         let mut done = u32::MAX;
         let mut branch = None;
         let mut open = false;
+        let mut adjacent = None;
         for (n, word) in code[index..].iter().enumerate().take(LINE + 1) {
             let at = index + n;
             self.check(at, u64::from_le_bytes(*word));
@@ -333,6 +336,26 @@ impl<const C: usize, const D: usize, const N: usize> PairCache<C, D, N> {
                     } else {
                         (lower, low)
                     };
+                    // Only join adjacent steps. Any upper operation,
+                    // branch, delayed write or register fixup between
+                    // the two advances the step index.
+                    if half == LOWER && kind & FULL_TRANSFER != 0 && !commit {
+                        let store = lo >> 25 == 1;
+                        if adjacent == Some((store, self.steps.len())) {
+                            let step = self.steps.last_mut().unwrap();
+                            step.args.d = args.s;
+                            step.args.mask = args.t;
+                            step.args.imm = (step.args.imm & 0xffff) | args.imm << 16;
+                            step.run = if store {
+                                op!(two_transfers::<C, D, true>)
+                            } else {
+                                op!(two_transfers::<C, D, false>)
+                            };
+                            adjacent = None;
+                            continue;
+                        }
+                        adjacent = Some((store, self.steps.len() + 1));
+                    }
                     self.steps.push(Step { run, args });
                 }
             }
@@ -544,6 +567,9 @@ impl<const C: usize, const D: usize> Pair<C, D> {
             entry.lower = run;
             entry.low = args;
             entry.kind |= LOWER;
+            if args.mask == 15 && (lo >> 25 == 1 || lo >> 25 == 0 && !lost) {
+                entry.kind |= FULL_TRANSFER;
+            }
             if defer && !lost {
                 entry.kind |= COMMIT;
             }
@@ -1124,6 +1150,26 @@ fn sq<const C: usize, const D: usize, const MODE: u8, const FULL: bool>(
     let value = load(&v.vf[usize::from(r.s & 31)]);
     write::<C, D, FULL>(v, at, r.mask, value);
 }
+// A full immediate transfer needs two registers and a signed offset
+// in the low halfword. The unused fields hold the second transfer.
+// The line still accounts for both issue cycles and their hazards.
+// Preserve access order and both undo log entries, even on aliases.
+#[inline(always)]
+fn two_transfers<const C: usize, const D: usize, const STORE: bool>(v: &mut VuCore<C, D>, a: Args) {
+    let b = Args {
+        s: a.d,
+        t: a.mask,
+        imm: a.imm >> 16,
+        ..Args::default()
+    };
+    if STORE {
+        sq::<C, D, 0, true>(v, a);
+        sq::<C, D, 0, true>(v, b);
+    } else {
+        lq::<C, D, 0, true, false>(v, a);
+        lq::<C, D, 0, true, false>(v, b);
+    }
+}
 #[inline(always)]
 fn isw<const C: usize, const D: usize>(v: &mut VuCore<C, D>, r: Args) {
     let at = address::<C, D, 0>(v, r.s, r.imm);
@@ -1416,6 +1462,36 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
             for (seen, flags) in self.seen.iter_mut().zip(flags) {
                 seen[at] = if from < 3 { seen[from] } else { flags };
             }
+        }
+    }
+}
+
+#[test]
+fn consecutive_full_transfers_share_a_step_but_keep_both_issue_cycles() {
+    let mut cache = Box::<super::Vu0Cache>::default();
+    let mut v = super::Vu0::default();
+    let code = v.code_mut().as_chunks_mut::<8>().0;
+    const END: u64 = 0x400002ff_8000033c;
+    let load = 0x000002ff_01e10fffu64; // LQ vf1, -1(vi1)
+    let store = 0x000002ff_03e10800u64; // SQ vf1, 0(vi1)
+    code[2] = END.to_le_bytes();
+    for (first, second, steps) in [
+        (load, load, 1),
+        (store, store, 1),
+        (load, store, 2),
+        (store, load, 2),
+        (load, load & !(1 << 21), 2),
+        (store & !(1 << 21), store, 2),
+        (load, load & !(1 << 16), 2), // VF0 discards the loaded value.
+    ] {
+        code[0] = first.to_le_bytes();
+        code[1] = second.to_le_bytes();
+        cache.trace(0, code);
+        let line = cache.lines[0];
+        assert_eq!(line.pairs, 2);
+        assert_eq!(line.steps, steps, "{first:x} {second:x}");
+        if steps == 1 {
+            assert_eq!(line.cycles, 2);
         }
     }
 }

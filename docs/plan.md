@@ -7,7 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **Delivery** still misses the field budget. In [six rounds per scene](results.md#field-delivery-with-status-polling) CPU runs missed 1,489 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
+> - **Delivery** still misses the field budget. In [six rounds per scene](results.md#field-delivery-with-paired-transfers) CPU runs missed 1,438 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
 > - **Vector unit stops** now [distinguish reset, force break and D or T interrupts](results.md#vector-unit-stops-and-resets). Verify simultaneous requests and restart behavior on hardware.
 > - **DMA priority** now [honors channel enables and priority changes from tags](results.md#dma-priority-and-chain-tags). Verify the grant boundary for simultaneous requests on a console.
 > - **VU memory** now [decodes full quadword transfers separately](results.md#full-quadword-transfers-in-vu-microcode). About 73% of sampled VU1 quadword transfers used all four lanes. The isolated measurements were mixed. Compare on hardware.
@@ -575,6 +575,7 @@ The [hardware comparison](results.md#vu1-elementary-function-products) now match
 
 | Item | Result |
 | :--- | :--- |
+| Paired VU transfers | [Two adjacent full loads or stores](results.md#paired-vu-memory-transfers) can share one interpreter call. Measure the change with GPU drawing |
 | Masked VU0 stops | [INTC_STAT polling](results.md#polling-masked-vector-interrupts) now observes the stop on its issue cycle. Compare loop counts on hardware |
 | VU0 inside bursts | Done. A burst brings VU0 up to the current tick, starts programs in it and waits for them. It leaves the burst only while `VIF0` is active or `INT_VU0` is enabled |
 | `COP0`, traps and interrupts inside bursts | Done with a guest kernel. The clock of `COP0` catches up before each instruction that uses it |

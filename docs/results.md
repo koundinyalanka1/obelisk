@@ -17,6 +17,89 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Paired VU memory transfers
+
+A decoded VU line now issues two adjacent full LQ operations or
+two adjacent full SQ operations through a single interpreter call.
+Each still occupies its own issue cycle. Both addresses and both
+registers are independent. A first store still records its old
+value before the second store can touch the same address.
+
+A pending register commit, an intervening operation, a partial
+mask or a load discarded by its destination prevents pairing.
+The decoder stores the second register pair and displacement in
+unused operand bits. The size of a cached step stays the same.
+
+A decoder test used to see two calls for a pair of full loads.
+It also checks that unrelated accesses stay separate. Execution
+tests compare the full register and memory image against single
+steps for signed offsets, address wrap and aliases, with rewinds
+to the start, the middle and the end of the pair.
+
+#### VU1 calls and time
+
+Across eight 40-field replays, 9,392,004 pairs of loads and
+3,017,981 pairs of stores removed 1.83% of 676,702,476
+interpreter calls. The number of decoded lines executed was
+unchanged. The count includes all immediate pairs, even when
+the base registers differ.
+
+A separate comparison sampled one in 71 calls with a budget
+of at least 64 cycles. Two warmed decoders ran identical VU1
+intervals in alternating order. Both returned the same cycle
+counts, registers, memory and undo log lengths. For intervals
+of 64 cycles or longer, the table shows the median paired change
+in thread CPU time and the number of faster trials out of 12
+with other probes paused. Negative means lower cost.
+
+| Scene | Previous calls | Load pairs | Store pairs | Saved % | CPU time change % | Faster |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 186,407,453 | 2,488,191 | 1,749,949 | 2.27 | +1.02 | 3 |
+| Robot Wars | 87,251,861 | 496,396 | 23,718 | 0.60 | -1.93 | 8 |
+| Vice City | 57,985,984 | 118,331 | 580,751 | 1.21 | -0.06 | 6 |
+| San Andreas | 75,567,292 | 190,224 | 60,292 | 0.33 | +4.51 | 3 |
+| Dragon Ball Z | 44,611,097 | 1,771,817 | 86,856 | 4.17 | +2.78 | 4 |
+| Fullmetal Alchemist 3 | 103,529,803 | 3,504,467 | 147,351 | 3.53 | +0.70 | 6 |
+| Tenchu | 66,699,489 | 707,562 | 8,825 | 1.07 | +1.10 | 5 |
+| Naruto | 54,649,497 | 115,016 | 360,239 | 0.87 | -1.40 | 8 |
+
+Vice City spent 6.72% more time in the first sample with
+other tests active. The slowest trial for the older decoder took
+6.7 times as long as its fastest trial. With those tests paused
+the paired change was -0.06%. Full fields include decoding
+costs and work outside VU1.
+
+#### Field delivery with paired transfers
+
+The comparison uses `abadb12` as the baseline. In all eight
+retail scenes the two builds and lockstep agreed on 41 consecutive
+video and audio digests, the final picture and the full state
+after 40 fields. Both builds matched the same 76 of 78 hardware
+programs with identical remaining differences.
+
+Each row covers six alternating pairs of 40 fields with CPU
+drawing. The rates and P95 times are medians. Each late count
+covers 240 fields. Spread measures the fastest field rate
+relative to the slowest for each build.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.89 | 5.49 | 228.60 | 235.31 | 240 / 240 | 36.0 / 40.8 |
+| Robot Wars | 5.14 | 5.42 | 239.79 | 227.24 | 240 / 240 | 35.7 / 38.8 |
+| Vice City | 8.90 | 9.17 | 196.41 | 185.91 | 222 / 223 | 8.1 / 8.9 |
+| San Andreas | 9.46 | 9.22 | 236.03 | 242.50 | 123 / 122 | 11.6 / 14.4 |
+| Dragon Ball Z | 9.45 | 9.62 | 235.56 | 226.09 | 121 / 120 | 8.4 / 17.4 |
+| Fullmetal Alchemist 3 | 14.04 | 13.99 | 160.47 | 159.76 | 135 / 132 | 30.2 / 19.9 |
+| Tenchu | 10.59 | 10.81 | 126.33 | 122.94 | 240 / 240 | 27.8 / 24.3 |
+| Naruto | 16.98 | 17.06 | 132.03 | 135.43 | 120 / 121 | 22.9 / 27.7 |
+
+The new build had the higher rate in 25 of 48 pairs. The median
+paired change was +1.1%. Main thread CPU time including startup
+and state loading fell in 26 pairs. Late fields changed from
+1,441 to 1,438 out of 1,920. Rates varied by more than 3% in
+8 of 8 scenes. These short runs leave the effect of paired transfers
+on sustained throughput unresolved. The field budget remains open.
+
 ### Polling masked vector interrupts
 
 INTC_MASK gates the interrupt request to the EE. INTC_STAT still
