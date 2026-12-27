@@ -17,6 +17,85 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### PATH1 and arithmetic field measurements
+
+Three release probes used the CPU renderer on Linux. Base is `d558348`,
+PATH1 is `d2a0a90`, and Both includes the elementary function change.
+Each group played the same 40 fields using the same firmware, saved
+start and controller input. Each scene ran the three builds in that
+order and in reverse three times, with other builds and probes idle.
+All 144 runs matched their scene's video and PCM hashes, sample count,
+nonzero count and peak.
+
+Rates and P95 times are medians of the six runs per build. The final
+columns show missed deadlines out of 240 fields and the spread in rate
+(fastest divided by slowest, minus one, in percent) for Both.
+
+| Scene | Base Hz | PATH1 Hz | Both Hz | Base P95 ms | PATH1 P95 ms | Both P95 ms | Late | Spread % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 4.68 | 4.91 | 4.30 | 302.00 | 281.41 | 324.37 | 240 | 59.31 |
+| Robot Wars | 5.03 | 4.61 | 4.55 | 273.63 | 316.12 | 317.48 | 240 | 29.52 |
+| Vice City | 7.63 | 7.72 | 8.18 | 224.46 | 221.68 | 212.39 | 223 | 37.88 |
+| San Andreas | 9.26 | 9.13 | 9.48 | 243.63 | 241.13 | 242.12 | 124 | 8.18 |
+| Dragon Ball Z | 9.87 | 9.60 | 9.63 | 230.83 | 230.80 | 232.49 | 120 | 24.66 |
+| Fullmetal Alchemist 3 | 14.01 | 12.88 | 14.58 | 157.65 | 162.83 | 156.79 | 142 | 41.81 |
+| Tenchu | 12.17 | 11.52 | 10.94 | 108.25 | 114.90 | 114.49 | 240 | 24.02 |
+| Naruto | 18.68 | 15.39 | 16.89 | 124.98 | 148.19 | 141.58 | 120 | 32.07 |
+
+The three builds missed 1,438, 1,436 and 1,449 deadlines out of 1,920
+each. **Every scene missed deadlines.** The spread exceeded 3% in all
+24 groups. There is no reliable timing gain or regression here.
+Robot Wars and Naruto both had lower median rates despite using neither
+the new PATH1 shortcut nor the changed polynomial operations during
+profiling. Code layout and host variability remain possible factors.
+Measure completed pictures on a GPU before drawing conclusions about
+device speed.
+
+### VU1 elementary function products
+
+The VU User's Manual gives the arctangent offset as `3f490fdb` and
+includes a multiplication by one before adding it to the accumulator.
+The earlier code used `3f490fda` as the offset to match a unit ratio.
+The interpreter now uses the documented coefficient and applies the same
+reduction to each coefficient product in the sine, arctangent and
+exponential sequences. When the coefficient ends in binary `11` and
+the nonzero product is exactly on a 24-bit boundary, it takes the
+preceding magnitude. This gives `3f490fda` for a unit ratio and
+changes the result for zero from `33e70000` to the observed `33e60000`.
+
+This is a model of a missing low correction in the multiplier. The
+public examples do not uniquely identify the circuit. Applying the EE
+rule to the shifted negative digit (`10`) as well moved one sine result
+another bit away. Truncating every coefficient to an even word lost
+previously correct results. Additional hardware tests should vary the
+low bits of the input and cross normalization boundaries. P timing and
+WAITP are unchanged.
+
+The [public suite](README.md#ps2-compatibility-checks) still matched
+**76 of 78** programs. The four changed result lines in `vu/lower/efu`
+all moved into agreement, from 189 to **193 of 208**. Each of these
+four inputs reduces to the same argument in the polynomial, so they
+exercise one cancellation case. A separate firmware boot produced
+the same differences. Six polynomial and nine root, length or reciprocal
+lines still differ. The other failing program, `cpu/vu0_macro/transfer`,
+still differs on reserved controls 19 and 24.
+
+In eight 41-field gameplay comparisons, the new arithmetic, the
+preceding build and lockstep agreed on every video and PCM digest, the
+final picture and the state after field 40. A two-player Tenchu boot
+also matched the earlier field 4,200 state and pictures. None of the
+eight short traces reported using the changed polynomial instructions.
+The direct evidence for the change comes from the hardware program.
+
+The combined build matched all eight 40- and 180-field replays.
+The Simpsons reached 30,838 reads at field 6,700 after starting from
+firmware and matched the earlier state and picture at all three checks.
+Both builds also matched all eight 40-field video and PCM references
+under ARM64 Linux emulation. The combined Android ARM64 library
+exported the 25 Libretro functions with 16 KiB segment alignment.
+The iOS ARM64 Rust check passed. Metal and physical device delivery
+remain unmeasured for these changes.
+
 ### First-cycle PATH1 reads
 
 The graphics interface takes a quadword from VU1 memory before the

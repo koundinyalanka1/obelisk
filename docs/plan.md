@@ -7,8 +7,9 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **Elementary functions** now match [193 of 208 hardware result lines](results.md#vu1-elementary-function-products). The public suite still matches 76 of 78 programs. More measurements of product rounding, roots and reciprocal estimates are needed.
 > - **VU1 and PATH1** now [share the original quadword on the first cycle](results.md#first-cycle-path1-reads). This removed 47,975 rewinds in the eight short replays. Later overlaps and VIF1 uploads still require separate checks.
-> - **Field timing** in the [three-build CPU comparison](results.md#vif-and-controller-field-measurements) varied by more than 3% in every scene. Keep the same input and firmware for a hardware run. Check the slow fields and delivery deadlines before drawing conclusions from a decoder benchmark.
+> - **Field timing** in the [PATH1 and arithmetic comparison](results.md#path1-and-arithmetic-field-measurements) varied by more than 3% in every scene. Keep the same input and firmware for a hardware run. Check the slow fields and delivery deadlines before drawing conclusions from a decoder benchmark.
 > - **Controller configuration** now [reports digital masks and rejects malformed packets](results.md#controller-mask-queries-and-command-boundaries). Check pressure selection and unplugging a controller during configuration on hardware.
 > - **Memory cards** can [persist across probe boots](results.md#memory-card-file-round-trip). The [SIO2 terminator response](results.md#sio2-memory-card-terminator) follows the documented query format. A [save and fresh boot](results.md#in-game-memory-card-save) reached gameplay and responded to controls. Test later progress, nearly full cards, interrupted writes and frontend restarts. Keep independent backups for each run.
 > - **Deadlines and sound** have [separate probe counters](results.md#field-delivery-and-ee-registers). Check queue backpressure, picture readiness and actual audio underruns separately on hardware. Trace the use of the data-cache miss counter before implementing cache events.
@@ -560,7 +561,7 @@ The former tasks of this step were measured one by one. A larger translation cac
 
 **Step 5 Exit Gate:** All 8 retail gameplay replays achieve **`P95 < 5.5 ms` on the reference host with `OBELISK_PS2_METAL=1`** (corresponding to `≤ 14–16 ms` on mid-tier mobile big cores) and `< 1.5 ms` on idle VBlank fields, with 100% parity against `OBELISK_PS2_LOCKSTEP=1`.
 
-The [hardware comparison](results.md#ee-multiplier-operand-order) now matches 76 of 78 programs. The elementary function test matches 189 of 208 result lines. Check more ordered products on a console and resolve the reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
+The [hardware comparison](results.md#vu1-elementary-function-products) now matches 76 of 78 programs. The elementary function test matches 193 of 208 result lines. Check more ordered products on a console and resolve the reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
 
 **Step 5 status (27 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
 

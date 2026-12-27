@@ -30,9 +30,14 @@ pub fn pack(v: f64) -> u32 {
 // of recoding. This is an approximation of the multiplier reduction.
 #[inline]
 fn multiply(a: f64, b: f64, ft: u32) -> f64 {
+    reduced_product(a, b, ft & 2 != 0)
+}
+
+#[inline]
+pub(crate) fn reduced_product(a: f64, b: f64, low_correction: bool) -> f64 {
     let product = (a * b).to_bits();
     let unit = 1 << 29;
-    let borrow = ft & 2 != 0 && product << 1 != 0 && product & (unit - 1) == 0;
+    let borrow = low_correction && product << 1 != 0 && product & (unit - 1) == 0;
     f64::from_bits(product - u64::from(borrow) * unit)
 }
 

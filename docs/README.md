@@ -269,6 +269,13 @@ normally runs microcode loaded through VIF1.
   Otherwise it issues single pairs. These and the lines leave the same state,
   so a run can stop at any cycle. A save orders the three pending masks and
   the three flag snapshots oldest first.
+* The VU1 elementary function unit computes its result in the scalar
+  interpreter. The polynomial sequences multiply each coefficient by
+  the corresponding power. The offset is a product with one. A
+  [low-bit approximation](results.md#vu1-elementary-function-products)
+  applies before each addition. The result appears in P immediately
+  and WAITP does not stall. The probe reports each approximate
+  operation once.
 * Micro memory counts how often it was opened for writing. A line is compared
   with the memory again only after that count has changed. A changed pair
   removes every line that contains it.
