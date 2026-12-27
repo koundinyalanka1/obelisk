@@ -410,10 +410,13 @@ fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
             out[3] = 0x2b;
             out[4..13].fill(0)
         }
-        0x27 => s.term = s.tx[2],
+        0x27 if s.sent >= 3 => s.term = s.tx[2],
         0x28 if n >= 5 => {
             out[2] = 0x2b;
-            out[3] = s.term
+            // The query returns the selected terminator, then a fixed
+            // 55h even if the last set-terminator command changed it.
+            out[3] = s.term;
+            out[4] = 0x55
         }
         0x42 | 0x43 if s.sent >= 3 => {
             let len = s.tx[2] as usize;
@@ -605,6 +608,33 @@ mod tests {
             &exchange::<5>(&mut s, &[0x81, 0xf0, 0, 0, 0])[3..],
             &[0x2b, 0x55]
         );
+    }
+
+    #[test]
+    fn card_terminator_read_has_a_fixed_trailer_and_keeps_the_selected_value() {
+        let mut s = Sio2::new().unwrap();
+        // PS2tek, SIO2 PS2 Memcards, commands 27h and 28h.
+        let set = exchange::<5>(&mut s, &[0x81, 0x27, 0x5a, 0, 0]);
+        assert_eq!(&set[3..], &[0x2b, 0x55]);
+        let query = exchange::<5>(&mut s, &[0x81, 0x28, 0, 0, 0]);
+        assert_eq!(&query[2..], &[0x2b, 0x5a, 0x55]);
+        let probe = exchange::<4>(&mut s, &[0x81, 0x11, 0, 0]);
+        assert_eq!(&probe[2..], &[0x2b, 0x5a]);
+        let set = exchange::<5>(&mut s, &[0x81, 0x27, 0x66, 0, 0]);
+        assert_eq!(&set[3..], &[0x2b, 0x5a]);
+        s.reset();
+        let query = exchange::<5>(&mut s, &[0x81, 0x28, 0, 0, 0]);
+        assert_eq!(&query[2..], &[0x2b, 0x55, 0x55]);
+    }
+
+    #[test]
+    fn short_set_terminator_never_reuses_a_previous_byte() {
+        let mut s = Sio2::new().unwrap();
+        exchange::<5>(&mut s, &[0x81, 0x27, 0x5a, 0, 0]);
+        exchange::<5>(&mut s, &[0x81, 0x28, 0, 0, 0]);
+        exchange::<5>(&mut s, &[0x81, 0x27]);
+        let probe = exchange::<4>(&mut s, &[0x81, 0x11, 0, 0]);
+        assert_eq!(&probe[2..], &[0x2b, 0x5a]);
     }
 
     #[test]

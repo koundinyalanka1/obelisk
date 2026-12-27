@@ -40,6 +40,19 @@ that also included compilation and tests. Use the isolated alternating
 measurements for scheduler comparisons. A repeat of the public suite
 still matched 76 of 78 programs with identical differences.
 
+A longer run from each of those starts used two controllers and
+seed 1107 on `0471e68`. Every picture and PCM buffer in all 4,808
+fields agreed with lockstep. The eight complete machine states
+matched at the 600-field boundaries. The 601st field checks the next
+output. All 4,328,640 stereo frames were in buffers of the expected
+length. The longest silence was two stereo frames. Robot Wars
+repeated an image for ten transitions but changed in 590 of 600.
+These are short input sequences, about ten or twelve seconds each.
+They do not check completion of a mission or sustained playback.
+The CPU renderer missed 4,047 deadlines while other jobs were active,
+including pauses for conformance checks. Exclude these timings from
+performance comparisons.
+
 The ARM64 Linux probe under emulation reproduced the 40-field
 video and PCM hashes of all eight cold references on `0471e68`.
 In a separate check of four fields per scene, the graphics streams
@@ -1046,6 +1059,90 @@ the same 199 bytes of console output. Keep debug traces private even
 after this change, because descriptor 1 can also be redirected.
 The public hardware suite using the revised filter matched 75 of 78
 outputs with the same [three differences](#arithmetic-and-control-transfers).
+
+### SIO2 memory card terminator
+
+In a firmware trace, setting the terminator to `5A` and querying it
+returned `2B 5A 5A`. The [PS2tek description of commands 27h and
+28h](https://psi-rockin.github.io/ps2tek/#sio2ps2memcards) specifies
+`2B 5A 55`. The last byte is fixed for the query. The configured
+terminator still applies to subsequent commands. A short set command
+could also copy a stale byte from the previous transfer. Two tests
+failed before the change and passed after it.
+
+A fresh Tenchu boot with the existing 8 MiB test card returned the
+correct query trailer. At field 4,200 the full 42,029,055 bytes of
+machine state matched the previous boot with that same card. The
+paired snapshot stored the same card as the separate export. All
+180 individual picture and PCM hashes agreed before and after the
+change. Lockstep agreed on all 40 fields tested and on the exported
+card. A further power-on with the independent reader recovered the
+original test file. This exercises the first slot on two firmware
+regions. The remaining card sockets and physical flash timing have
+not been verified.
+
+A repeat of the 78 public tests produced the same 76 matches
+and the same two differences. On the eight earlier power-on
+snapshots the 40- and 180-field digests matched before and after
+the change. All eight matched lockstep for 41 fields and on the
+full state after 40. An emulated ARM64 build reproduced all eight
+40-field picture and sound hashes. Android ARM64 linked at 16 KiB
+alignment and the iOS ARM64 Rust check passed.
+
+In a separate timing check, each scene used six pairs of 40-field
+CPU-rendered replays. The order of the two builds reversed each pair.
+The same starting state, disc and inputs produced the reference hashes
+in every run. The table shows medians of the field rates and P95s
+from the six runs and the total late fields out of 240 per build.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Misses before / after |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons | 6.17 | 5.88 | 215.09 | 217.60 | 240 / 240 |
+| Robot Wars | 5.82 | 6.18 | 204.59 | 206.03 | 240 / 240 |
+| Vice City | 9.82 | 9.63 | 185.32 | 188.66 | 222 / 222 |
+| San Andreas | 9.90 | 10.04 | 232.01 | 227.16 | 122 / 122 |
+| Dragon Ball Z | 10.96 | 10.16 | 199.66 | 218.09 | 120 / 120 |
+| Fullmetal Alchemist 3 | 14.49 | 15.59 | 153.25 | 125.00 | 131 / 128 |
+| Tenchu | 11.71 | 11.59 | 112.27 | 108.20 | 240 / 240 |
+| Naruto | 17.43 | 16.42 | 134.15 | 134.21 | 121 / 120 |
+
+The run missed 1,436 of 1,920 deadlines before the change and
+1,432 afterward. For each scene the spread within a build exceeded
+3% even after the repeats. These samples cannot establish a speed
+change from the protocol fix. The saved gameplay scenes do not
+exercise the same card detection traffic as a fresh boot.
+
+### In-game memory card save
+
+The Simpsons started from firmware with the 2,048-byte test file on
+the first card. Two boots passed 30,838 sector reads by field 6,700
+and reached the garden. Both selected the first empty slot in the
+pause menu. One resumed a recording at field 7,000. The other ran
+from power-on without a break. All 42,029,079 bytes of machine state
+and the entire card agreed at field 7,000. At field 7,650 both runs
+displayed a successful save and produced identical 8 MiB card images.
+The game changed 217,414 bytes. A separate program booted afterward
+and read back the original test file without an error.
+
+With the SIO2 fix, replaying fields 7,000 through 7,650 from the
+paired snapshot produced the same final image and card. Normal
+and lockstep execution agreed on every picture and audio buffer
+and all 50,417,705 bytes of the paired snapshot at field 7,650.
+
+A new boot with the saved card offered Resume Game at field 3,350
+in place of New Game. Continuing through loading and unpausing
+returned to the garden. From the same paired snapshot at field 4,863,
+Homer stayed beside Marge with neutral input
+and ran to the house with the left stick forward and Cross. The
+first difference in both picture and sound was two fields after
+the start. Each differed from neutral in 178 of 180 fields. Normal
+and lockstep execution agreed on every picture and PCM buffer
+of the movement replay, the card and all 50,417,710 saved bytes.
+The core produced 144,144 stereo frames during movement, with
+144,142 nonzero frames. All 180 fields missed the deadline with
+CPU rendering. The save is early in the first level. This does
+not test a later mission, a full card, a power cut or persisting
+through a frontend restart.
 
 ### Retail replay checks on `6e88b4b`
 

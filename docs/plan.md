@@ -7,7 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
-> - **Memory cards** can [persist across probe boots](results.md#memory-card-file-round-trip). Confirm in-game saves and loads after full restarts, including saves near a full card. Keep independent backups for each run.
+> - **Memory cards** can [persist across probe boots](results.md#memory-card-file-round-trip). The [SIO2 terminator response](results.md#sio2-memory-card-terminator) follows the documented query format. A [save and fresh boot](results.md#in-game-memory-card-save) reached gameplay and responded to controls. Test later progress, nearly full cards, interrupted writes and frontend restarts. Keep independent backups for each run.
 > - **Deadlines and sound** have [separate probe counters](results.md#field-delivery-and-ee-registers). Check queue backpressure, picture readiness and actual audio underruns separately on hardware. Trace the use of the data-cache miss counter before implementing cache events.
 > - **EE multiplication** now [distinguishes the two operand orders](results.md#ee-multiplier-operand-order). The comparison matches 76 of 78 public test outputs. Collect more low-bit products and nonzero accumulator results on hardware before extending this inference to other units.
 > - **GIF arbitration** now allows [PATH1 and DIRECT to interrupt PATH3 image uploads](results.md#intermittent-image-uploads). Compare simultaneous requests and pause counters on hardware. Check progress across the movie and arena transitions on every new boot.
