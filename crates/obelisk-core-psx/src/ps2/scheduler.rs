@@ -2515,8 +2515,7 @@ fn idle_dma_setup_retires_in_a_burst_and_str_remains_a_boundary() {
     assert!(b.dmac.armed(1));
     assert!(!b.burst_store(0x10009010, 0, 0));
     assert_eq!(b.dmac.reg(0x9010, None), 0x80001230);
-    let extended = cfg!(feature = "ps2-long-windows");
-    assert_eq!(b.burst_store(0x1000d010, 0x100, 2), extended);
+    assert!(b.burst_store(0x1000d010, 0x100, 2));
     let pointer = b.dmac.reg(0xd010, None);
     for drain in [2, 3] {
         b.dmac.reg(0xe000, Some(1 | drain << 2));
@@ -2547,16 +2546,10 @@ fn grouped_acknowledgement_never_moves_across_a_pending_edge() {
 }
 
 #[test]
-fn longer_windows_group_only_unobservable_dma_writes() {
+fn only_unguarded_idle_dma_registers_retire_in_a_burst() {
     use cpu_r5900::EeBus;
     let mut m = Machine::new(None, 0).unwrap();
     let b = &mut m.board;
-    if !cfg!(feature = "ps2-long-windows") {
-        assert!(!b.burst_store(0x1000d080, 0x23fff, 12));
-        assert!(!b.burst_store(0x10009000, 0x45, 1));
-        assert!(!b.burst_store(0x1000e020, 2, 7));
-        return;
-    }
     assert!(b.burst_store(0x1000d080, 0x23fff, 12));
     assert_eq!(b.dmac.reg(0xd080, None), 0x3ff0);
     assert!(b.burst_store(0x10009000, 0x45, 1));
@@ -2579,36 +2572,79 @@ fn longer_windows_group_only_unobservable_dma_writes() {
 }
 
 #[test]
-fn a_dma_acknowledgement_preserves_the_completion_seen_by_bc0() {
+fn bc0_observes_changed_selection_and_acknowledgement_during_dma() {
     for credit in 0..=1 {
         let mut cleared = false;
         let mut pending = false;
         for delay in 0..=10 {
-            let run = |lockstep| {
+            let run = |lockstep, register| {
                 let mut m = Machine::new(None, 0).unwrap();
                 m.board.lockstep = lockstep;
                 m.credit = credit;
                 let mut program = vec![0; delay];
-                // SW to D_STAT followed by BC0TL and an increment in its
-                // delay slot. A later completion must survive the clear.
+                // SW followed by BC0TL and an increment in its delay slot.
+                // D_PCR selects the running channel. D_STAT clears its
+                // completion only if the transfer has already finished.
                 program.push(0xac220000);
                 program.extend([0x41030001, 0x25080001].repeat(24));
-                interruptible(&mut m, &program, &[(1, 0x1000e010), (2, 256)]);
+                interruptible(&mut m, &program, &[(1, register), (2, 256)]);
                 m.cpu.cop0.regs[11] = 5000;
                 let dma = &mut m.board.dmac;
                 dma.reg(0xe000, Some(3));
-                dma.reg(0xe020, Some(256));
+                if register == 0x1000e010 {
+                    dma.reg(0xe020, Some(256));
+                }
                 dma.reg(0xd010, Some(0x4000));
                 dma.reg(0xd020, Some(3));
                 dma.reg(0xd000, Some(256));
                 m.run_budget(&mut 28);
                 (m.board.dmac.condition(), m.cpu.pc, m.cpu.gpr)
             };
-            let scalar = run(true);
-            assert_eq!(run(false), scalar, "phase={credit}, delay={delay}");
-            cleared |= !scalar.0 && scalar.2[8] == 0;
-            pending |= scalar.0 && scalar.2[8] != 0;
+            for at in [0x1000e010, 0x1000e020] {
+                let scalar = run(true, at);
+                assert_eq!(
+                    run(false, at),
+                    scalar,
+                    "{at:#x} phase={credit}, delay={delay}"
+                );
+                if at == 0x1000e010 {
+                    cleared |= !scalar.0 && scalar.2[8] == 0;
+                    pending |= scalar.0 && scalar.2[8] != 0;
+                }
+            }
         }
         assert!(cleared && pending);
     }
+}
+
+#[test]
+fn scratchpad_setup_retires_together_before_the_start_write() {
+    use cpu_r5900::{Cpu, EeBus};
+    let mut m = Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let mut cpu = Cpu::new(0);
+    cpu.gpr[1] = 0x1000d000;
+    cpu.gpr[2] = 0x80023fff;
+    cpu.gpr[3] = 0x100;
+    for (i, word) in [
+        0xac220080u32, // SW r2, SPR_FROM.SADR
+        0xac220010,    // SW r2, SPR_FROM.MADR
+        0xac231020,    // SW r3, D_PCR
+        0xac200000,    // SW zero, SPR_FROM.CHCR
+        0xac230000,    // SW r3, SPR_FROM.CHCR (STR)
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(b.store(i as u32 * 4, 4, word.into()));
+    }
+    assert!(b.dmac.condition());
+    assert_eq!(cpu.run_plain_until_scalar(b, 5), 4);
+    assert_eq!(cpu.pc, 16);
+    assert_eq!(b.dmac.reg(0xd080, None), 0x3ff0);
+    assert_eq!(b.dmac.reg(0xd010, None), 0x23ff0);
+    assert!(!b.dmac.condition());
+    assert!(!b.dmac.armed(8));
+    cpu.step(b);
+    assert!(b.dmac.armed(8));
 }

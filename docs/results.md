@@ -17,6 +17,100 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Idle DMA setup with the standard IOP limit
+
+A scratchpad transfer often begins with several register writes.
+The CPU used to return to the scheduler before the first of those
+writes, even if the channel was idle and no device could observe it.
+The extended IOP experiment bundled a different rule with a longer
+IOP lead. This comparison changes just the write rule. Both runs
+limit IOP prediction to 128 ticks.
+
+The EE can program an idle channel's control register with STR clear,
+set its scratchpad address and set the producer address outside MFIFO
+mode. D_PCR selects completion flags for the BC0 branch and is visible
+to the EE immediately. The DMA controller does not use it to schedule
+transfers. Writes that start or stop a transfer, change a live channel
+or move the ring producer still return to the scheduler. Active
+interrupts still synchronize.
+
+In the directed test the old build retired zero of the four setup
+instructions before leaving the burst. The new build retires all four
+and stops before STR. It preserves the address masks and the branch
+condition. A separate comparison against single stepping varies the
+phase and position of a D_PCR or D_STAT write while the channel runs.
+
+#### Register writes in gameplay
+
+Each row covers 40 fields. The first column of counts includes all
+writes in the range 10008000h through 1000F010h, including unhandled
+addresses in the DMA and interrupt register area. The next two
+count writes that used the individual register handler. The final
+column counts the subset of those remaining writes that acknowledge
+an interrupt. Attempts to group a store are excluded from all counts
+until the instruction actually retires.
+
+| Scene | Writes | Individual before | Individual after | Interrupt clears |
+|---|---:|---:|---:|---:|
+| The Simpsons | 157,716 | 90,942 | 44,457 | 10,874 |
+| Robot Wars | 6,088 | 5,848 | 5,707 | 1,802 |
+| Vice City | 103,420 | 57,762 | 34,467 | 40 |
+| San Andreas | 50,065 | 39,951 | 20,083 | 48 |
+| Dragon Ball Z | 1,002 | 860 | 494 | 46 |
+| Fullmetal Alchemist 3 | 3,542 | 2,162 | 2,046 | 80 |
+| Tenchu | 5,620 | 4,258 | 3,614 | 88 |
+| Naruto | 1,093 | 889 | 560 | 47 |
+
+The change moved 91,244 writes into bursts. These included 44,675
+scratchpad addresses, 23,776 writes to D_PCR, 21,205 producer addresses
+and 1,588 channel controls. All 13,025 individual INTC acknowledgements
+cleared an enabled, pending source. Moving these clears could change
+when the EE observes an interrupt. No scene wrote the interrupt mask
+in this sample. Both runs reproduced the picture and PCM digests of
+all eight scenes. These counts measure dispatch work only.
+
+#### Checking the setup writes
+
+In all eight scenes, the previous build, the new build and lockstep
+agreed on every picture and PCM digest over 41 fields, the final
+picture and the complete state at the start of field 41. All three
+used the same start from a firmware boot. The public tests still
+matched 76 of 78 programs with the same differences on reserved VU0
+registers and VU1 elementary functions.
+
+This comparison covers the implementation of D_PCR at the time of
+the test. The EE User's Manual §5.3.3 also defines priority changes
+from a chain tag. Modeling those requires a new scheduling boundary
+when a previously excluded channel can resume.
+
+#### Field delivery with grouped setup
+
+Six 40-field runs per scene used the CPU renderer at each revision.
+The baseline is `b761e81`. These were two of three builds tested
+together. Each possible order was used once per scene, with other
+build and emulator work paused. Rates and P95 times are medians.
+The two late counts each cover 240 fields. Spread measures the
+fastest rate divided by the slowest, minus one, as a percentage.
+
+| Scene | Before Hz | After Hz | Before P95 ms | After P95 ms | Late before / after | Spread % before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 6.18 | 5.95 | 201.08 | 213.99 | 240 / 240 | 28.9 / 10.9 |
+| Robot Wars | 5.35 | 5.80 | 226.76 | 228.13 | 240 / 240 | 40.7 / 38.1 |
+| Vice City | 9.77 | 9.59 | 176.02 | 183.27 | 222 / 222 | 13.5 / 11.5 |
+| San Andreas | 8.93 | 9.13 | 254.52 | 266.40 | 122 / 121 | 22.9 / 6.7 |
+| Dragon Ball Z | 9.13 | 9.53 | 234.47 | 227.15 | 123 / 121 | 17.7 / 14.0 |
+| Fullmetal Alchemist 3 | 13.86 | 15.43 | 157.67 | 126.97 | 135 / 128 | 21.6 / 37.8 |
+| Tenchu | 11.04 | 11.37 | 118.48 | 119.74 | 240 / 240 | 20.9 / 55.1 |
+| Naruto | 17.28 | 17.89 | 131.13 | 134.60 | 121 / 121 | 28.0 / 6.5 |
+
+The new build was faster in 28 of 48 paired comparisons. Late
+fields changed from 1,443 to 1,433 out of 1,920. All scenes
+exceeded 3% variation. The main thread used less CPU time in
+29 of 48 pairs, including process startup and state loading.
+These results do not establish a repeatable change in delivery.
+Measure the same scenes with completed GPU pictures before
+drawing conclusions about a physical device.
+
 ### AA1 edges on the compute backend
 
 The antialiasing bit affects lines and triangles. A texture lookup
@@ -1735,13 +1829,15 @@ dependency, the next beam event or a device deadline. A test rewinds
 repeated stores to the same word on both sides of the old cap and
 compares the whole machine with single stepping.
 
-With the feature enabled, the EE can write idle channel control without STR, program a
+At the time of this measurement the feature also let the EE write idle
+channel control without STR, program a
 scratchpad address, update SPR_FROM.MADR outside MFIFO mode and
 write D_PCR without ending a burst. D_PCR selects the completion
 bits used by BC0. The EE observes the new selection immediately.
 Starting or stopping a channel, writing live channels or changing a
 ring producer pointer still ends the burst. D_STAT and INTC edge
-checks are unchanged.
+checks are unchanged. [A later comparison](#idle-dma-setup-with-the-standard-iop-limit)
+isolates these setup writes with the standard IOP limit.
 
 Each row covers the same 12 gameplay fields before and after.
 The last two columns count writes through the scalar MMIO handler

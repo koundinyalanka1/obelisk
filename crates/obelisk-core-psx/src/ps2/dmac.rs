@@ -148,15 +148,15 @@ impl Dmac {
     /// is written. SPR_FROM.MADR is also the MFIFO producer pointer, so
     /// even an idle producer can change a live drain's next grant.
     pub(super) fn setup_word(&mut self, at: u32, value: u32) -> bool {
-        if at & 15 != 0 || at == 0xd010 && (!cfg!(feature = "ps2-long-windows") || self.ring(8)) {
+        if at & 15 != 0 || at == 0xd010 && self.ring(8) {
             return false;
         }
         let Some(n) = BASES.iter().position(|&base| match at.wrapping_sub(base) {
             // Do not let STR change, even for a currently idle channel.
-            0 if cfg!(feature = "ps2-long-windows") => value & 0x100 == 0,
+            0 => value & 0x100 == 0,
             0x10 | 0x20 | 0x30 => true,
             // Only the scratchpad channels implement SADR.
-            0x80 if cfg!(feature = "ps2-long-windows") => base == BASES[8] || base == BASES[9],
+            0x80 => base == BASES[8] || base == BASES[9],
             _ => false,
         }) else {
             return false;

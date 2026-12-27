@@ -296,9 +296,15 @@ normally runs microcode loaded through VIF1.
   that reaches this limit without a rewind adds 32 up to the ceiling.
   This history is separate from the immediate yield penalty and is
   excluded from snapshots.
+* An EE burst can set up an idle DMA channel, including the scratchpad
+  address and a control word with STR clear. The MFIFO producer address
+  is observable even on an idle channel when a ring is configured.
+  Updating it, starting a transfer or changing an active channel ends
+  the burst. D_PCR changes the BC0 condition immediately. An interrupt
+  acknowledgement that changes the request line ends the burst.
 * The EE runs ahead of the devices only as far as nothing it can observe
-  changes. DMA source and destination quadwords are guarded, and a DMA
-  register read after the first grant of the window ends the burst. An
+  changes. DMA source and destination quadwords are guarded. A DMA
+  register read ends the burst if a grant could have changed it. An
   enabled interrupt line ends the window eight ticks after the first grant
   that can raise it. To find that grant for VIF1, the window follows the DMA
   chain and the lengths of the packets in it up to the next command with an

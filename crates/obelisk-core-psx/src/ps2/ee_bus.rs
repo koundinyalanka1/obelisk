@@ -564,7 +564,6 @@ impl EeBus for Board {
             0x1000e010 => self.dmac.acknowledge_idle(value),
             // D_PCR selects the D_STAT bits tested by BC0. No running
             // device consults it and the EE sees the new mask immediately.
-            #[cfg(feature = "ps2-long-windows")]
             0x1000e020 => {
                 self.dmac.reg(0xe020, Some(value));
                 true
