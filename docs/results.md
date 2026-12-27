@@ -17,6 +17,164 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### DMA priority and chain tags
+
+The EE User's Manual §5.3.3 and the D_PCR register description
+specify a gate for each channel. With PCE clear every armed channel
+can request a transfer. With PCE set, only those whose CDE bit is
+set may request one. The controller enable and suspend bits still
+apply. An excluded channel keeps STR, its addresses, the remaining
+count and any partial transfer. It cannot hold the EE off the bus.
+
+The controller samples eligible channels once per grant. A source
+or destination tag with bits 27 and 26 equal to 11 enables priority
+for the following grant. A value of 10 disables it. A value of 00
+preserves it. The probe reports reserved 01 per channel. Simultaneous
+tag changes and the exact grant at which a second channel sees a
+change need verification on hardware.
+
+The EE stops its burst at a tag that could change a priority gate.
+That lets the scheduler protect memory newly accessible to DMA.
+Grouped VIF1 and PATH3 payloads also check the gate. EE writes to
+D_PCR can still retire in a burst if PCE was clear and stays clear.
+CPC bits continue to select completion flags for BC0 independently.
+
+Three tests failed on the previous implementation. An excluded
+scratchpad transfer took the bus, a source-chain scan ran three
+grants past a priority boundary and a destination tag failed to
+enable priority. All three now pass. A fourth test varies the bus
+phase, payload length and cycle stealing. The EE polls a word that
+a newly released DMA channel overwrites. All 16 cases agree with
+single stepping on the value, program counter and loop count.
+
+#### Guest program and retail coverage
+
+A separate PS2SDK program booted through firmware. It selected all
+channels except SPR_TO in D_PCR, then attempted one aligned quadword
+from RAM into a cleared scratchpad. In the first case an EE write
+enabled priority and a VIF0 END tag disabled it. In the second, the
+tag enabled priority and an EE write disabled it. The program polled
+STR for up to 4,096 reads before releasing the channel.
+
+| Build | Enable | PCE before release | QWC before release | First word before release | PCE after release | Words copied by end |
+|---|---|---:|---:|---|---:|---:|
+| Previous | EE | 1 | 0 | `12340000` | 1 | 4 |
+| Previous | Tag | 0 | 0 | `12340100` | 0 | 4 |
+| New and lockstep | EE | 1 | 1 | `00000000` | 0 | 4 |
+| New and lockstep | Tag | 1 | 1 | `00000000` | 0 | 4 |
+
+The previous build finished both copies before release. Both runs of
+the new core kept one quadword pending until release. These are
+emulator results. A physical console comparison is still needed.
+
+The eight 40-field gameplay scenes executed 932,896 DMA tags.
+Of those, 932,776 left priority alone. The other 120 disabled
+already inactive priority in Tenchu. None enabled it. All 23,776
+D_PCR writes in the sample stayed in bursts. These runs check that
+ordinary transfers still work. The guest program exercises the
+suspension and release that the scenes did not cover.
+
+In all eight scenes the new core, the previous core and lockstep
+agreed on 41 fields of picture and PCM hashes, the last picture and
+the complete state after 40 fields. The public test suite matched
+76 of 78 programs. The differences on VU0 controls and VU1 elementary
+functions were unchanged.
+
+#### Cost of channel selection
+
+The first implementation checked DMAE, the controller suspend bit,
+PCE and the channel enables at each request for a grant. That also
+added work to ordinary VIF1 and GIF payloads when priority was off.
+Six alternating pairs of 40 fields per scene compared this version
+to `0c20590`. The new code finished faster in 16 of 48 pairs. The
+median paired change in field rate was −3.2%. Median rates were
+lower in seven scenes. The number of late fields went from 1,436 to
+1,435 out of 1,920. Every scene exceeded 3% variation.
+
+One extra correctness replay ran during the first timing pair.
+Both runs in that pair were repeated with the other replays paused.
+Only the replacement pair contributes to those results.
+
+The controller now computes an eligibility mask when a control
+write or a tag can change it. Each grant intersects that mask with
+STR. The mask includes eligible idle channels, so starting and
+stopping a channel still changes only STR and its existing mirror.
+Loading a state rebuilds the derived mask from the guest registers.
+A test checks 60 combinations of enable, suspend, priority and channel
+selection, including a new transfer after restoring each state.
+
+#### Field delivery with DMA priority
+
+Each scene ran for 40 fields, six times per build with the CPU
+renderer. All six orders were used once. Other builds and gameplay
+checks were paused. The first rate column shows the previous core at
+`0c20590`. Direct reads the channel controls on each grant.
+Cached updates a mask when a control changes. Hz and P95 are
+medians across runs. Late counts cover 240 fields per build.
+Spread is the fastest rate divided by the slowest, minus one.
+
+| Scene | Previous Hz | Direct Hz | Cached Hz | Previous / direct / cached P95 ms | Late fields | Spread % |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.62 | 6.20 | 6.16 | 214.79 / 214.44 / 210.37 | 240 / 240 / 240 | 20.6 / 28.9 / 41.0 |
+| Robot Wars | 5.21 | 5.38 | 5.39 | 268.00 / 226.67 / 284.43 | 240 / 240 / 240 | 43.7 / 64.7 / 50.1 |
+| Vice City | 8.90 | 9.22 | 8.84 | 213.34 / 195.29 / 195.17 | 222 / 222 / 225 | 23.7 / 41.6 / 26.3 |
+| San Andreas | 6.29 | 6.17 | 6.74 | 378.51 / 382.61 / 334.12 | 132 / 128 / 135 | 70.4 / 51.1 / 71.6 |
+| Dragon Ball Z | 6.79 | 7.18 | 7.10 | 342.41 / 317.64 / 321.46 | 122 / 124 / 122 | 42.6 / 73.0 / 43.2 |
+| Fullmetal Alchemist 3 | 9.14 | 9.03 | 10.04 | 248.06 / 238.42 / 222.41 | 195 / 201 / 186 | 56.8 / 59.1 / 83.8 |
+| Tenchu | 8.51 | 7.17 | 8.25 | 159.17 / 205.30 / 177.31 | 240 / 240 / 240 | 46.8 / 82.1 / 41.0 |
+| Naruto | 11.84 | 12.21 | 11.24 | 193.98 / 198.38 / 227.36 | 121 / 123 / 121 | 68.9 / 85.9 / 88.2 |
+
+The cached implementation finished faster than the direct one in
+26 of 48 pairs and faster than the previous core in 24 of 48.
+Median paired rate changes were +0.7% and +0.3%, respectively.
+The main thread used less CPU time with the cache in 29 pairs
+against direct and 27 against the previous core. Those CPU
+times include startup and loading the saved state.
+
+The three builds missed 1,512, 1,518 and 1,509 deadlines out of
+1,920 each. Rate variation exceeded 3% in every scene.
+These measurements do not establish a sustained improvement.
+The reason to keep the priority change is that the guest can now
+suspend and release a transfer. Measure completed GPU pictures and
+sound on a device before drawing conclusions about delivery.
+
+#### Checking the cached selector
+
+With channel eligibility cached, both firmware runs of the priority
+program repeated the direct implementation's output. All eight
+41-field retail comparisons matched the direct version and lockstep
+in every picture and PCM hash, the final picture and the complete
+state after 40 fields. The public suite reproduced the same 76
+passes and both differences. The direct version also repeated all
+eight 40-field digests under ARM64 emulation.
+
+A separate cold boot of The Simpsons with the cached version also
+matched the earlier picture and full state at field 3,350 with
+15,513 sector reads. That checkpoint precedes the movie skip.
+
+#### Firmware boots after the graphics and DMA changes
+
+The CPU renderer ran from power-on with the same routes as the
+[packet checks](#checking-packets-from-power-on). The table lists
+the boots verified at this checkpoint. Each includes a picture
+and state comparison at the gameplay start, replays of 40 and 180
+fields with picture, PCM and sample-count checks, and a separate
+41-field lockstep comparison. All listed runs matched the
+`0ac3314` baseline. No replay had an unexpected PCM buffer length.
+
+| Revision or change | Verified routes |
+|---|---|
+| `b761e81` | All eight |
+| `9d5187b` | The Simpsons and San Andreas |
+| `0c20590` | The Simpsons, Robot Wars and Fullmetal Alchemist 3 |
+| Direct priority check | The Simpsons and San Andreas |
+
+The Simpsons also matched at fields 3,350 and 6,700, with 30,838
+sector reads on the latter. The eight completed routes at
+`b761e81` matched all 11 checkpoint states and pictures, including
+the extra Naruto checkpoint at field 6,675. These runs check
+continuity with earlier boots. GPU delivery needs a separate test.
+
 ### Full quadword transfers in VU microcode
 
 A load with all four lanes enabled replaces the destination register.
@@ -201,8 +359,8 @@ limit IOP prediction to 128 ticks.
 The EE can program an idle channel's control register with STR clear,
 set its scratchpad address and set the producer address outside MFIFO
 mode. D_PCR selects completion flags for the BC0 branch and is visible
-to the EE immediately. The DMA controller does not use it to schedule
-transfers. Writes that start or stop a transfer, change a live channel
+to the EE immediately. At the time of this measurement the controller ignored priority.
+[Priority gating](#dma-priority-and-chain-tags) now limits this rule. Writes that start or stop a transfer, change a live channel
 or move the ring producer still return to the scheduler. Active
 interrupts still synchronize.
 

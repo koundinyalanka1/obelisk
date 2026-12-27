@@ -15,6 +15,13 @@ struct Channel {
     lane: u8,
 }
 const TAG_WORD: u8 = 4;
+const PCE: u32 = 1 << 31;
+
+/// EE User's Manual §5.3.3. Bits 27:26 of either tag format
+/// leave priority alone (00), disable it (10) or enable it (11).
+fn tag_priority(tag: u128) -> Option<u32> {
+    (tag & (1 << 27) != 0).then_some((tag as u32 & (1 << 26)) << 5)
+}
 /// What a channel does over the next bus grants.
 pub(super) struct Reach {
     /// Those that stay inside the guarded memory.
@@ -28,10 +35,13 @@ state_fields!(Channel, regs, end, burst, lane; |c| c.lane <= TAG_WORD);
 pub(super) struct Dmac {
     ch: [Channel; 10],
     global: [u32; 7],
-    pub enable: u32,
+    enable: u32,
     // Derived from CHCR.STR. Usually only a VIF and/or SIF channel
     // is armed during millions of half-rate bus grants per field.
     armed: u16,
+    // Derived from D_CTRL, D_ENABLE and D_PCR. Keep the eligibility
+    // of idle channels too. Starting one only needs to set STR.
+    eligible: u16,
 }
 impl Default for Dmac {
     fn default() -> Self {
@@ -40,6 +50,7 @@ impl Default for Dmac {
             global: [0; 7],
             enable: 0x1201,
             armed: 0,
+            eligible: 0,
         }
     }
 }
@@ -49,6 +60,7 @@ impl State for Dmac {
         self.global.state(s)?;
         self.enable.state(s)?;
         if s.reading() {
+            self.refresh_eligibility();
             self.armed = 0;
             for (n, c) in self.ch.iter().enumerate() {
                 self.armed |= ((c.regs[0] >> 8 & 1) as u16) << n;
@@ -123,7 +135,7 @@ impl Dmac {
     // The two SPR channels use burst mode. Without cycle stealing
     // the DMA master holds the bus until the transfer finishes.
     pub fn spr_burst(&self) -> bool {
-        self.global[0] & 3 == 1 && self.enable & 65536 == 0 && self.armed & 0x300 != 0
+        self.global[0] & 2 == 0 && self.served() & 0x300 != 0
     }
     pub fn poll(&self, at: u32) -> Option<u32> {
         match at {
@@ -186,10 +198,40 @@ impl Dmac {
     pub fn armed(&self, n: usize) -> bool {
         self.armed & 1 << n != 0
     }
-    /// The armed channels of an enabled controller.
+    /// CPC affects the EE's next BC0. Changing priority can suspend
+    /// or revive a DMA channel, so defer those writes to the scheduler.
+    pub(super) fn select_completions(&mut self, value: u32) -> bool {
+        if (self.global[2] | value) & PCE != 0 {
+            return false;
+        }
+        self.global[2] = value;
+        true
+    }
+
+    pub(super) fn enable(&mut self, value: Option<u32>) -> u32 {
+        if let Some(v) = value {
+            self.enable = v;
+            self.refresh_eligibility();
+        }
+        self.enable
+    }
+
+    // A CPC-only burst store cannot change this mask. D_CTRL, D_ENABLE,
+    // D_PCR and chain tags are written much less often than grants occur.
+    fn refresh_eligibility(&mut self) {
+        self.eligible = if self.global[0] & 1 == 0 || self.enable & 65536 != 0 {
+            0
+        } else if self.global[2] & PCE != 0 {
+            (self.global[2] >> 16) as u16 & 0x3ff
+        } else {
+            0x3ff
+        };
+    }
+
+    /// DMAE, PCE, CDE and STR in the D_PCR grant condition. A
+    /// suspended channel keeps STR and all its transfer state.
     pub fn served(&self) -> u16 {
-        let on = self.global[0] & 1 != 0 && self.enable & 65536 == 0;
-        if on { self.armed } else { 0 }
+        self.armed & self.eligible
     }
     /// As served, in priority order.
     pub fn channels(&self) -> impl Iterator<Item = usize> + use<> {
@@ -285,7 +327,7 @@ impl Dmac {
     /// Payload ahead of the quadword that completes a plain GIF transfer.
     pub fn path3_words(&self) -> u32 {
         let [ctrl, _, count, ..] = self.ch[2].regs;
-        if self.armed(2) && ctrl & 8 == 0 && !self.ring(2) {
+        if self.served() & 4 != 0 && ctrl & 8 == 0 && !self.ring(2) {
             count.saturating_sub(1)
         } else {
             0
@@ -294,7 +336,7 @@ impl Dmac {
     /// As path3_words, for a VIF1 transfer at a quadword boundary.
     pub fn vif1_words(&self) -> u32 {
         let c = &self.ch[1];
-        if !self.armed(1) || c.regs[0] & 9 != 1 || c.lane != 0 {
+        if self.served() & 2 == 0 || c.regs[0] & 9 != 1 || c.lane != 0 {
             return 0;
         }
         let words = c.regs[2].saturating_sub(1);
@@ -365,6 +407,9 @@ impl Dmac {
                     (old & !(v & 65535)) ^ (v & 0xffff0000)
                 } else {
                     v
+                };
+                if matches!(i, 0 | 2) {
+                    self.refresh_eligibility();
                 }
             }
             return self.global[i];
@@ -605,6 +650,11 @@ impl Board {
                     break;
                 }
                 let tag = self.dma_read(ch.regs[3]);
+                // An unguarded channel can wake up on the next grant.
+                // Even if no channel wakes, an SPR burst can release the EE.
+                if tag_priority(tag).is_some_and(|p| p != self.dmac.global[2] & PCE) {
+                    break;
+                }
                 ch.tag(tag, false);
                 if watch.scan.is_some() && ch.regs[0] & 64 != 0 {
                     watch.see(grants, &tag.to_le_bytes(), 2);
@@ -721,11 +771,21 @@ impl Board {
     /// whether any of them could use one.
     pub fn service_dma(&mut self, ticks: u32) -> bool {
         let mut moved = false;
-        if ticks == 0 || self.dmac.global[0] & 1 == 0 || self.dmac.enable & 65536 != 0 {
-            return moved;
+        for _ in 0..ticks.div_ceil(2) {
+            moved |= self.dma_grant();
         }
-        let mask = if self.dmac.spr_burst() { 0x300 } else { 0x3ff };
-        for n in channels(self.dmac.armed & mask) {
+        moved
+    }
+
+    fn dma_grant(&mut self) -> bool {
+        let mut moved = false;
+        // Take one snapshot for this grant. A tag changes eligibility
+        // on the next grant, independent of channel iteration order.
+        let mut served = self.dmac.served();
+        if served & 0x300 != 0 && self.dmac.global[0] & 2 == 0 {
+            served &= 0x300;
+        }
+        for n in channels(served) {
             // A stalled channel cannot use its first grant. In particular
             // an empty SIF0 destination can stay armed for entire fields.
             // Keep zero-length completions eligible even with an empty FIFO.
@@ -746,10 +806,7 @@ impl Board {
             let ring = self.dmac.ring(n);
             let drain = ring && n != 8 && mode == 1;
             let producer = self.dmac.ch[8].regs[1];
-            'grant: for _ in 0..ticks.div_ceil(2) {
-                if n == 2 && self.gif.full() || n <= 1 && self.vif_dma_blocked(n) {
-                    break;
-                }
+            'grant: {
                 if n <= 1 && ch.lane == TAG_WORD {
                     self.vif_word(n, ch.burst);
                     ch.lane = 0;
@@ -757,12 +814,12 @@ impl Board {
                 } else if ch.regs[2] == 0 && mode == 1 && !ch.end {
                     if drain && ch.regs[3] == producer {
                         self.dmac.global[1] |= 1 << 14;
-                        break;
+                        break 'grant;
                     }
                     let tag = match n {
                         5 => {
                             let Some(v) = self.iop.sif.to_ee.pop() else {
-                                break;
+                                break 'grant;
                             };
                             v
                         }
@@ -774,7 +831,7 @@ impl Board {
                         _ => self.dma_read(ch.regs[3]),
                     };
                     if n == 6 && ch.regs[0] & 64 != 0 && !self.iop.sif.to_iop.push(tag >> 64) {
-                        break;
+                        break 'grant;
                     }
                     if n == 9 && ch.regs[0] & 64 != 0 {
                         // SPR_TO with TTE reserves one full quadword in
@@ -788,6 +845,12 @@ impl Board {
                             ch.regs[3], ch.regs[0], ch.regs[8]
                         );
                     }
+                    if let Some(priority) = tag_priority(tag) {
+                        self.dmac.global[2] = self.dmac.global[2] & !PCE | priority;
+                        self.dmac.refresh_eligibility();
+                    } else if tag & (1 << 26) != 0 {
+                        emu_common::probe::gap("DMAC-reserved-PCE", n as u32);
+                    }
                     ch.tag(tag, from);
                     if drain {
                         ch.regs[3] = self.dmac.wrap(ch.regs[3]);
@@ -800,7 +863,7 @@ impl Board {
                         if self.vif_blocked(n) {
                             ch.lane = TAG_WORD;
                             ch.burst = (tag >> 96) as u32;
-                            break;
+                            break 'grant;
                         }
                         self.vif_word(n, (tag >> 96) as u32)
                     }
@@ -812,7 +875,7 @@ impl Board {
                     if drain && (if inline { a } else { ch.regs[3] }) == producer {
                         self.dmac.global[1] |= 1 << 14;
                         if inline {
-                            break;
+                            break 'grant;
                         }
                     }
                     let v = self.dma_read(a);
@@ -858,23 +921,25 @@ impl Board {
                             self.gif.enqueue(v);
                         }
                         3 => {
-                            let Some(q) = self.ipu.pop() else { break };
+                            let Some(q) = self.ipu.pop() else {
+                                break 'grant;
+                            };
                             self.dma_write(a, q)
                         }
                         4 => {
                             if !self.ipu.push(v) {
-                                break;
+                                break 'grant;
                             }
                         }
                         5 => {
                             let Some(q) = self.iop.sif.to_ee.pop() else {
-                                break;
+                                break 'grant;
                             };
                             self.dma_write(a, q)
                         }
                         6 => {
                             if !self.iop.sif.to_iop.push(v) {
-                                break;
+                                break 'grant;
                             }
                         }
                         8 | 9 => {
@@ -888,7 +953,7 @@ impl Board {
                         }
                         _ => {
                             self.dmac.global[1] |= 0x8000;
-                            break;
+                            break 'grant;
                         }
                     }
                     #[cfg(feature = "ps2-metrics")]
@@ -897,9 +962,6 @@ impl Board {
                             self.metrics.concurrent_unpack += 1;
                         }
                         self.metrics.dma[n] += 1;
-                        if ticks >= 4 {
-                            self.metrics.grouped[n] += 1;
-                        }
                     }
                     ch.regs[2] -= 1;
                     ch.regs[1] = a.wrapping_add(16);
@@ -918,7 +980,6 @@ impl Board {
                     ch.regs[0] &= !256;
                     self.dmac.armed &= !(1 << n);
                     self.dmac.global[1] |= 1 << n;
-                    break;
                 }
             }
             self.dmac.ch[n] = ch
@@ -999,13 +1060,13 @@ fn suspended_ipu_chain_preserves_the_tag_and_stops_after_refe() {
     b.dmac.reg(0xb400, Some(0x105));
     for (tag, next) in [(0x30000000, 0x110), (0, 0x120)] {
         b.service_dma(4);
-        b.dmac.enable |= 1 << 16;
+        b.dmac.enable(Some(b.dmac.enable | 1 << 16));
         let saved = b.dmac.reg(0xb400, Some(5));
         assert_eq!(saved, tag | 5);
         assert_eq!(b.dmac.reg(0xb430, None), next);
         assert_eq!(b.dmac.reg(0xb420, None), 1);
         b.dmac.reg(0xb400, Some(saved | 256));
-        b.dmac.enable &= !(1 << 16);
+        b.dmac.enable(Some(b.dmac.enable & !(1 << 16)));
         b.service_dma(2);
     }
     b.service_dma(8);
@@ -1511,4 +1572,133 @@ fn repeating_an_enabled_dma_clear_is_safe_only_until_the_next_start() {
     b.dmac.reg(0xe010, Some(SPR));
     assert!(b.burst_store(STAT, SPR, 16));
     assert!(!b.dmac.irq());
+}
+
+#[test]
+fn priority_suspends_an_armed_scratchpad_without_taking_the_ee_bus() {
+    use cpu_r5900::EeBus;
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    let spr = 1 << 8;
+    b.dmac.reg(0xe000, Some(1));
+    b.dmac.reg(0xe020, Some(1 << 31 | spr));
+    b.dmac.reg(0xd010, Some(0x300));
+    b.dmac.reg(0xd020, Some(1));
+    b.dmac.reg(0xd000, Some(0x100));
+    b.dma_write(1 << 31, 42);
+    assert!(b.dmac.armed(8));
+    assert!(!b.dmac.spr_burst());
+    assert!(!b.dmac.active(&b.iop.sif, &b.ipu));
+    assert!(!b.service_dma(2));
+    assert_eq!(b.dma_read(0x300), 0);
+    assert_eq!(b.dmac.reg(0xd020, None), 1);
+    assert!(!b.dmac.condition());
+    // Changing which channels can run requires a new scheduler window.
+    assert!(!b.burst_store(0x1000e020, spr, 5));
+    assert_eq!(b.dmac.reg(0xe020, None), 1 << 31 | spr);
+    b.dmac.reg(0xe020, Some(1 << 31 | spr << 16 | spr));
+    assert!(b.dmac.spr_burst());
+    assert!(b.service_dma(2));
+    assert_eq!(b.dma_read(0x300), 42);
+    assert!(!b.dmac.armed(8));
+    assert!(b.dmac.condition());
+    b.dmac.reg(0xe020, Some(spr));
+    assert!(!b.burst_store(0x1000e020, 1 << 31, 0));
+}
+
+#[test]
+fn priority_tag_suspends_then_releases_a_different_channel_on_following_grants() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    // VIF0 supplies a CNT tag with PCE=11, one NOP payload and an
+    // empty END with PCE=10. Only VIF0 has its CDE bit set.
+    b.dma_write(0x100, 0x1c000001);
+    b.dma_write(0x120, 0x78000000);
+    b.dmac.reg(0xe000, Some(3));
+    b.dmac.reg(0xe020, Some(1 << 16 | 2));
+    b.dmac.reg(0x8030, Some(0x100));
+    b.dmac.reg(0x8000, Some(0x105));
+    b.dmac.reg(0x9010, Some(0x400));
+    b.dmac.reg(0x9020, Some(12));
+    b.dmac.reg(0x9000, Some(0x101));
+    b.dmac.reg(0xa020, Some(12));
+    b.dmac.reg(0xa000, Some(0x101));
+    let reach = b.reach(0, 8, None);
+    assert_eq!((reach.grants, reach.end), (0, false));
+    assert!(b.service_dma(2));
+    assert_eq!(b.dmac.reg(0xe020, None), 0x80010002);
+    assert_eq!(b.dmac.reg(0x9020, None), 11);
+    assert_eq!(b.dmac.reg(0xa020, None), 11);
+    assert_eq!(b.dmac.served(), 1);
+    assert_eq!(b.dmac.vif1_words(), 0);
+    assert_eq!(b.dmac.path3_words(), 0);
+    assert_eq!(b.reach(0, 8, None).grants, 1);
+    assert!(b.service_dma(4));
+    assert_eq!(b.dmac.reg(0xe020, None), 0x10002);
+    assert_eq!(b.dmac.served(), 6);
+    assert_eq!(b.dmac.reg(0x9020, None), 11);
+    assert_eq!(b.dmac.reg(0xa020, None), 11);
+    assert!(b.service_dma(2));
+    assert_eq!(b.dmac.reg(0x9020, None), 10);
+    assert_eq!(b.dmac.reg(0xa020, None), 10);
+}
+
+#[test]
+fn priority_destination_tags_keep_the_completion_selector() {
+    // SPR_FROM takes destination tags from scratchpad, not TADR.
+    for (before, pce, after) in [(0, 3, 1), (1, 2, 0), (1, 0, 1), (0, 0, 0)] {
+        let mut m = super::Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(3));
+        b.dmac.reg(0xe020, Some(before << 31 | 0x01000100));
+        b.dma_write(1 << 31, 0x70000000 | pce << 26);
+        b.dmac.reg(0xd000, Some(0x104));
+        assert!(!b.dmac.condition());
+        assert!(b.service_dma(2));
+        assert!(b.dmac.condition());
+        assert_eq!(b.dmac.reg(0xe020, None), after << 31 | 0x01000100);
+    }
+}
+
+#[test]
+fn priority_grant_mask_tracks_controller_writes_and_state_restore() {
+    let mut d = Dmac::default();
+    for n in [0, 1, 5, 8, 9] {
+        d.reg(BASES[n], Some(0x100));
+    }
+    for control in [0, 1, 3] {
+        for suspend in [0, 1 << 16] {
+            for cde in [0, 1, 0x1ff, 0x200, 0x3ff] {
+                for priority in [0, PCE] {
+                    d.reg(0xe000, Some(control));
+                    d.enable(Some(0x1201 | suspend));
+                    d.reg(0xe020, Some(priority | cde << 16 | 1));
+                    let mut expected = 0;
+                    for n in 0..10 {
+                        if d.armed(n)
+                            && control & 1 != 0
+                            && suspend == 0
+                            && (priority == 0 || cde & 1 << n != 0)
+                        {
+                            expected |= 1 << n;
+                        }
+                    }
+                    assert_eq!(d.served(), expected);
+                    assert_eq!(d.spr_burst(), control == 1 && expected & 0x300 != 0);
+                    let mut bytes = [0; 512];
+                    d.state(&mut Stream::Write(&mut bytes)).unwrap();
+                    d.reg(0xe000, Some(control ^ 1));
+                    d.enable(Some(suspend ^ (1 << 16)));
+                    d.reg(0xe020, Some(PCE | 1 << 16));
+                    d.state(&mut Stream::Read(&bytes)).unwrap();
+                    assert_eq!(d.served(), expected);
+                    d.reg(0xa000, Some(0x100));
+                    let allow = control & 1 != 0 && suspend == 0 && (priority == 0 || cde & 4 != 0);
+                    assert_eq!(d.served() & 4 != 0, allow);
+                    d.reg(0xa000, Some(0));
+                    assert_eq!(d.served(), expected);
+                }
+            }
+        }
+    }
 }

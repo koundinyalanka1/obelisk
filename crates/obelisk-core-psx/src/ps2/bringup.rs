@@ -334,7 +334,7 @@ impl<F: ReadAt> Probe<F> {
         for at in [0xe000u32, 0xe010, 0xe020, 0xe030, 0xe040, 0xe050, 0xe060] {
             writeln!(o, "DMAC {at:#x} = {:#010x}", b.dmac.reg(at, None)).ok();
         }
-        writeln!(o, "DMAC enable={:#x}", b.dmac.enable).ok();
+        writeln!(o, "DMAC enable={:#x}", b.dmac.enable(None)).ok();
         for (n, base) in [(5, 0xc000u32), (6, 0xc400), (7, 0xc800)] {
             let r: Vec<_> = (0..6).map(|i| b.dmac.reg(base + 16 * i, None)).collect();
             writeln!(o, "EE ch{n} chcr={:#010x} madr={:#010x} qwc={:#x} tadr={:#010x} asr0={:#x} asr1={:#x}", r[0], r[1], r[2], r[3], r[4], r[5]).ok();

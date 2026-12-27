@@ -304,7 +304,11 @@ normally runs microcode loaded through VIF1.
   address and a control word with STR clear. The MFIFO producer address
   is observable even on an idle channel when a ring is configured.
   Updating it, starting a transfer or changing an active channel ends
-  the burst. D_PCR changes the BC0 condition immediately. An interrupt
+  the burst. D_PCR changes the BC0 condition immediately. When priority
+  is enabled, only channels selected by CDE can transfer. A chain
+  tag can change priority for the next grant. The EE stops before
+  changing eligibility and the scheduler checks newly accessible
+  memory before the next burst. An interrupt
   acknowledgement that changes the request line ends the burst.
 * The EE runs ahead of the devices only as far as nothing it can observe
   changes. DMA source and destination quadwords are guarded. A DMA

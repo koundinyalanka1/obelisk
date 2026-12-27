@@ -2648,3 +2648,45 @@ fn scratchpad_setup_retires_together_before_the_start_write() {
     cpu.step(b);
     assert!(b.dmac.armed(8));
 }
+
+#[test]
+fn a_priority_change_releases_the_scratchpad_on_the_next_bus_grant() {
+    for credit in 0..=1 {
+        for count in [0, 1, 7, 36] {
+            for mode in [1, 3] {
+                let run = |lockstep| {
+                    let mut m = Machine::new(None, 0).unwrap();
+                    m.credit = credit;
+                    let b = &mut m.board;
+                    b.lockstep = lockstep;
+                    // LW/BEQZ/NOP polls the destination. After it changes
+                    // the EE counts how many iterations it can still run.
+                    b.write_words(0, &[0x8c220000, 0x1040fffe, 0, 0x24630001, 0x1000fffe, 0]);
+                    b.scratch.as_mut_slice()[0] = 42;
+                    // Only VIF1 can run until its END tag clears PCE.
+                    b.write_words(0x400, &[0x10000000 | count]);
+                    b.write_words(0x410 + 16 * count, &[0x78000000]);
+                    b.dmac.reg(0xe000, Some(mode));
+                    b.dmac.reg(0xe020, Some(0x80020000));
+                    b.dmac.reg(0x9030, Some(0x400));
+                    b.dmac.reg(0x9000, Some(0x105));
+                    b.dmac.reg(0xd010, Some(0x1000));
+                    b.dmac.reg(0xd020, Some(4));
+                    b.dmac.reg(0xd000, Some(0x100));
+                    m.cpu = cpu_r5900::Cpu::new(0);
+                    m.cpu.write(1, 0x1000);
+                    m.run_budget(&mut 120);
+                    assert_eq!(m.cpu.gpr[2], 42);
+                    assert_eq!(m.board.dmac.reg(0xe020, None), 0x20000);
+                    assert_eq!(m.board.dmac.reg(0xe010, None), 0x102);
+                    (m.cpu.gpr[3], m.cpu.pc)
+                };
+                assert_eq!(
+                    run(false),
+                    run(true),
+                    "phase={credit}, count={count}, mode={mode}"
+                );
+            }
+        }
+    }
+}
