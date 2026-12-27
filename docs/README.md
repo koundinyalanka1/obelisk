@@ -808,7 +808,10 @@ descriptors to delimit exchanges. IOP DMA channel 11 ignores bytes past
 the descriptor's transmit length. Channel 12 pads the reply to the
 programmed block size. Preserving data already queued at START is essential
 for card detection. Polling a missing second pad must leave the first
-port usable. The model includes pressure setup and limited card
+port usable. When a pad rejects a command, the rest of that exchange
+cannot issue another command. A masked-mode query in configuration
+mode returns six zeroes for digital polling and the analog mask for
+analog polling. The model includes pressure setup and limited card
 authentication replies. Full authentication behavior remains incomplete.
 
 ## Choose what to open
@@ -1457,7 +1460,8 @@ return defaults silently. A clean log cannot establish compatibility.
 
 Use the synthetic dual-processor reset test with a release probe
 built with `reference`. It verifies the reporting of repeated operations,
-both access directions, disabled counters and the no-event selector.
+both access directions, disabled counters, the no-event selector and
+unsupported pad commands in and out of configuration mode.
 Append `--lockstep` to check a build with `reference,ps2-debug` in
 single-step mode.
 

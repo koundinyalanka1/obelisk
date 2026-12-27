@@ -7,6 +7,8 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **Field timing** in the [three-build CPU comparison](results.md#vif-and-controller-field-measurements) varied by more than 3% in every scene. Keep the same input and firmware for a hardware run. Check the slow fields and delivery deadlines before drawing conclusions from a decoder benchmark.
+> - **Controller configuration** now [reports digital masks and rejects malformed packets](results.md#controller-mask-queries-and-command-boundaries). Check pressure selection and unplugging a controller during configuration on hardware.
 > - **Memory cards** can [persist across probe boots](results.md#memory-card-file-round-trip). The [SIO2 terminator response](results.md#sio2-memory-card-terminator) follows the documented query format. A [save and fresh boot](results.md#in-game-memory-card-save) reached gameplay and responded to controls. Test later progress, nearly full cards, interrupted writes and frontend restarts. Keep independent backups for each run.
 > - **Deadlines and sound** have [separate probe counters](results.md#field-delivery-and-ee-registers). Check queue backpressure, picture readiness and actual audio underruns separately on hardware. Trace the use of the data-cache miss counter before implementing cache events.
 > - **EE multiplication** now [distinguishes the two operand orders](results.md#ee-multiplier-operand-order). The comparison matches 76 of 78 public test outputs. Collect more low-bit products and nonzero accumulator results on hardware before extending this inference to other units.

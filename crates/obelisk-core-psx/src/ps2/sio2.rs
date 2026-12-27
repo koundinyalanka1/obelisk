@@ -269,15 +269,33 @@ impl Sio2 {
                     let cfg = pad.config();
                     pad.release();
                     for (x, y) in s.tx[..n].iter().zip(&mut reply) {
-                        *y = pad.exchange(*x).ok().flatten().map_or(255, |p| p.0)
+                        match pad.exchange(*x) {
+                            Ok(Some((byte, _))) => *y = byte,
+                            Ok(None) => break,
+                            Err(_) => {
+                                // A rejected command ends the exchange. Its
+                                // parameters cannot start another command.
+                                emu_common::probe::gap("SIO2-pad-command", s.tx[1].into());
+                                break;
+                            }
+                        }
                     }
-                    if cfg {
-                        match s.tx[1] {
+                    let command = s.tx[..n].get(1).copied();
+                    if cfg && let Some(cmd) = command {
+                        match cmd {
                             0x45 => reply[3] = 3,
                             // Pressure sensor reference setup, one button per
                             // command. Drivers repeat it until acknowledged.
                             0x40 => reply[3..9].copy_from_slice(&[0, 0, 2, 0, 0, 0x5a]),
-                            0x41 => reply[3..9].copy_from_slice(&[255, 255, 3, 0, 0, 0x5a]),
+                            // Query Masked Mode reports no analog data while
+                            // a DualShock 2 is configured for digital polls.
+                            0x41 if pad.analog() => {
+                                reply[3..9].copy_from_slice(&[255, 255, 3, 0, 0, 0x5a])
+                            }
+                            0x41 => reply[3..9].fill(0),
+                            0x49..=0x4b | 0x4e => {
+                                emu_common::probe::gap("SIO2-pad-command", cmd.into())
+                            }
                             0x4f if n >= 6 => {
                                 *pressure = s.tx[5] & 3 != 0;
                                 reply[8] = 0x5a
@@ -285,7 +303,7 @@ impl Sio2 {
                             _ => (),
                         }
                     }
-                    if !cfg && s.tx[1] == 0x42 && pad.analog() && *pressure {
+                    if !cfg && command == Some(0x42) && pad.analog() && *pressure {
                         reply[1] = 0x79;
                         for (j, bit) in [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9]
                             .into_iter()
@@ -519,6 +537,37 @@ mod tests {
         }
         assert!(s.write(0x68, 0x3bd));
         core::array::from_fn(|_| s.read(0x64) as u8)
+    }
+
+    #[test]
+    fn masked_mode_query_tracks_the_current_analog_mode() {
+        let mut s = Sio2::new().unwrap();
+        s.input(0, Some(Controller::DualShock { analog: true }), 0, [128; 4]);
+        exchange::<9>(&mut s, &[1, 0x43, 0, 1, 0, 0, 0, 0, 0]);
+        let query = [1, 0x41, 0, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a];
+        let analog = [255, 0xf3, 0x5a, 255, 255, 3, 0, 0, 0x5a];
+        assert_eq!(exchange::<9>(&mut s, &query), analog);
+        exchange::<9>(&mut s, &[1, 0x44, 0, 0, 3, 0, 0, 0, 0]);
+        assert_eq!(
+            exchange::<9>(&mut s, &query),
+            [255, 0xf3, 0x5a, 0, 0, 0, 0, 0, 0]
+        );
+        exchange::<9>(&mut s, &[1, 0x44, 0, 1, 3, 0, 0, 0, 0]);
+        assert_eq!(exchange::<9>(&mut s, &query), analog);
+        // A short transfer must not replay the previous query.
+        assert_eq!(exchange::<9>(&mut s, &[1]), [255; 9]);
+    }
+
+    #[test]
+    fn rejected_pad_command_cannot_use_its_payload_as_a_second_command() {
+        let mut s = Sio2::new().unwrap();
+        s.input(0, Some(Controller::DualShock { analog: true }), 0, [128; 4]);
+        let bad = [1, 0xee, 0x43, 0, 1, 0, 0, 0, 0, 0];
+        assert_eq!(exchange::<10>(&mut s, &bad), [255; 10]);
+        assert_eq!(
+            exchange::<9>(&mut s, &[1, 0x42, 0, 0, 0, 0, 0, 0, 0])[1],
+            0x73
+        );
     }
 
     #[test]

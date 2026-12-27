@@ -17,6 +17,96 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### VIF and controller field measurements
+
+A single series compared the previous implementation (`63a214d`),
+the VIF change (`c00d7e8`) and the VIF plus controller changes.
+Each group ran all three builds in that order, then in reverse.
+Each used the same 40 fields, firmware, saved start, buttons and
+sticks. Other checks and builds finished before timing. Every
+scene needed the full six repeats per build. All 144 runs agreed
+within their scene on video and audio digests, sample count,
+nonzero count and peak amplitude.
+
+The table lists median fields per second and the median of six
+per-run P95 times. The last column counts missed deadlines in the
+combined build out of 240 fields per row. These measurements use
+the CPU renderer on Linux.
+
+| Scene | Before Hz | VIF Hz | Both Hz | Before P95 ms | VIF P95 ms | Both P95 ms | Late |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 5.95 | 6.09 | 5.36 | 220.26 | 202.71 | 234.48 | 240 |
+| Robot Wars | 6.37 | 5.60 | 6.26 | 198.19 | 219.86 | 211.17 | 240 |
+| Vice City | 9.21 | 9.06 | 8.85 | 176.24 | 202.19 | 179.48 | 222 |
+| San Andreas | 9.71 | 9.81 | 10.34 | 221.24 | 232.54 | 223.82 | 121 |
+| Dragon Ball Z | 9.60 | 10.13 | 9.66 | 224.32 | 226.31 | 225.52 | 124 |
+| Fullmetal Alchemist 3 | 13.92 | 14.82 | 13.64 | 162.24 | 152.85 | 156.88 | 134 |
+| Tenchu | 11.08 | 11.87 | 11.63 | 115.60 | 112.96 | 109.38 | 240 |
+| Naruto | 15.86 | 16.15 | 18.81 | 145.07 | 143.79 | 120.32 | 120 |
+
+The three builds missed 1,441, 1,438 and 1,441 deadlines respectively
+out of 1,920 each. **None met the field budget.** The fastest
+and slowest rates differed by more than 3% in all 24 groups of six.
+Both gains and losses remain inconclusive. In particular, less time
+spent on a VIF sample did not guarantee a faster field in Robot Wars.
+Measure complete pictures and queued submission separately with
+hardware graphics before attributing the change to either code path.
+
+### Controller mask queries and command boundaries
+
+[PS2tek, SIO2 command 41h](https://psi-rockin.github.io/ps2tek/#sio2controllercommands)
+specifies a zero payload for a digital pad. The previous responder
+advertised analog data after the driver switched a DualShock 2 to
+digital polling. Two other cases could return data from the wrong
+command. A one-byte packet retained the previous command byte and a
+rejected command allowed a later parameter to act as the command.
+
+The directed tests failed on the digital response and on a rejected
+command followed by a configuration sequence. They now check the
+switch back to analog, an address-only transfer and a valid poll
+after the rejection. The synthetic release probe sent two unknown
+commands twice each, one before and one after entering configuration
+mode. It reported each once with `reference`, with the debug hooks
+and with lockstep. Configurable subsets of pressure data and hardware
+behavior on malformed transfers still need checks.
+
+In a fresh two-controller boot of Tenchu, 448 pad exchanges occurred
+in the first 240 fields. Exactly two replies changed from `c00d7e8`.
+Each controller had been set to digital and answered one 41h query.
+All 448 updated exchanges agreed with lockstep. Every picture and
+audio buffer agreed in all three runs.
+
+The field 4,200 snapshot had the same picture, program counters
+and 24,579 sector reads as before. Both boots through field 4,200
+produced 4,032,960 stereo frames. Seven of the 42,029,055 state
+bytes changed. A separate power-on run
+with only the VIF change had no byte differences. Treat the controller
+response as a compatibility change. Starting from the new state,
+lockstep matched every picture and audio buffer for 41 fields and all
+state bytes at 4,240. The 40- and 180-field digests matched the earlier
+references. The longer replay changed the picture at every transition.
+
+The Simpsons still reached 30,838 reads at 6,700 after a movie skip.
+The pictures at 3,350 and 6,700 and the garden at 6,960 matched the
+earlier boot. The snapshots differed by five, four and four bytes
+respectively. From that new 6,960 state, all 41 pictures and PCM
+buffers and the state at 7,000 matched lockstep. Both replay digests
+agreed with the references at both lengths. The longer run had 164
+picture changes in 179 transitions.
+
+All eight shared starts matched the preceding decoder build and
+lockstep field by field over 41 fields, including every save byte
+at the 40-field boundary. Both gameplay lengths matched the cold
+references. No PCM buffer had an irregular length. A separate
+40-field run in each scene with debug hooks omitted and another
+under AArch64 emulation matched the same video, audio, sample counts,
+nonzero counts and peaks. The public suite matched 76 of 78 programs
+with the same two differences.
+
+The Android ARM64 library linked for API 24 with 25 Libretro exports
+and 16 KiB load segment alignment. The iOS ARM64 Rust check passed.
+Neither check exercised presentation or audio playback on a phone.
+
 ### Masked and three-component VIF transfers
 
 The packet decoder now handles masked vectors and the 8- and 16-bit
