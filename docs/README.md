@@ -425,6 +425,12 @@ tag can read data outside the ring even when the next tag cannot
 be fetched. The controller still latches the empty event on the
 first affected grant. See the [directed tests](results.md#interior-dma-grants-and-synchronized-stores).
 
+The IOP subsystem bus controller stores base addresses and delays
+in two banks. The IOP can update one byte or halfword without
+overwriting adjacent settings. The programmed values survive
+[save and restore](results.md#iop-subsystem-bus-configuration).
+Address decoding and access timing remain fixed.
+
 The [IPU](../crates/obelisk-core-psx/src/ps2/ipu.rs) receives compressed
 video on EE DMA channel 4 and emits data on channel 3. Its command state
 tracks the input FIFO, bit window, variable-length codes, quantization,

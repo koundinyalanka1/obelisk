@@ -17,6 +17,72 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### IOP subsystem bus configuration
+
+Both firmware boots accessed the SSBUS controller during startup.
+Previously its two banks read zero and discarded writes. The IOP
+now stores 18 words at `1f801000–1f801020` and `1f801400–1f801420`.
+The layout follows the base and delay register addresses used by
+[PS2SDK SSBUSC](https://github.com/ps2dev/ps2sdk/tree/88b94d2/iop/system/ssbusc)
+and the configuration operations in
+[PS2tek](https://psi-rockin.github.io/ps2tek/#biosiopssbusc).
+
+Byte enables preserve the untouched lanes. The snapshot includes
+the banks when configured. Loading a state without them resets
+both, even over a running system. Separate tests cover masked
+writes, reset and a truncated suffix. The probe still reports
+`SSBUS-remap` and `SSBUS-wait-states` because the programmed
+addresses and delays do not yet change routing or guest access
+time. The reset values and writable bits need console measurements.
+
+An independent PS2SDK IOP module ran through firmware. It saved
+the common timing register, replaced just its low nibble with
+each of the 16 recovery settings, read each word back and restored
+the original value. The baseline failed. The new core read all 16
+correctly. This tests register storage within the emulator, not
+the electrical timing of a peripheral.
+
+### EE instruction fallback counts in two games
+
+Two 40-field CPU replays compared a metrics build of `911e124`
+with one containing the [DMA and interpreter changes](#interior-dma-grants-and-synchronized-stores)
+and SSBUS configuration. Both read the same saves from the older
+build and used the same inputs. The scalar counter increments
+when the scheduler falls back to a single instruction.
+
+| Scene | Earlier scalar steps | Updated scalar steps | Reduction | VIF1 grouped grants | PATH3 grouped grants |
+|---|---:|---:|---:|---:|---:|
+| The Simpsons | 98,621 | 54,164 | 45.1% | 3,035,534 | 1,672,659 |
+| Robot Wars | 13,606 | 7,899 | 41.9% | 3,597,536 | 7,966,827 |
+
+The scheduler grant histograms, DMA totals, grouped grants,
+picture and PCM digests agreed in each pair. Neither scene used
+VIF0 DMA. The decrease measures how often a synchronized
+instruction avoids a second decode. It does not give a field rate.
+
+The hardware output comparison matched 76 of 78 programs, with the
+same differences as before on two reserved VU0 controls and 15
+of 208 elementary function lines. Release type checks with all
+features passed for ARM64 macOS, iOS and Android. They do not
+exercise the graphics drivers or audio devices on those platforms.
+
+#### Boot and save compatibility
+
+In independent boots of The Simpsons, the earlier and updated builds
+both read 30,838 sectors by field 6,700 and reached the garden at
+field 6,960. Both pictures matched, and the complete older state
+was a byte-for-byte prefix of the new one at each checkpoint. The
+additional 74 bytes contain the preceding display feedback line
+and the 18 SSBUS words. The new boot matched lockstep across 41
+fields and the save at field 7,000. Its 40- and 180-field video and
+PCM digests matched the current references.
+
+The updated build also loaded both older gameplay saves. At the
+same inputs it matched lockstep for 41 fields and the final state
+in each game. Neither 180-field replay had an irregular PCM buffer.
+The Simpsons produced 144,144 stereo frames and Robot Wars produced
+172,800. These buffer lengths do not test audio playback on a device.
+
 ### Interior DMA grants and synchronized stores
 
 The two vector interfaces and GIF PATH3 can now transfer runs of

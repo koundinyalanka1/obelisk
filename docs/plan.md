@@ -26,6 +26,7 @@
 > - **GIF arbitration** now allows [PATH1 and DIRECT to interrupt PATH3 image uploads](results.md#intermittent-image-uploads). Compare simultaneous requests and pause counters on hardware. Check progress across the movie and arena transitions on every new boot.
 > - **Firmware** maps [optional ROM1 and ROM2](results.md#firmware-module-banks) into both processors. Test additional regions and verify reads past the installed modules on hardware.
 > - **USB** has an [empty host controller](results.md#usb-host-timing). Attached devices and transfer lists remain open.
+> - **IOP subsystem bus** now [retains base and delay settings](results.md#iop-subsystem-bus-configuration). Verify reset values, remapping and wait states on hardware.
 > - **Expansion** now models [an empty DEV9 bay and local iLink accesses](results.md#expansion-interfaces). Verify PHY timing, bus resets and register behavior against a physical console before implementing transfers.
 > - **Multitaps** can route [eight controllers](results.md#multitap-routing). Verify simultaneous play and additional card sockets on hardware.
 > - **Display feedback** now [writes to GS local memory on selected scanlines](results.md#gs-display-feedback). Verify interlaced fields and conversion rounding against hardware.

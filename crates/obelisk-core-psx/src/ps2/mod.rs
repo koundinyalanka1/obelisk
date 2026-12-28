@@ -325,28 +325,34 @@ impl State for Machine {
         } else {
             b.iop.usb.state(s)?;
         }
+        // The optional suffix is positional. Writing a later extension
+        // includes its predecessors, even when their values are all zero.
+        let ssbus = b.iop.ssbus != [[0; 9]; 2];
+        let feedback = ssbus || b.regs.feedback_line != 0;
+        let expansion = feedback || b.iop.expansion != Default::default();
         if s.reading() && s.remaining() == 0 {
             b.iop.sio.taps = Default::default();
         } else if s.reading()
+            || expansion
             || b.iop.sio.taps.attached(0)
             || b.iop.sio.taps.attached(1)
-            || b.iop.expansion != Default::default()
-            || b.regs.feedback_line != 0
         {
             b.iop.sio.taps.state(s)?;
         }
-        // An absent suffix denotes a reset controller, even when loading
-        // an old snapshot over a powered interface.
         if s.reading() && s.remaining() == 0 {
             b.iop.expansion = Default::default();
-        } else if s.reading() || b.iop.expansion != Default::default() || b.regs.feedback_line != 0
-        {
+        } else if s.reading() || expansion {
             b.iop.expansion.state(s)?;
         }
         if s.reading() && s.remaining() == 0 {
             b.regs.feedback_line = 0;
-        } else if s.reading() || b.regs.feedback_line != 0 {
+        } else if s.reading() || feedback {
             b.regs.feedback_line.state(s)?;
+        }
+        if s.reading() && s.remaining() == 0 {
+            b.iop.ssbus = Default::default();
+        } else if s.reading() || ssbus {
+            b.iop.ssbus.state(s)?;
         }
         if b.regs
             .timers

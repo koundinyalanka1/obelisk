@@ -17,6 +17,9 @@ pub(super) struct Iop {
     pub sio: Sio2,
     pub(super) usb: super::ohci::Ohci,
     pub(super) expansion: super::expansion::Expansion,
+    // SSBUSC base, delay and common configuration. See PS2tek's IOP
+    // SSBUSC exports and the register addresses used by PS2SDK ssbusc.
+    pub(super) ssbus: [[u32; 9]; 2],
     pub spu: Spu2,
     pub interrupts: crate::devices::irq::IopInterrupts,
     control: u32,
@@ -56,6 +59,7 @@ impl Iop {
             sio: Sio2::new()?,
             usb: Default::default(),
             expansion: Default::default(),
+            ssbus: Default::default(),
             spu: Spu2::new()?,
             interrupts: Default::default(),
             control: 0,
@@ -84,6 +88,7 @@ impl Iop {
         self.sio.reset();
         self.usb = Default::default();
         self.expansion = Default::default();
+        self.ssbus = Default::default();
         self.spu.reset();
         self.interrupts = Default::default();
         self.control = 0;
@@ -510,6 +515,19 @@ impl Iop {
             // Expansion interface ready and IOP revision seen during ROM0 startup.
             0x1a000006 => 1,
             0x1f803204 => 0x20,
+            0x1f801000..=0x1f801020 | 0x1f801400..=0x1f801420 if a & 3 == 0 => {
+                // Preserve firmware configuration for read/modify/write.
+                // Address decoding and device wait states are still fixed.
+                if w {
+                    let feature = match a {
+                        0x1f801000 | 0x1f801004 | 0x1f801400..=0x1f801410 => "SSBUS-remap",
+                        _ => "SSBUS-wait-states",
+                    };
+                    emu_common::probe::gap(feature, a);
+                }
+                let bank = (a >> 10 & 1) as usize;
+                reg(&mut self.ssbus[bank][(a >> 2 & 15) as usize])
+            }
             0x1f801460 | 0x1f801464 | 0x1f80146c => self.expansion.dev9(a - 0x1f801460, write),
             0x1f808400..=0x1f80847c if a & 3 == 0 => {
                 let (value, edge) = self.expansion.ilink(a - 0x1f808400, write);
@@ -805,6 +823,8 @@ fn word_register(a: u32) -> bool {
     matches!(
         a,
         0x1d000000..=0x1d00007f
+            | 0x1f801000..=0x1f801023
+            | 0x1f801400..=0x1f801423
             | 0x1f801070..=0x1f80107f
             | 0x1f801080..=0x1f8010ff
             | 0x1f801480..=0x1f8014af
@@ -1440,4 +1460,55 @@ fn expansion_ilink_phy_status_mask_and_rearm() {
     assert_eq!(iop.load(base + 0x7c, 1), 0x40);
     iop.store(base + 0x7c, 4, 0);
     assert_eq!(iop.load(base + 0x7c, 1), 0);
+}
+
+#[test]
+fn ssbus_configuration_keeps_independent_words_and_byte_enables() {
+    let mut b = Iop::new(0).unwrap();
+    // The BIOS base and delay tables occupy two separate banks.
+    for bank in [0x1f801000, 0x1f801400] {
+        for offset in (0..=32).step_by(4) {
+            let addr = bank + offset;
+            assert_eq!(b.load(addr, 4), 0);
+            b.store(addr, 4, addr);
+        }
+    }
+    for bank in [0x1f801000, 0x1f801400] {
+        for offset in (0..=32).step_by(4) {
+            let addr = bank + offset;
+            assert_eq!(b.load(addr, 4), addr);
+        }
+    }
+    b.store(0x1f801020, 4, 0x12345678);
+    b.store(0x1f801021, 1, 0xab);
+    b.store(0x1f801022, 2, 0xcdef);
+    assert_eq!(b.load(0x1f801020, 4), 0xcdefab78);
+    assert_eq!(b.load(0x1f801021, 1), 0xab);
+    assert_eq!(b.load(0x1f801022, 2), 0xcdef);
+    b.access(0x1f801414, Some((0x0a0b0c0d, 0xff00ff00)));
+    assert_eq!(b.load(0x1f801414, 4), 0x0a800c14);
+    assert_eq!(b.load(0x1f801014, 4), 0x1f801014);
+    b.reset();
+    assert_eq!(b.load(0x1f801414, 4), 0);
+    assert_eq!(b.load(0x1f801020, 4), 0);
+}
+
+#[test]
+fn ssbus_snapshot_restores_both_banks_and_resets_when_absent() {
+    use super::{Machine, scheduler::snapshot};
+    use emu_common::state::{State, Stream};
+    let mut m = Machine::new(None, 0).unwrap();
+    let old = snapshot(&mut m);
+    m.board.iop.store(0x1f801010, 4, 0x1234);
+    m.board.iop.store(0x1f801410, 4, 0x5678);
+    let new = snapshot(&mut m);
+    assert!(new.len() > old.len());
+    m.reset();
+    m.state(&mut Stream::Read(&new)).unwrap();
+    assert_eq!(m.board.iop.load(0x1f801010, 4), 0x1234);
+    assert_eq!(m.board.iop.load(0x1f801410, 4), 0x5678);
+    m.state(&mut Stream::Read(&old)).unwrap();
+    assert_eq!(m.board.iop.load(0x1f801010, 4), 0);
+    assert_eq!(m.board.iop.load(0x1f801410, 4), 0);
+    assert!(m.state(&mut Stream::Read(&new[..new.len() - 1])).is_err());
 }
