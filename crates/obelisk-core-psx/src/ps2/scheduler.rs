@@ -2727,3 +2727,40 @@ fn a_poll_sees_a_masked_vu0_break_at_the_issue_cycle() {
         }
     }
 }
+
+#[test]
+fn mfifo_streams_stop_at_holes_and_forced_bits_in_the_ring_mask() {
+    use cpu_r5900::EeBus;
+    for (mask, base) in [(0x50, 0x100), (0x70, 0x120)] {
+        let setup = |m: &mut Machine| {
+            let b = &mut m.board;
+            b.dmac.reg(0xe000, Some(9));
+            b.dmac.reg(0xe040, Some(mask));
+            b.dmac.reg(0xe050, Some(base));
+            b.dmac.reg(0x9010, Some(base));
+            b.dmac.reg(0x9020, Some(8));
+            b.dmac.reg(0x9030, Some(0x140));
+            b.dmac.reg(0x9000, Some(0x10000105)); // CNT
+            b.vif_word(1, 0x6c080000);
+            b.dmac.reg(0xd010, Some(0x140));
+            for i in 0..8 {
+                assert!(b.store(0x100 + i * 16, 16, u128::from(i + 1)));
+            }
+        };
+        let mut m = Machine::new(None, 0).unwrap();
+        setup(&mut m);
+        let b = &mut m.board;
+        b.advance(8, false, 0);
+        // 0x110 wraps to 0x100 with the hole. With bit 5 forced
+        // by the base, the successor of 0x130 is 0x160.
+        let expected = if base == 0x100 {
+            [1, 2, 1, 2]
+        } else {
+            [3, 4, 7, 8]
+        };
+        for (i, value) in expected.into_iter().enumerate() {
+            assert_eq!(b.vu1.quad(i as u16), value);
+        }
+        windows_match_lockstep(setup, 8, 0);
+    }
+}

@@ -371,21 +371,25 @@ impl Dmac {
     pub fn drains(&self, n: usize) -> bool {
         n != 8 && self.ring(n) && self.ch[n].regs[0] & 12 == 4
     }
-    // Quadwords from this one up to the producer or the end of the ring.
+    // Only the low consecutive bits that wrapping preserves can advance
+    // linearly. A hole in RBSR or a bit forced high by RBOR can redirect
+    // the very next grant, even when the current address is in the ring.
+    fn linear_words(&self, addr: u32) -> u32 {
+        if self.wrap(addr) != addr {
+            return 1;
+        }
+        let variable = (self.global[4] & !self.global[5] & 0x7fff_fff0) >> 4;
+        let span = 1 << variable.trailing_ones();
+        span - ((addr >> 4) & (span - 1))
+    }
+    // A drain must also stop before the first unwritten quadword.
     fn ring_words(&self, addr: u32) -> u32 {
         let producer = self.ch[8].regs[1];
-        let mask = self.global[4] & 0x7fff_fff0;
-        if addr == producer {
-            0
-        } else if self.wrap(addr) != addr {
-            1
+        let words = self.linear_words(addr);
+        if producer >= addr {
+            words.min((producer - addr).div_ceil(16))
         } else {
-            let end = (mask - (addr & mask)) / 16 + 1;
-            if producer > addr {
-                end.min((producer - addr) / 16)
-            } else {
-                end
-            }
+            words
         }
     }
     fn wrap(&self, addr: u32) -> u32 {
@@ -685,16 +689,10 @@ impl Board {
                 {
                     break; // Each external quadword reports the empty ring.
                 }
-                if inline || n == 8 && ring {
-                    let mask = self.dmac.global[4] & 0x7fff_fff0;
-                    count = if self.dmac.wrap(a) == a {
-                        count.min((mask - (a & mask)) / 16 + 1)
-                    } else {
-                        1
-                    };
-                    if inline && producer > a {
-                        count = count.min((producer - a) / 16);
-                    }
+                if inline {
+                    count = count.min(self.dmac.ring_words(a));
+                } else if n == 8 && ring {
+                    count = count.min(self.dmac.linear_words(a));
                 }
                 count = self.guard(a, count, from || n == 1 && ch.regs[0] & 1 == 0);
                 if n >= 8 {
@@ -1704,4 +1702,35 @@ fn priority_grant_mask_tracks_controller_writes_and_state_restore() {
             }
         }
     }
+}
+
+#[test]
+fn mfifo_lookahead_guards_and_previews_the_wrapped_addresses() {
+    let mut m = super::Machine::new(None, 0).unwrap();
+    let b = &mut m.board;
+    b.dmac.reg(0xe000, Some(9));
+    b.dmac.reg(0xe040, Some(0x70));
+    b.dmac.reg(0xe050, Some(0x120)); // Bit 5 stays high across the carry.
+    b.dmac.reg(0x9010, Some(0x120));
+    b.dmac.reg(0x9020, Some(4));
+    b.dmac.reg(0x9000, Some(0x70000105)); // END
+    b.dmac.reg(0xd010, Some(0x140));
+    assert_eq!(b.reach(1, 4, None).grants, 4);
+    assert!(b.guards.store(0x140));
+    assert!(!b.guards.store(0x160));
+    let mut ram = [0; 512];
+    ram[0x120..0x140].fill(1);
+    ram[0x160..0x180].fill(2);
+    let mut out = Vec::with_capacity(64);
+    b.dmac.preview_vif1(&ram, &[], &mut out);
+    assert_eq!(out, [[1; 32], [2; 32]].concat());
+
+    // SPR_FROM is the producer, so it wraps but cannot stall on its own MADR.
+    b.guards.clear();
+    b.dmac.reg(0xd010, Some(0x120));
+    b.dmac.reg(0xd020, Some(4));
+    b.dmac.reg(0xd000, Some(0x100));
+    assert_eq!(b.reach(8, 4, None).grants, 4);
+    assert!(b.guards.load(0x140));
+    assert!(!b.guards.load(0x160));
 }

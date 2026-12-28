@@ -17,6 +17,34 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### MFIFO address boundaries
+
+A grouped transfer used to treat the highest selected bit of RBSR as
+the end of a contiguous range. That works for the usual aligned ring
+with consecutive mask bits. It fails if a bit within the range is
+cleared by RBSR or forced high by RBOR. With a base of `0x100` and
+mask `0x50`, the third VIF1 quadword came from `0x120` instead of
+returning to `0x100`. The regression test saw 3 where it expected 1.
+
+The DMA walker now groups only the low consecutive address bits
+that can advance freely. It applies the same bound to SPR_FROM
+writes, inline reads, VIF1 prediction and the memory protected
+during an EE burst. Only the drain stops at the producer address.
+A second case forces bit 5 high, taking the next read after
+`0x130` to `0x160`. The tests check the data in VU memory, memory
+guards for both directions, the predicted bytes and whole state
+against individual grants. These cases test consistency with the
+core's per-grant address rule. The behavior of nonstandard masks
+on physical hardware still needs a measurement.
+
+With this change the [public suite](README.md#ps2-compatibility-checks)
+at revision `97469ff` matched 76 of 78 programs, including all 11
+under `dma/`. It booted from firmware once, then restored from before
+the first executable read for each test. The differences remain
+the two reserved VU0 registers and 15 of 208 VU1 elementary function
+lines. The suite does not establish physical behavior for the unusual
+ring masks above.
+
 ### Portable VU arithmetic
 
 On targets without the NEON kernel, the interpreter called the

@@ -1,6 +1,6 @@
 # PlayStation 2 Optimization Plan: Sustained 60 FPS Across Devices
 
-> **Proposal & Checkpoint Status (2026-12-27).** Read the
+> **Proposal & Checkpoint Status (2026-12-28).** Read the
 > [implementation review and test results](results.md) for the actual
 > execution paths, correctness constraints and measured costs. The projected
 > multipliers below are hypotheses. When a replay exposes a regression,
@@ -571,7 +571,7 @@ The former tasks of this step were measured one by one. A larger translation cac
 
 The [hardware comparison](results.md#vu1-elementary-function-products) now matches 76 of 78 programs. The elementary function test matches 193 of 208 result lines. Check more ordered products on a console and resolve the reserved control reads and EFU differences against hardware. Keep the timing model fixed when comparing execution strategies. The EFU writes P immediately, so programs that read P early still need separate testing.
 
-**Step 5 status (27 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
+**Step 5 status (28 December 2026): in progress, exit gate not met.** The scheduler part went first, because short grants were the largest cost outside the processors. The number of grants per field fell by `8–78%`, and by more than half in five scenes. See the results for the [windows](results.md#ee-chains-and-longer-windows) and for the [GS thread](results.md#gs-front-end-on-its-own-thread).
 
 | Item | Result |
 | :--- | :--- |
@@ -591,7 +591,7 @@ The [hardware comparison](results.md#vu1-elementary-function-products) now match
 | VU1 on its own thread | [Experimental](results.md#vu1-worker). The probe can follow VIF1 transfers and run private copies through consecutive kicks. The live board checks each result and falls back without waiting. The [alternating software runs](results.md#alternating-worker-measurements) showed no reliable speedup. Keep it opt-in. Measure snapshot cost and late results with GPU rendering. The [earlier simulation](results.md#a-thread-for-vu1-simulated) estimated an upper bound, not a measured gain |
 | `DMAC` and `INTC` register writes | Partial. [D_STAT acknowledgements](results.md#dma-completion-acknowledgements) can stay in an EE burst for idle channels if the flag is masked or already clear. Pending enabled flags, mask changes and mixed writes still synchronize. With either IOP limit, [idle setup](results.md#idle-dma-setup-with-the-standard-iop-limit) includes channel control with STR clear, scratchpad addresses and the producer address outside ring mode. D_PCR writes can retire in a burst when priority stays disabled. [A priority change](results.md#dma-priority-and-chain-tags) from a chain tag limits the window. STR, live channels and the MFIFO producer pointer in ring mode still synchronize. An INTC acknowledgement can retire at the start of a grant if it only clears masked sources. All 13,025 remaining INTC clears in the short runs affected enabled requests. Keep them synchronized |
 | Interior `UNPACK` transfers | [Masks and packed triples](results.md#masked-and-three-component-vif-transfers) now use complete quadwords. The share of words decoded this way rose from 61.7% to 92.7% over the eight replays. [Narrow vectors and STMOD](results.md#vif-row-arithmetic-and-narrow-vectors) raised this to 94.2%. [Aligned ends](results.md#aligned-vif-packet-ends) raised the share to 96.5%. Lockstep now decodes even a single grant word by word. The [isolated decoder](results.md#timing-the-last-quadword-separately) saved an estimated 0.006–0.236 ms per field for final packets outside the row copy. Keep IRQ and launch boundaries exact |
-| Guarded `VIF0` / `MFIFO` windows | Open. They no longer limit many grants in these scenes |
+| Guarded `VIF0` / `MFIFO` windows | [MFIFO range guards](results.md#mfifo-address-boundaries) now follow holes and forced bits in ring addresses. Measure VIF0 and PATH3 grouping separately |
 | `IPU` and `SPU2` kernels | Not needed so far. The IOP and `SPU2` take at most `2.3%` of the emulation thread |
 
 **What this step can reach.** The gate asks for a P95 below `5.5 ms`. It is `14.4–35.4 ms` now, so that takes another factor of `2.6–6.4`. The rest of this step does not add up to that: a VU1 thread may bring `8–42%`, and the other open items a few percent each.
