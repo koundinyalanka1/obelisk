@@ -17,6 +17,108 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Detecting constant audio during gameplay
+
+Counting zero samples misses an output that holds a nonzero
+value. The replay probe now tracks the longest run of identical
+stereo pairs across field boundaries and counts entire nonempty
+buffers with one repeated pair. A change on either channel
+ends the run. This is a measurement of the generated PCM.
+Neither counter detects whether the host audio device ran dry.
+
+During an input test in Robot Wars, 95,997 of the first 96,000
+stereo frames were nonzero. The longest run of zeros was just
+one frame. Yet 82 of the 100 buffers had a constant value of
+685 on both channels. The longest uninterrupted run was 36,604
+stereo frames, or 763 ms at 48 kHz. The new counters agreed with
+a separate trace of each buffer's minimum, maximum and number of
+sample changes. The 100 picture and audio fingerprints matched
+the previous probe.
+
+The test started from field 9,600 with one controller already
+connected. A second controller was attached at the first
+replayed field. The screen showed the pause menu, and the game
+later returned to the arena. The following checks repeated
+the first 25 fields from that same save. Randomized inputs
+used seed 3817. Neutral means no buttons and centered sticks.
+
+| First controller | Second controller | Constant buffers | Picture changes out of 24 |
+|---|---|---:|---:|
+| Randomized | Absent | 0 | 24 |
+| Neutral | Neutral | 15 | 14 |
+| Neutral | Randomized | 15 | 14 |
+| Randomized | Neutral | 15 | 14 |
+| Gameplay route | Neutral | 15 | 14 |
+
+The controller connection reproduced the pause without a Start
+press. This tests a connection during play, not a match with
+two active players. A console comparison is needed to establish
+the expected response. Do not suppress controller events or
+alter the mixer based on this observation.
+
+#### Longer controller and save tests
+
+With the updated GS, each firmware-derived gameplay state ran
+for 1,241 fields using inputs on both ports with seed 3817.
+The test saved after 1,200 fields, continued to the end, then
+reloaded the intermediate save in lockstep. It restored the
+buttons and axes held at that field before applying later events.
+
+| Scene | Field range, inclusive | Picture changes out of 1,240 | Stereo frames | Reload field | Compared state |
+|---|---|---:|---:|---:|---:|
+| The Simpsons | 6,960–8,200 | 1,138 | 993,792 | 8,160 | 8,200 |
+| Robot Wars | 9,600–10,840 | 1,230 | 1,191,360 | 10,800 | 10,840 |
+
+The last 41 field fingerprints, final picture and serialized
+machine state matched in both games. The state precedes the
+last field, so the test also checked output after the save.
+The Simpsons showed movement across the lawn. Robot Wars
+returned to the arena after the pause. There were no irregular
+sample counts. All 2,482 fields missed their deadlines with
+other work running. These tests do not measure device speed.
+
+The ordinary 180-field input routes had no constant buffers.
+Both had a longest unchanged run of two stereo frames. The new
+probe retained the 40- and 180-field digests in both games,
+and matched lockstep on 41 fields and the ending state at both
+starts. A targeted test changes one channel at a time, carries
+a nonzero run across two rates and distinguishes a silent buffer
+from an empty one.
+
+A separate 1,241-field Robot Wars run applied the same first-port
+sequence without adding a second pad. All 1,240 picture transitions
+changed. The probe counted 1,191,360 stereo frames in regular
+buffers, no constant fields and a longest constant run of 29
+frames (0.60 ms). It reached field 10,840, missed every deadline
+on this run and matched the last 41 fields and ending state after
+a lockstep reload from field 10,800.
+
+The optional VU1 worker also ran a separate two-controller check
+with seed 5271. It matched lockstep on all 121 video and audio
+fields in each game and on the states at 7,080 and 9,720.
+The Simpsons had no constant buffers. Robot Wars had 68 and its
+longest constant run spanned 56,489 stereo frames. The same
+counts occurred in lockstep with the worker off. This checks
+the worker's output, without establishing a speed difference.
+
+#### Release core callbacks
+
+A separate frontend used the default release library with
+read-only Libretro file callbacks for the discs and firmware.
+It wrapped the machine data from the new power-on checkpoints
+in the frontend's state format and sent the gameplay buttons
+and analog axes through the input callbacks. Each run covered
+41 fields including the field immediately after a save. The
+frontend checked one input poll and one picture per field and
+collected every stereo sample delivered by the core.
+
+All 82 picture and audio hashes, pixel counts and sample counts
+matched the standalone lockstep replays. Reloading the frontend
+save at 7,000 or 9,640 and running that field again reproduced
+the same output. The frontend accepted every sample immediately.
+This exercises the callback boundary without a speaker, a host
+playback queue or a hardware presentation surface.
+
 ### Page checks during GS transfers
 
 Sampling 40 CPU-rendered fields of Robot Wars attributed 518 of

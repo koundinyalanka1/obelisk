@@ -630,6 +630,10 @@ struct Benchmark {
     irregular: usize,
     silent: usize,
     longest_silence: usize,
+    last_pair: u32,
+    constant_run: usize,
+    longest_constant: usize,
+    constant_fields: usize,
     budget: f64,
 }
 
@@ -656,6 +660,10 @@ impl Benchmark {
             irregular: 0,
             silent: 0,
             longest_silence: 0,
+            last_pair: 0,
+            constant_run: 0,
+            longest_constant: 0,
+            constant_fields: 0,
             budget: 0.0,
         }
     }
@@ -717,6 +725,14 @@ impl Benchmark {
             let pair = l as u16 as u32 | (r as u32) << 16;
             self.audio_hash = Self::mix(self.audio_hash, pair);
             stereo = Self::mix(stereo, pair);
+            // A held output can be nonzero. Compare both channels and
+            // keep the run across buffer boundaries, including rate changes.
+            if pair != self.last_pair {
+                self.last_pair = pair;
+                self.constant_run = 0;
+            }
+            self.constant_run += 1;
+            self.longest_constant = self.longest_constant.max(self.constant_run);
             if pair == 0 {
                 self.silent += 1;
                 self.longest_silence = self.longest_silence.max(self.silent);
@@ -726,6 +742,9 @@ impl Benchmark {
             }
             self.peak = self.peak.max(l.unsigned_abs()).max(r.unsigned_abs());
         }
+        // A run ending at this boundary covers the entire buffer
+        // exactly when it is at least as long as that buffer.
+        self.constant_fields += usize::from(samples != 0 && self.constant_run >= samples);
         stereo
     }
     fn report(mut self) {
@@ -743,14 +762,16 @@ impl Benchmark {
             self.longest_repeat
         );
         println!(
-            "delivery p99_ms={:.2} max_ms={:.2} longest_late={} pcm_min={} pcm_max={} irregular_fields={} longest_silence={}",
+            "delivery p99_ms={:.2} max_ms={:.2} longest_late={} pcm_min={} pcm_max={} irregular_fields={} longest_silence={} constant_fields={} longest_constant={}",
             percentile(99),
             self.milliseconds[n - 1],
             self.longest_late,
             self.min_samples,
             self.max_samples,
             self.irregular,
-            self.longest_silence
+            self.longest_silence,
+            self.constant_fields,
+            self.longest_constant
         );
         println!(
             "bench fields={n} fields/s={:.2} speed={:.1}% p50_ms={:.2} p95_ms={:.2} late={} audio_frames={} nonzero={} peak={} video={:016x} audio={:016x}",
@@ -835,4 +856,27 @@ fn deadlines_and_pcm_accounting_span_fields_and_rate_changes() {
     assert_eq!((stats.late, stats.longest_late), (3, 2));
     assert_eq!((stats.min_samples, stats.max_samples), (800, 960));
     assert_eq!((stats.irregular, stats.longest_silence), (1, 1919));
+}
+
+#[cfg(test)]
+#[test]
+fn constant_stereo_runs_span_fields_and_stop_on_either_channel() {
+    let mut stats = Benchmark::new();
+    stats.audio.fill([-35, 11]);
+    stats.sound(960, 50.);
+    stats.sound(800, 60_000. / 1001.);
+    assert_eq!((stats.constant_fields, stats.longest_constant), (2, 1760));
+    assert_eq!(stats.longest_silence, 0);
+
+    stats.audio[1] = [-35, 12];
+    stats.audio[2] = [-34, 12];
+    stats.sound(3, 50.);
+    assert_eq!((stats.constant_fields, stats.longest_constant), (2, 1761));
+    assert_eq!(stats.constant_run, 1);
+    stats.sound(0, 50.);
+    assert_eq!(stats.constant_fields, 2);
+    stats.audio.fill([0, 0]);
+    stats.sound(960, 50.);
+    assert_eq!((stats.constant_fields, stats.longest_silence), (3, 960));
+    assert_eq!(stats.audible, 1763);
 }

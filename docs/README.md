@@ -1483,6 +1483,7 @@ Keep individual passes to detect thermal drift or a slow outlier.
 | `delivery p99_ms`, `max_ms`, `longest_late` | 99th percentile, slowest field and longest sequence of missed deadlines. With queued Metal these are submission intervals including any backpressure. Run without queuing to wait for each picture. |
 | `pcm_min`, `pcm_max`, `irregular_fields` | Smallest and largest stereo buffer in frames and the number of fields outside the two adjacent integers around 48,000 divided by the active field rate. |
 | `longest_silence` | Longest sequence of zero stereo frames, including runs spanning field boundaries. A game can produce silence intentionally. |
+| `constant_fields`, `longest_constant` | Nonempty buffers with one identical stereo pair throughout, and the longest run of identical pairs in stereo frames. A run can cross fields and include nonzero levels. See [the pause menu test](results.md#detecting-constant-audio-during-gameplay). |
 | `audio_frames`, `nonzero`, `peak` | Stereo pairs produced, pairs with at least one nonzero sample and largest absolute sample |
 | `video`, `audio` | Fingerprints over the run. Compare the same field range and inputs. |
 | `scanout` | Adjacent changes and repeats. Forty fields have 39 transitions. |
