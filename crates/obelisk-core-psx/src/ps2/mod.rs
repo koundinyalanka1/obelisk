@@ -327,7 +327,8 @@ impl State for Machine {
         }
         // The optional suffix is positional. Writing a later extension
         // includes its predecessors, even when their values are all zero.
-        let sio = b.iop.sio.registers != Default::default();
+        let cache = b.iop.cache_control != 0;
+        let sio = cache || b.iop.sio.registers != Default::default();
         let ssbus = sio || b.iop.ssbus != [[0; 9]; 2];
         let feedback = ssbus || b.regs.feedback_line != 0;
         let expansion = feedback || b.iop.expansion != Default::default();
@@ -360,12 +361,18 @@ impl State for Machine {
         } else if s.reading() || sio {
             b.iop.sio.registers.state(s)?;
         }
+        if s.reading() && s.remaining() == 0 {
+            b.iop.cache_control = 0;
+        } else if s.reading() || cache {
+            b.iop.cache_control.state(s)?;
+        }
         if b.regs
             .timers
             .iter()
             .any(|t| t[0] > 65535 || t[2] > 65535 || t[4] >= 512)
             || b.regs.blank_ticks > EE_HZ as u32 / 50
             || b.regs.waiting > 32
+            || b.iop.cache_control & iop_bus::CACHE_ZERO_BITS != 0
             || b.regs.feedback_line > 626
             || b.regs
                 .irq_wait

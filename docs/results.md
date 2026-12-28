@@ -17,6 +17,33 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### IOP cache control and boot ROM
+
+A 29-bit physical mask sent reads of `0xfffe0130` to a word of ROM0
+and discarded writes. The native IOP cache flush sequence saves this
+configuration word, changes it and restores it. The bus now decodes
+the KSEG2 register before resolving ordinary ROM aliases. Fetches
+cannot execute the configuration as code. Byte enables apply to writes
+and reset clears the word.
+
+[PS2tek](https://psi-rockin.github.io/ps2tek/) describes the IOP
+address space. The [PS2SDK LOADCORE implementation](https://github.com/ps2dev/ps2sdk/blob/master/iop/system/loadcore/src/loadcore.c)
+identifies the word used during a cache flush. The fixed zero bits
+6 and 10 follow the [R3000A BIU description](https://psx-spx.consoledev.net/memorycontrol/).
+This bit mask needs confirmation on the PS2. Both private game boots
+access the word. The probe reports `IOP-cache-behavior` once because
+cache tags, invalidation, refills and cache miss timing remain open.
+
+A separate IOP guest program saved the configuration, wrote and read
+back `0x1e988` and `0x1e98a`, then restored the original word. It also
+checked the uncached ROM alias before and after the writes. The
+readback failed before the fix and passed after it. This program
+tests emulator behavior and has no captured console reference.
+Two Rust regressions cover address decoding, lane writes, reset and
+save states. A nonzero configuration adds a four-byte suffix after
+the serial registers. An older snapshot clears the configuration.
+Truncation within the word or a set hardwired bit rejects the state.
+
 ### Packed display reads
 
 A display with two enabled circuits can still have a single source.
@@ -88,6 +115,14 @@ audio sink was measured. Field rates varied too much to attribute a
 whole-game speed change to the display code. The CPU tests missed
 every field deadline. Device execution, delivery latency and playback
 still need to be measured.
+
+For the display change, both power-on routes matched the prior
+build's pictures and states byte for byte. The Simpsons recorded
+30,838 sector reads at field 6,700. Replays at 40 and 180 fields
+matched both digests. The 41-field checks also matched lockstep
+and the state after 40 fields. A separate emulated ARM64 Linux build
+matched the x86-64 lockstep picture, sound and final state for both
+scenes. The public test suite retained the same 76 of 78 matches.
 
 ### Vector instructions near the end of a grant
 

@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **IOP cache control** [keeps the configuration word separate from boot ROM](results.md#iop-cache-control-and-boot-rom). Verify bit behavior on hardware. Instruction cache validity, refills and timing remain open.
 > - **GS display** [shares reads across circuits and packed pixels](results.md#packed-display-reads). Test the complete presentation path on hardware with filters on and off. CPU instruction counts and shader load counts cannot predict a field deadline.
 > - **Vector instruction groups** now [skip setup when too few cycles remain](results.md#vector-instructions-near-the-end-of-a-grant). Verify the effect on field delivery with GPU drawing.
 > - **Serial transfers** now [wait for START and available FIFO space](results.md#serial-transfers-and-the-start-command). Check serial clock rates, acknowledgment timeouts and interrupt ordering on hardware. Test simultaneous card and pad transfers.

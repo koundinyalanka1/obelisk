@@ -4,6 +4,21 @@ use audio_spu::Spu2;
 use cpu_r3000a::{Bus, BusFault, PlainMemory, Width};
 use emu_common::{PageRam, state_fields};
 
+// KSEG2 is decoded before segment aliases. PS2tek places cache control
+// here and PS2SDK LOADCORE saves and restores this word around a flush.
+// Applying the physical mask first would read a word of boot ROM.
+const CACHE_CONTROL: u32 = 0xfffe_0130;
+const CACHE_LAST: u32 = CACHE_CONTROL + 3;
+pub(super) const CACHE_ZERO_BITS: u32 = (1 << 6) | (1 << 10);
+
+fn mmio_address(a: u32) -> u32 {
+    if a & !3 == CACHE_CONTROL {
+        a
+    } else {
+        a & 0x1fff_ffff
+    }
+}
+
 // ps2-debug: the IOP PC before its last single step, and a CDVD command
 // traced since, so the scheduler can report the command's caller.
 pub(super) static DEBUG_IOP_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -20,6 +35,7 @@ pub(super) struct Iop {
     // SSBUSC base, delay and common configuration. See PS2tek's IOP
     // SSBUSC exports and the register addresses used by PS2SDK ssbusc.
     pub(super) ssbus: [[u32; 9]; 2],
+    pub(super) cache_control: u32,
     pub spu: Spu2,
     pub interrupts: crate::devices::irq::IopInterrupts,
     control: u32,
@@ -60,6 +76,7 @@ impl Iop {
             usb: Default::default(),
             expansion: Default::default(),
             ssbus: Default::default(),
+            cache_control: 0,
             spu: Spu2::new()?,
             interrupts: Default::default(),
             control: 0,
@@ -89,6 +106,7 @@ impl Iop {
         self.usb = Default::default();
         self.expansion = Default::default();
         self.ssbus = Default::default();
+        self.cache_control = 0;
         self.spu.reset();
         self.interrupts = Default::default();
         self.control = 0;
@@ -493,6 +511,17 @@ impl Iop {
             *dst
         };
         match a {
+            CACHE_CONTROL => {
+                if w {
+                    // The two hardwired zero bits follow the R3000A BIU
+                    // register in the PSX-SPX memory control description.
+                    self.cache_control = merge(self.cache_control) & !CACHE_ZERO_BITS;
+                    // Instruction cache tags, refills and latency are still
+                    // absent even though the configuration survives a flush.
+                    emu_common::probe::gap("IOP-cache-behavior", CACHE_CONTROL);
+                }
+                self.cache_control
+            }
             0x1d000000..=0x1d00007f => {
                 let n = a as usize >> 4 & 7;
                 if w {
@@ -728,12 +757,12 @@ impl<const UNDO: bool> IopBus<'_, UNDO> {
             self.0.undo.push((at, old));
         }
     }
-    fn bytes(&self, a: u32) -> Option<&[u8]> {
-        let a = a & 0x1fffffff;
+    fn bytes(&self, addr: u32) -> Option<&[u8]> {
+        let a = addr & 0x1fff_ffff;
         match a {
             0..=0x7fffff => Some(&self.0.ram.as_slice()[a as usize & 0x1fffff..]),
             0x1f800000..=0x1f8003ff => Some(&self.0.scratch[a as usize & 1023..]),
-            0x1e000000..=0x1e47ffff | 0x1fc00000.. => self.1.read(a),
+            0x1e000000..=0x1e47ffff | 0x1fc00000.. if addr & !3 != CACHE_CONTROL => self.1.read(a),
             _ => None,
         }
     }
@@ -771,7 +800,7 @@ impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
             v[..n].copy_from_slice(bytes.get(..n).ok_or(BusFault::Unmapped)?);
             return Ok(u32::from_le_bytes(v));
         }
-        let phys = a & 0x1fffffff;
+        let phys = mmio_address(a);
         if matches!(phys, 0x1e000000..=0x1e07ffff | 0x1e400000..=0x1e47ffff) {
             // Firmware scans for a ROM directory every 16 bytes. A
             // missing bank is one observation, not thousands of devices.
@@ -787,8 +816,8 @@ impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
         }
         Ok(self.0.load(phys, n))
     }
-    fn write(&mut self, a: u32, w: Width, v: u32) -> Result<(), BusFault> {
-        let a = a & 0x1fffffff;
+    fn write(&mut self, addr: u32, w: Width, v: u32) -> Result<(), BusFault> {
+        let a = addr & 0x1fff_ffff;
         if (0x1f402000..=0x1f40203f).contains(&a) {
             self.0.drive(|c| {
                 for (i, &b) in v.to_le_bytes()[..width(w)].iter().enumerate() {
@@ -802,7 +831,7 @@ impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
             0..=0x7fffff => &mut self.0.ram.as_mut_slice()[a as usize & 0x1fffff..],
             0x1f800000..=0x1f8003ff => &mut self.0.scratch[a as usize & 1023..],
             _ => {
-                self.0.store(a, width(w), v);
+                self.0.store(mmio_address(addr), width(w), v);
                 return Ok(());
             }
         };
@@ -829,7 +858,8 @@ impl<const UNDO: bool> Bus for IopBus<'_, UNDO> {
 fn word_register(a: u32) -> bool {
     matches!(
         a,
-        0x1d000000..=0x1d00007f
+        CACHE_CONTROL..=CACHE_LAST
+            | 0x1d000000..=0x1d00007f
             | 0x1f801000..=0x1f801023
             | 0x1f801400..=0x1f801423
             | 0x1f801070..=0x1f80107f
@@ -1815,4 +1845,61 @@ fn sio2_mixed_descriptor_lengths_preserve_each_dma_reply() {
         assert_eq!(sio.read(0x74), 0);
         assert_eq!(sio.read(0x6c) >> 16, 0xaaaa & ((1 << count) - 1));
     }
+}
+
+#[test]
+fn iop_cache_control_is_separate_from_boot_rom() {
+    let rom = Rom::new().unwrap();
+    let mut iop = Iop::new(0).unwrap();
+    let mut bus = IopBus::<false>(&mut iop, &rom);
+    let ctrl = 0xfffe_0130;
+    // Save, change and restore the word as the IOP cache flush code does.
+    let saved = bus.read(ctrl, Width::Word).unwrap();
+    assert_eq!(saved, 0);
+    bus.write(ctrl, Width::Word, 0x1e988).unwrap();
+    assert_eq!(bus.read(ctrl, Width::Word), Ok(0x1e988));
+    assert_eq!(bus.read(0xbffe_0130, Width::Word), Ok(0));
+    assert_eq!(bus.read(0x1ffe_0130, Width::Word), Ok(0));
+    assert_eq!(bus.instruction(0x9ffe_0130), Some(0));
+    assert_eq!(bus.instruction(ctrl), None);
+    assert!(!bus.is_ram(ctrl));
+    bus.write(ctrl, Width::Word, saved).unwrap();
+    assert_eq!(bus.read(ctrl, Width::Word), Ok(saved));
+    bus.write(ctrl, Width::Half, 0xffff).unwrap();
+    bus.write_masked32(ctrl, 0x1234_5678, 0b1010).unwrap();
+    assert_eq!(bus.read(ctrl, Width::Word), Ok(0x1200_52bf));
+    assert_eq!(bus.read(ctrl + 1, Width::Byte), Ok(0x52));
+    bus.0.reset();
+    assert_eq!(bus.read(ctrl, Width::Word), Ok(0));
+}
+
+#[test]
+fn iop_cache_control_round_trips_after_the_serial_extension() {
+    use super::{Machine, scheduler::snapshot};
+    use emu_common::state::{State, Stream};
+    let mut m = Machine::new(None, 0).unwrap();
+    let rom = Rom::new().unwrap();
+    let ctrl = 0xfffe_0130;
+    m.board.iop.store(0x1f808240, 4, 0x1234);
+    let old = snapshot(&mut m);
+    IopBus::<false>(&mut m.board.iop, &rom)
+        .write(ctrl, Width::Word, 0x1e988)
+        .unwrap();
+    let mut new = snapshot(&mut m);
+    assert_eq!(new.len(), old.len() + 4);
+    m.reset();
+    m.state(&mut Stream::Read(&new)).unwrap();
+    assert_eq!(
+        IopBus::<false>(&mut m.board.iop, &rom).read(ctrl, Width::Word),
+        Ok(0x1e988)
+    );
+    assert_eq!(m.board.iop.load(0x1f808240, 4), 0x1234);
+    m.state(&mut Stream::Read(&old)).unwrap();
+    assert_eq!(
+        IopBus::<false>(&mut m.board.iop, &rom).read(ctrl, Width::Word),
+        Ok(0)
+    );
+    assert!(m.state(&mut Stream::Read(&new[..new.len() - 1])).is_err());
+    new[old.len()] |= 1 << 6;
+    assert!(m.state(&mut Stream::Read(&new)).is_err());
 }
