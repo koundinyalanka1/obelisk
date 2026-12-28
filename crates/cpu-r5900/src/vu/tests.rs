@@ -691,3 +691,57 @@ fn consecutive_full_transfers_keep_order_and_partial_rewinds() {
         }
     }
 }
+
+#[test]
+fn maximum_budget_still_issues_the_end_pair_and_its_delay_slot() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    let mut vu = Vu0::default();
+    let code = [NOP | END, 0x2ff_1001002a].map(u64::to_le_bytes);
+    vu.code_mut()[..16].copy_from_slice(code.as_flattened());
+    for _ in 0..2 {
+        vu.vi[1] = 0;
+        vu.start(0);
+        assert_eq!(vu.run_cached(&mut cache, u32::MAX), (2, Ok(None)));
+        assert_eq!(vu.vi[1], 42);
+        assert!(!vu.running);
+    }
+}
+
+#[test]
+fn short_budgets_keep_the_flag_and_write_pipelines_in_order() {
+    let mut cache = alloc::boxed::Box::<Vu0Cache>::default();
+    let mut fast = Vu0::default();
+    let mut slow = Vu0::default();
+    // One ADD and its consumer, then FMAND reads older MAC flags.
+    // Prime every suffix, so even a one-cycle budget sees a known line.
+    let mut pairs = [NOP; 12];
+    pairs[0] = 0x01e00068_8000033c;
+    pairs[1] = 0x01e008a8_8000033c;
+    pairs[3] = 0x2ff_34033800;
+    pairs[4] = 0x2ff_34043800;
+    pairs[10] |= END;
+    for vu in [&mut fast, &mut slow] {
+        vu.code_mut()[..96].copy_from_slice(pairs.map(u64::to_le_bytes).as_flattened());
+        vu.vi[7] = 0xffff;
+    }
+    for pc in 0..12 {
+        fast.start(pc);
+        let _ = fast.run_cached(&mut cache, 1);
+    }
+    for budget in [1, 2, 3, 4, 8] {
+        fast.restore(slow.registers());
+        fast.start(0);
+        slow.start(0);
+        // Do not serialize until the end. A snapshot rotates the pipe.
+        for limit in [1, 1, budget, 1, 2, 3, 20] {
+            let mut used = 0;
+            while used < limit && slow.running {
+                assert_eq!(slow.step_scalar(), Ok(None));
+                used += 1;
+            }
+            assert_eq!(fast.run_cached(&mut cache, limit), (used, Ok(None)));
+        }
+        assert!(!slow.running);
+        assert!(fast.image() == slow.image(), "budget {budget}");
+    }
+}

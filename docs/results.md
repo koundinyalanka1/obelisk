@@ -17,6 +17,58 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Vector instructions near the end of a grant
+
+A decoded group has a minimum cycle count. The vector interpreter
+used to rotate the pending writes and flag pipeline, copy the flags
+and set up division deadlines before deciding whether the first
+group could run. If the current microprogram still matches the
+cache and the group cannot fit, the interpreter now goes straight
+to the existing single-pair path. It still issues the pair or
+spends its stall cycle. A program upload forces the usual check
+of the cached instructions.
+
+A separate boundary error let a budget of 4,294,967,295 match the
+sentinel for a group that cannot issue. In a two-pair test the
+old interpreter charged the entire budget without issuing the
+end instruction or its delay slot. A group now gets at most the
+largest signed 32-bit deadline. The test takes two cycles and the
+delay slot writes 42 on both first use and reuse. A second test
+compares short grants, dependent writes and flag readers with
+the single-cycle interpreter. Neither test requires a game.
+
+In two 40-field replays, counters on the old path recorded
+how often the first group was already known to exceed the
+remaining budget. The counters also checked that each such
+call actually returned zero cycles.
+
+| Scene | Unit | Calls | Known too long | Of those, nonzero returns |
+|---|---|---:|---:|---:|
+| The Simpsons | VU0 | 280,362 | 235,128 | 0 |
+| The Simpsons | VU1 | 1,400,010 | 232,160 | 0 |
+| Robot Wars | VU1 | 1,449,664 | 154,604 | 0 |
+
+The following isolated program has 16 independent vector additions,
+an end instruction and a delay slot. Cachegrind counted host
+instructions in optimized x86-64 builds. Each cell uses the
+difference between 6,000 and 1,000 executions after warmup,
+divided by 5,000 and rounded to the nearest instruction.
+
+| Cycles allowed per call | Before | After |
+|---:|---:|---:|
+| 1 | 8,956 | 6,769 |
+| 2 | 8,481 | 6,489 |
+| 4 | 7,839 | 6,082 |
+| 8 | 6,755 | 5,603 |
+| 16 | 4,659 | 4,573 |
+| 32 | 4,515 | 4,525 |
+
+The 32-cycle case fits the whole program and pays for an extra
+check. Two sets of six alternating pairs had more than 3% spread
+even with a separate logical CPU. These counts establish how
+much work changed in the isolated program. They do not establish
+a change in field rate or predict ARM performance.
+
 ### Serial transfers and the start command
 
 The old input/output processor (IOP) exchanged bytes with a
@@ -69,6 +121,94 @@ picture hashes and audio hashes matched the earlier release in
 each configuration. No Start button press appeared in the pad
 polls. The latter run still had 15 constant audio buffers. This
 change does not establish the cause of the pause.
+
+#### Saving and loading through firmware
+
+Robot Wars created a profile on a formatted card with both
+controller ports connected. The file count went from two to
+18. Walking the final allocation chains found 284 clusters
+and no shared or out-of-range cluster. The card changed by
+273,271 bytes. Across the save the game issued 33,640 data
+writes to 610 distinct pages, including repeated writes to
+the backup area. Every write had the expected terminator.
+
+Two independent starts agreed on machine state and picture at
+ten points through field 6,000, with the card stored separately
+in one run. Lockstep starting before the profile was created
+at field 4,200 matched the mid-save and post-save pictures and
+snapshots at fields 4,800 and 5,400. It also produced exactly
+the same card.
+
+The next boot used only the saved card, with no machine snapshot.
+The game listed the profile and confirmed a successful load after
+selection. All 16 new file contents were intact. One pre-existing
+system file changed during boot. From the login screen the normal
+and lockstep runs agreed on 321 picture and sound fingerprints,
+990 exchanges, the final picture, machine state and card. That
+sequence issued 220 card data reads and no card data writes.
+This checks one profile on one card. It does not test a second
+card, interruption of a write or the lifespan of a physical card.
+
+#### Connecting a second controller
+
+The arena was reached both with one pad and with two pads
+connected from power-on. Each starting state was replayed with
+either one or two neutral controllers. All four 26-field checks
+matched lockstep on picture and sound for each field, controller
+traffic and saved state after 25 fields.
+
+| Controllers at boot | Controllers at replay | Picture changes out of 25 | Constant audio buffers |
+|---:|---:|---:|---:|
+| 1 | 1 | 25 | 0 |
+| 1 | 2 | 15 | 16 |
+| 2 | 2 | 25 | 0 |
+| 2 | 1 | 25 | 0 |
+
+Attaching the second controller during play brought up the pause
+menu. The longest constant output lasted 10,826 stereo frames.
+Two controllers present throughout did not cause the same pause
+in this window. This does not establish how a console reacts or
+whether two players can finish a match.
+
+#### Power-on checks after the serial changes
+
+Both previous CPU references changed at 40 and 180 fields.
+The Simpsons passed 30,838 sector reads at field 6,700 and
+reached the garden. Robot Wars reached the arena with the
+robots in different positions. The firmware boots that
+produced these references used the CPU renderer at `cf56c7c`.
+
+| Scene | Fields | Video | Audio | Picture changes | Stereo frames |
+|---|---:|---|---|---:|---:|
+| The Simpsons | 40 | `b7fe162a9031ec80` | `6d54d69e80078dcb` | 38 | 32,032 |
+| The Simpsons | 180 | `57da4baadb76ee70` | `0b704b9f457fbb32` | 164 | 144,144 |
+| Robot Wars | 40 | `ab6ec95b6f02dfe1` | `0699587070f1a024` | 39 | 38,400 |
+| Robot Wars | 180 | `3de9cddfb5fa6675` | `e1b1c0bc15b67357` | 179 | 172,800 |
+
+Neither 180-field run produced a constant audio buffer or a
+field with the wrong sample count. The longest repeated picture
+lasted one transition. Both runs missed all 180 deadlines under
+concurrent CPU load. Host playback was not measured.
+
+To isolate a timing change, both versions ran in lockstep
+from a common pre-save state at field 4,200. This comparison
+omitted the new 37-byte serial register extension on both sides.
+In both runs the first card write came in field 4,505. The last
+write moved from 4,795 to 4,806. Audio first differed at 4,796
+and picture at 4,797. The file contents agreed. Six timestamp
+bytes in directory entries differed by one second. With the new
+code the run without the extension matched the original run
+with it on all 701 fields and on the saved card. The comparison
+isolates an earlier change in the Robot Wars route. It does
+not show which field a console would finish saving on.
+
+The normal and lockstep paths agreed over the first 41 fields
+of both scenes, including saved state after 40. In separate
+180-field runs the previous and updated vector interpreters
+matched lockstep on every video and audio hash, the picture
+at the end and the state saved before the last field. All 19
+vector tests selected under `vu::tests` also passed under ARM64
+emulation. The other six disc routes still need a fresh check.
 
 ### Detecting constant audio during gameplay
 

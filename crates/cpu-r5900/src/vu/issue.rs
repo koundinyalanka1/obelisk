@@ -1213,9 +1213,18 @@ impl<const C: usize, const D: usize> VuCore<C, D> {
         while elapsed < limit && self.running {
             // Lines need an entry for every address.
             if N == C / 8 && self.branch.is_none() && !self.end && usize::from(self.pc) < C / 8 {
-                elapsed += self.lines(cache, limit - elapsed);
-                if elapsed == limit {
-                    break;
+                // The divider uses signed deadlines. Keep even an unlimited
+                // request below the sentinel for pairs that must issue alone.
+                let budget = (limit - elapsed).min(i32::MAX as u32);
+                // A known line that cannot fit will return zero. Keep the
+                // rotating pipeline for the single pair instead of copying
+                // flags and pending writes into line order and back.
+                let line = &cache.lines[usize::from(self.pc) % N];
+                if line.epoch != self.epoch || line.cycles <= budget {
+                    elapsed += self.lines(cache, budget);
+                    if elapsed == limit {
+                        break;
+                    }
                 }
             }
             let index = usize::from(self.pc) % (C / 8);

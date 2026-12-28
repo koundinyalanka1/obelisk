@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **Vector instruction groups** now [skip setup when too few cycles remain](results.md#vector-instructions-near-the-end-of-a-grant). Verify the effect on field delivery with GPU drawing.
 > - **Serial transfers** now [wait for START and available FIFO space](results.md#serial-transfers-and-the-start-command). Check serial clock rates, acknowledgment timeouts and interrupt ordering on hardware. Test simultaneous card and pad transfers.
 > - **GS uploads** now [reuse an idle transfer decision](results.md#page-checks-during-gs-transfers). Measure uploads with device rendering and presentation before projecting any gain to phones.
 > - **Delivery** still misses the field budget. In [six rounds per scene](results.md#field-delivery-with-portable-arithmetic) CPU runs missed 1,473 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
@@ -579,6 +580,7 @@ The [hardware comparison](results.md#vu1-elementary-function-products) now match
 
 | Item | Result |
 | :--- | :--- |
+| Short VU grants | [Known groups that cannot fit](results.md#vector-instructions-near-the-end-of-a-grant) fall back to the existing single-pair path before flag setup. Oversized budgets no longer skip the end pair. Compare on ARM64 |
 | Paired VU transfers | [Two adjacent full loads or stores](results.md#paired-vu-memory-transfers) can share one interpreter call. Measure the change with GPU drawing |
 | Portable VU arithmetic | [Portable narrowing](results.md#portable-vu-arithmetic) now handles ordinary vector results directly. The ARM64 NEON path also computes underflow with fewer instructions. Measure both changes on hardware |
 | Masked VU0 stops | [INTC_STAT polling](results.md#polling-masked-vector-interrupts) now observes the stop on its issue cycle. Compare loop counts on hardware |
