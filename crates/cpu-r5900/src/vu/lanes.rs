@@ -50,9 +50,15 @@ pub(super) fn add(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn calculate<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4]) -> [f64; 4] {
-    core::array::from_fn(|l| {
-        let (x, y, a) = (unpack(x[l]), unpack(y[l]), unpack(acc[l]));
+fn calculate<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], broadcast: bool) -> [f64; 4] {
+    // Keep the four calls visible to the optimizer. An out-of-line
+    // array initializer hides the shared multiplier from the caller.
+    let lane = |l: usize| {
+        let (x, y, a) = (
+            unpack(x[l]),
+            unpack(y[if broadcast { 0 } else { l }]),
+            unpack(acc[l]),
+        );
         match F {
             ADD => add(x, y),
             SUB => add(x, -y),
@@ -60,7 +66,8 @@ fn calculate<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4]) -> [f64; 4] {
             MADD => a + x * y,
             _ => a - x * y,
         }
-    })
+    };
+    [lane(0), lane(1), lane(2), lane(3)]
 }
 
 /// Results before the write mask and their MAC flags. Exponent 255 and
@@ -68,7 +75,7 @@ fn calculate<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4]) -> [f64; 4] {
 #[cold]
 #[inline(never)]
 pub fn exact<const F: u8>(x: [u32; 4], y: [u32; 4], acc: [u32; 4], mask: u8) -> ([u32; 4], u16) {
-    let values = calculate::<F>(x, y, acc);
+    let values = calculate::<F>(x, y, acc, false);
     let (bits, mac) = pack_scalar(values);
     (bits, mac & (u16::from(mask) * 0x1111))
 }
@@ -202,6 +209,7 @@ mod host {
         }
     }
 
+    /// A broadcast starts with four copies of one word in y.
     /// Fails if an enabled lane needs the exact path.
     #[inline(always)]
     pub fn arithmetic<const F: u8>(
@@ -209,6 +217,7 @@ mod host {
         y: Quad,
         acc: Quad,
         weights: Quad,
+        broadcast: bool,
     ) -> Option<(Quad, u16)> {
         unsafe {
             // As in add(), discard only the smaller operand when the
@@ -225,7 +234,22 @@ mod host {
             } else {
                 (x, y)
             };
-            let (x, y) = (widen(x), widen(y));
+            let x = widen(x);
+            // A scalar multiplier has identical halves. ADD and SUB may
+            // have discarded it in only some lanes during alignment.
+            let y = if broadcast && matches!(F, MUL | MADD | MSUB) {
+                // Flush the scalar before duplicating it. This lets the
+                // host use one word load and preserves the sign of zero.
+                let v = vgetq_lane_u32::<0>(y);
+                let bits = if v & 0x7f800000 == 0 {
+                    v & (1 << 31)
+                } else {
+                    v
+                };
+                [vcvt_f64_f32(vreinterpret_f32_u32(vdup_n_u32(bits))); 2]
+            } else {
+                widen(y)
+            };
             // The product of two words is exact, so fusing rounds alike.
             let [lo, hi] = [0, 1].map(|n| match F {
                 ADD => vaddq_f64(x[n], y[n]),
@@ -379,6 +403,7 @@ mod portable {
         y: Quad,
         acc: Quad,
         weights: Quad,
+        broadcast: bool,
     ) -> Option<(Quad, u16)> {
         let values = if matches!(F, ADD | SUB) {
             // Apply the same exponent cutoff as add before unpacking.
@@ -396,7 +421,7 @@ mod portable {
             };
             [lane(0), lane(1), lane(2), lane(3)]
         } else {
-            calculate::<F>(x, y, acc)
+            calculate::<F>(x, y, acc, broadcast)
         };
         // Build one set of condition bits per lane before applying the
         // caller's weights. Keep these word operations independent so
@@ -565,7 +590,7 @@ fn portable_lanes_match_neon() {
         );
         let _ = portable::load(&x);
         portable::store(x, &mut [0; 4]);
-        if let Some(fast) = portable::arithmetic::<ADD>(x, y, x, WEIGHTS[15]) {
+        if let Some(fast) = portable::arithmetic::<ADD>(x, y, x, WEIGHTS[15], false) {
             assert_eq!(fast, exact::<ADD>(x, y, x, 15));
         }
     }
@@ -583,7 +608,7 @@ fn vector_add_and_subtract_ignore_an_operand_beyond_alignment() {
     let negated = b.map(|x| x ^ 0x80000000);
     assert_eq!(exact::<SUB>(a, negated, acc, 15), (expected, 0x10));
     if let Some((bits, flags)) =
-        arithmetic::<ADD>(load(&a), load(&b), load(&acc), load(&WEIGHTS[15]))
+        arithmetic::<ADD>(load(&a), load(&b), load(&acc), load(&WEIGHTS[15]), false)
     {
         let mut result = [0; 4];
         store(bits, &mut result);
@@ -592,10 +617,18 @@ fn vector_add_and_subtract_ignore_an_operand_beyond_alignment() {
 }
 #[test]
 fn four_lane_arithmetic_matches_exact_bits_and_flags() {
-    fn check<const F: u8>(x: [u32; 4], y: [u32; 4], a: [u32; 4], mask: u8) -> bool {
+    fn check<const F: u8>(
+        x: [u32; 4],
+        y: [u32; 4],
+        a: [u32; 4],
+        mask: u8,
+        broadcast: bool,
+    ) -> bool {
         let weights = &WEIGHTS[usize::from(mask)];
         let (bits, mac) = exact::<F>(x, y, a, mask);
-        if let Some((out, flags)) = arithmetic::<F>(load(&x), load(&y), load(&a), load(weights)) {
+        if let Some((out, flags)) =
+            arithmetic::<F>(load(&x), load(&y), load(&a), load(weights), broadcast)
+        {
             let mut actual = [0; 4];
             store(out, &mut actual);
             assert_eq!(flags, mac, "op {F} mask {mask:x}");
@@ -631,23 +664,42 @@ fn four_lane_arithmetic_matches_exact_bits_and_flags() {
     for i in 0..8192 {
         let (x, y, a) = (input(), input(), input());
         let mask = (i & 15) as u8;
-        check::<ADD>(x, y, a, mask);
-        check::<SUB>(x, y, a, mask);
-        check::<MUL>(x, y, a, mask);
-        check::<MADD>(x, y, a, mask);
-        check::<MSUB>(x, y, a, mask);
+        check::<ADD>(x, y, a, mask, false);
+        check::<SUB>(x, y, a, mask, false);
+        check::<MUL>(x, y, a, mask, false);
+        check::<MADD>(x, y, a, mask, false);
+        check::<MSUB>(x, y, a, mask, false);
+        let scalar = [y[0]; 4];
+        check::<MUL>(x, scalar, a, mask, true);
+        check::<MADD>(x, scalar, a, mask, true);
+        check::<MSUB>(x, scalar, a, mask, true);
     }
     let ordinary = [0x3f800000, 0x800000, 0x80000000, 0xbf800000];
     for mask in 0..16 {
-        assert!(check::<MUL>(ordinary, ordinary, ordinary, mask));
-        assert!(check::<MSUB>(ordinary, ordinary, ordinary, mask));
+        assert!(check::<MUL>(ordinary, ordinary, ordinary, mask, false));
+        assert!(check::<MSUB>(ordinary, ordinary, ordinary, mask, false));
+        let scalar = [0x3f000000; 4];
+        assert!(check::<MUL>(ordinary, scalar, ordinary, mask, true));
+        assert!(check::<MADD>(ordinary, scalar, ordinary, mask, true));
+        assert!(check::<MSUB>(ordinary, scalar, ordinary, mask, true));
     }
+    for bits in [0, 1, 0x80000000, 0x807fffff] {
+        assert!(check::<MUL>(ordinary, [bits; 4], ordinary, 15, true));
+    }
+    // Only the low half discards the scalar during add/sub alignment.
+    let x = [0x50000000, 0xd0000000, 0x3f800000, 0xbf800000];
+    assert!(check::<ADD>(x, [0x3f800000; 4], ordinary, 15, true));
+    assert!(check::<SUB>(x, [0x3f800000; 4], ordinary, 15, true));
+    // A saturated product requires fallback only when its lane is kept.
+    let x = [0x7fffffff, 0x80000000, 0, 0x3f800000];
+    assert!(check::<MUL>(x, [0x40000000; 4], ordinary, 7, true));
+    assert!(!check::<MUL>(x, [0x40000000; 4], ordinary, 8, true));
 }
 
 #[test]
 fn portable_add_and_subtract_cover_the_exponent_cutoff_in_both_orders() {
     fn compare<const F: u8>(a: [u32; 4], b: [u32; 4]) {
-        if let Some(result) = portable::arithmetic::<F>(a, b, [0; 4], WEIGHTS[15]) {
+        if let Some(result) = portable::arithmetic::<F>(a, b, [0; 4], WEIGHTS[15], false) {
             assert_eq!(result, exact::<F>(a, b, [0; 4], 15));
         }
     }
@@ -684,6 +736,7 @@ fn neon_pack_distinguishes_flushed_zero_underflow_and_saturation() {
             operands.1,
             load(&a),
             load(&WEIGHTS[mask as usize]),
+            false,
         ) {
             let (expected, flags) = exact::<F>(a, b, a, mask);
             let mut actual = [0; 4];

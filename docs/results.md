@@ -17,6 +17,77 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Shared multipliers in the vector units
+
+In a VU multiply, multiply-add or multiply-subtract, the second
+operand can be a single vector component or the scalar register
+I or Q. The portable interpreter now exposes all four lanes to
+the compiler together. The NEON path flushes the scalar to signed
+zero when its exponent is zero, then widens one pair for both
+halves of the vector. Addition and subtraction still align each
+lane separately. The outer product uses different multipliers.
+The scalar fallback, write mask, flag visibility and issue timing
+are unchanged.
+
+A VU1 test ran four groups of four arithmetic pairs, an end pair
+and a delay slot. The matrix group used MULAx, MADDAy, MADDAz and
+MADDw. The partial version used masks 12, 8, 14 and 10. The table
+shows approximate instructions per 18-pair program relative to
+`e9e85b6`. The controls use distinct multipliers or only additions
+and subtractions.
+
+| Program | x86-64 before | x86-64 after | ARM64 before | ARM64 after |
+| --- | ---: | ---: | ---: | ---: |
+| Matrix | 4,288 | 3,882 | 1,773 | 1,757 |
+| Partial masks | 4,200 | 3,874 | 1,773 | 1,757 |
+| I and Q | 4,243 | 3,841 | 1,765 | 1,749 |
+| Vector | 4,313 | 3,974 | 1,757 | 1,757 |
+| Add and subtract | 4,406 | 4,406 | 1,853 | 1,853 |
+
+Cachegrind measured the increase from 1,000 to 6,000 runs on
+x86-64. ARM64 counts use QEMU execution traces from 100 and 1,100
+runs. Both exclude fixed startup costs by subtraction. In the first
+three programs the number of ARM64 widening conversions fell from
+88 to 72. Keeping the scalar in vector registers during the initial
+flush added masking work that outweighed the saved instructions.
+Flushing one word before duplication removed that overhead.
+
+Cachegrind also measured the first four fields of each saved game
+with the CPU renderer on the emulation thread. The arithmetic counts
+combine the interpreter functions and the separate calculation helper
+that the compiler previously emitted. Totals include startup and state
+loading. The picture and audio hashes agreed for each pair.
+
+| Scene | Arithmetic instructions before | After | Reduction | Whole probe reduction |
+| --- | ---: | ---: | ---: | ---: |
+| The Simpsons | 1,010,470,455 | 939,708,625 | 7.00% | 0.64% |
+| Robot Wars | 946,379,518 | 895,493,932 | 5.38% | 0.48% |
+
+Separately, the ARM64 interpreter under QEMU matched the previous
+x86-64 lockstep build for 41 fields from each scene. All field
+hashes, the final picture and the saved bytes matched. The Simpsons
+produced 32,832 stereo frames and Robot Wars produced 39,360.
+Playback through a physical audio device remains untested.
+
+The release CPU renderer replayed 40 fields per run, alternating
+build order on the same saved scene. The initial series overlapped
+other builds and varied by more than 50%. The table gives the repeat
+series with compilation idle. Rates and P95 times are medians across
+runs. Spread is the fastest rate divided by the slowest, minus one.
+
+| Scene | Build | Runs | Fields/s | P95 ms | Spread | Late fields |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| The Simpsons | Before | 6 | 5.430 | 254.050 | 18.7% | 240/240 |
+| The Simpsons | After | 6 | 5.805 | 229.565 | 18.1% | 240/240 |
+| Robot Wars | Before | 6 | 6.145 | 204.940 | 7.9% | 240/240 |
+| Robot Wars | After | 6 | 6.340 | 182.730 | 5.7% | 240/240 |
+
+The picture and PCM hashes agreed across both builds in every run.
+The counts show a reduction in interpreter work. The spread prevents
+a reliable estimate of the change in gameplay speed. A field deadline
+also depends on GPU work, synchronization and frontend delivery.
+Measure those on the target devices.
+
 ### IOP cache control and boot ROM
 
 A 29-bit physical mask sent reads of `0xfffe0130` to a word of ROM0

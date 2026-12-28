@@ -716,7 +716,7 @@ fn arith<const C: usize, const D: usize, const F: u8, const SRC: u8, const ACC: 
     let x = load(&v.vf[usize::from(r.s & 31)]);
     let y = operand::<C, D, SRC>(v, r);
     let weights = load(&WEIGHTS[usize::from(r.mask & 15)]);
-    let Some(result) = arithmetic::<F>(x, y, load(&v.acc), weights) else {
+    let Some(result) = arithmetic::<F>(x, y, load(&v.acc), weights, SRC != VECTOR) else {
         return arith_exact::<C, D, F, SRC, ACC>(v, r, rest, mac);
     };
     let mac = finish::<C, D, ACC>(v, r, mac, result);
@@ -762,9 +762,9 @@ fn outer<const C: usize, const D: usize, const ACC: bool>(
     let weights = load(&WEIGHTS[usize::from(r.mask & 15)]);
     let acc = load(&v.acc);
     let result = if ACC {
-        arithmetic::<MUL>(x, y, acc, weights)
+        arithmetic::<MUL>(x, y, acc, weights, false)
     } else {
-        arithmetic::<MSUB>(x, y, acc, weights)
+        arithmetic::<MSUB>(x, y, acc, weights, false)
     };
     let Some(result) = result else {
         return outer_exact::<C, D, ACC>(v, r, rest, mac);
