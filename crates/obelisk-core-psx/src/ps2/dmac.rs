@@ -324,23 +324,19 @@ impl Dmac {
         }
     }
 
-    /// Payload ahead of the quadword that completes a plain GIF transfer.
-    pub fn path3_words(&self) -> u32 {
-        let [ctrl, _, count, ..] = self.ch[2].regs;
-        if self.served() & 4 != 0 && ctrl & 8 == 0 && !self.ring(2) {
-            count.saturating_sub(1)
-        } else {
-            0
-        }
-    }
-    /// As path3_words, for a VIF1 transfer at a quadword boundary.
-    pub fn vif1_words(&self) -> u32 {
-        let c = &self.ch[1];
-        if self.served() & 2 == 0 || c.regs[0] & 9 != 1 || c.lane != 0 {
+    /// Interior payload grants for VIF0, VIF1 or PATH3. The last
+    /// quadword, a tag, an empty event and any partial VIF grant still
+    /// need ordinary bus arbitration.
+    pub fn stream_words(&self, n: usize) -> u32 {
+        let c = &self.ch[n];
+        if self.served() & (1 << n) == 0
+            || c.regs[0] & 8 != 0
+            || n != 2 && (c.regs[0] & 1 == 0 || c.lane != 0)
+        {
             return 0;
         }
         let words = c.regs[2].saturating_sub(1);
-        if !self.drains(1) {
+        if !self.drains(n) {
             words
         } else if !c.reference_tag() {
             words.min(self.ring_words(c.regs[1]))
@@ -349,6 +345,15 @@ impl Dmac {
         } else {
             words
         }
+    }
+
+    fn finish_stream(&mut self, n: usize, grants: u32) {
+        let mut next = self.ch[n].regs[1].wrapping_add(16 * grants);
+        if self.drains(n) && !self.ch[n].reference_tag() {
+            next = self.wrap(next);
+        }
+        self.ch[n].regs[1] = next;
+        self.ch[n].regs[2] -= grants;
     }
     /// The IOP observes these transfers on its next tick.
     pub fn reaches_iop(&self, sif: &super::sif::Sif) -> bool {
@@ -731,9 +736,7 @@ impl Board {
         self.gif.stream_fifo(&mut self.gs, grants, |i, count| {
             dma_span(ram, scratch, addr.wrapping_add(16 * i), count)
         });
-        let ch = &mut self.dmac.ch[2].regs;
-        ch[1] = addr.wrapping_add(16 * grants);
-        ch[2] -= grants;
+        self.dmac.finish_stream(2, grants);
         #[cfg(feature = "ps2-metrics")]
         {
             self.metrics.dma[2] += u64::from(grants);
@@ -741,28 +744,26 @@ impl Board {
         }
     }
 
-    /// Each grant moves one quadword from inside a VIF1 packet.
-    pub fn stream_vif1(&mut self, grants: u32) {
-        let addr = self.dmac.ch[1].regs[1];
+    /// Each grant moves one quadword from inside a VIF packet.
+    pub fn stream_vif<const N: usize>(&mut self, grants: u32) {
+        let addr = self.dmac.ch[N].regs[1];
         let (ram, scratch) = (self.ram.as_slice(), self.scratch.as_slice());
         let mut i = 0;
         while i < grants {
             let data = dma_span(ram, scratch, addr.wrapping_add(16 * i), grants - i);
-            self.vif[1].stream(&mut self.vu1, &mut self.gif, &mut self.gs, data);
+            if N == 0 {
+                self.vif[0].stream(&mut self.vu0, &mut self.gif, &mut self.gs, data);
+            } else {
+                self.vif[1].stream(&mut self.vu1, &mut self.gif, &mut self.gs, data);
+            }
             i += data.len() as u32 / 16;
         }
-        let mut next = addr.wrapping_add(16 * grants);
-        if self.dmac.drains(1) && !self.dmac.ch[1].reference_tag() {
-            next = self.dmac.wrap(next);
-        }
-        let ch = &mut self.dmac.ch[1].regs;
-        ch[1] = next;
-        ch[2] -= grants;
+        self.dmac.finish_stream(N, grants);
         #[cfg(feature = "ps2-metrics")]
         {
-            self.metrics.dma[1] += u64::from(grants);
-            self.metrics.grouped[1] += u64::from(grants);
-            if self.vu1_running() {
+            self.metrics.dma[N] += u64::from(grants);
+            self.metrics.grouped[N] += u64::from(grants);
+            if N == 1 && self.vu1_running() {
                 self.metrics.concurrent_unpack += u64::from(grants);
             }
         }
@@ -1631,8 +1632,8 @@ fn priority_tag_suspends_then_releases_a_different_channel_on_following_grants()
     assert_eq!(b.dmac.reg(0x9020, None), 11);
     assert_eq!(b.dmac.reg(0xa020, None), 11);
     assert_eq!(b.dmac.served(), 1);
-    assert_eq!(b.dmac.vif1_words(), 0);
-    assert_eq!(b.dmac.path3_words(), 0);
+    assert_eq!(b.dmac.stream_words(1), 0);
+    assert_eq!(b.dmac.stream_words(2), 0);
     assert_eq!(b.reach(0, 8, None).grants, 1);
     assert!(b.service_dma(4));
     assert_eq!(b.dmac.reg(0xe020, None), 0x10002);

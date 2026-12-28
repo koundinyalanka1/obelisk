@@ -561,6 +561,15 @@ impl EeBus for Board {
             _ => false,
         }
     }
+    fn solo_store(&mut self, a: u32, value: u32) -> bool {
+        // The board has reached this instruction. Only allow aligned
+        // DMA and interrupt registers, which cannot observe pending
+        // timer increments before the next scheduled edge.
+        !self.lockstep()
+            && a & 15 == 0
+            && matches!(a, 0x10008000..=0x1000e060 | 0x1000f000 | 0x1000f010)
+            && self.store(a, 4, value.into())
+    }
     fn burst_word(&self, a: u32, elapsed: u32) -> Option<u32> {
         // Idle-channel setup writes are immediately visible to EE reads
         // and prevent loop reuse. Active channels still require a grant.

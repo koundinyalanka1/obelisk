@@ -114,6 +114,13 @@ pub trait EeBus {
         false
     }
 
+    /// One aligned SW at the start of a synchronized grant. An accepted
+    /// store retires by itself so the board can resample its deadlines
+    /// and interrupt lines. A refusal must have no side effects.
+    fn solo_store(&mut self, _address: u32, _value: u32) -> bool {
+        false
+    }
+
     /// An aligned register read that can retire in a plain burst. The
     /// value must still be exact this many cycles into the burst and the
     /// read must not acknowledge a device or advance a FIFO.

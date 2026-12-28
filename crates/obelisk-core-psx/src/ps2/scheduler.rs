@@ -2764,3 +2764,173 @@ fn mfifo_streams_stop_at_holes_and_forced_bits_in_the_ring_mask() {
         windows_match_lockstep(setup, 8, 0);
     }
 }
+
+#[test]
+fn vif0_payload_windows_preserve_polls_data_wrap_and_interrupts() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(1));
+        b.dmac.reg(0x8010, Some(0x80));
+        b.dmac.reg(0x8020, Some(8));
+        b.dmac.reg(0x8000, Some(0x101));
+        b.vif_word(0, 0xec0600fe); // Interrupt on the last V4-32 vector.
+        for i in 0..6 {
+            assert!(b.store(0x80 + 16 * i, 16, u128::from(i + 1)));
+        }
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    b.deadline(32, 0);
+    assert_eq!(b.wait_devices(12, 0, &[(0x10008020, 8)]), 2);
+    b.advance(2, false, 0);
+    assert_eq!(b.dmac.reg(0x8020, None), 7);
+    b.advance(8, false, 0);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.grouped[0], 4);
+    assert_eq!(b.vu0.quad(254), 1);
+    assert_eq!(b.vu0.quad(0), 3);
+    assert_eq!(b.vu0.quad(2), 5);
+    assert_eq!(b.regs.stat & 16, 0);
+    b.advance(2, false, 0);
+    assert_eq!(b.vu0.quad(3), 6);
+    assert_eq!(b.regs.stat & 16, 16);
+    for credit in [0, 1, 6] {
+        windows_match_lockstep(setup, 16, credit);
+    }
+}
+
+#[test]
+fn path3_mfifo_windows_stop_at_wrap_producer_and_empty_grant() {
+    use cpu_r5900::EeBus;
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(13));
+        b.dmac.reg(0xe040, Some(0xf0));
+        b.dmac.reg(0xe050, Some(0x100));
+        b.dmac.reg(0xd010, Some(0x120));
+        b.dmac.reg(0xa010, Some(0x1d0));
+        b.dmac.reg(0xa020, Some(8));
+        b.dmac.reg(0xa030, Some(0x140));
+        b.dmac.reg(0xa000, Some(0x10000105));
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8010));
+        assert!(b.gif.enqueue(0));
+        for i in 0..16 {
+            assert!(b.store(0x100 + i * 16, 16, u128::from(i + 1)));
+        }
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    assert_eq!(b.dmac.stream_words(2), 3);
+    b.advance(6, false, 0);
+    assert_eq!(b.dmac.reg(0xa010, None), 0x100);
+    assert_eq!(b.dmac.stream_words(2), 2);
+    b.advance(4, false, 0);
+    assert_eq!(b.dmac.stream_words(2), 0);
+    assert_eq!(b.dmac.reg(0xe010, None) & 1 << 14, 0);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.grouped[2], 5);
+    b.advance(2, false, 0);
+    assert_ne!(b.dmac.reg(0xe010, None) & 1 << 14, 0);
+    assert_eq!(b.dmac.reg(0xa020, None), 3);
+    for credit in [0, 1] {
+        windows_match_lockstep(setup, 16, credit);
+    }
+}
+
+#[test]
+fn synchronized_device_writes_retire_only_the_store() {
+    use cpu_r5900::{Cpu, EeBus};
+    for (address, value) in [
+        (0x1000f000u32, 32),
+        (0x1000f010, 32),
+        (0x1000e010, 1 << 16),
+        (0x10009000, 0x101),
+    ] {
+        let mut m = Machine::new(None, 0).unwrap();
+        let b = &mut m.board;
+        b.regs.mask = 32;
+        b.regs.stat = 32;
+        b.write_words(0, &[0x24630001, 0xac220000, 0x24630001]);
+        let mut cpu = Cpu::new(0);
+        cpu.gpr[1] = address.into();
+        cpu.gpr[2] = value;
+        let initial = b.load(address, 4).unwrap();
+        assert_eq!(cpu.run_plain_until_scalar(b, 3), 1);
+        assert_eq!(b.load(address, 4), Some(initial));
+        assert_eq!(cpu.run_plain_until_scalar(b, 2), 1, "{address:#x}");
+        assert_eq!(cpu.pc, 8);
+        assert_eq!(cpu.gpr[3], 1);
+        assert_eq!(
+            b.load(address, 4),
+            Some(if address >= 0x1000f000 { 0 } else { value })
+        );
+    }
+}
+
+#[test]
+fn synchronized_device_writes_preserve_edges_in_delay_slots() {
+    let run = |lockstep, credit, ticks| {
+        let mut m = Machine::new(None, 0).unwrap();
+        m.board.lockstep = lockstep;
+        m.credit = credit;
+        // Toggle INTC_MASK in a taken delay slot. The following store
+        // starts VIF1 and must not inherit cycles from the branch.
+        interruptible(
+            &mut m,
+            &[
+                0x10000002, 0xac220000, 0x24840001, 0xac650000, 0x8c660020, 0xac22fff0, 0x8c670010,
+                0x1000ffff, 0,
+            ],
+            &[(1, 0x1000f010), (2, 32), (3, 0x10009000), (5, 0x101)],
+        );
+        m.board.regs.stat = 32;
+        m.board.dmac.reg(0xe000, Some(1));
+        m.board.dmac.reg(0x9010, Some(0x3000));
+        m.board.dmac.reg(0x9020, Some(3));
+        let mut left = ticks;
+        m.run_budget(&mut left);
+        assert_eq!(m.cpu.gpr[4], 0);
+        snapshot(&mut m)
+    };
+    for credit in [0, 1] {
+        for ticks in [2, 3, 5, 12] {
+            assert!(
+                run(false, credit, ticks) == run(true, credit, ticks),
+                "credit {credit} at tick {ticks}"
+            );
+        }
+    }
+}
+
+#[test]
+fn path3_external_payload_reports_empty_before_grouping_and_keeps_its_address() {
+    let setup = |m: &mut Machine| {
+        let b = &mut m.board;
+        b.dmac.reg(0xe000, Some(13));
+        b.dmac.reg(0xe040, Some(0xf0));
+        b.dmac.reg(0xe050, Some(0x100));
+        b.dmac.reg(0xd010, Some(0x120));
+        b.dmac.reg(0xa010, Some(0x3e0));
+        b.dmac.reg(0xa020, Some(6));
+        b.dmac.reg(0xa030, Some(0x120));
+        b.dmac.reg(0xa000, Some(0x30000105)); // REF outside the ring
+        assert!(!b.gif.push(&mut b.gs, 3, 2 << 58 | 0x8010));
+        assert!(b.gif.enqueue(0));
+    };
+    let mut m = Machine::new(None, 0).unwrap();
+    setup(&mut m);
+    let b = &mut m.board;
+    assert_eq!(b.dmac.stream_words(2), 0);
+    b.advance(2, false, 0);
+    assert_ne!(b.dmac.reg(0xe010, None) & 1 << 14, 0);
+    assert_eq!(b.dmac.stream_words(2), 4);
+    b.advance(8, false, 0);
+    assert_eq!(b.dmac.reg(0xa010, None), 0x430);
+    assert_eq!(b.dmac.reg(0xa020, None), 1);
+    #[cfg(feature = "ps2-metrics")]
+    assert_eq!(b.metrics.grouped[2], 4);
+    windows_match_lockstep(setup, 14, 0);
+}

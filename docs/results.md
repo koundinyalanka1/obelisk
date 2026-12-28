@@ -17,6 +17,68 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Interior DMA grants and synchronized stores
+
+The two vector interfaces and GIF PATH3 can now transfer runs of
+quadwords between events. VIF0 only writes a group while VU0 is
+idle. A VIF interrupt, partial word, channel completion, pending
+launch or competing transfer can shorten or prevent the group.
+The final quadword of a DMA payload still uses normal arbitration.
+A CPU loop watching the moving addresses or word count still
+checks each grant.
+
+For a GIF chain draining an MFIFO, the source range ends at a wrap
+or at the producer. The grant after the last available word latches
+the empty event. A REF payload can continue reading from outside
+the ring while its next tag waits. It reports an empty ring before
+grouping and leaves the external data address unwrapped.
+
+The tests inspect three grouped runs. A poll interrupted the first
+VIF0 grant. Four more grants crossed the end of vector memory and
+the sixth raised the interrupt. PATH3 grouped three grants before
+wrap and two before the empty event. An external REF reported the
+event on its first grant and grouped four more. They check the
+same state against single grants at the tested clock phases.
+
+A store that can start DMA or change the interrupt line must still
+synchronize. At a synchronized instruction boundary the interpreter
+can now retire one aligned word store and return directly to the
+board. This avoids fetching and decoding it again in the scalar
+interpreter. The next instruction gets a new deadline. A test
+formerly returned zero retired instructions for a write to an
+enabled INTC source. It now returns one. Additional checks include
+the interrupt mask, DMA start, DMA interrupt mask and a store in a
+taken branch's delay slot. The two bus phases agree with lockstep
+at four observation points.
+
+A PS2SDK program sent five V4-32 packets containing 4, 8, 16, 32 and
+100 vectors. Every packet crossed the end of VU0 data memory.
+All four lanes matched in each of the 160 vectors.
+The combined development build, including SSBUS configuration,
+matched lockstep over 80 fields from a common firmware state.
+The video and PCM digests were `73c303d636acc740` and
+`097f15f04fdd9b86`, with 64,064 stereo frames. The state at field
+714 matched byte for byte. This exercise measures correctness.
+
+#### Automatic mipmap warning during gameplay
+
+A private CPU-rendered Robot Wars boot reached the arena at field
+9,600 with 55,268 sector reads. Its 40- and 180-field replays
+reported `GS-TEX1-MTBA-layout 0x1344`. This denotes a 16 by 16
+PSMT8 base texture. The generated layout currently requires a
+width of at least 32. A diagnostic build recorded which levels
+were selected for out-of-range automatic layouts at draw and
+sample time. This case enabled minification mode 5 and allowed
+one smaller level. Both replays selected only level zero for
+that layout. The warning stays enabled because a different
+view can require a lower level.
+
+The original and instrumented replays agreed on both video and
+PCM digests. All 179 picture transitions changed. The longer
+replay emitted 172,800 stereo frames, exactly 960 per field.
+These concurrent runs do not establish throughput or glitch-free
+audio delivery to a device.
+
 ### MFIFO address boundaries
 
 A grouped transfer used to treat the highest selected bit of RBSR as

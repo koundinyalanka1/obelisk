@@ -315,6 +315,9 @@ normally runs microcode loaded through VIF1.
   changing eligibility and the scheduler checks newly accessible
   memory before the next burst. An interrupt
   acknowledgement that changes the request line ends the burst.
+  When an aligned DMA or interrupt word store is the first instruction
+  after synchronization, it can retire alone. The board recomputes
+  deadlines before the next instruction.
 * The EE runs ahead of the devices only as far as nothing it can observe
   changes. DMA source and destination quadwords are guarded. A DMA
   register read ends the burst if a grant could have changed it. An
@@ -411,10 +414,16 @@ end or interrupt condition before fetching another tag.
 
 The scheduler caps a grouped DMA payload at 256 quadwords or 512 EE ticks. It checks the
 remaining field and beam time, timer deadlines, DMA phase, channel
-ownership and IOP activity before grouping words. While VIF1 or GIF
+ownership and IOP activity before grouping words. While either VIF or GIF
 consumes a source range, an overlapping EE access or a read of the
 moving DMA pointer ends the plain burst. An EE scalar instruction can
 reprogram the transfer. The next grant must derive the limits again.
+
+VIF0 groups payloads only after VU0 is idle. PATH3 and VIF1 stop
+inline ring reads at the producer or the next wrap. A reference
+tag can read data outside the ring even when the next tag cannot
+be fetched. The controller still latches the empty event on the
+first affected grant. See the [directed tests](results.md#interior-dma-grants-and-synchronized-stores).
 
 The [IPU](../crates/obelisk-core-psx/src/ps2/ipu.rs) receives compressed
 video on EE DMA channel 4 and emits data on channel 3. Its command state

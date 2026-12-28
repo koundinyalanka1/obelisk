@@ -9,6 +9,12 @@ use crate::{Cpu, EeBus, sx};
 #[cfg(test)]
 mod tests;
 
+enum Retirement {
+    Continue,
+    Retry,
+    EndGrant,
+}
+
 // At a taken backward branch, a second visit with identical state proves
 // that the same path will repeat until the next bus event, provided the
 // body only read local memory and executed integer instructions. Stores,
@@ -199,17 +205,22 @@ impl Cpu {
         left / (n + 2) * (n + 2)
     }
 
-    /// One plain instruction with every check, `elapsed` cycles into the
-    /// burst. Return the cycles that it waits for VU0 and whether it then
-    /// retires. If not, the burst ends in front of it. Unless that is only
-    /// for want of time, it can trap or touch a device.
+    /// Return the VU0 wait and whether the instruction retired. A
+    /// device write may finish the current grant even with time left.
     #[inline(never)]
-    fn single(&mut self, bus: &mut impl EeBus, w: u32, elapsed: u32, budget: u32) -> (u32, bool) {
+    fn single(
+        &mut self,
+        bus: &mut impl EeBus,
+        w: u32,
+        elapsed: u32,
+        budget: u32,
+    ) -> (u32, Retirement) {
         let op = w >> 26;
         let rs = (w >> 21 & 31) as usize;
         let rt = (w >> 16 & 31) as usize;
         let addr = (self.gpr[rs] as u32).wrapping_add_signed(w as i16 as i32);
         let mut waited = 0;
+        let mut retired = Retirement::Continue;
         let done = match op {
             18 => {
                 let launch = rs >= 16 && launches(w);
@@ -233,8 +244,17 @@ impl Cpu {
                 if self.transfer::<true>(bus, op, rt, addr).is_ok() {
                     true
                 } else if op == 43 {
-                    self.translate_aligned(addr, true, 4)
-                        .is_ok_and(|p| bus.burst_store(p, self.gpr[rt] as u32, elapsed))
+                    self.translate_aligned(addr, true, 4).is_ok_and(|p| {
+                        let value = self.gpr[rt] as u32;
+                        if bus.burst_store(p, value, elapsed) {
+                            true
+                        } else if elapsed == 0 && bus.solo_store(p, value) {
+                            retired = Retirement::EndGrant;
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 } else if op == 35
                     && let Ok(p) = self.translate_aligned(addr, false, 4)
                     && let Some(value) = bus.burst_word(p, elapsed)
@@ -255,7 +275,7 @@ impl Cpu {
         if matches!(op, 18 | 31 | 40..=46 | 49 | 54 | 57 | 62 | 63) {
             self.cop0.pages.impure = w;
         }
-        (waited, done)
+        (waited, if done { retired } else { Retirement::Retry })
     }
 
     /// The instruction at `pc` as `step` does it, `elapsed` cycles into the
@@ -418,8 +438,16 @@ impl Cpu {
             if end == End::Ask {
                 let (waited, done) = self.single(bus, w, budget - left, budget);
                 left -= waited;
-                if !done {
-                    break;
+                match done {
+                    Retirement::Retry => break,
+                    Retirement::Continue => {}
+                    Retirement::EndGrant => {
+                        // No earlier tick belongs to the new device state.
+                        // Use the usual delay-slot and Count retirement below.
+                        debug_assert_eq!(left, budget);
+                        budget = 1;
+                        left = 1;
+                    }
                 }
             }
             left -= 1;

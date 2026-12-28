@@ -638,7 +638,7 @@ impl Board {
         } else {
             words
         };
-        let n = limit.min(words).min(self.dmac.path3_words());
+        let n = limit.min(words).min(self.dmac.stream_words(2));
         // Register writes can signal the EE from any quadword.
         if n < 2
             || self.gif.queued() == 0
@@ -651,11 +651,30 @@ impl Board {
         }
     }
 
+    /// VU0 must be idle and its stop visible before we can write its
+    /// memory in a group. Leave DIRECT and packet boundaries to the bus.
+    fn vif0_run(&self, limit: u32) -> u32 {
+        let n = limit
+            .min(self.dmac.stream_words(0))
+            .min(self.vif[0].payload_grants());
+        if n < 2
+            || self.vu0_done != 0
+            || self.vif[0].direct()
+            || self.vif_blocked(0)
+            || self.gif.can_drain()
+            || !self.others_wait(0)
+        {
+            0
+        } else {
+            n
+        }
+    }
+
     /// As path3_run, for a VIF1 packet. VU1 and PATH1 can go on while the
     /// data they use does not overlap with it.
     fn vif1_run(&mut self, limit: u32) -> u32 {
         let mut n = limit
-            .min(self.dmac.vif1_words())
+            .min(self.dmac.stream_words(1))
             .min(self.vif[1].payload_grants());
         if n < 2 || self.vif_blocked(1) || self.gif.can_drain() || !self.others_wait(1) {
             return 0;
@@ -716,10 +735,12 @@ impl Board {
         for &(p, _) in samples {
             match p {
                 0x1000f000 => watch_vu0 = true,
-                // PATH3 and VIF1 move these registers with every quadword.
-                0x10003020 | 0x12001000 | 0x10009010..=0x1000903f | 0x1000a000..=0x1000a0ff => {
-                    coarse = false
-                }
+                // PATH3 and both VIF channels move these registers with every quadword.
+                0x10003020
+                | 0x12001000
+                | 0x10008010..=0x1000803f
+                | 0x10009010..=0x1000903f
+                | 0x1000a000..=0x1000a0ff => coarse = false,
                 _ => {}
             }
         }
@@ -730,7 +751,7 @@ impl Board {
             let bus = if watched { 1 } else { 2 - ((phase + t) & 1) };
             let bulk = left > 2 && bus == 2 && !self.lockstep();
             let mut grants = 0;
-            let mut vif = false;
+            let mut stream = 2;
             let (used, event) = if watched
                 && idle
                 && self.vu0_done == 0
@@ -752,7 +773,11 @@ impl Board {
                     grants = self.path3_run(left / 2);
                     if grants == 0 {
                         grants = self.vif1_run(left / 2);
-                        vif = true;
+                        stream = 1;
+                    }
+                    if grants == 0 && self.dmac.armed(0) {
+                        grants = self.vif0_run(left / 2);
+                        stream = 0;
                     }
                 }
                 self.run_units(if grants != 0 {
@@ -765,10 +790,12 @@ impl Board {
             if grants != 0 {
                 // An event can admit another channel to its own grant.
                 let n = if event { (used - 1) / 2 } else { grants };
-                if vif {
-                    self.stream_vif1(n);
-                } else {
-                    self.stream_path3(n);
+                if n != 0 {
+                    match stream {
+                        0 => self.stream_vif::<0>(n),
+                        1 => self.stream_vif::<1>(n),
+                        _ => self.stream_path3(n),
+                    }
                 }
             }
             if event || !idle && grants == 0 {
