@@ -378,17 +378,20 @@ impl Iop {
                     let pos = ((size - *left % size) % size * 4) as usize;
                     let block =
                         (((reg[1] >> 16).max(1) * size).saturating_sub(*left) / size) as usize;
-                    if ch == 11 {
-                        for (i, v) in word.to_le_bytes().into_iter().enumerate() {
-                            if self.sio.dma_in(v, block, pos + i) {
-                                self.interrupts.latch(1 << 17)
-                            }
-                        }
+                    let irq = if ch == 11 {
+                        let Some(irq) = self.sio.dma_in(word.to_le_bytes(), block, pos) else {
+                            return;
+                        };
+                        irq
                     } else {
                         let Some(v) = self.sio.dma_out(block, pos) else {
                             return;
                         };
                         ram[at..at + 4].copy_from_slice(&v);
+                        self.sio.resume()
+                    };
+                    if irq {
+                        self.interrupts.latch(1 << 17)
                     }
                 }
                 _ => return,
@@ -676,12 +679,16 @@ impl Iop {
             }
             0x1f808200..=0x1f808280 => {
                 if w {
-                    if self.sio.write(a as usize & 255, v) {
+                    if self.sio.write_masked(a as usize & 255, v, lanes) {
                         self.interrupts.latch(1 << 17)
                     }
                     0
                 } else {
-                    self.sio.read(a as usize & 255)
+                    let value = self.sio.read(a as usize & 255);
+                    if a == 0x1f808264 && self.sio.resume() {
+                        self.interrupts.latch(1 << 17)
+                    }
+                    value
                 }
             }
             0x1f900000..=0x1f9007ff => {
@@ -831,6 +838,8 @@ fn word_register(a: u32) -> bool {
             | 0x1f801500..=0x1f80157f
             | 0x1f801460..=0x1f801467
             | 0x1f80146c..=0x1f80146f
+            | 0x1f808200..=0x1f80825f
+            | 0x1f808268..=0x1f808283
             | 0x1f808400..=0x1f80847f
             | 0x1f801600..=0x1f80165b
     )
@@ -1511,4 +1520,299 @@ fn ssbus_snapshot_restores_both_banks_and_resets_when_absent() {
     assert_eq!(m.board.iop.load(0x1f801010, 4), 0);
     assert_eq!(m.board.iop.load(0x1f801410, 4), 0);
     assert!(m.state(&mut Stream::Read(&new[..new.len() - 1])).is_err());
+}
+
+#[test]
+fn sio2_discards_a_cancelled_card_write_before_start() {
+    let mut iop = Iop::new(0).unwrap();
+    let original = iop.sio.card.as_slice()[0];
+    let value = !original;
+    for start in [false, true] {
+        iop.store(0x1f808268, 4, 0x3bc);
+        iop.store(0x1f808200, 4, 0x1c0542);
+        for b in [0x81, 0x42, 1, value, value] {
+            iop.store(0x1f808260, 1, b.into());
+        }
+        assert_eq!(iop.sio.card.as_slice()[0], original);
+        assert_eq!(iop.load(0x1f808274, 4), 5);
+        assert_eq!(iop.sio.dma_out(0, 0), None);
+        if !start {
+            iop.store(0x1f808268, 4, 0x3bc);
+            assert_eq!(iop.load(0x1f808274, 4), 0);
+            continue;
+        }
+        iop.store(0x1f808268, 4, 0x3bd);
+        assert_eq!(iop.sio.card.as_slice()[0], value);
+        assert_eq!(iop.load(0x1f808276, 2), 7);
+        assert_eq!(iop.sio.dma_out(0, 0), Some([255, 255, 255, 0x2b]));
+        assert_eq!(iop.load(0x1f808274, 4), 3 << 16);
+        assert_eq!(iop.sio.dma_out(0, 4), Some([255, value, 0x55, 0]));
+        assert_eq!(iop.load(0x1f808274, 4), 0);
+    }
+}
+
+#[test]
+fn sio2_sixteen_slots_finish_once_before_or_after_dma() {
+    for prefix in [0, 1, 7, 15, 16] {
+        let mut iop = Iop::new(0).unwrap();
+        iop.sio
+            .input(0, Some(crate::ps1::Controller::Digital), 8, [128; 4]);
+        iop.store(0x1f808268, 4, 0x3bc);
+        for i in 0..16 {
+            iop.store(0x1f808200 + i * 4, 4, 0x140570 | (i & 1));
+        }
+        let mut irqs = 0;
+        for slot in 0..=16 {
+            if slot == prefix {
+                assert_eq!(iop.load(0x1f808280, 4), 0);
+                irqs += usize::from(iop.sio.write(0x68, 0x3bd));
+            }
+            if slot == 16 {
+                break;
+            }
+            for (offset, word) in [(0, [1, 0x42, 0, 0]), (4, [0, 0xff, 0xff, 0xff])] {
+                irqs += usize::from(iop.sio.dma_in(word, slot, offset).unwrap());
+            }
+            if slot < 15 {
+                assert_eq!(irqs, 0);
+            }
+        }
+        assert_eq!(irqs, 1, "prefix {prefix}");
+        assert_eq!(iop.load(0x1f808268, 4) & 1, 0);
+        assert_eq!(iop.load(0x1f80826c, 4) >> 16, 0xaaaa);
+        assert_eq!(iop.load(0x1f808280, 4), 1);
+        assert_eq!(iop.load(0x1f808274, 4), 80 << 16);
+        for slot in 0..16 {
+            assert_eq!(
+                iop.sio.dma_out(slot, 0),
+                Some(if slot & 1 == 0 {
+                    [255, 0x41, 0x5a, 0xf7]
+                } else {
+                    [255; 4]
+                })
+            );
+            assert_eq!(iop.sio.dma_out(slot, 4), Some([255, 0, 0, 0]));
+        }
+    }
+}
+
+#[test]
+fn sio2_irq_enables_acknowledgement_and_byte_lanes_are_independent() {
+    for (control, pending, irq) in [
+        (0x21, 1, false),
+        (0x221, 1, true),
+        (0x101, 3, true),
+        (0x121, 1, false),
+    ] {
+        let mut b = Iop::new(0).unwrap();
+        b.store(0x1f808268, 4, 0x3bc);
+        b.store(0x1f808200, 4, 0x140541);
+        b.store(0x1f808268, 4, control);
+        for byte in [1, 0x42, 0, 0] {
+            b.store(0x1f808260, 1, byte);
+        }
+        assert_eq!(b.load(0x1f808280, 4), 0);
+        assert_eq!(b.load(0x1f80826c, 4) & 0x1000, 0);
+        b.store(0x1f808260, 1, 0);
+        assert_eq!(b.interrupts.status() & (1 << 17) != 0, irq);
+        assert_eq!(b.load(0x1f808280, 4), pending);
+        b.store(0x1f808281, 1, 0xff);
+        b.store(0x1f808280, 4, 0);
+        assert_eq!(b.load(0x1f808280, 1), pending);
+        b.store(0x1f808280, 1, 1);
+        assert_eq!(b.load(0x1f808280, 4), pending & 2);
+        b.store(0x1f808280, 4, 2);
+        assert_eq!(b.load(0x1f808280, 4), 0);
+    }
+}
+
+#[test]
+fn sio2_snapshot_preserves_unsent_bytes_port_timing_and_interrupts() {
+    use super::{Machine, scheduler::snapshot};
+    use emu_common::state::{State, Stream};
+    let mut m = Machine::new(None, 0).unwrap();
+    let old = snapshot(&mut m);
+    let b = &mut m.board.iop;
+    b.store(0x1f808268, 4, 0x3bc);
+    b.store(0x1f808200, 4, 0x140541);
+    b.store(0x1f808201, 1, 4);
+    assert_eq!(b.load(0x1f808200, 4), 0x140441);
+    for i in 0..8 {
+        b.store(0x1f808240 + 4 * i, 4, 0x12340000 + i);
+        b.store(0x1f808241 + 4 * i, 1, 0xab);
+    }
+    for byte in [1, 0x42, 0, 0] {
+        b.store(0x1f808260, 1, byte);
+    }
+    let queued = snapshot(&mut m);
+    m.reset();
+    m.state(&mut Stream::Read(&queued)).unwrap();
+    let b = &mut m.board.iop;
+    assert_eq!(b.load(0x1f808274, 4), 4);
+    for i in 0..8 {
+        assert_eq!(b.load(0x1f808240 + 4 * i, 4), 0x1234ab00 + i);
+    }
+    b.store(0x1f808268, 4, 0x3bd);
+    let done = snapshot(&mut m);
+    m.reset();
+    m.state(&mut Stream::Read(&done)).unwrap();
+    assert_eq!(m.board.iop.load(0x1f808280, 4), 1);
+    assert_eq!(m.board.iop.load(0x1f808274, 4), 5 << 16);
+    m.state(&mut Stream::Read(&old)).unwrap();
+    assert_eq!(m.board.iop.load(0x1f808280, 4), 0);
+    assert_eq!(m.board.iop.load(0x1f808240, 4), 0);
+    assert!(m.state(&mut Stream::Read(&done[..done.len() - 1])).is_err());
+}
+
+#[test]
+fn sio2_dma_backpressure_stops_whole_words_and_wakes_both_channels() {
+    let mut b = Iop::new(0).unwrap();
+    // Four 134-byte replies in four 144-byte DMA blocks. Padding
+    // cannot become part of the following card transaction.
+    b.store(0x1f808268, 4, 0x3bc);
+    for i in 0..4 {
+        b.store(0x1f808200 + i * 4, 4, 0x2188672);
+        let at = i as usize * 144;
+        let block = &mut b.ram.as_mut_slice()[at..at + 144];
+        block[..3].copy_from_slice(&[0x81, 0x43, 128]);
+        block[134..].fill(0xee);
+    }
+    b.store(0x1f801544, 4, 0x40024);
+    b.store(0x1f801548, 4, 0x01000201);
+    b.advance(200, false);
+    assert_eq!(b.load(0x1f801540, 4), 144 + 120);
+    assert_eq!(b.load(0x1f808274, 4), 254);
+    assert_ne!(b.load(0x1f801548, 4) & (1 << 24), 0);
+    b.store(0x1f808268, 4, 0x3bd);
+    b.advance(200, false);
+    assert_eq!(b.load(0x1f808274, 4) >> 16, 134);
+    assert_eq!(b.load(0x1f808280, 4), 0);
+    assert_eq!(b.load(0x1f808268, 4) & 1, 1);
+    b.store(0x1f801550, 4, 0x800);
+    b.store(0x1f801554, 4, 0x40024);
+    b.store(0x1f801558, 4, 0x41000200);
+    for _ in 0..300 {
+        b.advance(1, false);
+    }
+    for ch in [0x1f801548, 0x1f801558] {
+        assert_eq!(b.load(ch, 4) & (1 << 24), 0);
+    }
+    assert_eq!(b.load(0x1f808274, 4), 0);
+    assert_eq!(b.load(0x1f808280, 4), 1);
+    assert_ne!(b.interrupts.status() & (1 << 17), 0);
+    for i in 0..4 {
+        let at = 0x800 + 144 * i;
+        let block = &b.ram.as_slice()[at..at + 144];
+        assert_eq!(&block[..4], &[255, 255, 255, 0x2b]);
+        assert_eq!(
+            &block[4..132],
+            &b.sio.card.as_slice()[128 * i..128 * (i + 1)]
+        );
+        assert_eq!(block[132], block[4..132].iter().fold(0, |a, x| a ^ x));
+        assert_eq!(block[133], 0x55);
+        assert_eq!(&block[134..], &[0; 10]);
+    }
+}
+
+#[test]
+fn sio2_pio_reports_fifo_errors_and_restarts_when_a_reply_fits() {
+    let mut b = Iop::new(0).unwrap();
+    b.store(0x1f808268, 4, 0x3bc);
+    assert_eq!(b.load(0x1f808264, 1), 0);
+    for _ in 0..257 {
+        b.store(0x1f808260, 1, 0xff);
+    }
+    assert_eq!(b.load(0x1f808274, 4), 1 << 27 | 1 << 10 | 256);
+    b.store(0x1f808268, 4, 0xbc);
+    assert_eq!(b.load(0x1f808274, 4), 0);
+    // Two short card queries, the first taking the whole receive FIFO.
+    b.store(0x1f808200, 4, (256 << 18) | 0x242);
+    b.store(0x1f808204, 4, (5 << 18) | 0x242);
+    for byte in [0x81, 0x28, 0x81, 0x28] {
+        b.store(0x1f808260, 1, byte);
+    }
+    // Enable completion without reapplying the RESET command.
+    b.store(0x1f808269, 1, 2);
+    assert_eq!(b.load(0x1f808274, 4), 4);
+    b.store(0x1f808268, 1, 0xbd);
+    assert_eq!(b.load(0x1f808274, 4), 256 << 16 | 2);
+    assert_eq!(b.load(0x1f80826c, 4) & 0x1f00, 0x100);
+    for byte in [255, 255, 0x2b, 0x55, 0x55] {
+        assert_eq!(b.load(0x1f808280, 4), 0);
+        assert_eq!(b.load(0x1f808264, 1), byte);
+    }
+    assert_eq!(b.load(0x1f808274, 4), 256 << 16);
+    assert_eq!(b.load(0x1f80826c, 4) & 0x1f00, 0x1200);
+    assert_eq!(b.load(0x1f808280, 4), 1);
+    assert_ne!(b.interrupts.status() & (1 << 17), 0);
+}
+
+#[test]
+fn sio2_mixed_descriptor_lengths_preserve_each_dma_reply() {
+    let mut sio = Sio2::new().unwrap();
+    sio.input(0, Some(crate::ps1::Controller::Digital), 0x4008, [128; 4]);
+    let mut seed = 17u32;
+    let mut length = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        5 + ((seed >> 8) % 252) as usize
+    };
+    for count in (1..=16).cycle().take(96) {
+        sio.write(0x68, 0x3bc);
+        sio.write(0x80, 3);
+        let mut sizes = [(0, 0); 16];
+        for (slot, (n, m)) in sizes.iter_mut().enumerate() {
+            if slot < count {
+                *n = length();
+                *m = length();
+            }
+            sio.write(
+                4 * slot,
+                (*n as u32) << 8 | (*m as u32) << 18 | 0x70 | (slot as u32 & 1),
+            );
+        }
+        let start = length();
+        let mut tx = 0;
+        let mut rx = 0;
+        let mut irqs = 0;
+        // Each block contains up to 256 payload bytes. Transmit and
+        // receive are independent and may be stalled on different slots.
+        for tick in 0..4096 {
+            if tick == start {
+                irqs += usize::from(sio.write(0x68, 0x3bd));
+            }
+            if tx < 64 * count {
+                let pos = tx % 64 * 4;
+                let bytes = if pos == 0 { [1, 0x42, 0, 0] } else { [0; 4] };
+                if let Some(irq) = sio.dma_in(bytes, tx / 64, pos) {
+                    tx += 1;
+                    irqs += usize::from(irq);
+                }
+            }
+            if rx < 64 * count && tick % 3 != 0 {
+                let slot = rx / 64;
+                let pos = rx % 64 * 4;
+                if let Some(word) = sio.dma_out(slot, pos) {
+                    for (i, b) in word.into_iter().enumerate() {
+                        let offset = pos + i;
+                        let expected = if offset >= sizes[slot].1 {
+                            0
+                        } else if slot % 2 == 1 || offset >= 5 {
+                            255
+                        } else {
+                            [255, 0x41, 0x5a, 0xf7, 0xbf][offset]
+                        };
+                        assert_eq!(b, expected, "slot {slot} byte {offset}");
+                    }
+                    rx += 1;
+                    irqs += usize::from(sio.resume());
+                }
+            }
+            if rx == 64 * count && tx == 64 * count {
+                break;
+            }
+        }
+        assert_eq!((tx, rx, irqs), (64 * count, 64 * count, 1));
+        assert_eq!(sio.read(0x74), 0);
+        assert_eq!(sio.read(0x6c) >> 16, 0xaaaa & ((1 << count) - 1));
+    }
 }

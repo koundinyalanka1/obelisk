@@ -8,6 +8,38 @@ pub(super) struct Sio2 {
     pub card: PageRam<CARD_SIZE>,
     state: Protocol,
     pub(super) taps: Taps,
+    pub(super) registers: Registers,
+}
+
+// The serialized buffers remain large enough for older recordings.
+// Transfers use the 256-byte capacities described by PS2SDK's
+// SIO2 FIFO status register. A size above 256 is undocumented.
+const FIFO: usize = 256;
+fn length(bits: u32) -> usize {
+    let n = bits as usize & 511;
+    if n > FIFO {
+        emu_common::probe::gap("SIO2-length", n as u32);
+    }
+    n.min(FIFO)
+}
+
+// Port and interrupt registers are an optional save extension. Older
+// snapshots only stored the descriptors, queues and peripheral state.
+// Bit positions follow the public PS2SDK SIO2 register definitions.
+#[derive(Default, PartialEq)]
+pub(super) struct Registers {
+    port: [u32; 8],
+    pending: u8,
+    fifo_errors: u32,
+}
+state_fields!(Registers, port, pending, fifo_errors; |r| r.pending & !3 == 0 && r.fifo_errors & !0x08000400 == 0);
+
+impl Registers {
+    fn complete(&mut self, ctrl: u32, missing_ack: bool) -> bool {
+        let error = missing_ack && ctrl & (1 << 5) == 0;
+        self.pending |= 1 | (u8::from(error) << 1);
+        ctrl & (1 << 9) != 0 || (error && ctrl & (1 << 8) != 0)
+    }
 }
 // The first two frontend ports are still the first sockets. The next
 // three belong to the first multitap, and the last three to the second.
@@ -103,13 +135,7 @@ struct Protocol {
     ctrl: u32,
 }
 state_fields!(Protocol,desc,tx,rx,sent,head,len,slot,pads,buttons,pressure,cursor,term,status,ctrl;
- |s|s.sent<1024&&s.head<1024&&s.len<=1024&&s.slot<16&&s.cursor<16384*528);
-impl Protocol {
-    /// No transfer is partly sent and the next descriptor ends the queue.
-    fn idle(&self) -> bool {
-        self.sent == 0 && (self.desc[self.slot] >> 8) & 511 == 0
-    }
-}
+ |s|s.sent<=1024&&s.head<1024&&s.len<=1024&&s.slot<16&&s.cursor<16384*528);
 impl emu_common::state::State for Sio2 {
     fn state(&mut self, s: &mut emu_common::state::Stream<'_>) -> emu_common::state::Result {
         self.state.state(s)
@@ -123,11 +149,13 @@ impl Sio2 {
             card,
             state: Protocol::default(),
             taps: Taps::default(),
+            registers: Registers::default(),
         };
         s.reset();
         Some(s)
     }
     pub fn reset(&mut self) {
+        self.registers = Registers::default();
         self.taps = Taps::default();
         self.state = Protocol {
             term: 0x55,
@@ -179,6 +207,7 @@ impl Sio2 {
         let s = &mut self.state;
         match at {
             0..=63 => s.desc[at / 4],
+            0x40..=0x5f => self.registers.port[(at - 0x40) / 4],
             0x64 if s.len > 0 => {
                 let b = s.rx[s.head];
                 s.head = (s.head + 1) % 1024;
@@ -186,9 +215,21 @@ impl Sio2 {
                 b as u32
             }
             0x68 => s.ctrl,
-            0x6c => s.status,
+            0x6c => {
+                let idle = u32::from(s.ctrl & 1 == 0);
+                (s.status & !0x1f00) | (idle << 12) | (s.slot as u32) << 8
+            }
             0x70 => 15,
-            0x64 => 0, // receive FIFO empty
+            0x74 => {
+                self.registers.fifo_errors
+                    | s.sent.min(FIFO) as u32
+                    | ((s.len.min(FIFO) as u32) << 16)
+            }
+            0x80 => self.registers.pending.into(),
+            0x64 => {
+                self.registers.fifo_errors |= 1 << 27;
+                0
+            }
             _ => {
                 emu_common::probe::register(0x1f808200 | at as u32, false);
                 0
@@ -199,18 +240,27 @@ impl Sio2 {
     pub fn debug_desc(&self, k: usize) -> u32 {
         self.state.desc[k % 16]
     }
-    /// A transmit DMA byte at `pos` within the block of transfer `block`.
-    /// Bytes past that transfer's length are padding. True when the byte
-    /// completes a started exchange.
-    pub fn dma_in(&mut self, byte: u8, block: usize, pos: usize) -> bool {
-        let n = (self.state.desc[block % 16] as usize >> 8) & 511;
-        pos < n && self.write(0x60, byte.into())
+    /// A DMA grant covers a whole word. Stall before updating the FIFO
+    /// or MADR when its payload would overflow. Padding occupies no space.
+    pub fn dma_in(&mut self, word: [u8; 4], block: usize, pos: usize) -> Option<bool> {
+        let n = length(self.state.desc[block % 16] >> 8);
+        let take = n.saturating_sub(pos).min(4);
+        if take == 0 {
+            return Some(false);
+        }
+        let s = &mut self.state;
+        if s.sent + take > FIFO {
+            return None;
+        }
+        s.tx[s.sent..s.sent + take].copy_from_slice(&word[..take]);
+        s.sent += take;
+        Some(self.resume())
     }
     /// The receive DMA word at `pos` within the block of transfer `block`,
     /// padded past its reply. None until that transfer has been exchanged.
     pub fn dma_out(&mut self, block: usize, pos: usize) -> Option<[u8; 4]> {
         let s = &mut self.state;
-        let m = (s.desc[block % 16] as usize >> 18) & 511;
+        let m = length(s.desc[block % 16] >> 18);
         let take = m.saturating_sub(pos).min(4);
         if s.len < take {
             return None;
@@ -223,132 +273,28 @@ impl Sio2 {
         }
         Some(word)
     }
+    #[cfg(test)]
     pub fn write(&mut self, at: usize, v: u32) -> bool {
+        self.write_masked(at, v, u32::MAX)
+    }
+    pub fn write_masked(&mut self, at: usize, v: u32, lanes: u32) -> bool {
         let s = &mut self.state;
+        let merge = |old| (old & !lanes) | (v & lanes);
         match at {
-            0..=63 => s.desc[at / 4] = v,
+            0..=63 => s.desc[at / 4] = merge(s.desc[at / 4]),
+            0x40..=0x5f => {
+                let port = &mut self.registers.port[(at - 0x40) / 4];
+                *port = merge(*port);
+                emu_common::probe::gap("SIO2-port-timing", 0x1f808200 | at as u32);
+            }
             0x60 => {
-                let desc = s.desc[s.slot];
-                let n = (desc as usize >> 8) & 511;
-                if n == 0 {
+                if s.sent >= FIFO {
+                    self.registers.fifo_errors |= 1 << 10;
                     return false;
                 }
                 s.tx[s.sent] = v as u8;
                 s.sent += 1;
-                if s.sent < n {
-                    return false;
-                }
-                let port = desc as usize & 3;
-                let m = (desc as usize >> 18) & 511;
-                let mut reply = [255; 512];
-                // RECV1 reports missing replies per transfer, starting at
-                // bit 16. A poll can address both controllers in one queue.
-                if s.slot == 0 {
-                    s.status = 0x1100;
-                }
-                let physical = port & 1;
-                let selected = self.taps.pad[physical] as usize;
-                let (pad, pressure, buttons) = if selected == 0 {
-                    (
-                        &mut s.pads[physical],
-                        &mut s.pressure[physical],
-                        s.buttons[physical],
-                    )
-                } else {
-                    let i = physical * 3 + selected - 1;
-                    (
-                        &mut self.taps.pads[i],
-                        &mut self.taps.pressure[i],
-                        self.taps.buttons[i],
-                    )
-                };
-                if s.tx[0] == 1
-                    && port < 2
-                    && let Some(pad) = pad
-                {
-                    let cfg = pad.config();
-                    pad.release();
-                    for (x, y) in s.tx[..n].iter().zip(&mut reply) {
-                        match pad.exchange(*x) {
-                            Ok(Some((byte, _))) => *y = byte,
-                            Ok(None) => break,
-                            Err(_) => {
-                                // A rejected command ends the exchange. Its
-                                // parameters cannot start another command.
-                                emu_common::probe::gap("SIO2-pad-command", s.tx[1].into());
-                                break;
-                            }
-                        }
-                    }
-                    let command = s.tx[..n].get(1).copied();
-                    if cfg && let Some(cmd) = command {
-                        match cmd {
-                            0x45 => reply[3] = 3,
-                            // Pressure sensor reference setup, one button per
-                            // command. Drivers repeat it until acknowledged.
-                            0x40 => reply[3..9].copy_from_slice(&[0, 0, 2, 0, 0, 0x5a]),
-                            // Query Masked Mode reports no analog data while
-                            // a DualShock 2 is configured for digital polls.
-                            0x41 if pad.analog() => {
-                                reply[3..9].copy_from_slice(&[255, 255, 3, 0, 0, 0x5a])
-                            }
-                            0x41 => reply[3..9].fill(0),
-                            0x49..=0x4b | 0x4e => {
-                                emu_common::probe::gap("SIO2-pad-command", cmd.into())
-                            }
-                            0x4f if n >= 6 => {
-                                *pressure = s.tx[5] & 3 != 0;
-                                reply[8] = 0x5a
-                            }
-                            _ => (),
-                        }
-                    }
-                    if !cfg && command == Some(0x42) && pad.analog() && *pressure {
-                        reply[1] = 0x79;
-                        for (j, bit) in [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            reply[9 + j] = if buttons & (1 << bit) != 0 { 255 } else { 0 }
-                        }
-                    }
-                } else if s.tx[0] == 0x21 {
-                    if !self.taps.exchange(port, &s.tx[..n], &mut reply) {
-                        s.status |= 0xc000 | (1 << (16 + s.slot));
-                    }
-                } else if s.tx[0] == 0x81 && physical == 0 && self.taps.card[0] == 0 {
-                    // Ports 2/3 select the memory card sockets of pads 0/1.
-                    card_command(self.card.as_mut_slice(), s, &mut reply[..m])
-                } else {
-                    if !matches!(s.tx[0], 1 | 0x81) {
-                        emu_common::probe::gap("SIO2-device", s.tx[0].into());
-                    }
-                    s.status |= 0xc000 | (1 << (16 + s.slot))
-                }
-                // ps2-debug: pad and memory card transfers.
-                if super::debug_env("OBELISK_PS2_PAD") && s.tx[0] != 0x81
-                    || super::debug_env("OBELISK_PS2_CARD") && s.tx[0] != 1
-                {
-                    eprintln!(
-                        "SIO2 port={port} desc={desc:#x} tx={:02x?} rx={:02x?}",
-                        &s.tx[..n],
-                        &reply[..m]
-                    );
-                }
-                for b in &reply[..m] {
-                    if s.len == 1024 {
-                        break;
-                    }
-                    s.rx[(s.head + s.len) % 1024] = *b;
-                    s.len += 1
-                }
-                s.sent = 0;
-                s.slot = (s.slot + 1) % 16;
-                // A started exchange completes with its last transfer.
-                if s.ctrl & 1 != 0 && (s.slot == 0 || s.idle()) {
-                    s.ctrl &= !1;
-                    return true;
-                }
+                return self.resume();
             }
             0x68 => {
                 // ps2-debug: SIO2 control writes.
@@ -358,26 +304,166 @@ impl Sio2 {
                         s.slot, s.sent, s.len
                     );
                 }
-                s.ctrl = v;
-                // Drivers write 0x3bc to reset the queues, queue transfers
-                // by PIO or start the SIO2 DMA channels, then write 0x3bd.
-                // START keeps transfers and replies already queued, and
-                // completes once the remaining transfers have been sent.
-                if v & 1 == 0 {
+                s.ctrl = merge(s.ctrl);
+                // A high-lane store changes interrupt enables without
+                // replaying a low-byte command.
+                if lanes & 0xff == 0 {
+                    return false;
+                }
+                // Drivers queue bytes after 3bch and then write 3bdh.
+                // START wins over the reset bits in the same write.
+                if s.ctrl & 1 != 0 {
+                    return self.drain();
+                }
+                if s.ctrl & 4 != 0 {
                     s.slot = 0;
+                    s.status = 0;
+                }
+                if s.ctrl & 8 != 0 {
                     s.sent = 0;
-                    if v & 12 != 0 {
-                        s.head = 0;
-                        s.len = 0
-                    }
-                } else if s.idle() {
-                    s.ctrl &= !1;
-                    return true;
+                    s.head = 0;
+                    s.len = 0;
+                    self.registers.fifo_errors = 0;
                 }
             }
+            0x80 => self.registers.pending &= !(v & lanes) as u8,
             _ => emu_common::probe::register(0x1f808200 | at as u32, true),
         }
         false
+    }
+
+    // A transmit write or a receive read can unblock the next
+    // descriptor. Return the interrupt edge to the bus in both cases.
+    pub fn resume(&mut self) -> bool {
+        self.state.ctrl & 1 != 0 && self.drain()
+    }
+
+    // START can precede, follow or split the DMA. Only a started
+    // descriptor may poll a pad, modify a card or expose a reply.
+    fn drain(&mut self) -> bool {
+        loop {
+            let s = &mut self.state;
+            let desc = s.desc[s.slot];
+            let n = length(desc >> 8);
+            if n == 0 {
+                break;
+            }
+            if s.sent < n || s.len + length(desc >> 18) > FIFO {
+                return false;
+            }
+            self.exchange(desc, n);
+            let s = &mut self.state;
+            s.tx.copy_within(n..s.sent, 0);
+            s.sent -= n;
+            s.slot = (s.slot + 1) % 16;
+            if s.slot == 0 {
+                // A full queue has no terminating zero descriptor.
+                break;
+            }
+        }
+        let s = &mut self.state;
+        s.ctrl &= !1;
+        self.registers.complete(s.ctrl, s.status & 0x8000 != 0)
+    }
+    fn exchange(&mut self, desc: u32, n: usize) {
+        let s = &mut self.state;
+        let port = desc as usize & 3;
+        let m = length(desc >> 18);
+        let mut reply = [255; 512];
+        // RECV1 reports missing replies per transfer, starting at
+        // bit 16. A poll can address both controllers in one queue.
+        if s.slot == 0 {
+            s.status = 0x1100;
+        }
+        let physical = port & 1;
+        let selected = self.taps.pad[physical] as usize;
+        let (pad, pressure, buttons) = if selected == 0 {
+            (
+                &mut s.pads[physical],
+                &mut s.pressure[physical],
+                s.buttons[physical],
+            )
+        } else {
+            let i = physical * 3 + selected - 1;
+            (
+                &mut self.taps.pads[i],
+                &mut self.taps.pressure[i],
+                self.taps.buttons[i],
+            )
+        };
+        if s.tx[0] == 1
+            && port < 2
+            && let Some(pad) = pad
+        {
+            let cfg = pad.config();
+            pad.release();
+            for (x, y) in s.tx[..n].iter().zip(&mut reply) {
+                match pad.exchange(*x) {
+                    Ok(Some((byte, _))) => *y = byte,
+                    Ok(None) => break,
+                    Err(_) => {
+                        // A rejected command ends the exchange. Its
+                        // parameters cannot start another command.
+                        emu_common::probe::gap("SIO2-pad-command", s.tx[1].into());
+                        break;
+                    }
+                }
+            }
+            let command = s.tx[..n].get(1).copied();
+            if cfg && let Some(cmd) = command {
+                match cmd {
+                    0x45 => reply[3] = 3,
+                    // Pressure sensor reference setup, one button per
+                    // command. Drivers repeat it until acknowledged.
+                    0x40 => reply[3..9].copy_from_slice(&[0, 0, 2, 0, 0, 0x5a]),
+                    // Query Masked Mode reports no analog data while
+                    // a DualShock 2 is configured for digital polls.
+                    0x41 if pad.analog() => reply[3..9].copy_from_slice(&[255, 255, 3, 0, 0, 0x5a]),
+                    0x41 => reply[3..9].fill(0),
+                    0x49..=0x4b | 0x4e => emu_common::probe::gap("SIO2-pad-command", cmd.into()),
+                    0x4f if n >= 6 => {
+                        *pressure = s.tx[5] & 3 != 0;
+                        reply[8] = 0x5a
+                    }
+                    _ => (),
+                }
+            }
+            if !cfg && command == Some(0x42) && pad.analog() && *pressure {
+                reply[1] = 0x79;
+                for (j, bit) in [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9]
+                    .into_iter()
+                    .enumerate()
+                {
+                    reply[9 + j] = if buttons & (1 << bit) != 0 { 255 } else { 0 }
+                }
+            }
+        } else if s.tx[0] == 0x21 {
+            if !self.taps.exchange(port, &s.tx[..n], &mut reply) {
+                s.status |= 0xc000 | (1 << (16 + s.slot));
+            }
+        } else if s.tx[0] == 0x81 && physical == 0 && self.taps.card[0] == 0 {
+            // Ports 2/3 select the memory card sockets of pads 0/1.
+            card_command(self.card.as_mut_slice(), s, n, &mut reply[..m])
+        } else {
+            if !matches!(s.tx[0], 1 | 0x81) {
+                emu_common::probe::gap("SIO2-device", s.tx[0].into());
+            }
+            s.status |= 0xc000 | (1 << (16 + s.slot))
+        }
+        // ps2-debug: pad and memory card transfers.
+        if super::debug_env("OBELISK_PS2_PAD") && s.tx[0] != 0x81
+            || super::debug_env("OBELISK_PS2_CARD") && s.tx[0] != 1
+        {
+            eprintln!(
+                "SIO2 port={port} desc={desc:#x} tx={:02x?} rx={:02x?}",
+                &s.tx[..n],
+                &reply[..m]
+            );
+        }
+        for b in &reply[..m] {
+            s.rx[(s.head + s.len) % 1024] = *b;
+            s.len += 1
+        }
     }
 }
 fn ecc(block: &[u8]) -> [u8; 3] {
@@ -398,8 +484,8 @@ fn ecc(block: &[u8]) -> [u8; 3] {
     }
     e
 }
-fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
-    if out.len() < 4 || s.sent < 2 {
+fn card_command(card: &mut [u8], s: &mut Protocol, tx_len: usize, out: &mut [u8]) {
+    if out.len() < 4 || tx_len < 2 {
         return;
     }
     let cmd = s.tx[1];
@@ -407,7 +493,7 @@ fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
     out[n - 2] = 0x2b;
     out[n - 1] = s.term;
     match cmd {
-        0x21..=0x23 if s.sent >= 7 => {
+        0x21..=0x23 if tx_len >= 7 => {
             let page = u32::from_le_bytes(s.tx[2..6].try_into().unwrap()) as usize;
             if page < 16384 && s.tx[2..7].iter().fold(0, |a, x| a ^ x) == 0 {
                 s.cursor = page * 528
@@ -424,11 +510,11 @@ fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
         // with ACK, eight bytes and their XOR. Without keys the card's
         // blocks are zero, consistent with the drive's authentication
         // replies, so the console accepts the exchange.
-        0xf0 if n == 14 && matches!(s.tx[2], 1 | 2 | 4 | 0x0f | 0x11 | 0x13) => {
+        0xf0 if tx_len >= 3 && n == 14 && matches!(s.tx[2], 1 | 2 | 4 | 0x0f | 0x11 | 0x13) => {
             out[3] = 0x2b;
             out[4..13].fill(0)
         }
-        0x27 if s.sent >= 3 => s.term = s.tx[2],
+        0x27 if tx_len >= 3 => s.term = s.tx[2],
         0x28 if n >= 5 => {
             out[2] = 0x2b;
             // The query returns the selected terminator, then a fixed
@@ -436,11 +522,11 @@ fn card_command(card: &mut [u8], s: &mut Protocol, out: &mut [u8]) {
             out[3] = s.term;
             out[4] = 0x55
         }
-        0x42 | 0x43 if s.sent >= 3 => {
+        0x42 | 0x43 if tx_len >= 3 => {
             let len = s.tx[2] as usize;
             if n < len + 6
                 || cmd == 0x42
-                    && (s.sent < len + 4 || s.tx[3..4 + len].iter().fold(0, |a, b| a ^ b) != 0)
+                    && (tx_len < len + 4 || s.tx[3..4 + len].iter().fold(0, |a, b| a ^ b) != 0)
             {
                 out[n - 2] = 0x66;
                 return;

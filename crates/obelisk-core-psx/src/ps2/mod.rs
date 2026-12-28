@@ -327,7 +327,8 @@ impl State for Machine {
         }
         // The optional suffix is positional. Writing a later extension
         // includes its predecessors, even when their values are all zero.
-        let ssbus = b.iop.ssbus != [[0; 9]; 2];
+        let sio = b.iop.sio.registers != Default::default();
+        let ssbus = sio || b.iop.ssbus != [[0; 9]; 2];
         let feedback = ssbus || b.regs.feedback_line != 0;
         let expansion = feedback || b.iop.expansion != Default::default();
         if s.reading() && s.remaining() == 0 {
@@ -353,6 +354,11 @@ impl State for Machine {
             b.iop.ssbus = Default::default();
         } else if s.reading() || ssbus {
             b.iop.ssbus.state(s)?;
+        }
+        if s.reading() && s.remaining() == 0 {
+            b.iop.sio.registers = Default::default();
+        } else if s.reading() || sio {
+            b.iop.sio.registers.state(s)?;
         }
         if b.regs
             .timers

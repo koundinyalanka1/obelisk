@@ -17,6 +17,59 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Serial transfers and the start command
+
+The old input/output processor (IOP) exchanged bytes with a
+controller or card as soon as a transmit descriptor filled. A
+write to a synthetic card changed its first byte from 83 to 172
+even though software had never issued START. A reset at that
+point could not cancel the write. Filling all 16 descriptors
+before START also wrapped the cursor back to the first slot.
+The controller waited for a seventeenth command and lost the
+completion interrupt.
+
+The serial controller (SIO2) now buffers outgoing data. START
+allows it to execute complete descriptors, including when START
+precedes the last DMA word. It checks the command length before
+looking at card parameters. Transfer completion and error flags
+have separate enables and write-one-to-clear bits. Restoring an
+old snapshot clears the new latches. New snapshots can append
+37 bytes for eight port controls, interrupt flags and FIFO errors.
+
+An initial version deferred the exchanges but still accepted too
+much data. A trace of the firmware reading a card showed seven
+transfers with 543 payload bytes queued before START. The public
+[PS2SDK register descriptions](https://github.com/ps2dev/ps2sdk/blob/88b94d2e9f33ac94eaa78cff827dcd7b7502bb8c/iop/sio/mx4sio_bd/src/sio2regs.h)
+give a capacity of 256 bytes per direction. A separate four-block
+test advanced the DMA address by 576 bytes while that queue should
+have blocked after 264 bytes, including ten bytes of padding.
+With the capacity check, the sender stops at 264. As the receiver
+drains, the two channels finish all four blocks with the expected
+data, checksums and padding.
+
+Seven new tests cover cancellation, full queues, interrupt masking,
+partial register writes, state restoration, programmed I/O and
+DMA. One uses 96 queues with independent command and reply lengths,
+different START positions and intermittent reads. The card import,
+snapshot pairing and output protection checks passed.
+
+A PS2SDK module launched through firmware set a known card
+terminator, then queried it using every queue length from one
+to 16. It checked both FIFO counts, every reply, the START bit
+and interrupt acknowledgment. The previous core failed. The
+updated release probe passed all 16 cases. The first version
+of the test had assumed the power-on terminator would survive
+firmware startup. A command trace showed the firmware changing
+it, so the test now selects the value before the first query.
+
+Twenty-five fields of Robot Wars from the earlier one-pad save
+were repeated with the second port empty and with a neutral
+controller newly connected. All controller requests and replies,
+picture hashes and audio hashes matched the earlier release in
+each configuration. No Start button press appeared in the pad
+polls. The latter run still had 15 constant audio buffers. This
+change does not establish the cause of the pause.
+
 ### Detecting constant audio during gameplay
 
 Counting zero samples misses an output that holds a nonzero

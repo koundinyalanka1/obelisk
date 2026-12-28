@@ -880,10 +880,22 @@ sector number, payload, checksum and command progress. A readable save
 RAM pointer alone cannot confirm that a game completed a card exchange.
 
 The [PS2 SIO2 model](../crates/obelisk-core-psx/src/ps2/sio2.rs) uses
-descriptors to delimit exchanges. IOP DMA channel 11 ignores bytes past
-the descriptor's transmit length. Channel 12 pads the reply to the
-programmed block size. Preserving data already queued at START is essential
-for card detection. Polling a missing second pad must leave the first
+up to 16 descriptors. Data can arrive before START. A FIFO reset
+can still discard it without modifying a card or polling a controller.
+Once started, the queue consumes a complete command when there
+is room for its reply. IOP DMA channel 11 stalls before a word
+would overflow the 256-byte transmit FIFO. Channel 12 can free
+receive space for a suspended transaction. Both channels ignore
+padding for the FIFO counts. Completed transfers and errors latch
+in the interrupt status register until acknowledged.
+
+The model retains port timing words and reports the missing
+serial timing behavior. It exchanges whole descriptors at a time.
+It limits undocumented lengths above 256 bytes and reports them.
+The timing of acknowledgments, overflows and errors still needs
+hardware measurements.
+
+Polling a missing second pad must leave the first
 port usable. When a pad rejects a command, the rest of that exchange
 cannot issue another command. A masked-mode query in configuration
 mode returns six zeroes for digital polling and the analog mask for
