@@ -710,7 +710,7 @@ impl Scanout {
         let mut command = core::ptr::null_mut();
         let mut frame = Frame {
             objects: self.objects,
-            display: crate::gs::scanout_constants(display, self.crtc),
+            display: crate::gs::scanout_constants(display, self.crtc, self.gs),
             encoded: (queued && self.stats.is_some()).then_some(0),
             timing_command: if queued || self.stats.is_some() {
                 &raw mut command

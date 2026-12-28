@@ -14,6 +14,7 @@ pub use batch::{Batch, GS_BUFFER_SIZE, GS_DRAW_LANES};
     test
 ))]
 pub(crate) use batch::{REGIONS, Submission, copy_dirty_pages};
+mod scanout;
 mod swizzle;
 #[cfg(test)]
 mod tests;
@@ -860,30 +861,27 @@ impl Reference {
         self.sync();
         let r = self.raster.as_ref().unwrap();
         let (w, h) = self.size();
-        let pm = self.display[0];
+        let (fb1, fb2) = (self.display[7], self.display[9]);
+        let pm = scanout::sources(self.display[0] as u32, fb1, fb2);
         let bg = self.display[14] as u32;
         let field = self.display[2] & 3 == 3;
         let bob = self.display[2] & 1 != 0 && bob;
         let repeat = field || bob;
         let stride = if repeat { 2 * w } else { w };
         let xrgb = |c: u32| 0xff000000 | (c & 255) << 16 | c & 0xff00 | (c >> 16) & 255;
-        // Resolve constant-alpha endpoints before touching VRAM. Select
-        // one display circuit when possible, leaving variable alpha and
-        // intermediate blends on the two-source path.
         let fixed = pm & 32 != 0;
-        let mix = (pm >> 8) as u8 as u32;
-        let second = pm & 2 != 0 && (pm & 1 == 0 || pm & 128 == 0);
-        let single = if pm & 1 == 0 || pm & 0x82 != 0 && fixed && mix == 0 {
-            if !second {
+        let mix = (pm >> 8) & 255;
+        let second = pm & 2 != 0;
+        let single = match pm {
+            0 => {
                 out[..w * h].fill(xrgb(bg));
                 return;
             }
-            Some(self.display[9])
-        } else if pm & 0x82 == 0 || fixed && mix == 255 {
-            Some(self.display[7])
-        } else {
-            None
+            1 => Some(fb1),
+            2 => Some(fb2),
+            _ => None,
         };
+        let packed = w.is_multiple_of(16) && pm & 128 == 0 && scanout::paired(pm, fb1, fb2);
         for (line, rows) in out[..w * h].chunks_mut(stride).enumerate() {
             let (row, duplicate) = rows.split_at_mut(w);
             let y = if bob && !field {
@@ -891,7 +889,9 @@ impl Reference {
             } else {
                 line
             };
-            if let Some(d) = single {
+            if packed {
+                r.scanout16(row, y, pm, fb1, fb2);
+            } else if let Some(d) = single {
                 let fb = Surface::display(d);
                 let ox = (d >> 32) as usize & 2047;
                 let sy = y + ((d >> 43) as usize & 2047);
@@ -932,14 +932,25 @@ impl Reference {
         }
     }
 }
-/// Constants of ps2_gs_scanout.comp: the caller's four words, then DISPFB1,
+/// Stage a host-only display plan, followed by the original DISPFB1,
 /// DISPFB2 and BGCOLOR as they were when the field was staged.
 #[cfg(any(
     feature = "vulkan",
     target_os = "ios",
     all(target_os = "macos", feature = "reference")
 ))]
-pub(crate) fn scanout_constants(display: [u32; 4], crtc: [u64; 3]) -> [u32; 12] {
+pub(crate) fn scanout_constants(mut display: [u32; 4], crtc: [u64; 3], gs: bool) -> [u32; 12] {
+    if gs {
+        // Keep these flags in sync with ps2_gs_scanout.comp.
+        const FILTERS: u32 = 8 | 16 | 32;
+        const PACKED16: u32 = 64;
+        let [first, second, _] = crtc;
+        display[1] = scanout::sources(display[1], first, second);
+        display[3] &= !PACKED16;
+        if display[3] & FILTERS == 0 && scanout::paired(display[1], first, second) {
+            display[3] |= PACKED16;
+        }
+    }
     let mut words = [0; 12];
     words[..4].copy_from_slice(&display);
     for (pair, v) in words[4..].as_chunks_mut::<2>().0.iter_mut().zip(crtc) {

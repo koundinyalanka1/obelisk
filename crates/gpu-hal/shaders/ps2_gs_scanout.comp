@@ -15,39 +15,47 @@ layout(push_constant) uniform Display
 // even when it is drawn later.
 { uvec4 display; uvec4 circuits; uvec4 background; };
 
-const uint SMOOTH=8u, DOUBLE_SIZE=16u, EDGES=32u;
+const uint SMOOTH=8u, DOUBLE_SIZE=16u, EDGES=32u, PACKED16=64u;
 #include "ps2_gs_swizzle.glsl"
 
 // DISPFB1/2 point into the same swizzled allocation. The Z formats
 // and indexed formats are texture sources, never display circuits.
-uint circuit(uvec2 dispfb, uvec2 p) {
+uint circuitWord(uvec2 dispfb, uvec2 p) {
     uint low=dispfb.x, high=dispfb.y;
     uint fmt=(low>>15)&31u;
     uint x=p.x+(high&2047u), y=p.y+((high>>11)&2047u);
-    bool halfWord=fmt==2u || fmt==10u;
-    uint address=gsAddress(low&511u,(low>>9)&63u,fmt,x,y);
-    uint c=words[address];
-    if (halfWord) {
-        c >>= (x&8u)*2u;
-        return ((c&31u)<<3)|((c&992u)<<6)|((c&31744u)<<9)|((c&32768u)<<16);
-    }
+    return words[gsAddress(low&511u,(low>>9)&63u,fmt,x,y)];
+}
+uint expand16(uint c) {
+    return ((c&31u)<<3)|((c&992u)<<6)|((c&31744u)<<9)|((c&32768u)<<16);
+}
+uint circuit(uvec2 dispfb, uvec2 p) {
+    uint c=circuitWord(dispfb,p);
+    uint fmt=(dispfb.x>>15)&31u;
+    if (fmt==2u || fmt==10u)
+        return expand16(c>>(((p.x+dispfb.y)&8u)*2u));
     return fmt==1u ? c&0xffffffu : c;
 }
-
-uvec3 rgb(uint c) { return uvec3(c,c>>8,c>>16)&255u; }
-uvec3 fieldPixel(ivec2 pos, ivec2 limit) {
+uvec2 fieldCoord(ivec2 pos) {
     uvec2 p=uvec2(pos);
     if ((display.z&4u)!=0u) p.y>>=1;
     else if ((display.z&1u)!=0u) p.y=(p.y&~1u)|(display.z>>1);
+    return p;
+}
+uvec3 rgb(uint c) { return uvec3(c,c>>8,c>>16)&255u; }
+uvec3 combine(uint first, uint second) {
+    // The host disables EN2 when SLBG selects the background for a blend.
     uint pm=display.y;
-    uvec3 bg=rgb(background.x);
-    uvec3 second=(pm&2u)!=0u ? rgb(circuit(circuits.zw,p)) : bg;
-    if ((pm&1u)==0u) return second;
-    uint first=circuit(circuits.xy,p);
+    if ((pm&1u)==0u) return rgb(second);
     if ((pm&130u)==0u) return rgb(first);
     uint a=(pm&32u)!=0u ? (pm>>8)&255u : first>>24;
-    if ((pm&128u)!=0u) second=bg;
-    return (rgb(first)*a+second*(255u-a))/255u;
+    return (rgb(first)*a+rgb(second)*(255u-a))/255u;
+}
+uvec3 fieldPixel(ivec2 pos, ivec2 limit) {
+    uvec2 p=fieldCoord(pos);
+    uint first=(display.y&1u)!=0u ? circuit(circuits.xy,p) : 0u;
+    uint second=(display.y&2u)!=0u ? circuit(circuits.zw,p) : background.x;
+    return combine(first,second);
 }
 #include "scanout_filter.glsl"
 
@@ -55,9 +63,27 @@ void main() {
 #ifdef METAL_FRAGMENT
     fragmentColor=vec4(vec3(filtered(ivec2(gl_FragCoord.xy)))/255.0,1.0);
 #else
-    ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(2,1);
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
     ivec2 size=imageSize(outputImage);
     if(p.y>=size.y) return;
+    if ((display.w&PACKED16)!=0u) {
+        // Eight lanes cover one 16-pixel row. The high half of each
+        // aligned word belongs to the pixel eight columns to the right.
+        p.x=(p.x&~7)*2+(p.x&7);
+        if (p.x>=size.x) return;
+        uvec2 src=fieldCoord(p);
+        uint a=(display.y&1u)!=0u ? circuitWord(circuits.xy,src) : 0u;
+        uint b=(display.y&2u)!=0u ? circuitWord(circuits.zw,src) : 0u;
+        for(int i=0;i<2&&p.x<size.x;i++,p.x+=8) {
+            uint second=(display.y&2u)!=0u ? expand16(b) : background.x;
+            uvec3 color=combine(expand16(a),second);
+            imageStore(outputImage,p,vec4(vec3(color)/255.0,1.0));
+            a>>=16;
+            b>>=16;
+        }
+        return;
+    }
+    p.x*=2;
     for(int i=0;i<2&&p.x<size.x;i++,p.x++)
         imageStore(outputImage,p,vec4(vec3(filtered(p))/255.0,1.0));
 #endif

@@ -1526,7 +1526,7 @@ impl Renderer {
                     .new_layout(vk::ImageLayout::GENERAL)
                     .dst_access_mask(vk::AccessFlags::SHADER_WRITE)],
             );
-            let constants = crate::gs::scanout_constants(display, self.crtc);
+            let constants = crate::gs::scanout_constants(display, self.crtc, self.gs);
             d.cmd_push_constants(
                 work.cmd,
                 self.layout,

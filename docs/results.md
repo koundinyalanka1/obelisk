@@ -17,6 +17,78 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Packed display reads
+
+A display with two enabled circuits can still have a single source.
+When both DISPFB descriptors are identical and SLBG has not replaced
+the second input with the background, the RGB values agree for every
+alpha. A host-only display plan selects that source. It also removes
+unused inputs at fixed alpha endpoints and when a PSMCT24 first
+source supplies zero alpha. The guest registers and feedback path
+are unchanged.
+
+In PSMCT16 and PSMCT16S, pixels eight columns apart in the same
+16-pixel block occupy the two halves of one word. With aligned origins
+and no filter or scaling, each compute invocation can use both halves.
+The two recorded scenes exercise different cases. In The Simpsons
+both circuits pointed at the same source. In Robot Wars the second
+origin was one row lower. Across two output pixels the shader now
+requests one word in the first case and two in the second, down from
+four. These are source-level requests. Caching, compiler optimizations
+and actual bus traffic require separate measurements. The fragment
+path keeps its one-pixel mapping.
+
+The CPU processes complete aligned rows in groups of 16 and blends
+three independent channels with integer division by 255. Separate
+tests compare all 256 alpha values over all pairs of five-bit channel
+values and check odd heights, both field parities, VRAM wrap and
+background mixing. A software Vulkan run matched the CPU across 240
+display cases. For six recorded fields of each scene, both 64- and
+256-lane draw variants matched every picture and the complete 4 MiB
+of GS memory. Validation reported no errors. Both Metal shader variants
+translated for the two Apple targets. Metal execution remains untested
+for this change.
+
+The isolated CPU test filled a 640-wide PSMCT16 surface with the low
+16 bits of `101*x + 17*y + 7*x*y`. The identical and single-source
+pictures were 448 lines high. The two-row cases used 512 lines with
+the second origin one line below the first. Fixed alpha was 128
+unless otherwise indicated. Each time is the median of six alternating
+runs of 100 scanouts after 12 warmups, repeated without competing jobs
+after the first series exceeded 3% spread. Output digests agreed.
+The time spread still exceeded 3%. Cachegrind counted x86-64
+instructions per picture by subtracting a one-picture run from a
+six-picture run with the same warmup and dividing by five.
+
+| Display | Before, ms | After, ms | Before, instructions | After, instructions |
+|---|---:|---:|---:|---:|
+| Identical circuits | 6.700 | 0.232 | 76,286,699 | 2,094,883 |
+| Two rows | 7.304 | 1.311 | 87,184,747 | 10,852,868 |
+| One circuit | 0.739 | 0.207 | 8,049,138 | 2,094,899 |
+| Two rows, alpha 71 | 8.040 | 1.351 | 87,184,755 | 10,852,868 |
+| Two rows, pixel alpha | 7.238 | 1.462 | 87,184,743 | 11,856,377 |
+
+The whole-game CPU comparison used the same power-on states from
+`4c6a25b`, input sequences and firmware for both builds. Each pair
+reversed the order of the previous pair. The table shows medians of
+40-field runs. Each P95 is the median of the runs' P95 values.
+Spread is the maximum field rate divided by the minimum, minus one.
+
+| Scene | Build | Runs | Fields/s | P95, ms | Spread | Late fields |
+|---|---|---:|---:|---:|---:|---:|
+| The Simpsons | Before | 6 | 3.895 | 305.46 | 12.7% | 240 / 240 |
+| The Simpsons | After | 6 | 3.905 | 303.76 | 20.4% | 240 / 240 |
+| Robot Wars | Before | 6 | 4.315 | 263.18 | 9.2% | 240 / 240 |
+| Robot Wars | After | 6 | 4.425 | 251.51 | 13.5% | 240 / 240 |
+
+All runs matched the recorded picture and stereo PCM digests.
+The output counts were 32,032 and 38,400 stereo frames per run,
+respectively. There were no irregular sample counts. No physical
+audio sink was measured. Field rates varied too much to attribute a
+whole-game speed change to the display code. The CPU tests missed
+every field deadline. Device execution, delivery latency and playback
+still need to be measured.
+
 ### Vector instructions near the end of a grant
 
 A decoded group has a minimum cycle count. The vector interpreter

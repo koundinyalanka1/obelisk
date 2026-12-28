@@ -842,15 +842,20 @@ fn sprite_spans_and_depth_clears_match_scalar_writes_with_feedback() {
 
 #[test]
 fn scanout_matches_per_pixel_mix_across_fields_and_odd_rows() {
+    check_display_mix::<7>(62);
+    check_display_mix::<64>(48);
+    check_display_mix::<80>(2032);
+}
+
+fn check_display_mix<const W: usize>(ox: u64) {
     let mut gs = Reference::new().unwrap();
-    const W: usize = 7;
     const H: usize = 5;
     gs.display[8] = ((W - 1) as u64) << 32 | ((H - 1) as u64) << 44;
     gs.display[10] = gs.display[8];
     gs.display[14] = 0x735129;
     for format in [0, 1, 2, 10] {
-        gs.display[7] = 511 | (2 << 9) | (format << 15) | (62 << 32) | (30 << 43);
-        gs.display[9] = 9 | (3 << 9) | (format << 15) | (126 << 32) | (62 << 43);
+        gs.display[7] = 511 | (2 << 9) | (format << 15) | (ox << 32) | (30 << 43);
+        gs.display[9] = 9 | (3 << 9) | (format << 15) | ((ox % 64 + 64) << 32) | (62 << 43);
         let mut colors = [[[0; W]; 6]; 2];
         for (i, rows) in colors.iter_mut().enumerate() {
             let d = gs.display[7 + 2 * i];
@@ -873,7 +878,7 @@ fn scanout_matches_per_pixel_mix_across_fields_and_odd_rows() {
                     for flags in [0, 32, 128, 160] {
                         for mix in [0, 71, 255] {
                             gs.display[0] = enable | flags | (mix << 8);
-                            let mut out = [0; W * H + 1];
+                            let mut out = vec![0; W * H + 1];
                             gs.scanout(&mut out, bob);
                             assert_eq!(out[W * H], 0);
                             for (i, &pixel) in out[..W * H].iter().enumerate() {
@@ -2404,7 +2409,7 @@ fn devices_show_uploads_and_every_mix_of_display_circuits() {
         let mut gs = Reference::new().unwrap();
         gs.attach_backend(Box::new(std::sync::Arc::clone(&device)));
         let mut next = random(0x243f_6a88_85a3_08d3);
-        for case in 0..200u64 {
+        for case in 0..240u64 {
             // Two frames of 128 pixels. The second one wraps to page 0.
             for (i, base) in [(0, next() % 500), (1, 510)] {
                 let format = [0, 1, 2, 10][next() as usize % 4];
@@ -2425,6 +2430,19 @@ fn devices_show_uploads_and_every_mix_of_display_circuits() {
             let size = (next() % 80) << 32 | (next() % 40) << 44;
             gs.display[8] = size;
             gs.display[10] = size;
+            if case >= 200 {
+                // Each 16-bit word supplies pixels eight columns apart.
+                // Test both halves and incomplete blocks at the right edge.
+                let i = (case - 200) as usize;
+                let w = [1u64, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65][i % 11];
+                gs.display[8] = (w - 1) << 32 | 18 << 44;
+                gs.display[10] = gs.display[8];
+                gs.display[0] = [1, 2, 3, 0x8067, 0x80a3, 0xa3, 0xff23, 0x23][i % 8];
+                for id in [7, 9] {
+                    let fmt = [2, 10][(i / 8 + id / 2) % 2];
+                    gs.display[id] = (gs.display[id] & 0x7fff) | fmt << 15 | 16 << 32 | 1 << 43;
+                }
+            }
             let bob = next() & 1 != 0;
             let shown = {
                 let mut device = device.lock().unwrap();
@@ -4507,4 +4525,45 @@ fn an_intervening_draw_invalidates_an_idle_image_transfer() {
     assert_eq!(queued.read(surface, 0, 0), 0x98765432);
     assert_eq!(queued.read(surface, 2, 0), 0xeeff0123);
     assert_eq!(queued.read(surface, 3, 0), 0xaabbccdd);
+}
+
+#[test]
+#[cfg(feature = "vulkan")]
+fn scanout_limits_fetches_to_visible_display_circuits() {
+    let first = 2 << 15 | 10 << 9;
+    let second = first | 1 << 43;
+    let setup = |pm, a, b, flags| scanout_constants([0, pm, 0, flags], [a, b, 0], true);
+    let ps1 = [1, 0x8023, 0, 64];
+    assert_eq!(scanout_constants(ps1, [first, first, 0], false)[..4], ps1);
+    assert_eq!(setup(0x8023, first, first, 0)[1], 1);
+    assert_eq!(setup(0x8023, first, second, 0)[1], 0x8023);
+    // Same word, different halfwords. Never collapse just because the
+    // first two pixels happen to be equal in a particular field.
+    assert_eq!(setup(0x8023, first, first | 8 << 32, 0)[1], 0x8023);
+    assert_eq!(setup(0x23, first, second, 0)[1], 2);
+    assert_eq!(setup(0xff23, first, second, 0)[1], 1);
+    assert_eq!(setup(0xa3, first, second, 0)[1], 0);
+    assert_eq!(setup(0x80a3, first, first, 0)[1], 0x80a1);
+    assert_eq!(setup(0xa2, first, second, 0)[1], 2);
+    assert_eq!(setup(3, 1 << 15, second, 0)[1], 2);
+    for (pm, a, b) in [
+        (1, first, 0),
+        (2, 0, first),
+        (3, first, second),
+        (0x8023, first, second),
+        (3, first | 8 << 15, second | 16 << 32),
+    ] {
+        assert_ne!(setup(pm, a, b, 0)[3] & 64, 0);
+        for bits in [8, 16, 32, 56] {
+            assert_eq!(setup(pm, a, b, bits)[3], bits);
+        }
+    }
+    for (a, b) in [
+        (first | 1 << 32, second),
+        (first, second | 8 << 32),
+        (0, second),
+        (first, 0),
+    ] {
+        assert_eq!(setup(0x8023, a, b, 0)[3], 0);
+    }
 }

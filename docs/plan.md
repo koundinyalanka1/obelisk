@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **GS display** [shares reads across circuits and packed pixels](results.md#packed-display-reads). Test the complete presentation path on hardware with filters on and off. CPU instruction counts and shader load counts cannot predict a field deadline.
 > - **Vector instruction groups** now [skip setup when too few cycles remain](results.md#vector-instructions-near-the-end-of-a-grant). Verify the effect on field delivery with GPU drawing.
 > - **Serial transfers** now [wait for START and available FIFO space](results.md#serial-transfers-and-the-start-command). Check serial clock rates, acknowledgment timeouts and interrupt ordering on hardware. Test simultaneous card and pad transfers.
 > - **GS uploads** now [reuse an idle transfer decision](results.md#page-checks-during-gs-transfers). Measure uploads with device rendering and presentation before projecting any gain to phones.
@@ -589,6 +590,7 @@ The [hardware comparison](results.md#vu1-elementary-function-products) now match
 | IOP lead | Done. It runs up to the next device access, through interrupt handlers and while the drive looks for a sector. The [12-field traces](results.md#longer-iop-windows) found room for a longer lead in every scene. Keep the 512-tick experiment opt-in until a GPU-backed comparison shows a reproducible improvement |
 | `VIF1` interrupts | Done. A window follows the DMA chain and the packet lengths up to the next command that interrupts, instead of stopping `8` ticks after each grant |
 | Longer windows | Done. The limit doubles from `256` to `1,024` ticks while the EE uses all of it |
+| Display reads | [Packed 16-bit scanout](results.md#packed-display-reads) preserves distinct source rows and folds identical display circuits. Measure GPU time, queue stalls and actual completed fields on hardware. |
 | GS front end on its own thread | Done. The emulation thread passes raw GIF packets on. The `obelisk-gs` thread decodes them, builds the batches and submits them, also with a GPU backend. The paired runs gained `9–30%`. This revises [Decision 1](#2-locked-architectural-decisions-cross-platform--device-general) |
 | A lead that follows a yield | Fixed. When a PATH1 read forces VU1 to rewind, `run_units` ends the group. VIF1 commits its writes before VU1 can see a new window. The regression test reads 42 in both modes. It read zero with the old grouped path |
 | Checks previously covered only by random programs | Each now has a directed test. They cover a changed DMA tag, a changed DMA payload, an EE page boundary and a late flag read through a primed VU cache. Removing each guard failed its test |
