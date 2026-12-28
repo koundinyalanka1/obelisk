@@ -1462,3 +1462,99 @@ fn ee_multiplier_correction_preserves_sign_flush_and_saturation() {
         }
     }
 }
+
+#[test]
+fn breakpoint_selectors_keep_control_addresses_masks_and_value_independent() {
+    use emu_common::state::{State, Stream};
+    // Encodings of MTBPC, MTIAB, MTIABM, MTDAB, MTDABM, MTDVB, MTDVBM.
+    let selectors = [0, 2, 3, 4, 5, 6, 7];
+    let values = [
+        0x8000, 0x123400, 0xfffffc00, 0x15e240, 0xffffffc0, 0x01234567, 0xf0f0f0f0,
+    ];
+    let mut cpu = Cpu::new(0);
+    cpu.gpr[8] = 0x1234_5678_9abc_def0 << 64;
+    let mut code = [0; 14];
+    for (i, select) in selectors.into_iter().enumerate() {
+        code[i] = 0x4080_c000 | (i as u32 + 1) << 16 | select;
+        cpu.write(i + 1, u64::from(values[i]));
+    }
+    code[7..].copy_from_slice(&selectors.map(|select| 0x4008_c000 | select));
+    let mut bus = program(&code);
+    for _ in selectors {
+        assert_eq!(cpu.step(&mut bus), Step::Retired);
+    }
+    let mut bytes = [0; 4096];
+    cpu.state(&mut Stream::Write(&mut bytes)).unwrap();
+    let mut restored = Cpu::new(0);
+    restored.state(&mut Stream::Read(&bytes)).unwrap();
+    assert!(restored == cpu);
+    let mut fast = cpu.clone();
+    assert_eq!(burst(&mut fast, &mut bus, 1), 1);
+    for (i, value) in values.into_iter().enumerate() {
+        assert_eq!(restored.step(&mut bus), Step::Retired);
+        assert_eq!(
+            restored.gpr[8] as u64,
+            sx(value),
+            "selector {}",
+            selectors[i]
+        );
+        assert_eq!(restored.gpr[8] >> 64, 0x1234_5678_9abc_def0);
+        if i == 0 {
+            assert!(fast == restored);
+        }
+    }
+}
+
+#[test]
+fn optional_debug_registers_follow_the_counter_record() {
+    use emu_common::state::{State, Stream};
+    let mut cp = Cpu::new(0).cop0;
+    let mut bytes = [0; 2048];
+    let capacity = bytes.len();
+    let mut stream = Stream::Write(&mut bytes);
+    cp.state(&mut stream).unwrap();
+    let legacy = capacity - stream.remaining();
+    let mut next = cp.clone();
+    next.pcr = [17, 81];
+    next.breakpoint = [1, 2, 3, 4, 5, 6];
+    let mut restored = next.clone();
+    restored.state(&mut Stream::Read(&bytes[..legacy])).unwrap();
+    assert!(restored == cp);
+    let mut stream = Stream::Write(&mut bytes);
+    next.state(&mut stream).unwrap();
+    let len = capacity - stream.remaining();
+    assert_eq!(len, legacy + 8 + 24);
+    restored.state(&mut Stream::Read(&bytes[..len])).unwrap();
+    assert!(restored == next);
+    assert!(
+        restored
+            .state(&mut Stream::Read(&bytes[..len - 1]))
+            .is_err()
+    );
+    bytes[legacy - 1] |= 8;
+    assert!(restored.state(&mut Stream::Read(&bytes[..len])).is_err());
+}
+
+#[test]
+fn unsupported_debug_selectors_do_not_overwrite_control_or_address() {
+    let mut cpu = Cpu::new(0);
+    let mut bus = program(&[
+        0x4081_c000,
+        0x4082_c002, // BPC, IAB
+        0x4083_c001,
+        0x4004_c001, // unassigned selector
+        0x4083_c00a,
+        0x4005_c00a, // extra bits must not alias IAB
+        0x4006_c000,
+        0x4007_c002,
+    ]);
+    cpu.write(1, 0x8000);
+    cpu.write(2, 0x123400);
+    cpu.write(3, 0xface);
+    cpu.write(4, 1);
+    cpu.write(5, 1);
+    for _ in 0..8 {
+        assert_eq!(cpu.step(&mut bus), Step::Retired);
+    }
+    assert_eq!(&cpu.gpr[4..8], &[0, 0, 0x8000, 0x123400]);
+}

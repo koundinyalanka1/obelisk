@@ -2,9 +2,8 @@ use crate::steps::merged;
 use crate::{Cpu, EeBus, sx};
 
 impl crate::Cop0 {
-    // EE Core User's Manual, table 3-1. The debug register bank
-    // currently aliases one word. Keep it distinct from the reserved
-    // indices, even when the stored value happens to be correct.
+    // EE Core User's Manual, table 3-1. BPC readback is available,
+    // but matching and breakpoint exceptions are not implemented.
     #[inline]
     fn note_access(reg: usize, write: bool) {
         if matches!(reg, 7 | 17..=22 | 24 | 26..=27 | 31) {
@@ -192,6 +191,24 @@ impl Cpu {
                 },
             ),
             16 if !BURST => match rs {
+                // The debug registers share rd 24. The ordinary MFC0
+                // and MTC0 paths below handle BPC (selector zero).
+                0 | 4 if rd == 24 && w & 0x7ff != 0 => {
+                    let select = w & 0x7ff;
+                    if (2..=7).contains(&select) {
+                        let index = (select - 2) as usize;
+                        if rs == 0 {
+                            self.write(rt, sx(self.cop0.breakpoint[index]));
+                        } else {
+                            self.cop0.breakpoint[index] = y;
+                        }
+                    } else if rs == 0 {
+                        emu_common::probe::gap("EE-debug-read", select);
+                        self.write(rt, 0);
+                    } else {
+                        emu_common::probe::gap("EE-debug-write", select);
+                    }
+                }
                 // MFPC/MTPC use the low selector bit for the counter.
                 // MFPS aliases PCCR for all selectors. MTPS only writes
                 // selector zero, with two nine-bit fields and CTE.

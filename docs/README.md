@@ -1541,16 +1541,21 @@ standard error the first time it encounters each instrumented operation
 and identifier. It distinguishes reads from writes and includes reports
 from graphics workers. Coverage includes unhandled bus accesses and
 selected disc, controller, image, VIF and GS operations. The EE reports
-reserved COP0 and COP2 accesses, debug registers that alias a single
-word, unimplemented vector control and unsupported performance events
-selected by a control write. Event numbers are specific to each counter.
+reserved COP0 and COP2 accesses, unsupported debug selectors,
+unimplemented vector control and unsupported performance events.
+COP0 register 24 has separate instruction and data address, value
+and mask registers. Access to the breakpoint control word still
+reports a gap because comparison and traps are missing. Unsupported
+selectors report the selector number with `EE-debug-read` or
+`EE-debug-write`. Event numbers are specific to each counter.
 A saved state can skip the original control write. Other branches still
 return defaults silently. A clean log cannot establish compatibility.
 
 Use the synthetic dual-processor reset test with a release probe
 built with `reference`. It verifies the reporting of repeated operations,
-both access directions, disabled counters, the no-event selector and
-unsupported pad commands in and out of configuration mode.
+both access directions, debug selectors, disabled counters, the
+no-event selector and unsupported pad commands in and out of
+configuration mode.
 Append `--lockstep` to check a build with `reference,ps2-debug` in
 single-step mode.
 

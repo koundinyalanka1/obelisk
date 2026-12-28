@@ -17,6 +17,42 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### EE breakpoint register transfers
+
+Both firmware routes access COP0 register 24. The interpreter previously
+used the same word for every selector. A write to the data value mask
+could replace the instruction address and the breakpoint control word.
+
+The [PS2SDK breakpoint API](https://github.com/ps2dev/ps2sdk/blob/master/ee/debug/include/hwbp.h)
+exposes seven separate registers. Assembling the corresponding EE
+transfer instructions gives these selectors.
+
+| Selector | Register | Contents |
+| ---: | --- | --- |
+| 0 | BPC | Breakpoint control |
+| 2, 3 | IAB, IABM | Instruction address and mask |
+| 4, 5 | DAB, DABM | Data address and mask |
+| 6, 7 | DVB, DVBM | Data value and mask |
+
+An independent PS2SDK program saved all seven words, disabled
+breakpoints, wrote distinct values, read them back and restored the
+original words. It observed aliasing before the change and passed
+afterwards. This checks the register transfers in the emulator.
+The program has no console reference. Exact write masks, comparison,
+trigger signals and breakpoint exceptions still need hardware tests.
+The probe continues to report access to BPC.
+
+The existing COP0 state record keeps BPC in place. Bit 2 of its flags
+byte marks six optional words after the performance counters. If the
+bit is absent the loader clears all six, including when restoring over
+a running core. The extra 24 bytes appear only for nonzero contents.
+An older reader cannot load that extension.
+
+The public comparison matched 76 of 78 programs with the same output
+as `d272c9b`. The remaining differences concern VU0 control registers
+19 and 24 and VU1 elementary functions. The VU0 controls belong to
+COP2 and are separate from the EE debug bank.
+
 ### Shared multipliers in the vector units
 
 In a VU multiply, multiply-add or multiply-subtract, the second
@@ -83,6 +119,13 @@ runs. Spread is the fastest rate divided by the slowest, minus one.
 | Robot Wars | After | 6 | 6.340 | 182.730 | 5.7% | 240/240 |
 
 The picture and PCM hashes agreed across both builds in every run.
+Fresh firmware boots of `d272c9b` matched the previous pictures and
+states at field 6,700 and the two gameplay starts. The Simpsons
+had read 30,838 sectors by field 6,700 and reached the garden by
+field 6,960. Robot Wars reached the arena by field 9,600. Both matched the [40- and 180-field
+references](#power-on-checks-after-the-serial-changes) and the
+41-field lockstep checks, including the saved state.
+
 The counts show a reduction in interpreter work. The spread prevents
 a reliable estimate of the change in gameplay speed. A field deadline
 also depends on GPU work, synchronization and frontend delivery.

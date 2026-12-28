@@ -246,6 +246,9 @@ pub struct Cop0 {
     pub direct: bool,
     // Register 25 select 0 holds PCCR. Selects 1 and 3 access PCR0/1.
     pcr: [u32; 2],
+    // Register 24 select 0 holds BPC. Selects 2 to 7 hold the instruction
+    // and data addresses, the data value and their respective masks.
+    breakpoint: [u32; 6],
     tlb: [Entry; 48],
     pages: Pages,
 }
@@ -255,13 +258,23 @@ impl emu_common::state::State for Cop0 {
         self.regs.state(s)?;
         self.tlb.state(s)?;
         // Old snapshots end this record with the direct-mapping boolean.
-        let mut flags = u8::from(self.direct) | (u8::from(self.pcr != [0; 2]) << 1);
+        let mut flags = u8::from(self.direct)
+            | (u8::from(self.pcr != [0; 2]) << 1)
+            | (u8::from(self.breakpoint != [0; 6]) << 2);
         flags.state(s)?;
+        if flags & !7 != 0 {
+            return Err(emu_common::state::InvalidState);
+        }
         self.direct = flags & 1 != 0;
-        match flags {
-            0 | 1 => self.pcr = [0; 2],
-            2 | 3 => self.pcr.state(s)?,
-            _ => return Err(emu_common::state::InvalidState),
+        if flags & 2 != 0 {
+            self.pcr.state(s)?;
+        } else {
+            self.pcr = [0; 2];
+        }
+        if flags & 4 != 0 {
+            self.breakpoint.state(s)?;
+        } else {
+            self.breakpoint = [0; 6];
         }
         Ok(())
     }
@@ -466,6 +479,7 @@ impl Cpu {
                 direct: true,
                 pages: Pages::EMPTY,
                 pcr: [0; 2],
+                breakpoint: [0; 6],
             },
             fpr: [0; 32],
             acc: 0,

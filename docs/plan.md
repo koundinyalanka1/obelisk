@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **EE debug registers** [keep separate breakpoint addresses, masks and data](results.md#ee-breakpoint-register-transfers). Check writable bits, comparator timing and exceptions on hardware.
 > - **VU arithmetic** [reuses a scalar multiplier across four lanes](results.md#shared-multipliers-in-the-vector-units). Instruction counts fell in isolated programs. Repeat the gameplay comparison with GPU drawing on hardware.
 > - **IOP cache control** [keeps the configuration word separate from boot ROM](results.md#iop-cache-control-and-boot-rom). Verify bit behavior on hardware. Instruction cache validity, refills and timing remain open.
 > - **GS display** [shares reads across circuits and packed pixels](results.md#packed-display-reads). Test the complete presentation path on hardware with filters on and off. CPU instruction counts and shader load counts cannot predict a field deadline.
