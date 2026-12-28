@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **GS uploads** now [reuse an idle transfer decision](results.md#page-checks-during-gs-transfers). Measure uploads with device rendering and presentation before projecting any gain to phones.
 > - **Delivery** still misses the field budget. In [six rounds per scene](results.md#field-delivery-with-portable-arithmetic) CPU runs missed 1,473 of 1,920 deadlines. [Threaded GS processing](results.md#processing-gs-commands-on-another-thread) raised throughput in 43 of 44 CPU pairs but missed four more deadlines overall. Repeat with GPU drawing before changing Decision 1.
 > - **Vector unit stops** now [distinguish reset, force break and D or T interrupts](results.md#vector-unit-stops-and-resets). Verify simultaneous requests and restart behavior on hardware.
 > - **DMA priority** now [honors channel enables and priority changes from tags](results.md#dma-priority-and-chain-tags). Verify the grant boundary for simultaneous requests on a console.

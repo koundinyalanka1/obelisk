@@ -85,8 +85,15 @@ impl Pages {
         let first = s.base / 32 + top / h * pitch + left / w;
         let mut pages = Self::EMPTY;
         // Rows of pages repeat after 512 at the latest.
-        for row in 0..(bottom / h - top / h + 1).min(512) {
-            pages.insert_run(first + row * pitch, columns);
+        let rows = (bottom / h - top / h + 1).min(512);
+        if columns >= pitch {
+            // Touching or overlapping rows form one continuous interval,
+            // even across page 511. insert_run wraps and caps it once.
+            pages.insert_run(first, (rows - 1) * pitch + columns);
+        } else {
+            for row in 0..rows {
+                pages.insert_run(first + row * pitch, columns);
+            }
         }
         pages
     }
@@ -1104,5 +1111,33 @@ mod tests {
             );
         }
         assert!(counts.iter().all(|&n| n > 60), "{counts:?}");
+    }
+}
+
+#[test]
+fn contiguous_page_rows_preserve_wrap_and_stride_gaps() {
+    for format in [0, 2, 10, 19, 20, 27, 36, 44, 48, 49, 50, 58] {
+        for base in [0, 1, 63 * 32, 511 * 32, 16383] {
+            for width in [0, 1, 2, 3, 8, 16, 32, 63] {
+                let surface = Surface {
+                    base,
+                    width,
+                    format,
+                };
+                let (w, h) = surface.page();
+                let pitch = surface.pitch();
+                for cols in [1, pitch.saturating_sub(1).max(1), pitch, pitch + 1, 32] {
+                    for rows in [1, 2, 32, 64] {
+                        let area = [(w + 1, w * (1 + cols) - 1), (h + 1, h * (1 + rows) - 1)];
+                        let mut expected = Pages::EMPTY;
+                        for row in 1..=rows {
+                            let start = base / 32 + row * pitch + 1;
+                            expected.insert_run(start, cols + usize::from(base % 32 != 0));
+                        }
+                        assert!(Pages::rect(surface, area) == expected);
+                    }
+                }
+            }
+        }
     }
 }

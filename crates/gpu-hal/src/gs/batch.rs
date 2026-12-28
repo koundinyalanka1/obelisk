@@ -952,6 +952,14 @@ impl Raster {
         if self.batch.transfer_checked {
             return;
         }
+        // No queued work and no device-only data can alias the transfer.
+        // A queued draw or a change to BITBLTBUF, TRXPOS, TRXREG or
+        // TRXDIR invalidates this decision before the next IMAGE word.
+        if self.backend.is_none() && self.batch.is_empty() {
+            self.batch.gpu_transfer = false;
+            self.batch.transfer_checked = true;
+            return;
+        }
         let dst = self.transfer_footprint(true);
         if dst.is_empty() {
             return;
@@ -986,8 +994,6 @@ impl Raster {
                 self.batch.transfer_checked = true;
                 return;
             }
-        } else if self.batch.is_empty() {
-            return;
         } else if target {
             self.checkpoint();
             return;

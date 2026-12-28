@@ -587,6 +587,13 @@ the worker.
 
 ### PS2 drawing on the GPU
 
+For a transfer in the software renderer with no pending draws, the
+first word can establish that the rest of the transfer needs no
+page checks. Transfer register writes and queued draws invalidate
+this result. An attached backend still checks for newer pages
+on the device, even with an empty queue. See the
+[page tests and timings](results.md#page-checks-during-gs-transfers).
+
 The [compute batch](../crates/gpu-hal/src/gs/batch.rs) collects draws and
 `HOST -> LOCAL` transfers until the guest needs their pixels, the field
 ends or the batch is full. It has room for 16,384 draw records, 4,096

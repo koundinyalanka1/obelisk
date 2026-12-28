@@ -17,6 +17,184 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Page checks during GS transfers
+
+Sampling 40 CPU-rendered fields of Robot Wars attributed 518 of
+3,338 samples on background threads to calculating the page range
+of an image transfer. A separate metrics run counted 31,769,408
+IMAGE words in those fields, compared with 6,942,840 in The Simpsons.
+These counts include repeated writes to the same addresses.
+
+Without a device backend or a queued operation there can be no
+conflict. The first IMAGE word remembers that decision for the
+rest of the upload. A draw or change to a transfer register
+invalidates it. With a device attached, an empty queue can still
+leave newer data on the GPU, so the page checks still run.
+Where adjacent rows of pages touch or overlap, the shared page
+tracker now marks the continuous range in one operation. It
+preserves gaps between separate rows and handles VRAM wrap.
+
+A regression test starts an upload, draws a sprite across it,
+then finishes the upload without restarting it. It checks the
+cached decision, the pending draw and the final values of the
+overlapping pixels. The page test compares 9,600 combinations of
+format, alignment, stride, width and height with row-wise marking.
+
+Six alternating pairs used the same release settings and public
+GS upload interface. Each pass uploaded about 2.1 million 64-bit
+words per format with no pending work. Each pair ended with the
+same checksum over all 4 MiB of local memory for each format.
+
+| Format | Size | Earlier ns/word | Updated ns/word | Pairs using less CPU time |
+|---|---|---:|---:|---:|
+| PSMCT32 | 512 × 512 | 117.91 | 28.49 | 6/6 |
+| PSMCT24 | 64 × 16 | 96.42 | 64.19 | 6/6 |
+| PSMT8 | 256 × 256 | 82.55 | 35.25 | 6/6 |
+| PSMT4 | 128 × 128 | 76.44 | 33.93 | 6/6 |
+
+Times are medians of thread CPU time with other tests running.
+All sample spreads exceeded 3%. The isolated direction was
+consistent, but the size of the gain is uncertain. These runs
+exclude device uploads, drawing, presentation and audio playback.
+
+The Vulkan test ran 600 pseudorandom transfers per draw kernel
+size (64 and 256 lanes) with validation enabled. It interrupted
+uploads with draws or checkpoints, periodically compared all of
+local memory with the scalar path and required more than 400
+queued transfers per size. Both sizes passed on software Vulkan.
+Display feedback followed by texture sampling and replay passed
+as well. No validation errors were reported. These are correctness
+checks only.
+
+#### Gameplay through the Vulkan renderer
+
+Two six-field GS command streams started at the older gameplay
+checkpoints. The Simpsons produced 2,587,199 entries starting at
+field 6,960 and Robot Wars produced 5,383,546 starting at 9,600.
+All 12 field digests for video and PCM agreed with lockstep before
+the device comparison. The [scanout replay](README.md#replay-a-gs-capture)
+then compared each visible picture and the entire 4 MiB of GS
+memory at every scanout against the software renderer. All 24
+comparisons matched across 64 and 256 lanes under software Vulkan
+with validation enabled. This exercises the GS separately from
+guest execution and frontend presentation.
+
+The updated renderer matched the same 76 of 78 public hardware
+programs, including all 11 DMA tests. It type-checked with all
+features in release mode for ARM64 macOS, iOS and Android.
+
+#### Input response
+
+Two replays from each updated bus checkpoint compared a neutral
+controller with the scripted buttons and stick positions. The
+scripted run used the updated GS and matched the earlier renderer
+on every field's video and PCM. Both runs used the same firmware
+and the same first gameplay field.
+
+| Scene | Fields | Video fields changed by input | Audio fields changed by input | First video difference |
+|---|---:|---:|---:|---:|
+| The Simpsons | 41 | 39 | 40 | 6,962 |
+| Robot Wars | 41 | 37 | 38 | 9,604 |
+
+This checks that the games react to input. It does not verify
+every control mapping or a physical controller.
+
+The Robot Wars checkpoint came from a separate firmware boot of
+`9f41aed`. It reached the arena with 55,268 sector reads. Its field
+9,600 picture matched `911e124`, and all 42,029,022 bytes of the
+older save preceded the additional 74 bytes. It matched lockstep
+through field 9,640, including the saved state. The 40- and
+180-field replays retained the current video and audio digests.
+
+A separate replay used seed 3817 for buttons and analog sticks
+on both ports, starting from the two `9f41aed` gameplay checkpoints.
+Each scene matched lockstep on 193 field hashes, including the
+extra field at the save boundary. Both ending states matched byte
+for byte at fields 7,152 and 9,792 respectively. Exercising two
+ports is not evidence that a second player joined either game.
+
+#### Alternating CPU measurements
+
+The comparison used 40 fields at a time, beginning at 6,960 and
+9,600. Each scene used one `911e124` checkpoint, the same medium,
+firmware and controller input across all builds. Each round ran
+`911e124`, the updated bus and interpreter at `9f41aed`, the updated
+GS on top of that, and the same final binary with the GS worker
+disabled. All used the release probe with `reference,ps2-debug`
+and CPU rendering. Builds were idle and the timing processes used
+a separate set of CPU cores from the ongoing power-on checks.
+
+Rates and per-run P95 times below are medians. Spread is the
+highest field rate divided by the lowest, minus one. Late counts
+include every measured field in those rounds.
+
+| Game | Version | Runs | Fields/s | P95 ms | Late / total | Spread |
+|---|---|---:|---:|---:|---:|---:|
+| The Simpsons | Initial | 6 | 4.29 | 345.52 | 240 / 240 | 43.6% |
+| The Simpsons | Bus changes | 6 | 4.51 | 307.40 | 240 / 240 | 20.6% |
+| The Simpsons | Bus and GS changes | 6 | 3.82 | 426.47 | 240 / 240 | 62.4% |
+| The Simpsons | Bus and GS, inline | 6 | 3.20 | 433.62 | 240 / 240 | 76.0% |
+| Robot Wars | Initial | 6 | 3.66 | 443.20 | 240 / 240 | 34.3% |
+| Robot Wars | Bus changes | 6 | 3.86 | 313.20 | 240 / 240 | 101.6% |
+| Robot Wars | Bus and GS changes | 6 | 4.51 | 370.09 | 240 / 240 | 79.0% |
+| Robot Wars | Bus and GS, inline | 6 | 3.11 | 465.86 | 240 / 240 | 76.2% |
+
+The worker had the higher field rate in 10 of 12 comparisons
+with inline rendering. Every run exceeded the 3% spread threshold.
+Keep the GPU worker decision open for a comparison of completed
+pictures on device hardware.
+
+The initial four-way run raised a concern about The Simpsons. It
+ran slower after the page change in five rounds out of six. A
+second comparison gave the two renderer builds the same pair of
+CPU cores and reversed the order between rounds. It kept all six
+pairs for both scenes. The last column is the median of the six
+individual changes in field rate.
+
+| Scene | Before fields/s | After fields/s | Before / after P95 ms | Before / after spread | Faster pairs | Paired change |
+|---|---:|---:|---:|---:|---:|---:|
+| The Simpsons | 4.520 | 4.405 | 291.04 / 315.99 | 122.4% / 37.8% | 2/6 | −0.8% |
+| Robot Wars | 4.410 | 5.165 | 282.24 / 256.45 | 11.5% / 19.4% | 6/6 | +19.7% |
+
+Robot Wars sent over four times as many IMAGE words. Its repeat
+pairs consistently favored the new renderer, but neither scene
+met the stability criterion. The Simpsons still needs a check
+for a small regression on the target hardware. All 2,880 timed
+fields across both comparisons missed their deadlines. Each
+scene retained its picture and PCM fingerprints, audio counts
+and peak throughout. Every buffer had the expected sample count.
+This does not test playback underruns.
+
+Separate CPU profiles help explain why the effect can differ by
+scene. Before the change, transfer preparation and page calculation
+accounted for 609 of 3,338 background samples in Robot Wars (18.2%)
+and 55 of 2,922 in The Simpsons (1.9%). With the change, the
+compiler no longer emitted a separate page-calculation function.
+The preparation function accounted for 21 of 1,815 and 4 of 2,467
+samples respectively. Inlining can shift where samples land. The
+largest remaining background cost in both profiles was software
+primitive drawing. The main thread still spent time issuing VU1
+instructions and servicing DMA. Repeat with GPU rendering before
+prioritizing further work on the software rasterizer.
+
+#### Power-on checks after the GS change
+
+The updated GS and `9f41aed` produced identical checkpoint pictures
+and saved bytes at fields 6,700 and 6,960 in The Simpsons and
+at 9,600 in Robot Wars. The first route again reached 30,838
+sector reads at field 6,700. Each fresh state matched lockstep
+on 41 video and audio fields and the saved bytes after 40.
+The current 40- and 180-field digests matched in both scenes.
+
+| Scene | Picture changes in 179 transitions | Stereo frames in 180 fields | Frames per buffer | Late fields |
+|---|---:|---:|---:|---:|
+| The Simpsons | 164 | 144,144 | 800–801 | 180 |
+| Robot Wars | 179 | 172,800 | 960 | 180 |
+
+These two firmware boots do not cover other discs or later
+levels. Measure completed Metal and Vulkan pictures and audio
+delivery on physical devices before drawing platform conclusions.
+
 ### IOP subsystem bus configuration
 
 Both firmware boots accessed the SSBUS controller during startup.

@@ -4474,3 +4474,37 @@ fn aa1_fringe_crossing_a_page_blends_with_the_queued_destination() {
     assert!(gpu.checkpoint_vram());
     assert!(gpu.debug_vram() == cpu.debug_vram());
 }
+
+#[test]
+fn an_intervening_draw_invalidates_an_idle_image_transfer() {
+    let mut queued = Reference::new().unwrap();
+    queued.enable_compute();
+    let mut scalar = Reference::new().unwrap();
+    for (gs, deferred) in [(&mut queued, true), (&mut scalar, false)] {
+        gs.reg(0x50, 1 << 48);
+        gs.reg(0x51, 0);
+        gs.reg(0x52, 4 | 1 << 32);
+        gs.reg(0x53, 0);
+        gs.upload(0x11223344_55667788);
+        let batch = &gs.raster.as_ref().unwrap().batch;
+        assert!(batch.is_empty() && batch.transfer_checked && !batch.gpu_transfer);
+        // Draw into the remainder of the same upload. The next word
+        // must reach local memory after the sprite, even with no TRXDIR.
+        gs.reg(0x4c, 1 << 16);
+        gs.reg(0, 6);
+        gs.reg(1, 0x98765432);
+        gs.reg(5, 0);
+        gs.reg(5, 64 | 16 << 16);
+        let batch = &gs.raster.as_ref().unwrap().batch;
+        assert_eq!(!batch.is_empty(), deferred);
+        if deferred {
+            assert!(!batch.transfer_checked);
+        }
+        gs.upload(0xaabbccdd_eeff0123);
+    }
+    assert!(queued.debug_vram() == scalar.debug_vram());
+    let surface = Surface::transfer(1 << 16);
+    assert_eq!(queued.read(surface, 0, 0), 0x98765432);
+    assert_eq!(queued.read(surface, 2, 0), 0xeeff0123);
+    assert_eq!(queued.read(surface, 3, 0), 0xaabbccdd);
+}
