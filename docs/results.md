@@ -17,6 +17,58 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Texture coordinates in the GS draw kernel
+
+The general texture sampler now wraps or clamps each contributing
+coordinate once per sample. Bilinear filtering needs at most two U
+and two V coordinates. The earlier loop calculated two coordinates
+for each of up to four texels. Nearest filtering now takes one trip
+through that loop. A bilinear sample on an exact row or column can
+also skip its zero-weight neighbors.
+
+If both coordinates on one axis map to the same texel, their weights
+sum to 16. The shader gives the first coordinate that full weight
+before multiplying by the weight on the other axis. It still sums
+the integer products before shifting by eight. This keeps rounding,
+palette lookup, texture page versions and guest timing unchanged.
+
+Two diagnostic builds counted calls with shader atomics, starting
+from `45a6d15`. Each replay used the same six recorded gameplay fields
+from a firmware boot. These are totals for one run. The 64 and 256
+lane results agreed.
+
+| Scene and first field | Samples | Axis calculations before | After | Loop iterations before | After | Texture word reads in either build |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| The Simpsons, 6,960 | 8,306,752 | 62,865,714 | 32,316,513 | 33,227,008 | 31,432,857 | 58,091,658 |
+| Robot Wars, 9,600 | 4,150,881 | 19,984,816 | 12,276,940 | 16,603,524 | 9,992,408 | 17,188,493 |
+
+The number of axis calculations fell by 48.6% and 38.6%. The scenes
+had no coincident taps to fold. The count of word reads includes
+palette entries. These are source-level counts. Compiler optimization,
+lane divergence and cache reuse affect the work on a GPU.
+
+A separate test draws sprites across both edges of an eight-texel
+texture. It covers all 16 pairs of axis modes and all 256 pairs of
+fractional offsets. For 4,096 bilinear samples the word count fell
+from 15,376 to 9,409. The 4,096 nearest samples read one word each
+in both builds. The test compares all of GS memory with the scalar
+renderer.
+
+With counters removed, software Vulkan matched the scalar picture
+and all 4 MiB of GS memory at every recorded field for both games
+at both workgroup sizes. The Vulkan draw module grew from 1,083,320
+to 1,090,736 bytes with the same compiler. Check completed field
+times, pipeline creation and GPU execution on hardware before
+drawing a conclusion about speed.
+
+The release Libretro core also ran the first 40 gameplay fields
+through a Vulkan frontend, saved the machine, ran the next field and
+repeated it after loading. With the default context policy all 42
+pictures and PCM blocks per game matched the lockstep probe, including
+the repeated field. The saved machine payload matched byte for byte.
+The input came from the replay routes. This checks the frontend
+callbacks without measuring delivery to a physical display or speaker.
+
 ### EE breakpoint register transfers
 
 Both firmware routes access COP0 register 24. The interpreter previously

@@ -2262,6 +2262,48 @@ fn pass_restarts_preserve_incremental_submission_and_dependency_order() {
 }
 
 #[test]
+fn texture_filter_matches_scalar_across_axis_modes_and_fractional_offsets() {
+    // Each tile uses a different pair of wrap modes. Moving by 17
+    // sixteenths per pixel visits every fraction and crosses both
+    // edges of the eight-texel source. Region repeat folds adjacent
+    // coordinates together even away from the texture boundaries.
+    fn scene(gs: &mut Reference, linear: bool) {
+        gs.reg(0x4c, 1 << 16);
+        gs.reg(0x4e, 1 << 32);
+        gs.reg(0x40, 63 << 16 | 63 << 48);
+        gs.reg(0x14, if linear { 32 | 1 << 6 } else { 0 });
+        gs.reg(6, 256 | 1 << 14 | 3 << 26 | 3 << 30 | 3 << 34);
+        gs.reg(0, 6 | 16 | 256);
+        for v in 0..4 {
+            for u in 0..4 {
+                gs.reg(8, u | v << 2 | 2 << 4 | 5 << 14 | 2 << 24 | 5 << 34);
+                for i in [0, 16] {
+                    let uv = 17 * i;
+                    gs.reg(3, uv | uv << 16);
+                    gs.reg(5, (16 * u + i) << 4 | (16 * v + i) << 20);
+                }
+            }
+        }
+    }
+    for (name, backend, mut field) in backends() {
+        let mut gpu = Reference::new().unwrap();
+        let mut cpu = Reference::new().unwrap();
+        fill_with_noise([&mut gpu, &mut cpu]);
+        gpu.attach_backend(backend);
+        for linear in [false, true] {
+            scene(&mut cpu, linear);
+            scene(&mut gpu, linear);
+            assert_eq!(gpu.raster.as_ref().unwrap().batch.records().len(), 16);
+            field(&mut gpu);
+            assert!(
+                gpu.debug_vram() == cpu.debug_vram(),
+                "{name}, linear={linear}"
+            );
+        }
+    }
+}
+
+#[test]
 fn devices_match_scalar_vram_and_scanout_byte_for_byte() {
     for (name, make) in devices() {
         let device = make();

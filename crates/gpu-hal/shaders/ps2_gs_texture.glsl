@@ -79,14 +79,23 @@ uint sampleTexture(uint r,ivec2 fixedCoord,uint src) {
     if(linear) fixedCoord=max(fixedCoord,ivec2(-2147483640))-8;
     uvec2 w=linear ? uvec2(fixedCoord)&15u : uvec2(0);
     ivec2 pos=fixedCoord>>4;
+    // Resolve each contributing coordinate once. At a clamped edge
+    // both neighbors can name one texel. Give the first its full weight
+    // before forming the products, keeping the single final rounding.
+    uvec2 first=uvec2(axis(r,pos.x,0u),axis(r,pos.y,1u));
+    uvec2 next=first;
+    if(w.x!=0u) next.x=axis(r,pos.x+1,0u);
+    if(w.y!=0u) next.y=axis(r,pos.y+1,1u);
+    if(next.x==first.x) w.x=0u;
+    if(next.y==first.y) w.y=0u;
+    uint columns=w.x==0u?1u:2u;
+    uint taps=w.y==0u?columns:columns*2u;
     uvec4 color=uvec4(0);
-    for(uint j=0u;j<4u;j++) {
-        uvec2 offset=uvec2(j&1u,j>>1);
-        uint weight=(offset.x==0u?16u-w.x:w.x)*(offset.y==0u?16u-w.y:w.y);
-        if(weight!=0u) {
-            ivec2 p=pos+ivec2(offset);
-            color+=rgba(texel(r,uvec2(axis(r,p.x,0u),axis(r,p.y,1u))))*weight;
-        }
+    for(uint j=0u;j<taps;j++) {
+        bool right=(j&(columns-1u))!=0u, bottom=j>=columns;
+        uvec2 uv=uvec2(right?next.x:first.x,bottom?next.y:first.y);
+        uint weight=(right?w.x:16u-w.x)*(bottom?w.y:16u-w.y);
+        color+=rgba(texel(r,uv))*weight;
     }
     color>>=8;
     uint mode=(words[r+31u]>>2)&7u;

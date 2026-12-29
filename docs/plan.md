@@ -7,6 +7,7 @@
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **GS texture filtering** [shares coordinates across neighboring texels](results.md#texture-coordinates-in-the-gs-draw-kernel). Axis calculations fell by 39–49% across two short scenes. Texture word counts held steady. Check field times and shader size on hardware.
 > - **EE debug registers** [keep separate breakpoint addresses, masks and data](results.md#ee-breakpoint-register-transfers). Check writable bits, comparator timing and exceptions on hardware.
 > - **VU arithmetic** [reuses a scalar multiplier across four lanes](results.md#shared-multipliers-in-the-vector-units). Instruction counts fell in isolated programs. Repeat the gameplay comparison with GPU drawing on hardware.
 > - **IOP cache control** [keeps the configuration word separate from boot ROM](results.md#iop-cache-control-and-boot-rom). Verify bit behavior on hardware. Instruction cache validity, refills and timing remain open.
