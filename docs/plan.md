@@ -1,12 +1,13 @@
 # PlayStation 2 Optimization Plan: Sustained 60 FPS Across Devices
 
-> **Proposal & Checkpoint Status (2026-12-28).** Read the
+> **Proposal & Checkpoint Status (2026-12-29).** Read the
 > [implementation review and test results](results.md) for the actual
 > execution paths, correctness constraints and measured costs. The projected
 > multipliers below are hypotheses. When a replay exposes a regression,
 > reproduce it, correct the affected path and retest all eight.
 >
 > **Checkpoint summary:**
+> - **GS draw kernel** [shares fragment shading and integer interpolation](results.md#sharing-the-gs-fragment-shader). The Vulkan module shrank by 66% and Metal source by 69%. Measure pipeline creation and field times on physical GPUs.
 > - **GS texture filtering** [shares coordinates across neighboring texels](results.md#texture-coordinates-in-the-gs-draw-kernel). Axis calculations fell by 39–49% across two short scenes. Texture word counts held steady. Check field times and shader size on hardware.
 > - **EE debug registers** [keep separate breakpoint addresses, masks and data](results.md#ee-breakpoint-register-transfers). Check writable bits, comparator timing and exceptions on hardware.
 > - **VU arithmetic** [reuses a scalar multiplier across four lanes](results.md#shared-multipliers-in-the-vector-units). Instruction counts fell in isolated programs. Repeat the gameplay comparison with GPU drawing on hardware.
@@ -55,7 +56,7 @@
 >   2. [Replaying the rest of each VU1 prediction](results.md#recovering-after-upload-conflicts) found a future access in 6,164 of 6,168 upload conflicts. Keep the overlap checks. Measure time in register snapshots, recovery and short runs before considering a different prediction policy.
 >   3. Measure the [opt-in VU1 worker](results.md#vu1-worker) with GPU drawing. The simulated gain has yet to be demonstrated.
 >   4. `DMAC` and `INTC` register writes inside bursts, and a lower fixed cost per scheduler turn (Step 5).
->   5. A smaller draw kernel. It takes about `2.5 s` to compile at the first launch on the reference host.
+>   5. Measure the [smaller draw kernel](results.md#sharing-the-gs-fragment-shader) on first and cached launches. Compare completed fields, GPU execution time and register pressure with `63fcbe8`.
 >   6. Physical Android Vulkan and iOS Metal runs, including first launch and sustained thermal qualification (Step 7). No phone GPU has run these kernels.
 
 ## 1. Overall Architecture & End-to-End Assessment
@@ -504,7 +505,7 @@ flowchart LR
 
 Open after this step:
 
-- **Phones:** no phone GPU has run these kernels. Check the first launch as well as the speed. The draw kernel has 1 MB of SPIR-V, and Metal needs about `2.5 s` to compile it on the reference host.
+- **Phones:** no phone GPU has run these kernels. Check the first launch as well as the speed. The [current draw kernel](results.md#sharing-the-gs-fragment-shader) has 367,376 bytes of Vulkan SPIR-V. The earlier `2.5 s` Metal measurement used a larger shader.
 - **The *San Andreas* blur** samples its own target one pixel away. The software GS shows each pixel the results of the ones before it. Hardware probably samples an older copy from its texture cache. Test that on hardware before changing the reference.
 - **Failed submissions:** if the device rejects a command buffer, for example because an iOS app is in the background, the core stops presenting pictures and loses pages that only the device had. Step 7 tests this.
 

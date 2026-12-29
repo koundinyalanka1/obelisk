@@ -17,6 +17,74 @@ whether the picture continues to change as well as comparing lockstep
 output. The earlier runs remain here to distinguish the two failures
 that a saved scene could hide.
 
+### Sharing the GS fragment shader
+
+An optimized draw module had no function calls left. The compiler
+inlined separate copies of the shading code for points, ordinary
+lines and other primitives. The integer interpolation fallback also
+appeared separately for color, texture coordinates and fog.
+
+The shader now finds the covered fragments first and calls the same
+shading code for each one. Only ordinary lines can visit the pixel
+more than once. They still test every candidate step in order and
+use the result of one blend as the destination of the next. Other
+primitives take a single pass. Color, fixed texture coordinates and
+optional fog share one integer interpolation call. STQ still uses
+the separate floating-point path. Signed edge weights, depth tests
+and the final rounding rules stay in place.
+
+The comparison used `63fcbe8`, shaderc 2025.2 and the normal `-O`
+build. The default workgroup remains 64 lanes, with 256 where supported.
+
+| Draw program | Before | After |
+| --- | ---: | ---: |
+| Vulkan SPIR-V bytes | 1,090,736 | 367,376 |
+| Vulkan SPIR-V instructions | 65,266 | 21,906 |
+| SPIR-V bytes before Metal translation | 1,090,768 | 367,408 |
+| Translated Metal source bytes | 3,291,657 | 1,010,688 |
+
+The Vulkan module shrank by 66.3% and the Metal source by 69.3%.
+These are static counts. A lane can take different branches and
+loop counts. Check occupancy and execution time on a physical GPU.
+
+Six pairs of offline builds alternated which revision went first.
+Each compiled the draw shader for translation, validated the module
+and produced Metal source. All six outputs for each revision were
+byte-identical. Median combined tool CPU time was 18.75 s before
+and 3.19 s after. The range divided by the median was 75% and 15%
+respectively under concurrent work, still above 3% after repeats.
+These tools run at build time. The earlier 2.5 s first-launch
+measurement covered library and pipeline creation on the device.
+That measurement needs repeating with the smaller source.
+
+A regression test queues 84 draws combining points, lines, triangles,
+sprites and antialiased edges with flat or interpolated color, three
+texture paths and optional fog. A short line blends the same pixel
+twice. All GS memory agreed with the scalar renderer. The software
+Vulkan tests also reproduced the full GS memory and picture for
+each of the six recorded fields per game in the sampler check at
+64 and 256 lanes.
+
+In release Libretro tests, each firmware boot matched lockstep for
+120 fields, the following field and a replay of that field. The
+saved machine payload at field 120 matched byte for byte. Separate
+gameplay replays from the two power-on states used both the default
+and controlled-destroy Vulkan policies. All four runs matched all
+42 pictures and audio blocks and the saved machine payload. The
+frontend destroyed and reset the context after the fourth picture.
+
+The `63fcbe8` firmware runs reached 30,838 sector reads in The
+Simpsons at field 6,700 and the Robot Wars arena at 9,600.
+Both matched their earlier boot pictures and state files. The
+40 and 180 field replays matched the current route references
+with no irregular PCM block lengths. In the longer runs The
+Simpsons changed picture on 164 of 179 transitions, with at most
+one repeat, and Robot Wars on all 179. Both missed all 180
+deadlines with the concurrent CPU renderer. Those runs bypass the
+device shader. The public hardware comparison still matched 76
+of 78 programs, with the VU0 transfer and VU1 elementary function
+differences unchanged.
+
 ### Texture coordinates in the GS draw kernel
 
 The general texture sampler now wraps or clamps each contributing

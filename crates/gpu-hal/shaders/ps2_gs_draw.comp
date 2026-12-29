@@ -152,17 +152,11 @@ void attributes(uint r, uint flags, inout Weights w, inout uint src, out ivec2 u
     uint first=(flags&8u)!=0u?0u:4u;
     uint end=(flags&16u)!=0u?(fst?6u:7u):4u;
     uvec3 stq=uvec3(0);
-    for(uint i=first;i<end;i++) {
-        if(i<4u) {
-            uint shift=i*8u;
-            uint channel=integerAt(w,(words[r+12u]>>shift)&255u,
-                (words[r+13u]>>shift)&255u,(src>>shift)&255u);
-            src=(src&~(255u<<shift))|((channel&255u)<<shift);
-        } else if(fst) {
-            uint shift=(i-4u)*16u;
-            uv[i-4u]=int(min(65535u,integerAt(w,(words[r+18u]>>shift)&65535u,
-                (words[r+19u]>>shift)&65535u,(words[r+20u]>>shift)&65535u)));
-        } else {
+    uint count=end+uint((flags&32u)!=0u);
+    for(uint i=first;i<count;i++) {
+        // The optional fog component follows the last texture component.
+        // Route all integer components through one copy of the wide fallback.
+        if(!fst && i>=4u && i<end) {
             uint at=r+17u+i, fast;
             if(!w.fringe && exactSingle(w,words[at],words[at+3u],words[at+6u],fast)) {
                 stq[i-4u]=fast;
@@ -171,7 +165,22 @@ void attributes(uint r, uint flags, inout Weights w, inout uint src, out ivec2 u
                 stq[i-4u]=toSingle(interpolateWide(w,singleValue(words[at]),
                     singleValue(words[at+3u]),singleValue(words[at+6u])));
             }
+            continue;
         }
+        uvec3 values;
+        if(i==end) {
+            values=uvec3(fog,fog>>8,fog>>16)&255u;
+        } else if(i<4u) {
+            values=(uvec3(words[r+12u],words[r+13u],src)>>(i*8u))&255u;
+        } else {
+            values=(uvec3(words[r+18u],words[r+19u],words[r+20u])>>((i-4u)*16u))&65535u;
+        }
+        uint value=integerAt(w,values.x,values.y,values.z);
+        if(i==end) fog=min(255u,value);
+        else if(i<4u) {
+            uint shift=i*8u;
+            src=(src&~(255u<<shift))|((value&255u)<<shift);
+        } else uv[i-4u]=int(min(65535u,value));
     }
     if(!fst && (flags&16u)!=0u) {
         // `sumWide` can return a negative zero, which would turn an
@@ -180,8 +189,6 @@ void attributes(uint r, uint flags, inout Weights w, inout uint src, out ivec2 u
         uint sizes=(words[r+30u]>>26)|(words[r+31u]<<6);
         uv=ivec2(project(stq.x,stq.z,4u+(sizes&15u)),project(stq.y,stq.z,4u+((sizes>>4)&15u)));
     }
-    if((flags&32u)!=0u)
-        fog=min(255u,integerAt(w,fog&255u,(fog>>8)&255u,(fog>>16)&255u));
 }
 
 uint shadeFragment(uint r, uint f, uint prim, uvec2 p, uint old, uint fmt,
@@ -288,23 +295,21 @@ uint apply(uint r, uvec2 p, uint old, uint fmt, Areas s) {
     uint f=words[r+4u], prim=f&7u;
     if(((f>>11)&3u)==2u+(p.y&1u)) return old;
     ivec2 a=vertexAt(r,0u), b=vertexAt(r,1u), pos=ivec2(p)*16;
-    uint z=words[r+14u];
-    Weights w=noWeights();
-    if(prim==0u) {
-        if((a.x>>4)!=int(p.x) || (a.y>>4)!=int(p.y)) return old;
-        return shadeFragment(r,f,prim,p,old,fmt,a,b,pos,w,z,0u);
-    }
     uint coverage=0u;
     bvec2 negative=bvec2(false);
-    if((f&128u)!=0u && prim<=5u) {
+    // Lines can visit a pixel more than once. All other primitives
+    // supply at most one fragment to the same shading path.
+    ivec2 d=b-a;
+    int n=0, i0=0, i1=0;
+    if(prim==0u) {
+        if((a.x>>4)!=int(p.x) || (a.y>>4)!=int(p.y)) return old;
+    } else if((f&128u)!=0u && prim<=5u) {
         if(prim<=2u) coverage=lineCoverage(a,b,pos,s);
         else coverage=triangleCoverage(a,b,vertexAt(r,2u),pos,s,negative);
         if(coverage==0u) return old;
     } else if(prim==1u || prim==2u) {
-        ivec2 d=b-a;
         int adx=abs(d.x), ady=abs(d.y);
-        int n=max((max(adx,ady)+15)/16,1);
-        int i0=0, i1=0;
+        n=max((max(adx,ady)+15)/16,1);
         if(n>1) {
             int est=adx>=ady
                 ? int((float(int(p.x)*16+8-a.x)*float(n))/float(d.x))
@@ -312,18 +317,17 @@ uint apply(uint r, uvec2 p, uint old, uint fmt, Areas s) {
             i0=clamp(est-4,0,n-1);
             i1=clamp(est+4,0,n-1);
         }
-        for(int step=i0;step<=i1;step++) {
-            if(((a.x+(d.x*step)/n)>>4)==int(p.x) && ((a.y+(d.y*step)/n)>>4)==int(p.y)) {
-                Weights lw=weightsOf(uvec2(uint(step),0u),uvec2(0u),uvec2(uint(n),0u));
-                uint lz=(f&1048576u)!=0u ? integerAt(lw,words[r+16u],words[r+17u],z) : z;
-                old=shadeFragment(r,f,prim,p,old,fmt,a,b,pos,lw,lz,0u);
-            }
-        }
+    } else if(prim<=5u && (f&NEAR)==0u && !coversFar(r,pos,s)) {
         return old;
     }
-    if(prim<=5u) {
-        if(coverage==0u && (f&NEAR)==0u && !coversFar(r,pos,s)) return old;
-        if((f&(1048576u|56u))!=0u) {
+    for(int step=i0;step<=i1;step++) {
+        if(n!=0) {
+            if(any(notEqual((a+(d*step)/n)>>4,ivec2(p)))) continue;
+            s=Areas(uvec2(uint(step),0u),uvec2(0u),uvec2(uint(n),0u));
+        }
+        uint z=words[r+14u];
+        Weights w=noWeights();
+        if(prim>=1u && prim<=5u && (f&(1048576u|56u))!=0u) {
             w=weightsOf(s.b,s.c,s.all);
             if(prim>=3u && coverage!=0u && coverage<128u) {
                 ready(w);
@@ -333,8 +337,9 @@ uint apply(uint r, uvec2 p, uint old, uint fmt, Areas s) {
             }
             if((f&1048576u)!=0u) z=integerAt(w,words[r+16u],words[r+17u],z);
         }
+        old=shadeFragment(r,f,prim,p,old,fmt,a,b,pos,w,z,coverage);
     }
-    return shadeFragment(r,f,prim,p,old,fmt,a,b,pos,w,z,coverage);
+    return old;
 }
 void main(){
     uint lane=gl_LocalInvocationIndex;

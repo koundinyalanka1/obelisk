@@ -2304,6 +2304,70 @@ fn texture_filter_matches_scalar_across_axis_modes_and_fractional_offsets() {
 }
 
 #[test]
+fn shared_shading_preserves_line_hits_and_optional_components() {
+    fn grid(gs: &mut Reference) {
+        gs.reg(0x4c, 2 << 16);
+        gs.reg(0x4e, 1 << 32);
+        gs.reg(0x40, 127 << 16 | 127 << 48);
+        gs.reg(0x3d, 0x3868ca);
+        gs.reg(0x42, 0x44);
+        gs.reg(6, 512 | 1 << 14 | 3 << 26 | 3 << 30 | 1 << 34);
+        // Each row ends after RGBA, UV or STQ, with optional fog.
+        for row in 0..12u64 {
+            let texture = [0, 16 | 256, 16][row as usize % 3];
+            let flags = texture | (((row / 3) & 1) * 8) | ((row / 6) * 32) | 64;
+            for (col, (kind, positions)) in [
+                (0, &[(16, 16)][..]),
+                // Two hits in one pixel must blend twice, in order.
+                (1, &[(0, 0), (17, 10)][..]),
+                (2, &[(96, 80), (3, 8)][..]),
+                (1 | 128, &[(19, 25), (91, 73)][..]),
+                (3, &[(11, 10), (96, 12), (25, 97)][..]),
+                (3 | 128, &[(13, 9), (89, 16), (25, 91)][..]),
+                (6, &[(0, 0), (80, 96)][..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                gs.reg(0, kind | flags);
+                for (i, &(x, y)) in positions.iter().enumerate() {
+                    let q = [1.0f32, 0.75, 1.5][i];
+                    gs.reg(
+                        1,
+                        [0x404080ff, 0x70ffa040, 0x55c02314][i] | u64::from(q.to_bits()) << 32,
+                    );
+                    gs.reg(
+                        2,
+                        u64::from((x as f32 / 128.).to_bits())
+                            | u64::from((y as f32 / 128.).to_bits()) << 32,
+                    );
+                    gs.reg(3, x | y << 16);
+                    gs.reg(10, [11, 207, 89][i] << 56);
+                    gs.reg(5, (col as u64 * 256 + x) | (row * 160 + y) << 16);
+                }
+            }
+        }
+    }
+    for (name, backend, mut field) in backends() {
+        let mut gpu = Reference::new().unwrap();
+        let mut cpu = Reference::new().unwrap();
+        fill_with_noise([&mut gpu, &mut cpu]);
+        gpu.attach_backend(backend);
+        grid(&mut cpu);
+        grid(&mut gpu);
+        assert_eq!(gpu.raster.as_ref().unwrap().batch.records().len(), 84);
+        field(&mut gpu);
+        let actual = gpu.debug_vram();
+        let expected = cpu.debug_vram();
+        assert!(
+            actual == expected,
+            "{name}, first byte {:?}",
+            actual.iter().zip(expected).position(|(a, b)| a != b)
+        );
+    }
+}
+
+#[test]
 fn devices_match_scalar_vram_and_scanout_byte_for_byte() {
     for (name, make) in devices() {
         let device = make();
